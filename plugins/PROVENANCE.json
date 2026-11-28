@@ -344,7 +344,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
+    "sha256": "d99c052ac8ad2d96cdb8f2498c38ce07b5bc983b8e88c2f9ee59bafd47c989f3",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -374,7 +374,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/pending_ends.py",
-    "sha256": "6b26949961f2fd32d4fd9f0a25d1bc741988a99e78925ddea28d8c97537ec4ec",
+    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -392,7 +392,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/relay-monitor.py",
-    "sha256": "eb07a0830aa952e01b5bc0317f88463af43bb6dcd84343ce81da8b7c69b37c23",
+    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -418,6 +418,12 @@
     "path": "adt-master/tools/adapters/sign_in.py",
     "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
     "source": "tools/adapters/sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-master/tools/adapters/store_lock.py",
+    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "source": "tools/adapters/store_lock.py"
   },
   {
     "kit_version": "2.9.7",
@@ -542,13 +548,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "535e588905f19b29f8f62cea0ea01107887904d2d6f9b8554af8e99e33511709",
+    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_resolver.py",
-    "sha256": "c621d800db69768972860b8165d8e7f0371a812fd716b6a39ff63e0fd73c8bd9",
+    "sha256": "5ae8d0c73f191dccb5ba6f557ab15ecfb6e7df459b9bd578ec53c6524136abc3",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
@@ -577,6 +583,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-master/tools/adapters/tests/test_store_locks.py",
+    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "source": "tools/adapters/tests/test_store_locks.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -584,7 +596,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window_record.py",
-    "sha256": "d6ab059fad816a091b8e8d8efbbd75bac0745cdcdbb9c4047782ac21eeaf527d",
+    "sha256": "afdacd501a0d9c8e7bf7474538fe5143e7d3a081428ba408a0ebf5d7c4a9adb1",
     "source": "tools/adapters/tests/test_window_record.py"
   },
   {
@@ -596,7 +608,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/window_record.py",
-    "sha256": "546dace45e587e87d8f6728b68527cb73dc8aa69e98c9271eae0e9ccda6f61dd",
+    "sha256": "ce30e3b08467d9994e92a7c80a5e211319c321d97053cfc73a215f572b664627",
     "source": "tools/adapters/window_record.py"
   },
   {
@@ -11594,7 +11606,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
+    "sha256": "d99c052ac8ad2d96cdb8f2498c38ce07b5bc983b8e88c2f9ee59bafd47c989f3",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -11624,7 +11636,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/pending_ends.py",
-    "sha256": "6b26949961f2fd32d4fd9f0a25d1bc741988a99e78925ddea28d8c97537ec4ec",
+    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -11642,7 +11654,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/relay-monitor.py",
-    "sha256": "eb07a0830aa952e01b5bc0317f88463af43bb6dcd84343ce81da8b7c69b37c23",
+    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -11668,6 +11680,12 @@
     "path": "adt-orchestrator/tools/adapters/sign_in.py",
     "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
     "source": "tools/adapters/sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/adapters/store_lock.py",
+    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "source": "tools/adapters/store_lock.py"
   },
   {
     "kit_version": "2.9.7",
@@ -11792,13 +11810,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "535e588905f19b29f8f62cea0ea01107887904d2d6f9b8554af8e99e33511709",
+    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_resolver.py",
-    "sha256": "c621d800db69768972860b8165d8e7f0371a812fd716b6a39ff63e0fd73c8bd9",
+    "sha256": "5ae8d0c73f191dccb5ba6f557ab15ecfb6e7df459b9bd578ec53c6524136abc3",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
@@ -11827,6 +11845,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/adapters/tests/test_store_locks.py",
+    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "source": "tools/adapters/tests/test_store_locks.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -11834,7 +11858,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window_record.py",
-    "sha256": "d6ab059fad816a091b8e8d8efbbd75bac0745cdcdbb9c4047782ac21eeaf527d",
+    "sha256": "afdacd501a0d9c8e7bf7474538fe5143e7d3a081428ba408a0ebf5d7c4a9adb1",
     "source": "tools/adapters/tests/test_window_record.py"
   },
   {
@@ -11846,7 +11870,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/window_record.py",
-    "sha256": "546dace45e587e87d8f6728b68527cb73dc8aa69e98c9271eae0e9ccda6f61dd",
+    "sha256": "ce30e3b08467d9994e92a7c80a5e211319c321d97053cfc73a215f572b664627",
     "source": "tools/adapters/window_record.py"
   },
   {
@@ -22760,7 +22784,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
+    "sha256": "d99c052ac8ad2d96cdb8f2498c38ce07b5bc983b8e88c2f9ee59bafd47c989f3",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -22790,7 +22814,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/pending_ends.py",
-    "sha256": "6b26949961f2fd32d4fd9f0a25d1bc741988a99e78925ddea28d8c97537ec4ec",
+    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -22808,7 +22832,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/relay-monitor.py",
-    "sha256": "eb07a0830aa952e01b5bc0317f88463af43bb6dcd84343ce81da8b7c69b37c23",
+    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -22834,6 +22858,12 @@
     "path": "adt-pair/tools/adapters/sign_in.py",
     "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
     "source": "tools/adapters/sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-pair/tools/adapters/store_lock.py",
+    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "source": "tools/adapters/store_lock.py"
   },
   {
     "kit_version": "2.9.7",
@@ -22958,13 +22988,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "535e588905f19b29f8f62cea0ea01107887904d2d6f9b8554af8e99e33511709",
+    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_resolver.py",
-    "sha256": "c621d800db69768972860b8165d8e7f0371a812fd716b6a39ff63e0fd73c8bd9",
+    "sha256": "5ae8d0c73f191dccb5ba6f557ab15ecfb6e7df459b9bd578ec53c6524136abc3",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
@@ -22993,6 +23023,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-pair/tools/adapters/tests/test_store_locks.py",
+    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "source": "tools/adapters/tests/test_store_locks.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -23000,7 +23036,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window_record.py",
-    "sha256": "d6ab059fad816a091b8e8d8efbbd75bac0745cdcdbb9c4047782ac21eeaf527d",
+    "sha256": "afdacd501a0d9c8e7bf7474538fe5143e7d3a081428ba408a0ebf5d7c4a9adb1",
     "source": "tools/adapters/tests/test_window_record.py"
   },
   {
@@ -23012,7 +23048,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/window_record.py",
-    "sha256": "546dace45e587e87d8f6728b68527cb73dc8aa69e98c9271eae0e9ccda6f61dd",
+    "sha256": "ce30e3b08467d9994e92a7c80a5e211319c321d97053cfc73a215f572b664627",
     "source": "tools/adapters/window_record.py"
   },
   {

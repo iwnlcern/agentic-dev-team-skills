@@ -62,7 +62,7 @@ ROOT_BUDGET = 1.0
 IDENTITY_BUDGET = 1.0  # both engine identity calls together; status/SessionStart fit 2 s (DD A6)
 STATUS_BUDGET = 1.3  # every read status and SessionStart make, engine calls included (fold F3)
 SESSION_END_BUDGET = 0.8  # leave hook process startup and exit time under Codex's one-second default
-SESSION_CLOSE_RESERVE = 0.15  # durable disconnect and hook output after the last service call
+SESSION_CLOSE_RESERVE = 0.15  # pending-end outcome write and hook output after the last service call
 PS_BUDGET = 0.25  # one process start-time read on the status path, used only where the kernel will not say (F3, G3)
 WRITE_BUDGET = 0.1  # a note write on the status path; a busy note is skipped, never waited on (G2)
 IDENTITY_TTL = 60.0
@@ -2825,6 +2825,7 @@ def _finish_window_session(window_key, host, *, end, session=None) -> bool:
     from dataclasses import replace
 
     import pending_ends
+    import store_lock
     import window_record
 
     home = Path.home()
@@ -2840,42 +2841,34 @@ def _finish_window_session(window_key, host, *, end, session=None) -> bool:
         operation_key=uuid.uuid4().hex, ready_path=record.ready_path,
     )
     try:
-        path = home / ".adt" / "pending-ends" / pending_ends._filename(pending)
-        previous = pending_ends._load(path)
-        if previous is not None:
-            identity = ("host", "host_session_id", "generation", "session_id", "project_id",
-                        "key_path", "ready_path")
-            if any(getattr(previous, k) != getattr(pending, k) for k in identity):
+        with store_lock.held(store_lock.WINDOWS, home=home, deadline=service_end):
+            if window_record.read(window_key, home=home) != record:
                 return False
-            pending = previous
-        will_send = time.monotonic() < service_end and pending.next_eligible_ms <= stamp
-        if will_send:
-            pending = replace(pending, last_attempt_ms=stamp)
-        path = pending_ends.write(pending, home=home)
-    except (OSError, ValueError):
-        # Never end a session without a durable, matching operation key.
+            with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=service_end):
+                claimed = pending_ends.get_or_create(pending, home=home)
+                if claimed is None or not window_record.mark_not_connected_if(record, home=home):
+                    return False
+    except (store_lock.StoreLockBusy, OSError, ValueError):
+        # If marking failed after publication, an independent sender owns the durable key.
         return False
 
-    try:
-        if will_send:
-            outcome = _send_window_end(record, pending, end=service_end)
-            if outcome != "kept" and pending_ends._load(path) == pending:
-                if outcome == "deleted":
-                    path.unlink(missing_ok=True)
-                else:
-                    pending_ends.write(replace(pending, credential_failed=True,
-                                               next_eligible_ms=stamp + 3600000), home=home)
-    except (OSError, ValueError, ImportError):
-        # The pending end survives local transport/custody failure.
-        pass
-    try:
-        # Preserve a successor connection that appeared during the bounded service attempt.
-        if window_record.read(window_key, home=home) != record:
-            return False
-        window_record.mark_not_connected(window_key, home=home)
+    if time.monotonic() >= service_end or claimed.next_eligible_ms > stamp:
         return True
-    except (OSError, ValueError):
-        return False
+    stamped = replace(claimed, last_attempt_ms=stamp)
+    try:
+        with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=service_end):
+            if not pending_ends.replace_if(claimed, stamped, home=home):
+                return True
+        outcome = _send_window_end(record, stamped, end=service_end)
+        if outcome != "kept":
+            new = None if outcome == "deleted" else replace(
+                stamped, credential_failed=True, next_eligible_ms=stamp + 3600000)
+            with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=service_end):
+                pending_ends.replace_if(stamped, new, home=home)
+    except (store_lock.StoreLockBusy, OSError, ValueError, ImportError):
+        # Never unwind a completed claim or discard a stamped key after transport uncertainty.
+        pass
+    return True
 
 
 def session_end(args) -> int:
