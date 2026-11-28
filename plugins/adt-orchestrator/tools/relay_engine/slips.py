@@ -74,7 +74,7 @@ import json
 from pathlib import Path
 from types import MappingProxyType
 
-from . import claims, header, queries, restore_cancel, strings, submit
+from . import approvals, claims, header, queries, restore_cancel, strings, submit
 
 # Erratum 3 r2 B3: a commit's answer by the committing seat's role word; a role absent
 # from the table answers slip-missing and never allow.
@@ -483,20 +483,24 @@ def on_admitted(conn, admitted, draft, ctx):
         return
     if not _open_principal(conn, ctx.sender.seat_id):
         return
-    if (_issuer(conn, ctx.sender.seat_id, target) == 'pair'
-            and not _open_delegation(conn, admitted.relay_id, ctx.sender.seat_id, target)):
+    mode = _issuer(conn, ctx.sender.seat_id, target)
+    if mode == 'pair' and not _open_delegation(conn, admitted.relay_id, ctx.sender.seat_id, target):
         return
-    repo = conn.execute('SELECT repository_id FROM relays WHERE id = ?',
-                        (admitted.relay_id,)).fetchone()[0]
+    repo, digest = conn.execute('SELECT repository_id, body_sha256 FROM relays WHERE id = ?',
+                                (admitted.relay_id,)).fetchone()
     if repo is None or conn.execute('SELECT 1 FROM repositories WHERE id = ? AND project_id = ?',
                                     (repo, ctx.sender.project_id)).fetchone() is None:
         return
     bundle = claims.relay_bundle(conn, admitted.relay_id)[0]
     hold = restore_cancel.held(conn, ctx.sender.project_id)
-    if hold is not None and _issuer(conn, ctx.sender.seat_id, target) != 'operator':
+    if hold is not None and mode != 'operator':
         restore_cancel.record_refusal(conn, admitted.relay_id, ctx.sender.project_id,
                                       holder, bundle, repo, hold.job_id)
         return
+    if (mode == 'operator') != (ctx.operator is not None):
+        raise ValueError('operator principal must match the issuer')
+    principal = approvals._principal_fields(ctx.sender.seat_id,
+                                            surface=ctx.operator.surface if ctx.operator else None)
     handle = conn.execute('SELECT coalesce(max(handle), 0) + 1 FROM slips WHERE project_id = ?',
                           (ctx.sender.project_id,)).fetchone()[0]
     sid = submit.new_uuid7(admitted.created_at_ms)
@@ -509,8 +513,15 @@ def on_admitted(conn, admitted, draft, ctx):
     conn.execute('INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)'
                  " VALUES (?, 1, 'issue', ?, ?, ?, ?)",
                  (sid, admitted.created_at_ms, *submit.party_columns(ctx.sender.seat_id), encoded))
-    _supersede(conn, sid, holder, bundle, repo, admitted.created_at_ms,
-               submit.party_columns(ctx.sender.seat_id))
+    superseded = _supersede(conn, sid, holder, bundle, repo, admitted.created_at_ms,
+                            submit.party_columns(ctx.sender.seat_id))
+    approvals.record(conn, ctx.sender.project_id, 'slip-issued', {
+        'slip_id': sid, 'handle': handle, 'project_id': ctx.sender.project_id,
+        'kind': 'implement', 'seat_id': holder, 'bundle_id': bundle, 'repository_id': repo,
+        'issued_in': admitted.relay_id, 'body_sha256': digest, 'binds': binds,
+        'state': 'live', 'issued_at': admitted.created_at_ms, 'revision': 1,
+        'supersedes': superseded, **principal,
+    }, custody=ctx.hook_state)
 
 
 def working_path(conn, artifact, effect):
@@ -799,10 +810,12 @@ def act(conn, seat_id, effect, now_ms, *, digest):
         return _answer('check-unavailable', strings.render('authority-fault'), 'operator')
 
 
-def revoke(conn, slip_id, by_principal, reason, now_ms):
+def revoke(conn, slip_id, by_principal, reason, now_ms, *, surface: str | None = None):
     if conn.in_transaction:
         raise ValueError('revocation needs a clean connection')
+    principal = approvals._principal_fields(by_principal, surface=surface)
     conn.execute('BEGIN IMMEDIATE')
+    project_id = ordinal = None
     try:
         with submit.read_guard(conn):
             slip = _slip(conn.execute('SELECT ' + _SLIP_COLUMNS + ' FROM slips WHERE id = ?', (slip_id,)).fetchone())
@@ -828,11 +841,32 @@ def revoke(conn, slip_id, by_principal, reason, now_ms):
                     conn.execute('INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)'
                                  " VALUES (?, ?, 'revoke', ?, ?, ?, ?)",
                                  (slip_id, slip['revision'] + 1, now_ms, *submit.party_columns(by_principal), reason))
+                    project_id = slip['project_id']
+                    try:
+                        approvals.record(conn, project_id, 'slip-revoked',
+                                         {'slip_id': slip_id, 'reason': reason, **principal})
+                    finally:
+                        turn = approvals._current_turn(conn)
+                        if turn is not None and turn.numbers:
+                            ordinal = turn.ordinal
                     slip['revision'] += 1
                     answer = _allow(slip)
-            conn.execute('COMMIT')
+            approvals.commit(conn)
             return answer
-    except BaseException:
+    except BaseException as fault:
         if conn.in_transaction:
             conn.execute('ROLLBACK')
-        raise
+        if (ordinal is None or isinstance(fault, approvals.CommitRefused)
+                or not isinstance(fault, Exception)):
+            raise
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            settled = approvals.void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
+            approvals.commit(conn)
+        except Exception as unresolved:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise approvals.OutcomeUnknown('authority.outcome-unknown') from unresolved
+        if settled == 'already-voided':
+            return _answer('check-unavailable', strings.render('authority-revoke-undone-notice'), 'operator')
+        return _answer('check-unavailable', strings.render('authority-fault'), 'operator')

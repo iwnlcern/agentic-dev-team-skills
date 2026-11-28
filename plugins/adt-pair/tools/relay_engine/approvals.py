@@ -45,6 +45,10 @@ class RecordsFault(Exception):
         super().__init__(cause)
 
 
+class OutcomeUnknown(RecordsFault):
+    """A recorded writer could not confirm whether its change committed."""
+
+
 class CommitRefused(RecordsFault):
     """An ordinary exception raised before SQL COMMIT was issued."""
 

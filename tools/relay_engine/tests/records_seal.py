@@ -1,6 +1,6 @@
 """Give test ledgers file identity and a case-owned real seal service."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -29,6 +29,27 @@ class _Binding:
         if self.install is not None:
             scope, self.install = self.install, None
             scope.__exit__(None, None, None)
+
+
+def retire(case):
+    binding = getattr(case, "_records_seal_binding", None)
+    if binding is not None:
+        binding.stop()
+        del case._records_seal_binding
+
+
+@contextmanager
+def using_seal(case, service):
+    binding = case._records_seal_binding
+    original = approval_seal._installed()
+    binding.stop()
+    try:
+        with approval_seal.install(service):
+            yield
+    finally:
+        scope = approval_seal.install(original)
+        scope.__enter__()
+        binding.install = scope
 
 
 def _binding(case):

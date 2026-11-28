@@ -14,9 +14,10 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from relay_engine import api_keys, api_sessions, queries, slips, store_evidence, store_layout
-from relay_engine import submit
+from relay_engine import approval_seal, approvals, submit
 from relay_engine import api_platform, api_protocol as p, api_schema, api_wire, api_writer
 from relay_engine import api_registry, api_definitions as d, api_compose, errors, strings
 from relay_engine.tests.writer_support import serve_for_test
@@ -162,6 +163,16 @@ class SubmitServiceTests(unittest.TestCase):
                     (role, team, role)).close()
                 self.keys[role] = api_keys.issue_occupant_key(conn, role, next(self.tick))
             conn.commit()
+            self.approval_service = approval_seal.SealService(
+                Path(self.tmp.name) / 'seal', runtime_instance_id=str(uuid4()),
+                clock_ms=lambda: next(self.tick), report=lambda _report: None,
+            )
+            conn.execute('BEGIN IMMEDIATE').close()
+            chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+            conn.commit()
+            with open(store_layout.ledger_path(self.root, P), 'rb') as ledger:
+                self.approval_service.set_current(P, chain, ledger_fd=ledger.fileno(),
+                                                  expected=None, bind='first')
             from relay_engine import claims
             claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick))
         finally:
@@ -217,6 +228,8 @@ class SubmitServiceTests(unittest.TestCase):
         return value
 
     def report_grant(self):
+        # The caller may submit or refuse more relays after creating the grant.
+        self.enterContext(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
         plan_file.write_bytes(b'report parent plan\n')
         ref = 'file:' + str(plan_file)
@@ -380,6 +393,7 @@ class SubmitServiceTests(unittest.TestCase):
                                   (made[0].relay_id,)), [('IMPL', 'review', 'system', None)])
 
     def test_submit_admits_once_and_runs_authority_hook(self):
+        self.enterContext(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'plan.md'
         plan_file.write_bytes(b'one plan\n')
         ref = 'file:' + str(plan_file)

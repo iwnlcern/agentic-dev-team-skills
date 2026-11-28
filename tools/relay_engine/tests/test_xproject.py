@@ -261,7 +261,8 @@ class TestPermission(test_schema.Store):
         # The live check above has no own IMPL to diagnose. Exercise the pinned
         # diagnostic separately with a test-only legacy-shaped, unissued row.
         operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
-        ctx = replace(fixture.ctx(operator), after_admit=None, after_admit_writes=frozenset(),
+        ctx = replace(fixture.ctx(operator), after_admit=None, after_rollback=None,
+                      after_admit_writes=frozenset(),
                       after_admit_reads_denied=frozenset())
         own = submit.submit(fixture.conn, ctx, with_repo(draft(
             kind='IMPL', needs='act', to=IMPL.address)))

@@ -1,18 +1,59 @@
 """Explicit suite-tier lineage enumeration; excluded from default test discovery."""
+from contextlib import closing
 import hashlib
 import itertools
 import json
+from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import unittest
+from uuid import uuid4
 
-from relay_engine import errors
+from relay_engine import approval_seal, approvals, errors
+from relay_engine.tests import records_seal
 from relay_engine.tests import test_slips as _fixtures
 from relay_engine.tests.test_slips import (
     IMPL, SECOND, PLANNER, draft, LineageStore, lineage_model, lineage_holder_words,
     LINEAGE_FULL_ROUNDS, LINEAGE_SUITE_ROUNDS, LINEAGE_SUITE_UNPRUNED,
     LINEAGE_NAMED_WORDS, lineage_canonical, lineage_word_count,
 )
+
+
+class _Clone:
+    def __init__(self, source):
+        self.folder = tempfile.TemporaryDirectory()
+        self.conn = None
+        try:
+            root = Path(self.folder.name)
+            path = root / 'ledger.sqlite3'
+            self.conn = sqlite3.connect(path)
+            source.backup(self.conn)
+            self.conn.execute('PRAGMA foreign_keys = ON').close()
+            self.service = approval_seal.SealService(
+                root / 'seal', runtime_instance_id=str(uuid4()),
+                clock_ms=approvals._at_ms, report=lambda _report: None,
+            )
+            with closing(self.conn.execute('SELECT id FROM projects ORDER BY id')) as rows:
+                projects = rows.fetchall()
+            with path.open('rb') as ledger, self.conn:
+                self.conn.execute('BEGIN IMMEDIATE').close()
+                for project, in projects:
+                    prior = approvals._current_chain(self.conn, project)
+                    high = approvals._highest(self.conn, project, prior)
+                    chain = approvals.mint_chain(self.conn, project, predecessor=(prior, high), job_id=None)
+                    self.service.set_current(project, chain, ledger_fd=ledger.fileno(),
+                                             expected=None, bind='first')
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        try:
+            if self.conn is not None:
+                self.conn.close()
+        finally:
+            self.folder.cleanup()
 
 
 def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
@@ -25,12 +66,17 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
         for name, index in state.items():
             files[name].write_bytes(contents[name][index])
     def clone(conn):
-        copy = sqlite3.connect(':memory:')
-        conn.backup(copy)
-        copy.execute('PRAGMA foreign_keys = ON')
-        return copy
+        return _Clone(conn.conn if isinstance(conn, _Clone) else conn)
     def build(conn, last, state, round_):
-        self.conn = clone(conn)
+        copy = clone(conn)
+        try:
+            with records_seal.using_seal(self, copy.service):
+                self.conn = copy.conn
+                return build_active(copy, last, state, round_)
+        except BaseException:
+            copy.close()
+            raise
+    def build_active(copy, last, state, round_):
         edit, (kind, refs), response = round_
         state = dict(state)
         if edit:
@@ -39,7 +85,7 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
         paths = [files[name] for name in refs]
         request = last if kind == 'R' else self.requested(kind, last, *paths)
         if response is None:
-            return self.conn, request, state
+            return copy, request, state
         names = [files[name] for name in response[-1]]
         if response[0] == 'V':
             reply = self.submit(draft(kind='DESIGN-REVIEW', needs='review', parent=request.relay_id,
@@ -53,40 +99,44 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
             reply = self.reviewed(request, response[2], *names,
                                   kind={'PR': 'plan', 'DR': 'design'}[response[1]],
                                   sender=IMPL if response[0] == 'H' else SECOND)
-        return self.conn, reply, state
+        return copy, reply, state
     holder = IMPL.seat_id
     record = {'admitted': 0, 'refused': 0, 'violating': 0, 'refusal_codes': {}, 'violations': []}
     assignments = list(itertools.product((0, 1), repeat=2))
     def leaf(conn, last, state, word):
         # Consumes `conn`, a clone made for this word alone.
-        self.conn = conn
         try:
-            write(state)
-            impl = self.issue(last)
-            issued = self.slip(impl) is not None
-            answers = {}
-            for index, (cp, cq) in enumerate(assignments):
-                write({'p': cp, 'q': cq})
-                answers[(cp, cq)] = self.act(branch='lineage-%d' % index).outcome == 'allow'
-            store = LineageStore(self.conn, impl.relay_id)
-            model_issues, expected = lineage_model(store, holder)
-            digests = {name: tuple(hashlib.sha256(data).hexdigest() for data in contents[name]) for name in files}
-            def at(cp, cq):
-                return {str(files['p']): digests['p'][cp], str(files['q']): digests['q'][cq]}
-            model = {key: model_issues and all(at(*key)[path] == digest
-                                               for path, digest in expected.items() if path in at(*key))
-                     for key in assignments}
-            holder_words = lineage_holder_words(store, holder, issued,
-                                                [at(*key) for key in assignments if answers[key]])
-            o1 = issued != model_issues or answers != model
-            if o1 or holder_words:
-                record['violating'] += 1
-                record['violations'].append({'word': word, 'issued': issued, 'act': sorted(k for k, v in answers.items() if v),
-                                             'o1_issues': model_issues, 'o1_allow': sorted(k for k, v in model.items() if v),
-                                             'o1': o1, 'o2': holder_words})
-            record['admitted'] += 1
+            with records_seal.using_seal(self, conn.service):
+                self.conn = conn.conn
+                leaf_active(last, state, word)
         finally:
-            self.conn.close()
+            conn.close()
+
+    def leaf_active(last, state, word):
+        write(state)
+        impl = self.issue(last)
+        issued = self.slip(impl) is not None
+        answers = {}
+        for index, (cp, cq) in enumerate(assignments):
+            write({'p': cp, 'q': cq})
+            answers[(cp, cq)] = self.act(branch='lineage-%d' % index).outcome == 'allow'
+        store = LineageStore(self.conn, impl.relay_id)
+        model_issues, expected = lineage_model(store, holder)
+        digests = {name: tuple(hashlib.sha256(data).hexdigest() for data in contents[name]) for name in files}
+        def at(cp, cq):
+            return {str(files['p']): digests['p'][cp], str(files['q']): digests['q'][cq]}
+        model = {key: model_issues and all(at(*key)[path] == digest
+                                           for path, digest in expected.items() if path in at(*key))
+                 for key in assignments}
+        holder_words = lineage_holder_words(store, holder, issued,
+                                            [at(*key) for key in assignments if answers[key]])
+        o1 = issued != model_issues or answers != model
+        if o1 or holder_words:
+            record['violating'] += 1
+            record['violations'].append({'word': word, 'issued': issued, 'act': sorted(k for k, v in answers.items() if v),
+                                         'o1_issues': model_issues, 'o1_allow': sorted(k for k, v in model.items() if v),
+                                         'o1': o1, 'o2': holder_words})
+        record['admitted'] += 1
     def refused(error, extensions):
         record['refused'] += extensions
         record['refusal_codes'][error.code] = record['refusal_codes'].get(error.code, 0) + extensions
@@ -104,7 +154,6 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
                     try:
                         conn, last, state = build(previous, last, state, round_)
                     except errors.EngineError as error:
-                        self.conn.close()
                         refused(error, 1)
                         conn = None
                         break
@@ -123,7 +172,6 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
             try:
                 state1_conn, last1, state1 = build(prefix, start, state0, first)
             except errors.EngineError as error:
-                self.conn.close()
                 refused(error, int(keep_first) + len(seconds))
                 continue
             try:
@@ -133,7 +181,6 @@ def lineage_space(self, rounds, *, canonical=False, shard=None, words=None):
                     try:
                         conn2, last2, state2 = build(state1_conn, last1, state1, second)
                     except errors.EngineError as error:
-                        self.conn.close()
                         refused(error, 1)
                         continue
                     leaf(conn2, last2, state2, (first, second))

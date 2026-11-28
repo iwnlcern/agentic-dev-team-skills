@@ -579,20 +579,13 @@ class RecordsTransferCustody(unittest.TestCase):
     intercept = CrossProjectAdmission.intercept
 
     def setUp(self):
-        from relay_engine import approval_seal, approvals
-        from relay_engine.tests import records_seal
+        from relay_engine import approval_seal
 
         CrossProjectAdmission.setUp(self)
         self.seed()
-        records_seal._binding(self)
-        path = store_layout.ledger_path(self.root, P)
-        with closing(store_layout.open_ledger(self.root, P)) as conn:
-            conn.execute("BEGIN IMMEDIATE").close()
-            self.chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
-            conn.commit()
-        with path.open("rb") as file:
-            approval_seal.set_current(P, self.chain, ledger_fd=file.fileno(),
-                                      expected=None, bind="first")
+        # The shared setup already minted the sender chain.
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.chain = approval_seal.current_chain(P)
 
     def record(self, conn, admitted, draft, ctx):
         from relay_engine import approvals

@@ -251,8 +251,11 @@ class FixtureSealTests(unittest.TestCase):
     def test_fixture_stores_bind_the_real_seal(self):
         from relay_engine import approvals
         from relay_engine.tests.records_support import RecordsStore
+        from relay_engine.tests.test_claims import ClaimStore
+        from relay_engine.tests.test_restore_cancel import RestoreStore
+        from relay_engine.tests.test_slips import SlipStore
 
-        for fixture_type in (RecordsStore,):
+        for fixture_type in (RecordsStore, ClaimStore, SlipStore, RestoreStore):
             with self.subTest(fixture=fixture_type.__name__):
                 fixture = fixture_type()
                 try:
@@ -299,6 +302,27 @@ class FixtureSealTests(unittest.TestCase):
             approval_seal.runtime_instance_id()
         records_seal.bind_real_seal(other, self._ledger(other, PROJECT))
         self.assertNotEqual(instance, approval_seal.runtime_instance_id())
+
+    def test_reenter_claim_store_retires_only_its_own_binding(self):
+        from relay_engine.tests.test_claims import ClaimStore
+
+        first, other = ClaimStore(), ClaimStore()
+        self.addCleanup(first.doCleanups)
+        self.addCleanup(other.doCleanups)
+        first.setUp()
+        before = approval_seal.runtime_instance_id()
+        first.conn.close()
+        first.setUp()
+        renewed = approval_seal.runtime_instance_id()
+        self.assertNotEqual(renewed, before)
+        with self.assertRaisesRegex(RuntimeError, "^seal_already_installed$"):
+            other.setUp()
+        self.assertEqual(approval_seal.runtime_instance_id(), renewed)
+        first.doCleanups()
+        with self.assertRaisesRegex(RuntimeError, "^seal_not_installed$"):
+            approval_seal.runtime_instance_id()
+        first.setUp()
+        self.assertNotEqual(approval_seal.runtime_instance_id(), renewed)
 
     def test_crash_restart_keeps_entries_and_binding(self):
         from relay_engine import approvals

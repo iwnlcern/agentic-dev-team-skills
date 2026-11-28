@@ -7,6 +7,7 @@ import tempfile
 from unittest import mock
 
 from relay_engine import claims, errors, header, queries, restore_cancel, submit
+from relay_engine.tests import records_seal
 from relay_engine.tests.test_submit import Store, PLANNER, IMPL, ORCH, OTHER, SEATS, draft
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
@@ -27,6 +28,9 @@ class CommitFault:
 
     def set_authorizer(self, callback):
         self.conn.set_authorizer(callback)
+
+    def set_trace_callback(self, callback):
+        self.conn.set_trace_callback(callback)
 
     def execute(self, sql, parameters=()):
         if sql == 'COMMIT':
@@ -68,6 +72,7 @@ class ClaimStore(Store):
     replacement, provider state or Platform lifecycle API is built here.
     """
     def setUp(self):
+        records_seal.retire(self)
         super().setUp()
         for seat in (REVIEWER, SECOND):
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
@@ -87,6 +92,7 @@ class ClaimStore(Store):
         self.design = self.plan.with_name('design.md')
         self.plan.write_bytes(b'plan X\n')
         self.design.write_bytes(b'design X\n')
+        self.conn = records_seal.bind_real_seal(self, self.conn)
 
     def ctx(self, sender=PLANNER, **kwargs):
         return replace(super().ctx(sender, **kwargs), after_admit=claims.on_admitted_claims,
