@@ -105,6 +105,7 @@ ROSTER = (
     "relay_engine/store_evidence.py",
     "relay_engine/store_import.py",
     "relay_engine/store_migrate.py",
+    "relay_engine/store_bind.py",
     "relay_engine/store_items.py",
     "relay_engine/store_join.py",
     "relay_engine/store_layout.py",

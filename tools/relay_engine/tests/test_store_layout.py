@@ -2078,3 +2078,28 @@ class TestRuntimeAdmission(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestIncumbentGuardRoot(unittest.TestCase):
+    def test_incumbent_check_binds_its_root(self):
+        from relay_engine.tests.test_store_lifecycle import _INCUMBENT_STORE_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'store'
+            project = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+            guard, _ = store_layout.IncumbentGuard._create_new(root, _INCUMBENT_STORE_ID, project)
+            with guard:
+                alias = Path(tmp) / 'alias'
+                alias.symlink_to(root, target_is_directory=True)
+                other = Path(tmp) / 'other'
+                other.mkdir()
+                check = getattr(guard, 'check', None)
+                self.assertIsNotNone(check, 'public IncumbentGuard.check is missing')
+                check(root)
+                check(alias)
+                with self.assertRaises(store_layout.LayoutFault) as error:
+                    check(other)
+                self.assertEqual(error.exception.cause, 'incumbent-other-root')
+            with self.assertRaises(store_layout.LayoutFault) as error:
+                check(root)
+            self.assertEqual(error.exception.cause, 'incumbent-invalid')
