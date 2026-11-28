@@ -522,8 +522,11 @@ def pointed_from(conn, target, project_id=None):
         if handle.startswith("#") and not project:
             raise ValueError("a bare #<n> names no project; give #<n>@<project> or the id")
         if handle.startswith("#"):
+            named = conn.execute("SELECT id FROM projects WHERE name = ?", (project,)).fetchone()
+            if named is None:
+                return []
             row = conn.execute("SELECT id FROM relays WHERE project_id = ? AND handle = ?",
-                               (project, int(handle[1:]))).fetchone()
+                               (named[0], int(handle[1:]))).fetchone()
             relay_id = None if row is None else row[0]
         else:
             relay_id = handle

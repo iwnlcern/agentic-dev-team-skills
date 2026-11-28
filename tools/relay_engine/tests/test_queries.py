@@ -812,6 +812,28 @@ class TestEdges(GitStore):
         self.assertEqual(refs.changed_paths(repo.path, git(repo.path, "rev-parse", "HEAD")),
                          {"a.py"})
 
+
+    def test_pointed_from_reads_the_project_name(self):
+        project_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        name = "handle-repro"
+        self.conn.execute("INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)",
+                          (project_id, name))
+        self.conn.execute(
+            "INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
+            " VALUES ('t-ref', ?, 'v3-engine', 'pair', 1, 'operator')", (project_id,))
+        self.conn.executemany(
+            "INSERT INTO seats (id, team_instance_id, role, state) VALUES (?, 't-ref', ?, 'vacant')",
+            [("ref-planner", "planner"), ("ref-implementer", "implementer")])
+        self.conn.commit()
+        self.directory = submit.TableDirectory(self.conn, project_id)
+        sender = submit.SeatRef("ref-planner", PLANNER.address, "planner", "t-ref", project_id)
+        target = self.submit(draft(to=IMPL.address), sender=sender)
+        citing = self.submit(draft(to=IMPL.address, refs=("#1",)), sender=sender)
+        by_id = queries.pointed_from(self.conn, refs.parse_ref(target.relay_id))
+        self.assertEqual([edge.from_relay_id for edge in by_id], [citing.relay_id])
+        self.assertEqual(queries.pointed_from(self.conn, refs.parse_ref(f"#1@{name}")), by_id)
+        self.assertEqual(queries.pointed_from(self.conn, refs.parse_ref("#1@zz")), [])
+
     def test_cited_range_changed(self):
         repo = Repo({"a.py": "1\n2\n3\n4\n"})
         self.addCleanup(repo.close)

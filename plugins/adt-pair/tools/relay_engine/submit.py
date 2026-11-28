@@ -1029,7 +1029,15 @@ def _references(conn, ctx, draft, lines, *, before_lock: bool):
 def _resolve(conn, ctx, spec, *, keep=0, before_lock: bool):
     if spec.kind == "relay":
         handle, _, project = spec.relay.partition("@")
-        row = _find_relay(conn, project or ctx.sender.project_id, handle, before_lock=before_lock)
+        project_id = ctx.sender.project_id
+        if project:
+            with _busy_answer() if before_lock else nullcontext():
+                named = conn.execute("SELECT id FROM projects WHERE name = ?", (project,)).fetchone()
+            if named is None:
+                raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
+                                       reason="no project %s" % header._display(project, 40))
+            project_id = named[0]
+        row = _find_relay(conn, project_id, handle, before_lock=before_lock)
         if row is None:
             raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
                                    reason="no relay %s in project %s" % (
