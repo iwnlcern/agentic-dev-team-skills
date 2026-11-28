@@ -149,6 +149,10 @@ E-AUTHORITY-PROTECTED-REF-PUSH [command]
   cause: a seat may not push to a protected branch
   remedy: merge through the pinned PR merge
   explanation: protected branches change only by a pinned merge
+E-AUTHORITY-RESERVATION-UNRESOLVED [command]
+  cause: an earlier approval change for project {project} is not resolved
+  remedy: ask the operator to finish settlement before trying again
+  explanation: approval changes stop until the pending outcome has been settled
 E-AUTHORITY-RESTORE-HELD [command]
   cause: a restore holds this project, so no planner's go-ahead is issued
   remedy: ask the operator to end the restore hold at their terminal, then ask your planner for a new go-ahead
@@ -165,6 +169,10 @@ E-AUTHORITY-SLIP-MISSING [command]
   cause: this seat has no implement slip for the requested effect
   remedy: ask the pair Planner for an IMPL naming this implementer and its approved lineage
   explanation: a complete lineage alone does not record a slip; the act answer names the missing issuance condition
+E-AUTHORITY-STORE-REVERTED [command]
+  cause: the approval records for project {project} no longer match their current state
+  remedy: ask the operator to check the project before trying again
+  explanation: approval changes stop when the current project records cannot be confirmed
 E-AUTHORITY-VERIFICATION-OBJECTED [command]
   cause: the recorded reviewer answered the verification other than approve
   remedy: ask the pair Planner to resolve the objection, or the operator when a human decision is required

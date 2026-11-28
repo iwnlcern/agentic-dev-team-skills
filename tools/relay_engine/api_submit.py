@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 import re
 import sqlite3
 
-from relay_engine import addresses, errors, header, slips, store_layout, store_steps, submit
+from relay_engine import addresses, approvals, errors, header, slips, store_layout, store_steps, submit
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding, seat_address
 from relay_engine.api_writer import JobOutcome, ReceiverRequired, StorePort, TransferJob, WriterUnavailable
@@ -23,7 +23,8 @@ class ServiceContext:
 
     def submit_context(self, conn: sqlite3.Connection, project_id: str,
                        sender: SeatRef, submission_key: str, *,
-                       sender_check: Callable[[sqlite3.Connection], None] | None = None
+                       sender_check: Callable[[sqlite3.Connection], None] | None = None,
+                       in_transfer: bool = False
                        ) -> SubmitContext:
         party_seat_id, party_special = party_columns(sender.seat_id)
         capture = Capture('snapshot', 'host-observed', party_seat_id, party_special, None)
@@ -32,7 +33,7 @@ class ServiceContext:
             after_admit=slips.on_admitted, after_admit_writes=slips.AFTER_ADMIT_WRITES,
             after_admit_reads_denied=slips.AFTER_ADMIT_READS_DENIED,
             store=LedgerEvidence(conn, self.store_root, project_id, capture),
-            sender_check=sender_check)
+            sender_check=sender_check, after_rollback=None if in_transfer else slips.after_rollback)
 
 
 def sender_ref(conn: sqlite3.Connection, binding: SeatBinding) -> SeatRef:
@@ -77,7 +78,7 @@ class _SubmitJob:
         data = base64.b64decode(self.args['draft_base64'], validate=True)
         return _admitted_result(submit.submit(conn, self.context_for(conn), data))
 
-    def context_for(self, conn):
+    def context_for(self, conn, *, in_transfer=False):
         try:
             sender = sender_ref(conn, self.binding)
         except ValueError as error:
@@ -86,7 +87,8 @@ class _SubmitJob:
             require_current_binding(conn, self.binding)
             raise
         return self.context.submit_context(conn, self.context.project_id, sender,
-            self.args['submission_key'], sender_check=lambda current: require_current_binding(current, self.binding))
+            self.args['submission_key'], sender_check=lambda current: require_current_binding(current, self.binding),
+            in_transfer=in_transfer)
 
 
 def _admitted_result(admitted):
@@ -136,7 +138,7 @@ def _classify(port, sender, data):
     return port.read_catalogue(resolve)
 
 
-def _run_transfer(turn, job, data, foreign):
+def _run_transfer(turn, job, data, foreign, *, holder):
     from relay_engine import xproject
 
     sender = job.context.project_id
@@ -157,8 +159,11 @@ def _run_transfer(turn, job, data, foreign):
                                    route='stopped' if is_stopped else 'served')
         checks[project] = replace(proof, stopped=is_stopped)
     turn.open_sender_writes()
-    result = submit.admit_in_turn(turn.sender, job.context_for(turn.sender), data, checks)
-    return JobOutcome(True, result)
+    # Transfer prompt recovery needs the later raw-connection follow-up.
+    ctx = replace(job.context_for(turn.sender, in_transfer=True), hook_state=holder)
+    result = submit.admit_in_turn(turn.sender, ctx, data, checks)
+    token = holder.token if isinstance(result, submit.Admitted) else None
+    return JobOutcome(True, result, records=token)
 
 
 def _transfer_result(outcome):
@@ -193,8 +198,16 @@ class SubmitService:
             prior = port.read_declared(store_steps.Declared(None, {sender: 'read'}), replay)
             if prior is not None:
                 return _admitted_result(prior)
-            return _transfer_result(port.submit_transfer(
-                TransferJob(sender, lambda turn: _run_transfer(turn, job, data, foreign))))
+            holder = submit.HookState(ledger_path=port.ledger_file(sender))
+            end = 'discarded'
+            try:
+                outcome = port.submit_transfer(TransferJob(
+                    sender, lambda turn: _run_transfer(turn, job, data, foreign, holder=holder)))
+                if outcome.commit and isinstance(outcome.value, submit.Admitted):
+                    end = 'committed'
+            finally:
+                approvals.end_turn(holder, end)
+            return _transfer_result(outcome)
         except (ReceiverRequired, submit.RouteChanged):
             return ComponentRefusal('E_API_UNAVAILABLE', 'admission_not_stored')
         except errors.EngineError as error:

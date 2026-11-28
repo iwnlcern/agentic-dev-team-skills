@@ -565,3 +565,194 @@ class CrossProjectAdmission(unittest.TestCase):
         self.write(run)
         self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
         self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+
+class RecordsTransferCustody(unittest.TestCase):
+    """Observe custody through the API, real transfer job, and sender ledger."""
+
+    call = CrossProjectAdmission.call
+    seed = CrossProjectAdmission.seed
+    send = CrossProjectAdmission.send
+    durable = CrossProjectAdmission.durable
+    counts = CrossProjectAdmission.counts
+    refused = CrossProjectAdmission.refused
+    admitted = CrossProjectAdmission.admitted
+    intercept = CrossProjectAdmission.intercept
+
+    def setUp(self):
+        from relay_engine import approval_seal, approvals
+        from relay_engine.tests import records_seal
+
+        CrossProjectAdmission.setUp(self)
+        self.seed()
+        records_seal._binding(self)
+        path = store_layout.ledger_path(self.root, P)
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute("BEGIN IMMEDIATE").close()
+            self.chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+            conn.commit()
+        with path.open("rb") as file:
+            approval_seal.set_current(P, self.chain, ledger_fd=file.fileno(),
+                                      expected=None, bind="first")
+
+    def record(self, conn, admitted, draft, ctx):
+        from relay_engine import approvals
+
+        self.assertIsNotNone(ctx.hook_state, "API transfer did not supply its Records holder")
+        approvals.record(conn, P, "slip-revoked", {"slip_id": admitted.relay_id},
+                         custody=ctx.hook_state)
+
+    def test_transfer_records_has_one_commit_helper(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(api_writer))
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "_commit_sender"]
+        self.assertEqual(len(definitions), 1)
+
+    def test_transfer_records_holder_ends_only_after_token_commit(self):
+        from relay_engine import approvals, slips
+
+        def see_before_commit(turn, outcome):
+            self.assertTrue(turn.sender.in_transaction)
+            ended.assert_not_called()
+            self.assertIsNotNone(outcome.records)
+            return outcome
+
+        with (self.intercept(see_before_commit),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended,
+              mock.patch.object(approvals, "commit", wraps=approvals.commit) as committed):
+            relay = self.admitted(self.send())
+        holder, outcome = ended.call_args.args
+        ended.assert_called_once_with(holder, "committed")
+        self.assertEqual(outcome, "committed")
+        self.assertEqual(committed.call_args.kwargs["transaction"], holder.token)
+        self.assertEqual(self.durable("SELECT id FROM relays"), [(relay,)])
+        self.assertEqual(self.durable("SELECT kind FROM authority_events ORDER BY number"),
+                         [("chain-start",), ("slip-revoked",)])
+
+    def test_transfer_records_refusal_preserves_landed_response_without_prompt_void(self):
+        from relay_engine import approvals, slips
+
+        def fail(conn, admitted, draft, ctx):
+            self.assertIsNone(ctx.after_rollback)
+            self.record(conn, admitted, draft, ctx)
+            raise ValueError("refuse recorded admission")
+
+        def see_before_commit(turn, outcome):
+            self.assertTrue(turn.sender.in_transaction)
+            ended.assert_not_called()
+            self.assertIsInstance(outcome.value, submit.TurnRefusal)
+            self.assertIsNone(outcome.records)
+            return outcome
+
+        with (self.intercept(see_before_commit),
+              mock.patch.object(slips, "on_admitted", side_effect=fail),
+              mock.patch.object(slips, "after_rollback", wraps=slips.after_rollback) as recovery,
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "authority_unavailable")
+        recovery.assert_not_called()
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertIsNotNone(holder.token)
+        self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 1))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+
+    def test_transfer_records_early_exit_discards_holder(self):
+        from relay_engine import approvals, slips
+
+        def fail(_turn, _outcome):
+            ended.assert_not_called()
+            raise submit.RouteChanged()
+
+        with (self.intercept(fail),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_not_stored")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertIsNotNone(holder.token)
+        self.assertEqual(self.counts(), (0,) * len(TABLES))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+
+    def test_transfer_records_preflight_refusal_is_definite_and_discards_holder(self):
+        from relay_engine import approvals, slips
+
+        def fail(turn, outcome):
+            ended.assert_not_called()
+            return replace(outcome, records=replace(outcome.records, ordinal=-1))
+
+        with (self.intercept(fail) as outcomes,
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_not_stored")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertFalse(outcomes[0].commit)
+        self.assertFalse(outcomes[0].indeterminate)
+        self.assertEqual(outcomes[0].fault, "commit_failed")
+        self.assertEqual(self.counts(), (0,) * len(TABLES))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+        self.assertEqual(self.durable("SELECT count(*) FROM lifecycle_outbox"), [(0,)])
+
+    def check_unknown(self, fault, stored):
+        from relay_engine import approvals, slips
+
+        real_execute = approvals._execute
+        real_transfer = self.writer.submit_transfer
+        precommit_void_calls = []
+
+        def raise_at_commit(conn, sql, arguments=()):
+            if sql != "COMMIT":
+                return real_execute(conn, sql, arguments)
+            precommit_void_calls[:] = void.call_args_list
+            if stored:
+                real_execute(conn, sql, arguments)
+            raise sqlite3.OperationalError("commit answer lost")
+
+        def transfer(job):
+            outcome = real_transfer(job)
+            self.assertEqual(outcome.fault, "commit_unknown")
+            # The active-stop fence publishes this alternate outcome to the adapter.
+            return replace(outcome, fault=fault)
+
+        with (mock.patch.object(self.writer, "submit_transfer", side_effect=transfer),
+              mock.patch.object(api_writer, "_sender_in_transaction", side_effect=ValueError("probe lost")),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(slips, "after_rollback", wraps=slips.after_rollback) as recovery,
+              mock.patch.object(approvals, "_execute", side_effect=raise_at_commit),
+              mock.patch.object(approvals, "void_own_open", wraps=approvals.void_own_open) as void,
+              mock.patch.object(approvals, "resolve_commit_raised",
+                                wraps=approvals.resolve_commit_raised) as readback,
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_unknown")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        recovery.assert_not_called()
+        self.assertEqual(void.call_args_list, precommit_void_calls)
+        readback.assert_not_called()
+        self.assertEqual(self.durable("SELECT count(*) FROM relays"), [(int(stored),)])
+        self.assertEqual(self.durable("SELECT count(*) FROM authority_events WHERE kind='slip-revoked'"),
+                         [(int(stored),)])
+        mark = approvals._marks[holder.token.ordinal]
+        self.assertEqual(mark.outcome, "commit-raised")
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute("BEGIN").close()
+            try:
+                approvals.check_current(conn, P)
+            finally:
+                conn.rollback()
+        self.assertEqual(mark.outcome, "committed" if stored else "rolled-back")
+
+    def test_transfer_records_commit_unknown_stored(self):
+        self.check_unknown("commit_unknown", stored=True)
+
+    def test_transfer_records_commit_unknown_absent(self):
+        self.check_unknown("commit_unknown", stored=False)
+
+    def test_transfer_records_stop_commit_unknown_stored(self):
+        self.check_unknown("stop_commit_unknown", stored=True)
+
+    def test_transfer_records_stop_commit_unknown_absent(self):
+        self.check_unknown("stop_commit_unknown", stored=False)

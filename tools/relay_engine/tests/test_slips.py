@@ -3043,6 +3043,7 @@ class TestAnswerCodesR22(unittest.TestCase):
             'merge-flag-refused': 'deny', 'hook-bypass': 'deny',
             'hook-disable': 'deny', 'key-file-read': 'deny',
             'operator-endpoint': 'deny', 'operator-only': 'deny',
+            'store-reverted': 'held', 'reservation-unresolved': 'held',
             'checkout-unregistered': 'deny',
         }
         self.assertEqual(slips.ANSWER_CODES,

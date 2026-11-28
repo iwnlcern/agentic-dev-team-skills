@@ -45,6 +45,17 @@ class RecordsFault(Exception):
         super().__init__(cause)
 
 
+class CommitRefused(RecordsFault):
+    """An ordinary exception raised before SQL COMMIT was issued."""
+
+
+@dataclass(frozen=True)
+class AttemptToken:
+    project_id: str
+    chain_id: str
+    ordinal: int
+
+
 @dataclass
 class _Transaction:
     project_id: str
@@ -55,6 +66,12 @@ class _Transaction:
     unable: bool = False
     rolled_back: bool = False
     settlement: tuple[str, str] | None = None
+    ledger_path: str | None = None
+    notices: list[dict] = field(default_factory=list)
+
+    @property
+    def token(self):
+        return AttemptToken(self.project_id, self.chain_id, self.ordinal)
 
     def observe(self, sql: str) -> None:
         # Whole-transaction rollback is distinct from ROLLBACK TO. The latter
@@ -62,10 +79,12 @@ class _Transaction:
         if sql.strip().rstrip(';').upper().split() in (['ROLLBACK'],
                                                       ['ROLLBACK', 'TRANSACTION']):
             self.rolled_back = True
+            self.notices.clear()
 
 
 _ordinals = count(1)
 _transactions: WeakValueDictionary[int, _Transaction] = WeakValueDictionary()
+_attempts: WeakValueDictionary[AttemptToken, _Transaction] = WeakValueDictionary()
 _mark_mutex = RLock()
 _mark_instance: str | None = None
 
@@ -184,16 +203,34 @@ class _CommitMark:
 _marks: dict[int, _CommitMark] = {}
 
 
-def _current_turn(conn):
-    turn = _transactions.get(id(conn))
+def _current_turn(conn, custody=None):
+    turn = (_transactions.get(id(conn)) if custody is None
+            else getattr(custody, '_records_turn', None))
     return None if turn is None or turn.rolled_back else turn
 
 
-def _new_turn(conn, project_id, chain_id, kinds=()):
+def _new_turn(conn, project_id, chain_id, kinds=(), *, custody=None):
     turn = _Transaction(project_id, chain_id, kinds)
-    conn.set_trace_callback(turn.observe)
-    _transactions[id(conn)] = turn
+    if custody is None:
+        conn.set_trace_callback(turn.observe)
+        _transactions[id(conn)] = turn
+    else:
+        turn.ledger_path = custody.ledger_path
+        custody._records_turn = turn
     return turn
+
+
+def end_turn(holder, outcome: Literal['committed', 'discarded']) -> None:
+    try:
+        turn = getattr(holder, '_records_turn', None)
+        if turn is not None:
+            with _mark_mutex:
+                _attempts.pop(turn.token, None)
+                turn.notices.clear()
+                holder._records_turn = None
+    except Exception:
+        # This lifecycle notification must not replace the owner's outcome.
+        return
 
 
 def _runtime_marks():
@@ -230,11 +267,11 @@ def _resolve(conn, mark):
             raise RecordsFault('authority.store-reverted')
 
 
-def resolve_commit_raised(conn, transaction: int) -> None:
+def resolve_commit_raised(conn, token: AttemptToken) -> None:
     _require_transaction(conn)
     with _mark_mutex:
-        mark = _runtime_marks().get(transaction)
-        if mark is not None:
+        mark = _runtime_marks().get(token.ordinal)
+        if mark is not None and (mark.project_id, mark.chain_id) == (token.project_id, token.chain_id):
             _resolve(conn, mark)
 
 
@@ -243,8 +280,8 @@ def _require_transaction(conn):
         raise RecordsFault('authority.transaction-required')
 
 
-def _check_current(conn, project_id, chain_id):
-    path = _fetchone(conn, 'PRAGMA database_list', ())[2]
+def _check_current(conn, project_id, chain_id, *, ledger_path=None):
+    path = ledger_path if ledger_path is not None else _fetchone(conn, 'PRAGMA database_list', ())[2]
     if not path or approval_seal.current_chain(project_id) != chain_id:
         raise RecordsFault('authority.store-reverted')
     fd = os.open(path, os.O_RDONLY)
@@ -277,30 +314,35 @@ def _check_current(conn, project_id, chain_id):
     return highest
 
 
-def check_current(conn, project_id: str) -> None:
+def check_current(conn, project_id: str, *, ledger_path=None) -> None:
     _require_transaction(conn)
     with _mark_mutex:
-        _check_current(conn, project_id, _current_chain(conn, project_id))
+        _check_current(conn, project_id, _current_chain(conn, project_id), ledger_path=ledger_path)
 
 
-def note_settlement(conn, project_id: str, chain_id: str) -> None:
+def note_settlement(conn, project_id: str, chain_id: str, *, custody=None) -> None:
     _require_transaction(conn)
-    turn = _current_turn(conn) or _new_turn(conn, project_id, chain_id)
+    turn = _current_turn(conn, custody) or _new_turn(conn, project_id, chain_id, custody=custody)
     if (turn.project_id, turn.chain_id) != (project_id, chain_id):
         raise RecordsFault('authority.settlement-chain')
     turn.settlement = (project_id, chain_id)
 
 
 def void_own_open(conn, project_id, *, occasion: Literal['prompt', 'running', 'stop'],
-                  transaction: int | None = None):
+                  transaction: int | None = None, ledger_path=None, custody=None):
     _require_transaction(conn)
+    if custody is not None and ledger_path is None:
+        turn = _current_turn(conn, custody)
+        ledger_path = custody.ledger_path if turn is None else turn.ledger_path
+        if ledger_path is None:
+            raise RecordsFault('authority.store-reverted')
     if occasion not in ('prompt', 'running', 'stop') or (
         (occasion == 'prompt') != (transaction is not None)
     ):
         raise ValueError('invalid void occasion or transaction')
     chain_id = _current_chain(conn, project_id)
     with _mark_mutex:
-        highest = _check_current(conn, project_id, chain_id)
+        highest = _check_current(conn, project_id, chain_id, ledger_path=ledger_path)
         marks = _runtime_marks()
         instance = approval_seal.runtime_instance_id()
         if occasion == 'prompt':
@@ -324,34 +366,57 @@ def void_own_open(conn, project_id, *, occasion: Literal['prompt', 'running', 's
                 raise RecordsFault('authority.store-reverted')
             groups.setdefault(entry.transaction, []).append(entry)
         if entries:
-            note_settlement(conn, project_id, chain_id)
+            note_settlement(conn, project_id, chain_id, custody=custody)
         for entry in entries:
             _write_event(conn, project_id, chain_id, entry.number, 'void', b'{}')
         for ordinal, group in groups.items():
             if occasion == 'prompt' and ordinal == transaction:
                 continue
-            lifecycle_outbox.append_settlement_row(
-                conn, project_id=project_id, outcome='undone',
+            notice = dict(
+                project_id=project_id, outcome='undone',
                 occasion='running' if occasion == 'prompt' else occasion, chain_id=chain_id,
                 runtime_instance_id=instance, transaction_ordinal=ordinal,
                 events=tuple(lifecycle_outbox.SettledEvent(e.number, e.kind, e.subject)
                              for e in group), committed_at_ms=_at_ms(),
             )
+            if ledger_path is not None or custody is not None:
+                _current_turn(conn, custody).notices.append(notice)
+            else:
+                lifecycle_outbox.append_settlement_row(conn, **notice)
         if occasion == 'prompt':
             return 'voided' if transaction in groups else 'already-voided'
         return tuple(entry.number for entry in entries)
 
 
-def commit(conn) -> None:
-    close_transaction(conn)
-    turn = _current_turn(conn)
-    if turn is None:
-        _execute(conn, 'COMMIT')
-        return
-    through = _highest(conn, *turn.settlement) if turn.settlement is not None else None
+def commit(conn, *, transaction: AttemptToken | None = None) -> None:
+    # Preflight is the only region that may turn an error into a definite refusal.
     with _mark_mutex:
-        marks = _runtime_marks()
-        mark = _CommitMark(turn.project_id, turn.chain_id, tuple(turn.numbers), 'commit-raised')
+        try:
+            if transaction is None:
+                turn = _current_turn(conn)
+                if turn is None and any(
+                    _event_kind(conn, candidate.project_id, candidate.chain_id, n) not in (None, 'void')
+                    for candidate in list(_attempts.values()) for n in candidate.numbers
+                ):
+                    raise RecordsFault('authority.reservation-token-required')
+                close_transaction(conn)
+            else:
+                turn = _attempts.get(transaction)
+                if (turn is None or not conn.in_transaction
+                        or _current_chain(conn, transaction.project_id) != transaction.chain_id):
+                    raise RecordsFault('authority.reservation-token-invalid')
+                close_transaction(conn, _turn=turn)
+            if turn is not None:
+                through = _highest(conn, *turn.settlement) if turn.settlement is not None else None
+                marks = _runtime_marks()
+                mark = _CommitMark(turn.project_id, turn.chain_id, tuple(turn.numbers), 'commit-raised')
+                for notice in turn.notices:
+                    lifecycle_outbox.append_settlement_row(conn, **notice)
+        except Exception as error:
+            raise CommitRefused(getattr(error, 'cause', 'authority.commit-refused')) from error
+        if turn is None:
+            _execute(conn, 'COMMIT')
+            return
         try:
             _execute(conn, 'COMMIT')
         except Exception:
@@ -363,7 +428,11 @@ def commit(conn) -> None:
                 mark.outcome = 'committed'
                 marks[turn.ordinal] = mark
         finally:
-            _transactions.pop(id(conn), None)
+            if transaction is None:
+                _transactions.pop(id(conn), None)
+            else:
+                _attempts.pop(transaction, None)
+            turn.notices.clear()
     if turn.settlement is not None:
         try:
             approval_seal.drain(*turn.settlement, through=through)
@@ -374,16 +443,21 @@ def commit(conn) -> None:
         approval_seal.committed(mark.project_id, mark.chain_id)
 
 
-def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] | None = None) -> int:
+def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] | None = None,
+           custody=None) -> int:
     if not conn.in_transaction:
         raise RecordsFault('authority.transaction-required')
     chain_id = _current_chain(conn, project_id)
-    turn = _current_turn(conn)
+    turn = _current_turn(conn, custody)
     first = turn is None or not turn.kinds
     if first:
         kinds = _declaration(kind, declared_kinds)
-        void_own_open(conn, project_id, occasion='running')
-        turn = _current_turn(conn) or _new_turn(conn, project_id, chain_id)
+        if custody is not None:
+            turn = turn or _new_turn(conn, project_id, chain_id, custody=custody)
+            if turn.ledger_path is None:
+                raise RecordsFault('authority.store-reverted')
+        void_own_open(conn, project_id, occasion='running', custody=custody)
+        turn = _current_turn(conn, custody) or _new_turn(conn, project_id, chain_id)
         turn.kinds = kinds
     else:
         position = len(turn.numbers)
@@ -398,6 +472,10 @@ def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] |
         raise ValueError('event payload must be an object')
     canonical = jcs_encode(payload)
     subject = payload.get(_SUBJECT_FIELDS[kind], project_id)
+    if first and custody is not None:
+        with _mark_mutex:
+            custody.token = turn.token
+            _attempts[turn.token] = turn
     try:
         number = approval_seal.reserve(
             project_id, chain_id, kind=kind, subject=subject, payload=canonical,
@@ -410,8 +488,8 @@ def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] |
     return number
 
 
-def close_transaction(conn) -> None:
-    turn = _transactions.get(id(conn))
+def close_transaction(conn, *, _turn=None) -> None:
+    turn = _current_turn(conn) if _turn is None else _turn
     if turn is None or turn.rolled_back:
         return
     if turn.unable or _missing_number(conn, turn):

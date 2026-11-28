@@ -22,7 +22,8 @@ import secrets
 import sqlite3
 from typing import Callable, ContextManager, Protocol
 
-from relay_engine import addresses
+from relay_engine import addresses, approvals
+from relay_engine.api_principals import OperatorPrincipal
 from relay_engine import errors
 from relay_engine import header
 from relay_engine import jcs
@@ -146,6 +147,17 @@ def _validate_read_denials(denied):
         raise ValueError("read denials name only declared tables")
 
 
+class HookState:
+    def __init__(self, *, ledger_path: str | None, token: approvals.AttemptToken | None = None):
+        self._ledger_path = ledger_path
+        self.token = token
+        self._records_turn = None
+
+    @property
+    def ledger_path(self) -> str | None:
+        return self._ledger_path
+
+
 @dataclass(frozen=True)
 class SubmitContext:
     sender: SeatRef
@@ -160,8 +172,13 @@ class SubmitContext:
     sender_check: Callable[[sqlite3.Connection], None] | None = None
     after_rollback: Callable[[sqlite3.Connection, "SubmitContext"], str | None] | None = None
 
+    operator: OperatorPrincipal | None = None
+    hook_state: HookState | None = None
+
     def __post_init__(self):
         _check_git_state(self.git_state)
+        if self.operator is not None and type(self.operator) is not OperatorPrincipal:
+            raise ValueError("operator must be an OperatorPrincipal or None")
         _validate_read_denials(self.after_admit_reads_denied)
         if (not isinstance(self.submission_key, str) or not self.submission_key
                 or "\x00" in self.submission_key):
@@ -275,6 +292,11 @@ def submit(conn, ctx, data):
         raise sqlite3.DatabaseError("nested admission is not allowed during a sender check")
     if conn.execute("PRAGMA foreign_keys").fetchone() != (1,):
         raise ValueError("the store connection has foreign keys off; open it with open_store")
+    if ctx.hook_state is None:
+        with closing(conn.execute("PRAGMA database_list")) as cursor:
+            path = next((name for _, db, name in cursor if db == "main"), None)
+        ctx = replace(ctx, hook_state=HookState(ledger_path=path))
+    own_holder = ctx.hook_state
     now = ctx.now_ms()
     try:
         if ctx.sender_check is not None:
@@ -291,11 +313,13 @@ def submit(conn, ctx, data):
             stored = conn.execute("SELECT 1 FROM relays WHERE id = ?",
                                   (failed.admitted.relay_id,)).fetchone()
             if stored is not None:
+                if ctx.hook_state is own_holder and own_holder.token is not None:
+                    approvals.resolve_commit_raised(conn, own_holder.token)
                 conn.execute("ROLLBACK")
                 return failed.admitted
             answer = _run_after_rollback(conn, ctx)
             _refusal_row(conn, ctx, data, now, refusal)
-            conn.execute("COMMIT")
+            approvals.commit(conn)
         except Exception:
             _rollback_if_open(conn)
             raise _unknown_admission(ctx, variant=None if busy else "commit-unconfirmed") from None
@@ -319,7 +343,7 @@ def submit(conn, ctx, data):
                 conn.execute("BEGIN IMMEDIATE")
                 answer = _run_after_rollback(conn, ctx)
                 _refusal_row(conn, ctx, data, now, error)
-                conn.execute("COMMIT")
+                approvals.commit(conn)
             except Exception:
                 _rollback_if_open(conn)
                 raise _unknown_admission(ctx) from None
@@ -579,7 +603,7 @@ def file_system_relay(conn, ctx, data):
     system = SeatRef(SYSTEM, SYSTEM, SYSTEM, ctx.sender.team_instance_id,
                      ctx.sender.project_id)
     internal = replace(ctx, sender=system, after_admit=None, after_rollback=None,
-                       after_admit_writes=frozenset(), sender_check=None)
+                       after_admit_writes=frozenset(), sender_check=None, operator=None, hook_state=None)
     _, guarded, progress = frame
     with guarded.guard(None, progress=progress):
         conn.execute("SAVEPOINT engine_system_filing")
@@ -838,6 +862,7 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
     if not _system and not _turn:
         with _busy_answer():
             conn.execute("BEGIN IMMEDIATE")
+    committed = False
     try:
         if checked:
             _run_sender_check(conn, ctx)  # D6 step 3: again, under the write lock
@@ -914,8 +939,22 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
             _run_hook(conn, ctx, admitted, draft)
         if not _system and not _turn:
             try:
-                conn.execute("COMMIT")
-            except sqlite3.Error as error:
+                token = ctx.hook_state.token if ctx.hook_state is not None else None
+                if token is None:
+                    approvals.commit(conn)
+                else:
+                    approvals.commit(conn, transaction=token)
+                committed = True
+            except approvals.CommitRefused as error:
+                kind = type(error.__cause__).__name__
+                if not errors._is_hook_kind(kind):
+                    kind = "Exception"
+                refusal = errors.error_for("E-ADMISSION-HOOK", hook=_hook_name(ctx.after_admit),
+                                           kind=kind)
+                if ctx.after_rollback is not None:
+                    refusal._admission_hook_failed = True
+                raise refusal from None
+            except Exception as error:
                 if ctx.after_rollback is not None:
                     # The enclosing handler retains the original rollback before
                     # submit receives this private commit-only signal.
@@ -934,6 +973,9 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
             if active:
                 conn.execute("ROLLBACK")
         raise
+    finally:
+        if not _system and not _turn and ctx.hook_state is not None:
+            approvals.end_turn(ctx.hook_state, "committed" if committed else "discarded")
     return Admitted(relay_id, handle, created)
 
 

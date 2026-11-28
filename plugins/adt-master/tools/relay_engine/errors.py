@@ -640,6 +640,12 @@ strings.register_inventory(_SETTINGS_TEXT, {})
 
 
 _AUTHORITY_TEXT = {
+    'error-authority-store-reverted-cause': 'the approval records for project {project} no longer match their current state',
+    'error-authority-store-reverted-remedy': 'ask the operator to check the project before trying again',
+    'error-authority-store-reverted-explain': 'approval changes stop when the current project records cannot be confirmed',
+    'error-authority-reservation-unresolved-cause': 'an earlier approval change for project {project} is not resolved',
+    'error-authority-reservation-unresolved-remedy': 'ask the operator to finish settlement before trying again',
+    'error-authority-reservation-unresolved-explain': 'approval changes stop until the pending outcome has been settled',
     'error-authority-project-stopped-cause': 'this project is stopped',
     'error-authority-project-stopped-remedy': 'start the project, then commit again',
     'error-authority-project-stopped-explain': 'while a project is stopped no agent of it commits, whatever its role',
@@ -752,11 +758,15 @@ _AUTHORITY_TEXT = {
     'error-authority-check-unavailable-explain': 'an unavailable check grants no permission and must be investigated',
 }
 strings.register_inventory(_AUTHORITY_TEXT, {
-    ('authority-not-current-project-unreadable-' + part, 'project'): strings._is_show_text
-    for part in ('reason', 'remedy')
+    ('error-authority-store-reverted-cause', 'project'): strings._is_show_text,
+    ('error-authority-reservation-unresolved-cause', 'project'): strings._is_show_text,
+    **{('authority-not-current-project-unreadable-' + part, 'project'): strings._is_show_text
+       for part in ('reason', 'remedy')},
 })
 
 ERRORS = {
+    'E-AUTHORITY-STORE-REVERTED': _spec('authority-store-reverted', 'command'),
+    'E-AUTHORITY-RESERVATION-UNRESOLVED': _spec('authority-reservation-unresolved', 'command'),
     'E-AUTHORITY-PROJECT-STOPPED': _spec('authority-project-stopped', "command"),
     'E-AUTHORITY-CROSS-PROJECT-COMMIT': _spec('authority-cross-project-commit', "command"),
     'E-AUTHORITY-SESSION-NOT-CURRENT': _spec('authority-session-not-current', "command"),
@@ -1062,6 +1072,9 @@ def error_for(code, *, variant=None, **params):
                 ("daemon_fp", strings.valid_fp)):
             params[field] = _identity_value(params.get(field), validator)
         params["remedy"] = _version_mismatch_remedy(params)
+    if code in {"E-AUTHORITY-STORE-REVERTED", "E-AUTHORITY-RESERVATION-UNRESOLVED"}:
+        project = params.get("project", "(current)")
+        params["project"] = project if strings._is_show_text(project) else "(current)"
     if code in {"E-ADMISSION-COMMIT", "E-ADMISSION-UNKNOWN"}:
         hook = params.get("hook")
         if not _is_hook_name(hook) and not isinstance(hook, strings.RejectedValue):

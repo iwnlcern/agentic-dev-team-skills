@@ -159,7 +159,8 @@ class RecordsCommitTests(unittest.TestCase):
                 approvals.commit(wrapped)
         entry, = approval_seal.reservations_above(self.project, self.chain, number - 1)
         with self.turn():
-            approvals.resolve_commit_raised(self.conn, entry.transaction)
+            approvals.resolve_commit_raised(self.conn, approvals.AttemptToken(
+                self.project, self.chain, entry.transaction))
             with self.assertRaises(approvals.RecordsFault):
                 self.void("prompt", entry.transaction)
         self.assertEqual(self.rows()[-1], (number, "slip-revoked"))

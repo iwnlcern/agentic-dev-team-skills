@@ -57,7 +57,7 @@ class SubmitContextTests(unittest.TestCase):
         self.assertEqual(ctx.after_admit_writes, slips.AFTER_ADMIT_WRITES)
         self.assertEqual(ctx.after_admit_reads_denied, slips.AFTER_ADMIT_READS_DENIED)
         self.assertIs(ctx.sender_check, check)
-        self.assertIsNone(ctx.after_rollback)
+        self.assertIs(ctx.after_rollback, slips.after_rollback)
         self.assertIs(ctx.directory.conn, self.conn)
         self.assertEqual(ctx.directory.project_id, P)
         self.assertEqual(ctx.directory.resolve('platform.implementer', self.sender), self.sender)
@@ -473,7 +473,7 @@ class SubmitServiceTests(unittest.TestCase):
                     def context(role, key):
                         sender = submit.SeatRef(role, 'platform.' + role, role, 'team', P)
                         ctx = service.submit_context(conn, P, sender, key)
-                        return dataclasses.replace(ctx, after_admit=None) if no_hook else ctx
+                        return dataclasses.replace(ctx, after_admit=None, after_rollback=None) if no_hook else ctx
                     control_plan = submit.submit(conn, context('planner', 'plan'), plan_data)
                     control_review = draft(kind='PLAN-REVIEW', to='platform.planner', parent=control_plan.relay_id,
                                            verdict='approve', refs=(ref,))

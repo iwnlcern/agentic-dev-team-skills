@@ -4829,3 +4829,74 @@ class TestRepositoryField(Store):
                 other.rollback()
                 other.close()
                 conn.close()
+
+
+class TestAdmissionOperatorContext(Store):
+    def test_submit_context_operator_default_none(self):
+        self.assertIsNone(self.ctx().operator)
+
+    def test_submit_context_operator_is_typed(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        with self.assertRaises(ValueError):
+            replace(self.ctx(), operator="page")
+        with self.assertRaises(ValueError):
+            replace(self.ctx(), operator=type("Subclass", (OperatorPrincipal,), {})("page"))
+
+    def test_submit_context_operator_passed_unread(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        principal = OperatorPrincipal("page")
+        observed = []
+        def hook(_c, _a, _d, ctx):
+            observed.append(ctx.operator)
+        submit.submit(self.conn, replace(self.ctx(), operator=principal, after_admit=hook), draft())
+        self.assertEqual(observed, [principal])
+        self.assertIs(observed[0], principal)
+
+    def test_system_relay_context_has_no_operator(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        real = submit._admit
+        def hook(c, _a, _d, ctx):
+            submit.file_system_relay(c, ctx, draft(bundle="operator-system"))
+        with mock.patch.object(submit, "_admit", wraps=real) as admit:
+            submit.submit(self.conn, replace(self.ctx(), operator=OperatorPrincipal("page"),
+                                             after_admit=hook), draft())
+        system, = [call for call in admit.call_args_list if call.kwargs.get("_system")]
+        self.assertIsNone(system.args[1].operator)
+
+    def test_unreserved_commit_needs_no_seal(self):
+        from contextlib import ExitStack
+        from relay_engine import approval_seal, approvals
+
+        with ExitStack() as stack:
+            sealed = [stack.enter_context(mock.patch.object(
+                approval_seal, name, side_effect=AssertionError(name)))
+                for name in dir(approval_seal)
+                if not name.startswith("_") and callable(getattr(approval_seal, name))]
+            commit = stack.enter_context(mock.patch.object(approvals, "commit", wraps=approvals.commit))
+            receipt = submit.submit(self.conn, replace(self.ctx(), after_admit=lambda *args: None),
+                                    draft())
+        commit.assert_called_once_with(self.conn)
+        for spy in sealed:
+            spy.assert_not_called()
+        self.assertIsNotNone(self.relay(receipt.relay_id))
+
+    def test_recording_hook_without_chain_refuses_by_engine(self):
+        from relay_engine import approval_seal, approvals, slips
+
+        def hook(c, _a, _d, ctx):
+            approvals.record(c, PROJECT, "slip-revoked", {"slip_id": "fixture"},
+                             custody=ctx.hook_state)
+        ctx = replace(self.ctx(), after_admit=hook, after_rollback=slips.after_rollback,
+                      after_admit_writes=frozenset({"authority_events"}))
+        with (mock.patch.object(approval_seal, "reserve") as reserve,
+              self.assertRaises(errors.EngineError) as caught):
+            submit.submit(self.conn, ctx, draft())
+        reserve.assert_not_called()
+        self.assertEqual(caught.exception.code, "E-ADMISSION-HOOK")
+        self.assertEqual(caught.exception.reservation, None)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM refusals").fetchone(), (1,))
+        for table in ("relays", "slips", "slip_events", "authority_events"):
+            self.assertEqual(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))

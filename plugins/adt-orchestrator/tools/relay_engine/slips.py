@@ -114,8 +114,24 @@ ANSWER_CODES.update({
                  'merge-flag-refused', 'hook-bypass', 'hook-disable', 'key-file-read',
                  'operator-endpoint', 'operator-only', 'checkout-unregistered')
 })
-AFTER_ADMIT_WRITES = frozenset({'slips', 'slip_events', 'verification_requests', 'restore_refusals'})
+AFTER_ADMIT_WRITES = frozenset({'slips', 'slip_events', 'verification_requests', 'restore_refusals', 'authority_events'})
 AFTER_ADMIT_READS_DENIED = frozenset({'bodies'})
+ANSWER_CODES.update({'authority.store-reverted': 'held',
+                     'authority.reservation-unresolved': 'held'})
+
+
+def after_rollback(conn, ctx) -> str | None:
+    from . import approvals
+
+    holder = ctx.hook_state
+    if holder is None or holder.token is None:
+        return None
+    token = holder.token
+    if token.project_id != ctx.sender.project_id or holder.ledger_path is None:
+        raise approvals.RecordsFault('authority.store-reverted')
+    return approvals.void_own_open(conn, token.project_id, occasion='prompt',
+                                   transaction=token.ordinal, ledger_path=holder.ledger_path)
+
 _SLIP_FIELDS = ('id', 'handle', 'project_id', 'seat_id', 'bundle_id', 'repository_id',
                 'issued_in', 'binds', 'state', 'revision', 'issuer_seat_id', 'issuer_special')
 _SLIP_COLUMNS = ', '.join(_SLIP_FIELDS)
