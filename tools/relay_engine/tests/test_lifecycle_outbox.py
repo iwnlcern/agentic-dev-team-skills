@@ -12,6 +12,7 @@ import uuid
 from relay_engine import errors, schema
 from relay_engine.tests.test_schema import platform_rows
 from relay_engine.tests.test_submit import Store as SubmitStore
+from relay_engine.tests.test_submit import PROJECT
 
 
 TABLES = ("lifecycle_outbox", "lifecycle_outbox_events")
@@ -39,7 +40,7 @@ def connect_again(testcase, conn):
 
 
 def insert_header(conn, **columns):
-    values = dict(project_id="p", position=1, row_id=uuid.uuid4().hex,
+    values = dict(project_id=PROJECT, position=1, row_id=uuid.uuid4().hex,
                   subkind="seat_registered", committed_at_ms=10,
                   actor_kind="operator", seat_id="s-a", new_occupant_id="o1")
     values.update(columns)
@@ -127,15 +128,15 @@ class TestOutboxDDL(unittest.TestCase):
         from relay_engine import lifecycle_outbox
         insert_header(self.conn)
         insert_header(self.conn, position=2, **settlement())
-        self.conn.execute("INSERT INTO lifecycle_outbox_events VALUES ('p', 2, 1, 1, 'kind', 'subject')")
+        self.conn.execute(f"INSERT INTO lifecycle_outbox_events VALUES ('{PROJECT}', 2, 1, 1, 'kind', 'subject')")
         row_id = self.conn.execute("SELECT row_id FROM lifecycle_outbox WHERE position=1").fetchone()[0]
         header = ("INTO lifecycle_outbox "
                   "(project_id, position, row_id, subkind, committed_at_ms, actor_kind, seat_id, new_occupant_id) "
-                  "VALUES ('p', ?, ?, 'seat_registered', 99, 'operator', 's-a', 'o1')")
+                  f"VALUES ('{PROJECT}', ?, ?, 'seat_registered', 99, 'operator', 's-a', 'o1')")
         first = ('INSERT OR REPLACE ' + header, (1, uuid.uuid4().hex))
         cases = [(*first, 'row'),
                  ('INSERT OR REPLACE ' + header, (3, row_id), 'row'),
-                 ("REPLACE INTO lifecycle_outbox_events VALUES ('p', 2, 1, 1, 'another', 'subject')", (), 'event'),
+                 (f"REPLACE INTO lifecycle_outbox_events VALUES ('{PROJECT}', 2, 1, 1, 'another', 'subject')", (), 'event'),
                  ('INSERT OR IGNORE ' + header, (1, uuid.uuid4().hex), 'row'),
                  ('INSERT ' + header + ' ON CONFLICT (project_id, position) DO UPDATE SET committed_at_ms = 99',
                   (1, uuid.uuid4().hex), 'row')]
@@ -147,12 +148,12 @@ class TestOutboxDDL(unittest.TestCase):
                               for table in TABLES], before)
         self.conn.execute('BEGIN IMMEDIATE')
         self.assertEqual(lifecycle_outbox.append_seat_row(
-            self.conn, project_id='p', subkind='seat_registered', seat_id='s-a',
+            self.conn, project_id=PROJECT, subkind='seat_registered', seat_id='s-a',
             old_occupant_id=None, new_occupant_id='o1', actor_kind='operator',
             actor_occupant_id=None, committed_at_ms=10), 3)
         self.conn.execute('COMMIT')
         insert_header(self.conn, position=4, **settlement())
-        self.conn.execute("INSERT INTO lifecycle_outbox_events VALUES ('p', 4, 1, 2, 'new', 'event')")
+        self.conn.execute(f"INSERT INTO lifecycle_outbox_events VALUES ('{PROJECT}', 4, 1, 2, 'new', 'event')")
         self.assertEqual(self.conn.execute("SELECT event_index, number FROM lifecycle_outbox_events WHERE position=4").fetchall(), [(1, 2)])
         triggers = tuple(sql for sql in schema._TRIGGERS
                          if not any('IF NOT EXISTS ' + name + ' ' in sql
@@ -214,7 +215,7 @@ class TestOutboxDDL(unittest.TestCase):
         # Break: allowing an event on a seat record invents a settlement.
         insert_header(self.conn)
         insert_header(self.conn, position=2, **settlement())
-        sql = "INSERT INTO lifecycle_outbox_events VALUES ('p', ?, 1, 1, 'kind', 'subject')"
+        sql = f"INSERT INTO lifecycle_outbox_events VALUES ('{PROJECT}', ?, 1, 1, 'kind', 'subject')"
         with self.assertRaisesRegex(sqlite3.IntegrityError, "only a settlement row has events"):
             self.conn.execute(sql, (1,))
         self.conn.execute(sql, (2,))
@@ -226,7 +227,7 @@ class TestOutboxDDL(unittest.TestCase):
     def test_events_triggers_fixed_and_kept(self):
         # Break: modifying one event invalidates the committed settlement's meaning.
         insert_header(self.conn, **settlement())
-        self.conn.execute("INSERT INTO lifecycle_outbox_events VALUES ('p', 1, 1, 1, 'kind', 'subject')")
+        self.conn.execute(f"INSERT INTO lifecycle_outbox_events VALUES ('{PROJECT}', 1, 1, 1, 'kind', 'subject')")
         before = self.conn.execute("SELECT * FROM lifecycle_outbox_events").fetchall()
         columns = [row[1] for row in self.conn.execute("PRAGMA table_info(lifecycle_outbox_events)")]
         for column in columns:
@@ -237,7 +238,7 @@ class TestOutboxDDL(unittest.TestCase):
             self.conn.execute("DELETE FROM lifecycle_outbox_events")
         self.assertEqual(self.conn.execute("SELECT * FROM lifecycle_outbox_events").fetchall(), before)
         insert_header(self.conn, position=2, **settlement())
-        self.conn.execute("INSERT INTO lifecycle_outbox_events VALUES ('p', 2, 1, 1, 'kind', 'subject')")
+        self.conn.execute(f"INSERT INTO lifecycle_outbox_events VALUES ('{PROJECT}', 2, 1, 1, 'kind', 'subject')")
         self.assertEqual(self.conn.execute("SELECT count(*) FROM lifecycle_outbox_events").fetchone()[0], 2)
 
 
@@ -260,14 +261,14 @@ class TestOutboxAPI(unittest.TestCase):
         self.other = connect_again(self, self.conn)
 
     def seat_args(self, **changes):
-        values = dict(project_id='p', subkind='seat_registered', seat_id='s-a',
+        values = dict(project_id=PROJECT, subkind='seat_registered', seat_id='s-a',
                       old_occupant_id=None, new_occupant_id='o1', actor_kind='operator',
                       actor_occupant_id=None, committed_at_ms=10)
         values.update(changes)
         return values
 
     def settlement_args(self, **changes):
-        values = dict(project_id='p', outcome='finished', occasion='start', chain_id='chain',
+        values = dict(project_id=PROJECT, outcome='finished', occasion='start', chain_id='chain',
                       runtime_instance_id='runtime', transaction_ordinal=0,
                       events=(self.api.SettledEvent(2, 'approved', 'first'),
                               self.api.SettledEvent(5, 'denied', 'second')), committed_at_ms=11)
@@ -278,15 +279,15 @@ class TestOutboxAPI(unittest.TestCase):
         return [
             ('append_seat_row', self.seat_args()),
             ('append_settlement_row', self.settlement_args()),
-            ('append_restart_row', dict(project_id='p', seat_id='s-a',
+            ('append_restart_row', dict(project_id=PROJECT, seat_id='s-a',
                                         actor_occupant_id='o1', committed_at_ms=12)),
-            ('append_instructed_act_row', dict(project_id='p', act_kind='resume',
+            ('append_instructed_act_row', dict(project_id=PROJECT, act_kind='resume',
                  carrying_seat_id='s-a', instruction_relay_id='relay', chain_id='chain',
                  event_number=3, committed_at_ms=13)),
-            ('append_merge_alarm_row', dict(project_id='p', slip_id='slip', holder_seat_id='s-a',
+            ('append_merge_alarm_row', dict(project_id=PROJECT, slip_id='slip', holder_seat_id='s-a',
                  pr=7, merge_commit='a' * 40, allowed_target='v3', landed_target='other',
                  committed_at_ms=14)),
-            ('append_unseat_row', dict(project_id='p', seat_id='s-a', generation=2,
+            ('append_unseat_row', dict(project_id=PROJECT, seat_id='s-a', generation=2,
                  surface='terminal', carrying_seat_id=None, instruction_relay_id=None,
                  committed_at_ms=15)),
         ]
@@ -297,7 +298,7 @@ class TestOutboxAPI(unittest.TestCase):
 
     def header(self, position):
         cursor = self.conn.execute('SELECT * FROM lifecycle_outbox WHERE project_id=? AND position=?',
-                                   ('p', position))
+                                   (PROJECT, position))
         return dict(zip((d[0] for d in cursor.description), cursor.fetchone()))
 
     def count(self, conn=None, table='lifecycle_outbox'):
@@ -391,7 +392,7 @@ class TestOutboxAPI(unittest.TestCase):
         statements = []
         conn.set_trace_callback(statements.append)
         try:
-            rows = self.api.read_after(conn, 'p', after, limit=limit)
+            rows = self.api.read_after(conn, PROJECT, after, limit=limit)
         finally:
             conn.set_trace_callback(None)
         self.assertEqual((conn.total_changes, conn.in_transaction), before)
@@ -426,7 +427,7 @@ class TestOutboxAPI(unittest.TestCase):
             self.conn.set_trace_callback(statements.append)
             try:
                 with self.assertRaises(ValueError):
-                    self.api.read_after(self.conn, 'p', after, limit=limit)
+                    self.api.read_after(self.conn, PROJECT, after, limit=limit)
             finally:
                 self.conn.set_trace_callback(None)
             self.assertEqual(statements, [])
@@ -612,7 +613,7 @@ class TestOutboxAPI(unittest.TestCase):
         sql = 'INSERT INTO lifecycle_outbox_events VALUES (?, ?, ?, ?, ?, ?)'
         for index, column, invalid in ((3, 'number', 0), (4, 'kind', ''), (5, 'subject', '')):
             with self.subTest(column=column):
-                control = ('p', 1, 1, 1, 'kind', 'subject')
+                control = (PROJECT, 1, 1, 1, 'kind', 'subject')
                 before = self.conn.execute('SELECT * FROM lifecycle_outbox_events').fetchall()
                 self.conn.execute('SAVEPOINT inserting_control')
                 self.conn.execute(sql, control)
@@ -695,7 +696,7 @@ class TestOutboxAPI(unittest.TestCase):
                     self.assert_value_refusal(name, dict(values, **change))
             position = self.commit_append(name, values)
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'only a settlement row has events'):
-                self.conn.execute('INSERT INTO lifecycle_outbox_events VALUES (?, ?, 1, 1, ?, ?)', ('p', position, 'k', 's'))
+                self.conn.execute('INSERT INTO lifecycle_outbox_events VALUES (?, ?, 1, 1, ?, ?)', (PROJECT, position, 'k', 's'))
         self.assertEqual(self.count(), 3)
         self.assertEqual(self.count(self.conn, TABLES[1]), 0)
 
@@ -777,7 +778,7 @@ class TestOutboxAPI(unittest.TestCase):
                        dict(surface=None, carrying_seat_id='s-b', instruction_relay_id='relay')):
             position = self.commit_append('append_unseat_row', self.unseat_args(**change))
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'only a settlement row has events'):
-                self.conn.execute('INSERT INTO lifecycle_outbox_events VALUES (?, ?, 1, 1, ?, ?)', ('p', position, 'k', 's'))
+                self.conn.execute('INSERT INTO lifecycle_outbox_events VALUES (?, ?, 1, 1, ?, ?)', (PROJECT, position, 'k', 's'))
         self.assertEqual(self.count(), 3)
 
     def test_unseat_addresses_read(self):

@@ -9,11 +9,16 @@ from unittest import mock
 
 from relay_engine import errors, held_relays, queries, restore_cancel, schema, strings
 from relay_engine.tests import test_schema
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 
 SHA = 'a' * 64
 TABLES = ('cross_project_allows', 'cross_project_decisions', 'cross_project_outcomes')
 CODE = 'E-AUTHORITY-CROSS-PROJECT-DENIED'
+
+
+def _project_name(project_id):
+    return {PROJECT: 'p', PROJECT_Q: 'q'}.get(project_id, project_id)
 
 
 class TestPermissionTables(test_schema.Store):
@@ -27,8 +32,8 @@ class TestPermissionTables(test_schema.Store):
                 self.assertEqual(strict.get(table), 1)
                 self.assertEqual(schema.TABLE_OWNERS.get(table), 'authority')
 
-        permits = ('q', 1, 10, 'operator', None, None)
-        decisions = ('relay', 'q', SHA, 'once', 10, 'operator')
+        permits = (PROJECT_Q, 1, 10, 'operator', None, None)
+        decisions = ('relay', PROJECT_Q, SHA, 'once', 10, 'operator')
         outcomes = ('key', 'answer', SHA, 'applied', None, 'receipt', 10)
         for table, row, bad in (
             (TABLES[0], permits, ((0, ''), (1, 0), (3, 'seat'),
@@ -70,7 +75,7 @@ class TestPermission(test_schema.Store):
         self.x = importlib.import_module('relay_engine.xproject')
         self.present = held_relays.ReceiverFacts('active', False, 'present')
         self.unread = held_relays.ReceiverFacts('active', False, 'not_read')
-        self.conn = self.ledger('p')
+        self.conn = self.ledger(PROJECT)
         self.seq = 0
 
     def ledger(self, source):
@@ -79,7 +84,7 @@ class TestPermission(test_schema.Store):
         conn.execute('PRAGMA foreign_keys=ON').close()
         schema.init_v3(conn)
         conn.execute('INSERT INTO projects (id,name,created_at) VALUES (?,?,1)',
-                     (source, source)).close()
+                     (source, _project_name(source))).close()
         conn.commit()
         return conn
 
@@ -100,36 +105,37 @@ class TestPermission(test_schema.Store):
         with closing((self.conn if conn is None else conn).execute(sql, args)) as cursor:
             return cursor.fetchall()
 
-    def new(self, rid='r', targets=('q',), *, state='held', conn=None, sender='p'):
+    def new(self, rid='r', targets=(PROJECT_Q,), *, state='held', conn=None, sender=PROJECT):
         self.seq += 1
         with self.turn(conn) as ledger:
             self.relay(ledger, rid, self.seq, body_sha=SHA, project=sender, sender='operator')
             for receiver in targets:
                 held_relays.admit(ledger, rid, receiver, SHA, (
-                    held_relays.Recipient(receiver + '-seat', 'team.implementer@' + receiver, 'to'),
+                    held_relays.Recipient(_project_name(receiver) + '-seat',
+                                         'team.implementer@' + _project_name(receiver), 'to'),
                 ), state, self.unread, self.seq)
 
-    def status(self, rid='r', receiver='q'):
+    def status(self, rid='r', receiver=PROJECT_Q):
         return next(t for t in held_relays.status(self.conn, rid)
                     if t.receiver_project_id == receiver)
 
-    def answers(self, rid='r', choice='once', receiver='q', **overrides):
-        data = dict(surface='page', apply_key='answer-' + rid + receiver,
+    def answers(self, rid='r', choice='once', receiver=PROJECT_Q, **overrides):
+        data = dict(surface='page', apply_key='answer-' + rid + _project_name(receiver),
                     expected_body_sha256=SHA, expected_allow_revision=0,
                     expected_restore_job='', facts=self.present)
         data.update(overrides)
         with self.turn():
             return self.x.answer(self.conn, rid, receiver, choice, 'operator', 50, **data)
 
-    def revoke(self, receiver='q', **overrides):
-        data = dict(surface='terminal', apply_key='revoke-' + receiver,
+    def revoke(self, receiver=PROJECT_Q, **overrides):
+        data = dict(surface='terminal', apply_key='revoke-' + _project_name(receiver),
                     expected_allow_revision=1, expected_restore_job='', facts=self.present)
         data.update(overrides)
         with self.turn():
             return self.x.revoke_always(self.conn, receiver, 'operator', 60, **data)
 
-    def read_target(self, rid='r', receiver='q'):
-        return queries.ForeignReadTarget(rid, SHA, 'p', receiver, receiver + '-seat', 'to')
+    def read_target(self, rid='r', receiver=PROJECT_Q):
+        return queries.ForeignReadTarget(rid, SHA, PROJECT, receiver, _project_name(receiver) + '-seat', 'to')
 
     def delivered(self):
         return self.query('SELECT relay_id,receiver_project_id,body_sha256 '
@@ -148,35 +154,35 @@ class TestPermission(test_schema.Store):
 
     def test_decide_states(self):
         self.new()
-        self.assertEqual(self.x.decide(self.conn, 'r', 'q', SHA), 'held')
+        self.assertEqual(self.x.decide(self.conn, 'r', PROJECT_Q, SHA), 'held')
         self.answers(choice='always', facts=self.unread)
-        self.assertEqual(self.x.decide(self.conn, 'r', 'q', SHA), 'allowed')
+        self.assertEqual(self.x.decide(self.conn, 'r', PROJECT_Q, SHA), 'allowed')
         self.revoke()
-        self.assertEqual(self.x.decide(self.conn, 'r', 'q', SHA), 'held')
+        self.assertEqual(self.x.decide(self.conn, 'r', PROJECT_Q, SHA), 'held')
         self.answers(expected_allow_revision=2, apply_key='once', facts=self.unread)
-        self.assertEqual(self.x.decide(self.conn, 'r', 'q', SHA), 'allowed')
-        self.assertEqual(self.x.decide(self.conn, 'r', 'q', 'b' * 64), 'held')
+        self.assertEqual(self.x.decide(self.conn, 'r', PROJECT_Q, SHA), 'allowed')
+        self.assertEqual(self.x.decide(self.conn, 'r', PROJECT_Q, 'b' * 64), 'held')
         self.new('deny')
         self.answers('deny', 'deny', expected_allow_revision=2)
-        self.assertEqual(self.x.decide(self.conn, 'deny', 'q', SHA), 'denied')
+        self.assertEqual(self.x.decide(self.conn, 'deny', PROJECT_Q, SHA), 'denied')
 
     def test_one_direction(self):
         self.new()
         self.answers(choice='always')
-        other = self.ledger('q')
-        self.new('back', ('p',), conn=other, sender='q')
-        self.assertEqual(self.x.decide(other, 'back', 'p', SHA), 'held')
+        other = self.ledger(PROJECT_Q)
+        self.new('back', (PROJECT,), conn=other, sender=PROJECT_Q)
+        self.assertEqual(self.x.decide(other, 'back', PROJECT, SHA), 'held')
 
     def test_answer_pins(self):
-        self.new(targets=('q', 'c'))
+        self.new(targets=(PROJECT_Q, 'c'))
         self.answers(receiver='c')
         cases = (
             ('source_restored', 'c', dict(expected_restore_job='old', expected_body_sha256='b' * 64)),
             ('relay_not_held', 'c', dict(expected_body_sha256='b' * 64)),
-            ('body_changed', 'q', dict(expected_body_sha256='b' * 64, expected_allow_revision=1)),
-            ('allow_changed', 'q', dict(expected_allow_revision=1,
+            ('body_changed', PROJECT_Q, dict(expected_body_sha256='b' * 64, expected_allow_revision=1)),
+            ('allow_changed', PROJECT_Q, dict(expected_allow_revision=1,
                                         facts=held_relays.ReceiverFacts('not_active', False, 'not_read'))),
-            ('destination_unavailable', 'q', dict(facts=held_relays.ReceiverFacts('not_active', False, 'not_read'))),
+            ('destination_unavailable', PROJECT_Q, dict(facts=held_relays.ReceiverFacts('not_active', False, 'not_read'))),
         )
         for pin, receiver, overrides in cases:
             with self.subTest(pin=pin), mock.patch.object(held_relays, 'step') as step:
@@ -191,8 +197,8 @@ class TestPermission(test_schema.Store):
         self.answers(choice='always')
         before = self.counts()
         for fn, args, extra in (
-            (self.x.answer, ('r','q','always'), dict(expected_body_sha256=SHA)),
-            (self.x.revoke_always, ('q',), {}),
+            (self.x.answer, ('r',PROJECT_Q,'always'), dict(expected_body_sha256=SHA)),
+            (self.x.revoke_always, (PROJECT_Q,), {}),
         ):
             with self.subTest(call=fn.__name__), self.turn(), self.assertRaises(self.x.ApplyRefused) as refusal:
                 fn(self.conn, *args, 'seat', 50, surface='page', apply_key=fn.__name__,
@@ -234,8 +240,8 @@ class TestPermission(test_schema.Store):
         digest = fixture.conn.execute('SELECT body_sha256 FROM relays WHERE id=?',
                                       (go.relay_id,)).fetchone()[0]
         with self.turn(fixture.conn):
-            held_relays.admit(fixture.conn, go.relay_id, 'q', digest, (), 'held', self.unread, 10)
-            self.x.answer(fixture.conn, go.relay_id, 'q', 'always', 'operator', 11,
+            held_relays.admit(fixture.conn, go.relay_id, PROJECT_Q, digest, (), 'held', self.unread, 10)
+            self.x.answer(fixture.conn, go.relay_id, PROJECT_Q, 'always', 'operator', 11,
                           surface='page', apply_key='allow', expected_body_sha256=digest,
                           expected_allow_revision=0, expected_restore_job='', facts=self.present)
         foreign_go = fixture.submit(with_repo(draft(kind='IMPL', needs='act',
@@ -246,7 +252,7 @@ class TestPermission(test_schema.Store):
         with self.assertRaisesRegex(ValueError, 'same project'):
             claims.assign_reviewer(fixture.conn, PLANNER.team_instance_id,
                                    QREVIEWER.seat_id, 'operator', 12)
-        fixture.conn.execute("INSERT INTO repositories (id,project_id,name) VALUES ('qrepo','q','qrepo')").close()
+        fixture.conn.execute(f"INSERT INTO repositories (id,project_id,name) VALUES ('qrepo','{PROJECT_Q}','qrepo')").close()
         fixture.conn.commit()
         answer = fixture.act(repo='qrepo')
         self.assertEqual((answer.outcome, answer.code), ('deny', 'authority.slip-missing'))
@@ -254,7 +260,7 @@ class TestPermission(test_schema.Store):
 
         # The live check above has no own IMPL to diagnose. Exercise the pinned
         # diagnostic separately with a test-only legacy-shaped, unissued row.
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         ctx = replace(fixture.ctx(operator), after_admit=None, after_admit_writes=frozenset(),
                       after_admit_reads_denied=frozenset())
         own = submit.submit(fixture.conn, ctx, with_repo(draft(
@@ -274,18 +280,18 @@ class TestPermission(test_schema.Store):
     def test_revoke_keeps_delivered(self):
         self.allowed_group()
         with self.turn():
-            held_relays.step(self.conn, 'a', 'q', 'allowed', self.present, 51)
+            held_relays.step(self.conn, 'a', PROJECT_Q, 'allowed', self.present, 51)
         self.revoke()
         self.assertIs(self.x.release(self.conn, self.read_target('a')), True)
         self.assertEqual(self.status('b').state, 'held')
 
     def test_destinations_disjoint(self):
-        self.new(targets=('q', 'c'))
-        self.assertEqual([self.status(receiver=r).state for r in ('q','c')], ['held','held'])
-        self.answers(receiver='q')
-        delivered = [('r','q',SHA)]
+        self.new(targets=(PROJECT_Q, 'c'))
+        self.assertEqual([self.status(receiver=r).state for r in (PROJECT_Q,'c')], ['held','held'])
+        self.answers(receiver=PROJECT_Q)
+        delivered = [('r',PROJECT_Q,SHA)]
         self.assertEqual(self.delivered(), delivered)
-        self.assertEqual((self.status(receiver='q').state,self.status(receiver='c').state),
+        self.assertEqual((self.status(receiver=PROJECT_Q).state,self.status(receiver='c').state),
                          ('delivered','held'))
         self.answers(choice='deny', receiver='c')
         self.assertEqual(self.status(receiver='c').state, 'denied')
@@ -295,14 +301,14 @@ class TestPermission(test_schema.Store):
     def test_revoke_orders_with_transfer(self):
         self.allowed_group()
         with self.turn():
-            held_relays.step(self.conn, 'b', 'q', self.x.decide(self.conn, 'b', 'q', SHA), self.present, 51)
+            held_relays.step(self.conn, 'b', PROJECT_Q, self.x.decide(self.conn, 'b', PROJECT_Q, SHA), self.present, 51)
         self.revoke()
         with self.turn():
-            decision = self.x.decide(self.conn, 'a', 'q', SHA)
+            decision = self.x.decide(self.conn, 'a', PROJECT_Q, SHA)
             self.assertEqual(decision, 'held')
-            held_relays.step(self.conn, 'a', 'q', decision, self.present, 61)
+            held_relays.step(self.conn, 'a', PROJECT_Q, decision, self.present, 61)
         self.assertEqual(self.status('a').state, 'held')
-        self.assertEqual(self.delivered(), [('b','q',SHA)])
+        self.assertEqual(self.delivered(), [('b',PROJECT_Q,SHA)])
         self.assertIs(self.x.release(self.conn, self.read_target('b')), True)
 
     def test_revoke_returns_undelivered_to_held(self):
@@ -311,11 +317,11 @@ class TestPermission(test_schema.Store):
         self.assertEqual([self.status(r).state for r in ('a','b')], ['held','held'])
         for rid in ('a','b'):
             with self.turn():
-                held_relays.step(self.conn, rid, 'q', self.x.decide(self.conn, rid, 'q', SHA),
+                held_relays.step(self.conn, rid, PROJECT_Q, self.x.decide(self.conn, rid, PROJECT_Q, SHA),
                                  self.present, 61)
         self.assertEqual(self.delivered(), [])
-        asks = held_relays.desired_asks(self.conn, {'q': 2}, '')
-        self.assertEqual([ask.key for ask in asks], [('a', 'q'), ('b', 'q')])
+        asks = held_relays.desired_asks(self.conn, {PROJECT_Q: 2}, '')
+        self.assertEqual([ask.key for ask in asks], [('a', PROJECT_Q), ('b', PROJECT_Q)])
 
     def test_answer_steps_in_one_commit(self):
         for rid, choice, facts, state in (('delivery','once',self.present,'delivered'),
@@ -323,19 +329,19 @@ class TestPermission(test_schema.Store):
                                           ('deny','deny',self.present,'denied')):
             self.new(rid)
             with self.turn():
-                self.x.answer(self.conn, rid, 'q', choice, 'operator', 50,
+                self.x.answer(self.conn, rid, PROJECT_Q, choice, 'operator', 50,
                               surface='page', apply_key=rid, expected_body_sha256=SHA,
                               expected_allow_revision=0, expected_restore_job='', facts=facts)
                 self.assertTrue(self.conn.in_transaction)
                 self.assertEqual(self.status(rid).state, state)
                 self.assertEqual(self.query('SELECT choice FROM cross_project_decisions WHERE relay_id=?',
                                             (rid,)), [(choice,)])
-                self.assertEqual(self.delivered(), [('delivery','q',SHA)])
+                self.assertEqual(self.delivered(), [('delivery',PROJECT_Q,SHA)])
 
     def test_revoke_steps_lost_relays(self):
         for active in (True, False):
             with self.subTest(active=active):
-                self.conn = self.ledger('p')
+                self.conn = self.ledger(PROJECT)
                 self.allowed_group()
                 before = self.query('SELECT count(*) FROM xproject_events')[0][0]
                 facts = self.present if active else held_relays.ReceiverFacts('not_active',False,'not_read')
@@ -355,7 +361,7 @@ class TestPermission(test_schema.Store):
         before = self.status('c')
         self.revoke()
         self.assertEqual(self.status('c'), before)
-        self.assertEqual(self.x.decide(self.conn, 'c', 'q', SHA), 'allowed')
+        self.assertEqual(self.x.decide(self.conn, 'c', PROJECT_Q, SHA), 'allowed')
 
     def test_revoke_leaves_once_relay(self):
         self.once_group()
@@ -370,19 +376,19 @@ class TestPermission(test_schema.Store):
                          (before,events))
         self.assertEqual(self.delivered(), [])
         with self.turn():
-            held_relays.step(self.conn, 'c', 'q', self.x.decide(self.conn, 'c', 'q', SHA), self.present, 61)
-        self.assertEqual(self.delivered(), [('c','q',SHA)])
+            held_relays.step(self.conn, 'c', PROJECT_Q, self.x.decide(self.conn, 'c', PROJECT_Q, SHA), self.present, 61)
+        self.assertEqual(self.delivered(), [('c',PROJECT_Q,SHA)])
 
     def test_allow_revision(self):
         self.new()
         before = self.conn.total_changes
-        self.assertEqual(self.x.allow_revision(self.conn, 'q'), 0)
+        self.assertEqual(self.x.allow_revision(self.conn, PROJECT_Q), 0)
         self.assertEqual(self.conn.total_changes, before)
         self.answers(choice='always')
-        self.assertEqual(self.x.allow_revision(self.conn, 'q'), 1)
+        self.assertEqual(self.x.allow_revision(self.conn, PROJECT_Q), 1)
         self.revoke()
         before = self.conn.total_changes
-        self.assertEqual(self.x.allow_revision(self.conn, 'q'), 2)
+        self.assertEqual(self.x.allow_revision(self.conn, PROJECT_Q), 2)
         self.assertEqual(self.conn.total_changes, before)
 
     def test_answer_needs_the_turn(self):
@@ -391,15 +397,15 @@ class TestPermission(test_schema.Store):
                        facts=self.unread)
         before = self.counts()
         for call,args,extra in (
-            (self.x.answer, ('r','q','once'), dict(expected_body_sha256=SHA)),
-            (self.x.revoke_always, ('q',), {}),
+            (self.x.answer, ('r',PROJECT_Q,'once'), dict(expected_body_sha256=SHA)),
+            (self.x.revoke_always, (PROJECT_Q,), {}),
         ):
             with self.assertRaises(ValueError):
                 call(self.conn, *args, 'operator', 50, apply_key=call.__name__, **options, **extra)
             self.assertEqual(self.counts(), before)
         with self.assertRaisesRegex(RuntimeError, 'after decision'), self.turn():
             with mock.patch.object(held_relays, 'step', side_effect=RuntimeError('after decision')):
-                self.x.answer(self.conn, 'r','q','once','operator',50, apply_key='failure',
+                self.x.answer(self.conn, 'r',PROJECT_Q,'once','operator',50, apply_key='failure',
                               expected_body_sha256=SHA, **options)
         self.assertEqual(self.counts(), before)
         self.answers(choice='always', facts=self.unread)
@@ -429,12 +435,12 @@ class TestPermission(test_schema.Store):
     def test_answer_after_restore_is_stale(self):
         self.new()
         snapshot = self.backup(self.conn)
-        self.assertEqual(self.x.restore_generation(self.conn,'p'), '')
+        self.assertEqual(self.x.restore_generation(self.conn,PROJECT), '')
         self.assertEqual(self.answers(choice='always', facts=self.unread).status, 'applied')
-        self.assertEqual(self.x.allow_revision(self.conn,'q'), 1)
+        self.assertEqual(self.x.allow_revision(self.conn,PROJECT_Q), 1)
         self.conn = self.backup(snapshot)
-        restore_cancel.cancel_all(self.conn,'p','J1',90)
-        self.assertEqual(self.x.restore_generation(self.conn,'p'), 'J1')
+        restore_cancel.cancel_all(self.conn,PROJECT,'J1',90)
+        self.assertEqual(self.x.restore_generation(self.conn,PROJECT), 'J1')
         with mock.patch.object(held_relays,'step') as step:
             rejected = self.answers(choice='always')
             step.assert_not_called()
@@ -442,11 +448,11 @@ class TestPermission(test_schema.Store):
         self.assertEqual(self.counts()[:2], (0,0))
         self.assertEqual(self.status().state, 'held')
         self.new('new')
-        self.assertEqual(self.x.decide(self.conn,'new','q',SHA), 'held')
+        self.assertEqual(self.x.decide(self.conn,'new',PROJECT_Q,SHA), 'held')
         self.assertEqual(self.answers(choice='always', apply_key='new-choice', expected_restore_job='J1',
                                       facts=self.unread).status, 'applied')
         self.conn = self.backup(snapshot)
-        restore_cancel.cancel_all(self.conn,'p','J2',91)
+        restore_cancel.cancel_all(self.conn,PROJECT,'J2',91)
         late = self.answers(choice='always', apply_key='new-choice', expected_restore_job='J1',
                             facts=self.unread)
         self.assertEqual((late.status,late.stale_pin), ('stale','source_restored'))
@@ -455,15 +461,15 @@ class TestPermission(test_schema.Store):
         self.new()
         first = self.answers(choice='always', facts=self.unread)
         self.conn = self.backup(self.conn)
-        restore_cancel.cancel_all(self.conn,'p','J1',90)
+        restore_cancel.cancel_all(self.conn,PROJECT,'J1',90)
         before = self.conn.total_changes
         with mock.patch.object(held_relays,'step') as step, mock.patch.object(self.x,'decide') as decide:
             self.assertEqual(self.answers(choice='always'), first)
             step.assert_not_called()
             decide.assert_not_called()
         self.assertEqual(self.conn.total_changes,before)
-        self.assertEqual(self.x.allow_revision(self.conn,'q'), 2)
-        self.assertEqual(self.x.decide(self.conn,'r','q',SHA), 'held')
+        self.assertEqual(self.x.allow_revision(self.conn,PROJECT_Q), 2)
+        self.assertEqual(self.x.decide(self.conn,'r',PROJECT_Q,SHA), 'held')
         with self.assertRaises(ValueError):
             self.answers(choice='once')
 

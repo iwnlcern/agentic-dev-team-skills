@@ -136,13 +136,15 @@ import sqlite3
 from relay_engine import claims, errors, header, queries, slips, submit
 from relay_engine import addresses
 from relay_engine.tests.test_claims import BodyReader, ClaimStore, CommitFault, REVIEWER, SECOND
-from relay_engine.tests.test_submit import PLANNER, IMPL, ORCH, OTHER, FOREIGN, GIT_STATE, draft
+from relay_engine.tests.test_submit import (
+    PLANNER, IMPL, ORCH, OTHER, FOREIGN, GIT_STATE, PROJECT, PROJECT_Q, draft,
+)
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
 
-MASTER = submit.SeatRef('seat-master', 'v3-master.master-planner', 'master-planner', 'tm', 'p')
-UNRELATED = submit.SeatRef('seat-master-other', 'v3-unrelated.master-planner', 'master-planner', 'tu', 'p')
-QIMPL = submit.SeatRef('seat-q-impl', 'v3-engine.implementer@q', 'implementer', 't9', 'q')
-QREVIEWER = submit.SeatRef('seat-q-reviewer', 'v3.orchestrator-reviewer@q', 'orchestrator-reviewer', 'tq', 'q')
+MASTER = submit.SeatRef('seat-master', 'v3-master.master-planner', 'master-planner', 'tm', PROJECT)
+UNRELATED = submit.SeatRef('seat-master-other', 'v3-unrelated.master-planner', 'master-planner', 'tu', PROJECT)
+QIMPL = submit.SeatRef('seat-q-impl', 'v3-engine.implementer@q', 'implementer', 't9', PROJECT_Q)
+QREVIEWER = submit.SeatRef('seat-q-reviewer', 'v3.orchestrator-reviewer@q', 'orchestrator-reviewer', 'tq', PROJECT_Q)
 
 
 def with_repo(text: str | bytes, name: str = 'bivpak') -> str | bytes:
@@ -166,9 +168,9 @@ class SlipStore(ClaimStore):
     """
     def setUp(self):
         super().setUp()
-        for tid, project, name, level in [('tm', 'p', 'v3-master', 'master'),
-                                           ('tu', 'p', 'v3-unrelated', 'master'),
-                                           ('tq', 'q', 'v3', 'orchestrator')]:
+        for tid, project, name, level in [('tm', PROJECT, 'v3-master', 'master'),
+                                           ('tu', PROJECT, 'v3-unrelated', 'master'),
+                                           ('tq', PROJECT_Q, 'v3', 'orchestrator')]:
             self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
                               " VALUES (?, ?, ?, ?, 1, 'operator')", (tid, project, name, level))
         self.conn.execute("UPDATE team_instances SET parent_instance_id = 'tm' WHERE id = 't1'")
@@ -177,11 +179,11 @@ class SlipStore(ClaimStore):
                               (seat.seat_id, seat.team_instance_id, seat.role))
             self.conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)"
                               " VALUES (?, ?, ?, 'v', 1)", ('o-' + seat.seat_id, seat.seat_id, 'k-' + seat.seat_id))
-        self.conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('repo-2', 'p', 'other')")
+        self.conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('repo-2', '{PROJECT}', 'other')")
         self.conn.commit()
         original = self.directory.resolve
         def resolve(address, sender):
-            if sender.project_id == 'q':
+            if sender.project_id == PROJECT_Q:
                 candidates = (FOREIGN, QIMPL, QREVIEWER)
                 for seat in candidates:
                     if address in (seat.address, seat.address.partition('@')[0]):
@@ -308,7 +310,7 @@ class TestStanding(SlipStore):
         self.assertEqual(slips.revoke(self.conn, self.issued(revoked), 'operator', 'stop',
                                      self.clock).outcome, 'allow')
         _, _, live = self.build(bundle='replaced', design=False)
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         other = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='another',
                                            to=SECOND.address)), operator)
         self.issued(other)
@@ -368,7 +370,7 @@ class TestStanding(SlipStore):
         from relay_engine import restore_cancel
 
         self.build()
-        restore_cancel.cancel_all(self.conn, 'p', 'fixture-job-7', self.clock)
+        restore_cancel.cancel_all(self.conn, PROJECT, 'fixture-job-7', self.clock)
         answer = self.standing()
         self.assertEqual(answer.slips, ())
         self.assertIsNotNone(answer.hold)
@@ -386,7 +388,7 @@ class TestStanding(SlipStore):
 
         for job_id in ('', '\n', 'a\u2028b'):
             with self.subTest(witness='refused-job', job_id=job_id):
-                restore_cancel.cancel_all(self.conn, 'p', job_id, self.clock)
+                restore_cancel.cancel_all(self.conn, PROJECT, job_id, self.clock)
                 answer = self.standing()
                 self.assertEqual(answer.slips, ())
                 self.assertIsNotNone(answer.hold)
@@ -438,7 +440,7 @@ class TestScope(SlipStore):
 
     def test_scope_ref_bound_to_other_seat(self):
         _, _, ours = self.build(bundle='shared', design=False)
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         theirs = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='shared',
                                             to=SECOND.address)), operator)
         self.assertEqual(self.act(seat=SECOND, branch='theirs').slip_id, self.issued(theirs))
@@ -494,7 +496,7 @@ class TestQueries(SlipStore):
         impl = self.issue(request, ORCH)
         self.assertIsNone(self.slip(impl))
         self.code('lineage-incomplete')
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         impl = self.submit(with_repo(draft(kind='IMPL', needs='act', to=IMPL.address, bundle='operator')), operator)
         row = self.conn.execute('SELECT binds FROM slips WHERE issued_in = ?', (impl.relay_id,)).fetchone()
         self.assertTrue(json.loads(row[0])['waived'])
@@ -1131,14 +1133,14 @@ class TestErratum3(SlipStore):
         self.assertIsNotNone(rule, 'slips.COMMIT_ROLE_RULE is not defined')
         self.assertEqual(set(rule), set(addresses.ROLE_WORDS))
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('tr', 'p', 'v3-roster', 'pair', 1, 'operator'),"
-                          " ('tz', 'p', 'v3-unlisted', 'pair', 1, 'operator')")
+                          f" VALUES ('tr', '{PROJECT}', 'v3-roster', 'pair', 1, 'operator'),"
+                          f" ('tz', '{PROJECT}', 'v3-unlisted', 'pair', 1, 'operator')")
         roster = {}
         for role in sorted(addresses.ROLE_WORDS) + ['unlisted-role']:
             # An unlisted role word cannot appear in a TO address (E-ADDRESS), so that seat is
             # reached through a parseable address whose directory entry is that seat.
             team, address = ('tz', 'v3-unlisted.implementer') if role == 'unlisted-role' else ('tr', 'v3-roster.' + role)
-            seat = submit.SeatRef('seat-roster-' + role, address, role, team, 'p')
+            seat = submit.SeatRef('seat-roster-' + role, address, role, team, PROJECT)
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state) VALUES (?, ?, ?, 'occupied')",
                               (seat.seat_id, team, role))
             self.conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)"
@@ -1245,7 +1247,7 @@ class TestErratum3(SlipStore):
         self.plan.write_bytes(b'plan Y\n')
         objection = self.answer(self.ask('plan', base, self.plan), 'must-revise', self.plan,
                                 cc=self.issuers + ', operator')
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         impl = self.submit(with_repo(draft(kind='IMPL', needs='act', parent=objection.relay_id, to=IMPL.address)), operator)
         self.assertIn('objected:' + str(self.plan), self.binds(impl)['waived'])
         # Erratum 5 r4 S3: B2's plan-lock waiver stays beside it (erratum 4 r3 R2).
@@ -1417,7 +1419,7 @@ class TestErratum5(SlipStore):
         self.assertEqual(self.act().slip_id, self.issued(impl))
 
     def test_operator_slip_checks_verification(self):
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         def lineage():
             _, dc = self.designed()
             approval = self.answer(self.ask('plan', dc, self.plan), 'approve', self.plan,
@@ -1874,7 +1876,7 @@ class TestTask4PlainReview(SlipStore):
         # RR-M1: no reviewer must hold the claim, never refuse admission.
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
                           " opened_by, closed_at)"
-                          " VALUES ('closed-reviewer-team', 'p', 'closed-reviewer', 'orchestrator',"
+                          f" VALUES ('closed-reviewer-team', '{PROJECT}', 'closed-reviewer', 'orchestrator',"
                           " 1, 'operator', 2)")
         self.conn.execute("UPDATE seats SET team_instance_id = 'closed-reviewer-team' WHERE id = ?",
                           (REVIEWER.seat_id,))
@@ -1920,9 +1922,9 @@ class TestTask4PlainReview(SlipStore):
         team = 't5-' + state + ('-objected' if verdict else '-pending')
         name = 'reviewer-' + team
         old = submit.SeatRef('s-' + team, name + '.orchestrator-reviewer',
-                             'orchestrator-reviewer', team, 'p')
+                             'orchestrator-reviewer', team, PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES (?, 'p', ?, 'orchestrator', 1, 'operator')", (team, name))
+                          f" VALUES (?, '{PROJECT}', ?, 'orchestrator', 1, 'operator')", (team, name))
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (old.seat_id, team))
         self.conn.commit()
@@ -1940,9 +1942,9 @@ class TestTask4PlainReview(SlipStore):
             self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (old.seat_id,))
         next_team, next_name = team + '-new', name if state == 'closed' else name + '-new'
         current = submit.SeatRef('s-' + next_team, next_name + '.orchestrator-reviewer',
-                                 'orchestrator-reviewer', next_team, 'p')
+                                 'orchestrator-reviewer', next_team, PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES (?, 'p', ?, 'orchestrator', 3, 'operator')", (next_team, next_name))
+                          f" VALUES (?, '{PROJECT}', ?, 'orchestrator', 3, 'operator')", (next_team, next_name))
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (current.seat_id, next_team))
         self.conn.commit()
@@ -2001,9 +2003,9 @@ class TestTask4PlainReview(SlipStore):
         self.assertEqual(self.conn.execute('SELECT state FROM slips WHERE id = ?',
                                            (direct_slip,)).fetchone()[0], 'live')
         # A new open issuer can delegate on the retained lineage without changing it.
-        fresh = submit.SeatRef('new-orch', 'new.orchestrator-planner', ORCH.role, 'new-orch-team', 'p')
+        fresh = submit.SeatRef('new-orch', 'new.orchestrator-planner', ORCH.role, 'new-orch-team', PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('new-orch-team', 'p', 'new', 'orchestrator', 3, 'operator')")
+                          f" VALUES ('new-orch-team', '{PROJECT}', 'new', 'orchestrator', 3, 'operator')")
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, ?, 'occupied')", (fresh.seat_id, fresh.team_instance_id, fresh.role))
         self.conn.commit()
@@ -2428,7 +2430,7 @@ class TestRuleH(SlipStore):
         expected = []
         for path in (q, p):
             _, statements = traced(lambda: claims.standing_objection(
-                self.conn, 'p', str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+                self.conn, PROJECT, str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
             self.assertEqual(len(statements), 3, statements)
             expected.extend(statements)
         self.conn.execute('BEGIN IMMEDIATE')
@@ -2510,7 +2512,7 @@ class TestRuleH(SlipStore):
                         self.submit(draft(to=FOREIGN.address), FOREIGN)
                     highest = {project: handle for project, handle in self.conn.execute(
                         'SELECT project_id, max(handle) FROM relays GROUP BY project_id')}
-                    self.assertGreater(highest['q'], highest['p'])
+                    self.assertGreater(highest[PROJECT_Q], highest[PROJECT])
                     claims.waive(self.conn, foreign.relay_id, 'plan', 'operator', 'foreign', self.clock)
                     self.assertEqual(self.act().outcome, 'held')
                 else:
@@ -2726,7 +2728,7 @@ class TestRuleH(SlipStore):
                 expected_h = []
                 for path in paths:
                     _, statements = traced(lambda: claims.standing_objection(
-                        self.conn, 'p', str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+                        self.conn, PROJECT, str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
                     self.assertEqual(len(statements), 3, statements)
                     expected_h.extend(statements)
                 _, expected_state = traced(lambda: claims.verification_state(self.conn, claim.relay_id))
@@ -2799,7 +2801,7 @@ class TestSupersede(SlipStore):
         _, _, other_bundle = self.build(bundle='other', design=False)
         _, claim, _ = self.build(bundle='same', design=False, issue=False)
         other_repo = self.issue(claim, repo='other', git_state=replace(GIT_STATE, repository_id='repo-2'))
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         other_seat = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='same',
                                        to=SECOND.address)), operator)
         saved = [self.issued(r) for r in (other_bundle, other_repo, other_seat)]
@@ -2887,7 +2889,7 @@ class TestRepositoryRule(SlipStore):
                     rid = self.submit(draft(kind='IMPL', needs='none', parent=claim.relay_id,
                                             to=IMPL.address)).relay_id
                 else:
-                    self.clock = self.conn.execute("SELECT max(created_at) + 1 FROM relays WHERE project_id='p'").fetchone()[0]
+                    self.clock = self.conn.execute(f"SELECT max(created_at) + 1 FROM relays WHERE project_id='{PROJECT}'").fetchone()[0]
                     relay = imports.ImportedRelay(
                         created_at=self.clock, kind=kind, verdict=None, subject='Imported go-ahead',
                         sender=PLANNER.seat_id, sender_role=PLANNER.role,
@@ -2897,7 +2899,7 @@ class TestRepositoryRule(SlipStore):
                         header_sha256=hashlib.sha256(b'').hexdigest())
                     self.conn.execute('BEGIN IMMEDIATE')
                     try:
-                        rid = imports.import_relay_step(self.conn, 'p', relay, marked_at_ms=self.clock)
+                        rid = imports.import_relay_step(self.conn, PROJECT, relay, marked_at_ms=self.clock)
                         self.conn.execute('INSERT INTO imported_relays (relay_id, root_uuid, seq, stamp, zone,'
                                           ' utc_offset_s, rendered_path, origin, headers_json, source_sha256,'
                                           ' delivery_marked_at) VALUES (?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)',
@@ -2933,7 +2935,7 @@ class TestNoBundle(SlipStore):
             header_bytes=0, header_sha256=hashlib.sha256(b'').hexdigest())
         with self.conn:
             self.conn.execute('BEGIN IMMEDIATE')
-            relay_id = imports.import_relay_step(self.conn, 'p', historical,
+            relay_id = imports.import_relay_step(self.conn, PROJECT, historical,
                                                 marked_at_ms=self.clock)
             self.conn.execute(
                 'INSERT INTO imported_relays (relay_id, root_uuid, seq, stamp, zone,'
@@ -2997,7 +2999,7 @@ class TestNoBundle(SlipStore):
                                          for table in tables)
 
                         before = counts()
-                        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+                        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
                         data = draft(kind='IMPL', needs='act', to=IMPL.address, parent=parent)
                         with self.assertRaises(errors.EngineError) as caught:
                             fixture.submit(with_repo(data), operator)

@@ -1,0 +1,430 @@
+"""Authority's numbered, append-only approval records."""
+
+from contextlib import closing
+from dataclasses import dataclass, field
+from itertools import count
+import json
+import os
+from threading import RLock
+import time
+from types import MappingProxyType
+from typing import Literal, Mapping
+from uuid import uuid4
+from weakref import WeakValueDictionary
+
+from . import approval_seal, lifecycle_outbox
+from .api_principals import OPERATOR_SURFACES
+from .jcs import jcs_encode
+from .seal_types import EventRow, ReservationEntry, SealUnusable
+
+
+KINDS: Mapping[str, Literal['granting', 'removing', 'receipt'] | None] = MappingProxyType({
+    'chain-start': None,
+    'void': None,
+    'claim-recorded': 'granting',
+    'verification-approved': 'granting',
+    'verification-objected': 'removing',
+    'waiver': 'granting',
+    'reviewer-assigned': 'granting',
+    'slip-issued': 'granting',
+    'slip-revoked': 'removing',
+    'branch-bound': 'removing',
+    'verification-interrupted': 'removing',
+    'restore-released': 'granting',
+    'restore-refused': 'receipt',
+    'xproject-refused': 'receipt',
+    'xproject-allowed': 'granting',
+    'xproject-denied': 'removing',
+    'xproject-revoked': 'removing',
+})
+
+
+class RecordsFault(Exception):
+    def __init__(self, cause: str):
+        self.cause = cause
+        super().__init__(cause)
+
+
+@dataclass
+class _Transaction:
+    project_id: str
+    chain_id: str
+    kinds: tuple[str, ...]
+    ordinal: int = field(default_factory=lambda: next(_ordinals))
+    numbers: list[int] = field(default_factory=list)
+    unable: bool = False
+    rolled_back: bool = False
+    settlement: tuple[str, str] | None = None
+
+    def observe(self, sql: str) -> None:
+        # Whole-transaction rollback is distinct from ROLLBACK TO. The latter
+        # must leave the declaration visible to the close guard.
+        if sql.strip().rstrip(';').upper().split() in (['ROLLBACK'],
+                                                      ['ROLLBACK', 'TRANSACTION']):
+            self.rolled_back = True
+
+
+_ordinals = count(1)
+_transactions: WeakValueDictionary[int, _Transaction] = WeakValueDictionary()
+_mark_mutex = RLock()
+_mark_instance: str | None = None
+
+
+def _fetchone(conn, sql, arguments):
+    with closing(conn.execute(sql, arguments)) as cursor:
+        return cursor.fetchone()
+
+
+def _execute(conn, sql, arguments=()):
+    conn.execute(sql, arguments).close()
+
+
+def _at_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _principal_fields(by_principal, *, surface: str | None) -> dict:
+    fields = {'by_principal': by_principal}
+    if by_principal == 'operator':
+        if surface not in OPERATOR_SURFACES:
+            raise ValueError('operator surface required')
+        fields['surface'] = surface
+    elif surface is not None:
+        raise ValueError('surface is operator-only')
+    return fields
+
+
+def _current_chain(conn, project_id: str) -> str:
+    row = _fetchone(conn, 'SELECT chain_id FROM approval_chains WHERE project_id = ?'
+                         ' ORDER BY rowid DESC LIMIT 1', (project_id,))
+    if row is None:
+        raise RecordsFault('authority.chain-missing')
+    return row[0]
+
+
+def _write_event(conn, project_id, chain_id, number, kind, canonical):
+    _execute(conn, 'INSERT INTO authority_events'
+                   ' (project_id, chain_id, number, kind, payload, at_ms)'
+                   ' VALUES (?, ?, ?, ?, ?, ?)',
+             (project_id, chain_id, number, kind, canonical.decode('utf-8'), _at_ms()))
+
+
+def mint_chain(conn, project_id, *, predecessor: tuple[str, int] | None,
+               job_id: str | None) -> str:
+    if not conn.in_transaction:
+        raise RecordsFault('authority.transaction-required')
+    chain_id = str(uuid4())
+    previous, number = predecessor if predecessor is not None else (None, None)
+    payload = {'predecessor': ({'chain_id': previous, 'm': number}
+                               if predecessor is not None else None),
+               'restore_cancel': None}
+    _execute(conn, 'INSERT INTO approval_chains'
+                   ' (project_id, chain_id, predecessor_chain_id, predecessor_m,'
+                   ' minted_at, settle_job_id) VALUES (?, ?, ?, ?, ?, ?)',
+             (project_id, chain_id, previous, number, _at_ms(), job_id))
+    _write_event(conn, project_id, chain_id, 0, 'chain-start', jcs_encode(payload))
+    return chain_id
+
+
+def events_after(conn, project_id, chain_id, after_seq: int) -> tuple[EventRow, ...]:
+    if after_seq < -1:
+        raise ValueError('after_seq is below -1')
+    with closing(conn.execute(
+            'SELECT project_id, chain_id, number, kind, payload, at_ms FROM authority_events'
+            ' WHERE project_id = ? AND chain_id = ? AND number > ? ORDER BY number',
+            (project_id, chain_id, after_seq))) as rows:
+        return tuple(EventRow(project, chain, number, kind, json.loads(payload), at_ms)
+                     for project, chain, number, kind, payload, at_ms in rows)
+
+
+def _declaration(kind, declared_kinds):
+    kinds = (kind,) if declared_kinds is None else tuple(declared_kinds)
+    if not kinds or kinds[0] != kind or any(KINDS.get(k) is None for k in kinds):
+        raise RecordsFault('authority.declaration-kind')
+    classes = {KINDS[k] for k in kinds}
+    if len(classes) != 1 or ('receipt' in classes and len(kinds) != 1):
+        raise RecordsFault('authority.declaration-mixed')
+    return kinds
+
+
+_SUBJECT_FIELDS = {
+    'claim-recorded': 'claim_relay_id',
+    'verification-approved': 'claim_relay_id',
+    'verification-objected': 'claim_relay_id',
+    'verification-interrupted': 'claim_relay_id',
+    'waiver': 'claim_relay_id',
+    'reviewer-assigned': 'team_instance_id',
+    'slip-issued': 'slip_id',
+    'slip-revoked': 'slip_id',
+    'branch-bound': 'slip_id',
+    'restore-released': 'job_id',
+    'restore-refused': 'job_id',
+    'xproject-refused': 'relay_id',
+    'xproject-allowed': 'relay_id',
+    'xproject-denied': 'relay_id',
+    'xproject-revoked': 'receiver_project_id',
+}
+
+
+def _missing_number(conn, turn):
+    return any(_fetchone(conn, 'SELECT 1 FROM authority_events'
+                               ' WHERE project_id = ? AND chain_id = ? AND number = ?',
+                         (turn.project_id, turn.chain_id, number)) is None
+               for number in turn.numbers)
+
+
+@dataclass
+class _CommitMark:
+    project_id: str
+    chain_id: str
+    numbers: tuple[int, ...]
+    outcome: str
+
+
+_marks: dict[int, _CommitMark] = {}
+
+
+def _current_turn(conn):
+    turn = _transactions.get(id(conn))
+    return None if turn is None or turn.rolled_back else turn
+
+
+def _new_turn(conn, project_id, chain_id, kinds=()):
+    turn = _Transaction(project_id, chain_id, kinds)
+    conn.set_trace_callback(turn.observe)
+    _transactions[id(conn)] = turn
+    return turn
+
+
+def _runtime_marks():
+    global _mark_instance
+    instance = approval_seal.runtime_instance_id()
+    if _mark_instance != instance:
+        _marks.clear()
+        _mark_instance = instance
+    return _marks
+
+
+def _highest(conn, project_id, chain_id):
+    return _fetchone(conn, 'SELECT max(number) FROM authority_events'
+                          ' WHERE project_id = ? AND chain_id = ?',
+                     (project_id, chain_id))[0]
+
+
+def _event_kind(conn, project_id, chain_id, number):
+    row = _fetchone(conn, 'SELECT kind FROM authority_events'
+                         ' WHERE project_id = ? AND chain_id = ? AND number = ?',
+                    (project_id, chain_id, number))
+    return row[0] if row else None
+
+
+def _resolve(conn, mark):
+    if mark.outcome == 'commit-raised':
+        visible = [_event_kind(conn, mark.project_id, mark.chain_id, n)
+                   for n in mark.numbers]
+        if all(kind not in (None, 'void') for kind in visible):
+            mark.outcome = 'committed'
+        elif all(kind in (None, 'void') for kind in visible):
+            mark.outcome = 'rolled-back'
+        else:
+            raise RecordsFault('authority.store-reverted')
+
+
+def resolve_commit_raised(conn, transaction: int) -> None:
+    _require_transaction(conn)
+    with _mark_mutex:
+        mark = _runtime_marks().get(transaction)
+        if mark is not None:
+            _resolve(conn, mark)
+
+
+def _require_transaction(conn):
+    if not conn.in_transaction:
+        raise RecordsFault('authority.transaction-required')
+
+
+def _check_current(conn, project_id, chain_id):
+    path = _fetchone(conn, 'PRAGMA database_list', ())[2]
+    if not path or approval_seal.current_chain(project_id) != chain_id:
+        raise RecordsFault('authority.store-reverted')
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if not approval_seal.ledger_matches(project_id, chain_id, fd):
+            raise RecordsFault('authority.store-reverted')
+    finally:
+        os.close(fd)
+    high_water = approval_seal.rendered_through(project_id, chain_id)
+    highest = _highest(conn, project_id, chain_id)
+    if highest is None or highest < high_water:
+        raise RecordsFault('authority.store-reverted')
+    marks = _runtime_marks()
+    for ordinal, mark in tuple(marks.items()):
+        if (mark.project_id, mark.chain_id) != (project_id, chain_id):
+            continue
+        _resolve(conn, mark)
+        if mark.outcome == 'committed' and any(
+            n > high_water and _event_kind(conn, project_id, chain_id, n) in (None, 'void')
+            for n in mark.numbers
+        ):
+            raise RecordsFault('authority.store-reverted')
+    if approval_seal.counter_head(project_id, chain_id) < highest:
+        approval_seal.mark_broken(project_id, chain_id, cause='counter_behind', number=highest)
+        raise RecordsFault('authority.counter-behind')
+    for ordinal, mark in tuple(marks.items()):
+        if ((mark.project_id, mark.chain_id) == (project_id, chain_id)
+                and max(mark.numbers) <= high_water):
+            del marks[ordinal]
+    return highest
+
+
+def check_current(conn, project_id: str) -> None:
+    _require_transaction(conn)
+    with _mark_mutex:
+        _check_current(conn, project_id, _current_chain(conn, project_id))
+
+
+def note_settlement(conn, project_id: str, chain_id: str) -> None:
+    _require_transaction(conn)
+    turn = _current_turn(conn) or _new_turn(conn, project_id, chain_id)
+    if (turn.project_id, turn.chain_id) != (project_id, chain_id):
+        raise RecordsFault('authority.settlement-chain')
+    turn.settlement = (project_id, chain_id)
+
+
+def void_own_open(conn, project_id, *, occasion: Literal['prompt', 'running', 'stop'],
+                  transaction: int | None = None):
+    _require_transaction(conn)
+    if occasion not in ('prompt', 'running', 'stop') or (
+        (occasion == 'prompt') != (transaction is not None)
+    ):
+        raise ValueError('invalid void occasion or transaction')
+    chain_id = _current_chain(conn, project_id)
+    with _mark_mutex:
+        highest = _check_current(conn, project_id, chain_id)
+        marks = _runtime_marks()
+        instance = approval_seal.runtime_instance_id()
+        if occasion == 'prompt':
+            prior = approval_seal.reservations_above(project_id, chain_id, 0)
+            for entry in prior:
+                if (isinstance(entry, ReservationEntry) and entry.runtime_instance_id == instance
+                        and entry.transaction == transaction
+                        and _event_kind(conn, project_id, chain_id, entry.number)
+                        not in (None, 'void')):
+                    mark = marks.get(transaction)
+                    if mark is not None:
+                        _resolve(conn, mark)
+                    raise RecordsFault('authority.reservation-already-committed')
+        entries = approval_seal.reservations_above(project_id, chain_id, highest)
+        groups = {}
+        for entry in entries:
+            if not isinstance(entry, ReservationEntry) or entry.runtime_instance_id != instance:
+                raise RecordsFault('authority.reservation-unresolved')
+            mark = marks.get(entry.transaction)
+            if mark is not None and mark.outcome == 'committed':
+                raise RecordsFault('authority.store-reverted')
+            groups.setdefault(entry.transaction, []).append(entry)
+        if entries:
+            note_settlement(conn, project_id, chain_id)
+        for entry in entries:
+            _write_event(conn, project_id, chain_id, entry.number, 'void', b'{}')
+        for ordinal, group in groups.items():
+            if occasion == 'prompt' and ordinal == transaction:
+                continue
+            lifecycle_outbox.append_settlement_row(
+                conn, project_id=project_id, outcome='undone',
+                occasion='running' if occasion == 'prompt' else occasion, chain_id=chain_id,
+                runtime_instance_id=instance, transaction_ordinal=ordinal,
+                events=tuple(lifecycle_outbox.SettledEvent(e.number, e.kind, e.subject)
+                             for e in group), committed_at_ms=_at_ms(),
+            )
+        if occasion == 'prompt':
+            return 'voided' if transaction in groups else 'already-voided'
+        return tuple(entry.number for entry in entries)
+
+
+def commit(conn) -> None:
+    close_transaction(conn)
+    turn = _current_turn(conn)
+    if turn is None:
+        _execute(conn, 'COMMIT')
+        return
+    through = _highest(conn, *turn.settlement) if turn.settlement is not None else None
+    with _mark_mutex:
+        marks = _runtime_marks()
+        mark = _CommitMark(turn.project_id, turn.chain_id, tuple(turn.numbers), 'commit-raised')
+        try:
+            _execute(conn, 'COMMIT')
+        except Exception:
+            if mark.numbers:
+                marks[turn.ordinal] = mark
+            raise
+        else:
+            if mark.numbers:
+                mark.outcome = 'committed'
+                marks[turn.ordinal] = mark
+        finally:
+            _transactions.pop(id(conn), None)
+    if turn.settlement is not None:
+        try:
+            approval_seal.drain(*turn.settlement, through=through)
+        except SealUnusable:
+            # The renderer reports the folder fault; COMMIT already succeeded.
+            pass
+    elif mark.numbers:
+        approval_seal.committed(mark.project_id, mark.chain_id)
+
+
+def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] | None = None) -> int:
+    if not conn.in_transaction:
+        raise RecordsFault('authority.transaction-required')
+    chain_id = _current_chain(conn, project_id)
+    turn = _current_turn(conn)
+    first = turn is None or not turn.kinds
+    if first:
+        kinds = _declaration(kind, declared_kinds)
+        void_own_open(conn, project_id, occasion='running')
+        turn = _current_turn(conn) or _new_turn(conn, project_id, chain_id)
+        turn.kinds = kinds
+    else:
+        position = len(turn.numbers)
+        if (turn.unable or turn.project_id != project_id or turn.chain_id != chain_id
+                or declared_kinds is not None or position >= len(turn.kinds)
+                or turn.kinds[position] != kind):
+            raise RecordsFault('authority.declaration-kind')
+        if _missing_number(conn, turn):
+            turn.unable = True
+            raise RecordsFault('authority.reserved-event-missing')
+    if not isinstance(payload, dict):
+        raise ValueError('event payload must be an object')
+    canonical = jcs_encode(payload)
+    subject = payload.get(_SUBJECT_FIELDS[kind], project_id)
+    try:
+        number = approval_seal.reserve(
+            project_id, chain_id, kind=kind, subject=subject, payload=canonical,
+            transaction=turn.ordinal, declared_kinds=turn.kinds if first else None)
+        turn.numbers.append(number)
+        _write_event(conn, project_id, chain_id, number, kind, canonical)
+    except Exception:
+        turn.unable = True
+        raise
+    return number
+
+
+def close_transaction(conn) -> None:
+    turn = _transactions.get(id(conn))
+    if turn is None or turn.rolled_back:
+        return
+    if turn.unable or _missing_number(conn, turn):
+        raise RecordsFault('authority.reserved-event-missing')
+    if len(turn.numbers) != len(turn.kinds):
+        raise RecordsFault('authority.reservation-owed')
+
+
+def savepoint_rollback(conn, name: str) -> None:
+    if not name or '\x00' in name:
+        raise ValueError('invalid savepoint name')
+    _execute(conn, 'ROLLBACK TO "' + name.replace('"', '""') + '"')
+    turn = _transactions.get(id(conn))
+    if turn is not None and not turn.rolled_back and _missing_number(conn, turn):
+        turn.unable = True
+        raise RecordsFault('authority.savepoint-crossed-reservation')

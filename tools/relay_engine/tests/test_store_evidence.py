@@ -153,7 +153,7 @@ class TestEvidenceObjects(unittest.TestCase):
         fixture.conn.execute('PRAGMA foreign_keys=OFF')
         for table, column in (('projects', 'id'), ('team_instances', 'project_id'),
                               ('repositories', 'project_id')):
-            fixture.conn.execute('UPDATE ' + table + ' SET ' + column + '=? WHERE ' + column + "='p'",
+            fixture.conn.execute('UPDATE ' + table + ' SET ' + column + '=? WHERE ' + column + f"='{test_submit.PROJECT}'",
                                  (PROJECT,))
         fixture.conn.commit()
         fixture.conn.execute('PRAGMA foreign_keys=ON')
@@ -162,7 +162,7 @@ class TestEvidenceObjects(unittest.TestCase):
         class Directory(test_submit.FakeDirectory):
             def resolve(self, address, sender):
                 seat = super().resolve(address, sender)
-                return replace(seat, project_id=PROJECT) if seat.project_id == 'p' else seat
+                return replace(seat, project_id=PROJECT) if seat.project_id == test_submit.PROJECT else seat
 
         capture = self.evidence.Capture('snapshot', 'host-observed',
                                          test_submit.PLANNER.seat_id, None, None)

@@ -11,6 +11,7 @@ from relay_engine.tests import test_authority as legacy_tests
 from relay_engine.tests.test_slips import SlipStore
 from relay_engine.tests.test_claims import SECOND
 from relay_engine.tests.test_submit import IMPL
+from relay_engine.tests.test_submit import PROJECT
 
 
 class TestAuthorityV3(SlipStore):
@@ -195,7 +196,7 @@ class TestAuthorityV3(SlipStore):
                 try:
                     marker = 'marker-' + mode
                     self.conn.execute('INSERT INTO repositories (id, project_id, name) VALUES (?, ?, ?)',
-                                      (marker, 'p', marker))
+                                      (marker, PROJECT, marker))
                     witnessed = []
                     def after_real(*args, **kwargs):
                         answer = real(*args, **kwargs)

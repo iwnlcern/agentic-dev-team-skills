@@ -7,6 +7,7 @@ import sqlite3
 from relay_engine import catalogue, schema
 import relay_engine.held_relays as held_relays
 from relay_engine.tests import test_schema
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 
 SHA = 'a' * 64
@@ -19,7 +20,7 @@ class TestHeldTables(test_schema.Store):
         self.conn = self.connect()
         self.relay(self.conn, 'relay', 1, body_sha=SHA)
 
-    def transfer(self, receiver='q', state='held', reason=None, digest=SHA):
+    def transfer(self, receiver=PROJECT_Q, state='held', reason=None, digest=SHA):
         self.conn.execute(
             'INSERT INTO xproject_transfers '
             '(relay_id,receiver_project_id,body_sha256,state,reason,created_at,changed_at,admit_seq) '
@@ -58,13 +59,13 @@ class TestHeldTables(test_schema.Store):
                                       'WHERE receiver_project_id=?', (state,)).close()
         self.transfer()
         with closing(self.conn.execute('UPDATE xproject_transfers SET changed_at=2 '
-                                       "WHERE receiver_project_id='q'")) as cursor:
+                                       f"WHERE receiver_project_id='{PROJECT_Q}'")) as cursor:
             self.assertEqual(cursor.rowcount, 1)
 
     def test_deliveries_insert_only(self):
         self.transfer()
         self.conn.execute('INSERT INTO xproject_deliveries VALUES (?,?,?,1)',
-                          ('relay', 'q', SHA)).close()
+                          ('relay', PROJECT_Q, SHA)).close()
         for stmt in ('UPDATE xproject_deliveries SET delivered_at=2',
                      'DELETE FROM xproject_deliveries'):
             with self.subTest(sql=stmt), self.assertRaisesRegex(sqlite3.IntegrityError, 'insert-only'):
@@ -74,14 +75,14 @@ class TestHeldTables(test_schema.Store):
         self.transfer()
         self.conn.execute('INSERT INTO xproject_events '
                           '(relay_id,receiver_project_id,from_state,to_state,reason,at) '
-                          "VALUES ('relay','q',NULL,'held',NULL,1)").close()
+                          f"VALUES ('relay','{PROJECT_Q}',NULL,'held',NULL,1)").close()
         for stmt in ('UPDATE xproject_events SET at=2', 'DELETE FROM xproject_events'):
             with self.subTest(sql=stmt), self.assertRaisesRegex(sqlite3.IntegrityError, 'append-only'):
                 self.conn.execute(stmt).close()
 
     def test_recipients_reference_transfer(self):
         stmt = ("INSERT INTO xproject_recipients (relay_id,receiver_project_id,seat_id,address,role) "
-                "VALUES ('relay','q','q-seat','team.implementer@q','to')")
+                f"VALUES ('relay','{PROJECT_Q}','q-seat','team.implementer@q','to')")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'FOREIGN KEY'):
             self.conn.execute(stmt).close()
         self.transfer()
@@ -93,12 +94,13 @@ class TestStep(test_schema.Store):
         self.conn = self.connect()
         self.relay(self.conn, 'relay', 1, body_sha=SHA)
 
-    def admit(self, receiver='q', decision='held', facts=None, now=1, *, relay_id='relay'):
+    def admit(self, receiver=PROJECT_Q, decision='held', facts=None, now=1, *, relay_id='relay'):
         if facts is None:
             facts = held_relays.ReceiverFacts('active', False, 'present')
+        receiver_name = {PROJECT: 'p', PROJECT_Q: 'q'}.get(receiver, receiver)
         return held_relays.admit(self.conn, relay_id, receiver, SHA, (
-            held_relays.Recipient(receiver + '-seat', 'team.implementer@' + receiver, 'to'),
-            held_relays.Recipient(receiver + '-cc', 'team.planner@' + receiver, 'cc'),
+            held_relays.Recipient(receiver_name + '-seat', 'team.implementer@' + receiver_name, 'to'),
+            held_relays.Recipient(receiver_name + '-cc', 'team.planner@' + receiver_name, 'cc'),
         ), decision, facts, now)
 
     def select(self, sql):
@@ -135,10 +137,10 @@ class TestStep(test_schema.Store):
         self.admit()
         facts = held_relays.ReceiverFacts('active', False, 'unavailable')
         writes = self.conn.total_changes
-        self.assertEqual(held_relays.step(self.conn, 'relay', 'q', 'held', facts, 2),
+        self.assertEqual(held_relays.step(self.conn, 'relay', PROJECT_Q, 'held', facts, 2),
                          held_relays.State('held', None))
         self.assertEqual(self.conn.total_changes, writes)
-        held_relays.step(self.conn, 'relay', 'q', 'allowed', facts, 3)
+        held_relays.step(self.conn, 'relay', PROJECT_Q, 'allowed', facts, 3)
         self.assertEqual(self.select('SELECT from_state,to_state,reason,at FROM xproject_events '
                                      'ORDER BY event_id')[-1],
                          ('held', 'allowed', 'receiver_unavailable', 3))
@@ -148,7 +150,7 @@ class TestStep(test_schema.Store):
         self.assertEqual(self.admit(decision='allowed'), held_relays.State('delivered', None))
         self.assertEqual(self.select('SELECT receiver_project_id,seat_id,role,opened_at '
                                      'FROM xproject_recipients ORDER BY role'),
-                         [('q', 'q-cc', 'cc', None), ('q', 'q-seat', 'to', None)])
+                         [(PROJECT_Q, 'q-cc', 'cc', None), (PROJECT_Q, 'q-seat', 'to', None)])
         self.assertEqual(self.select('SELECT state,body_sha256 FROM xproject_transfers'),
                          [('delivered', SHA)])
         with self.assertRaises(sqlite3.IntegrityError):
@@ -162,7 +164,7 @@ class TestStep(test_schema.Store):
         self.admit()
         writes = self.conn.total_changes
         with self.assertRaises(ValueError):
-            held_relays.step(self.conn, 'relay', 'q', 'maybe',
+            held_relays.step(self.conn, 'relay', PROJECT_Q, 'maybe',
                              held_relays.ReceiverFacts('active', False, 'present'), 2)
         self.assertEqual(self.conn.total_changes, writes)
 
@@ -170,24 +172,24 @@ class TestStep(test_schema.Store):
         self.admit(decision='allowed')
         writes = self.conn.total_changes
         self.assertEqual(held_relays.step(
-            self.conn, 'relay', 'q', 'held',
+            self.conn, 'relay', PROJECT_Q, 'held',
             held_relays.ReceiverFacts('not_active', False, 'not_read'), 2),
             held_relays.State('delivered', None))
         self.assertEqual(self.conn.total_changes, writes)
 
     def test_mark_opened_once(self):
         self.admit(decision='allowed')
-        self.assertIs(held_relays.mark_opened(self.conn, 'relay', 'q', 'q-seat', 10), True)
-        self.assertIs(held_relays.mark_opened(self.conn, 'relay', 'q', 'q-seat', 11), False)
+        self.assertIs(held_relays.mark_opened(self.conn, 'relay', PROJECT_Q, 'q-seat', 10), True)
+        self.assertIs(held_relays.mark_opened(self.conn, 'relay', PROJECT_Q, 'q-seat', 11), False)
         self.assertEqual(self.select("SELECT opened_at FROM xproject_recipients WHERE role='to'"), [(10,)])
         with self.assertRaises(ValueError):
-            held_relays.mark_opened(self.conn, 'relay', 'q', 'other-seat', 10)
+            held_relays.mark_opened(self.conn, 'relay', PROJECT_Q, 'other-seat', 10)
 
     def test_no_time_out(self):
         self.admit()
         facts = held_relays.ReceiverFacts('active', False, 'not_read')
         for now in (10, 1000, 10**10):
-            self.assertEqual(held_relays.step(self.conn, 'relay', 'q', 'held', facts, now),
+            self.assertEqual(held_relays.step(self.conn, 'relay', PROJECT_Q, 'held', facts, now),
                              held_relays.State('held', None))
 
     def test_imports_no_authority(self):
@@ -201,17 +203,17 @@ class TestStep(test_schema.Store):
 
     def test_admit_seq_orders_admissions(self):
         self.assertEqual(held_relays.horizon(self.conn), 0)
-        for receiver, now in (('q', 20), ('r', 20), ('s', 10)):
+        for receiver, now in ((PROJECT_Q, 20), ('r', 20), ('s', 10)):
             self.admit(receiver, now=now)
         self.assertEqual(self.select(
             'SELECT receiver_project_id,created_at,admit_seq FROM xproject_transfers '
-            'ORDER BY admit_seq'), [('q', 20, 1), ('r', 20, 2), ('s', 10, 3)])
+            'ORDER BY admit_seq'), [(PROJECT_Q, 20, 1), ('r', 20, 2), ('s', 10, 3)])
         self.assertEqual(held_relays.horizon(self.conn), 3)
 
     def test_admit_seq_counts_terminal_rows(self):
         self.admit()
         facts = held_relays.ReceiverFacts('active', False, 'present')
-        self.assertEqual(held_relays.step(self.conn, 'relay', 'q', 'allowed', facts, 2),
+        self.assertEqual(held_relays.step(self.conn, 'relay', PROJECT_Q, 'allowed', facts, 2),
                          held_relays.State('delivered', None))
         self.assertEqual(held_relays.horizon(self.conn), 1)
         self.admit('r')
@@ -236,12 +238,12 @@ class TestStep(test_schema.Store):
         self.admit(now=5, relay_id='r8')
 
         page = held_relays.non_terminal_page
-        expected = (held_relays.TransferRow('relay', 'q', 20, 1),
-                    held_relays.TransferRow('r2', 'q', 10, 2))
-        self.assertEqual(page(self.conn, 'q', None, 10, through=through), expected)
-        self.assertEqual(page(self.conn, 'q', None, 1, through=through), expected[:1])
-        self.assertEqual(page(self.conn, 'q', 1, 1, through=through), expected[1:])
-        self.assertEqual(page(self.conn, 'q', 2, 10, through=through), ())
+        expected = (held_relays.TransferRow('relay', PROJECT_Q, 20, 1),
+                    held_relays.TransferRow('r2', PROJECT_Q, 10, 2))
+        self.assertEqual(page(self.conn, PROJECT_Q, None, 10, through=through), expected)
+        self.assertEqual(page(self.conn, PROJECT_Q, None, 1, through=through), expected[:1])
+        self.assertEqual(page(self.conn, PROJECT_Q, 1, 1, through=through), expected[1:])
+        self.assertEqual(page(self.conn, PROJECT_Q, 2, 10, through=through), ())
 
     def test_pending_receivers_fence(self):
         cat = self.connect(init=False)
@@ -269,7 +271,7 @@ class TestStep(test_schema.Store):
         closed = self.connect()
         closed.close()
         selectors = (
-            ('non_terminal_page', ('q', None)),
+            ('non_terminal_page', (PROJECT_Q, None)),
             ('pending_receivers', (None,)),
         )
         for name, args in selectors:
@@ -333,15 +335,16 @@ class TestProjection(test_schema.Store):
         self.relay(self.conn, 'relay', 1, body_sha=SHA)
 
     def admit(self, receiver, decision='held', facts=None):
+        receiver_name = {PROJECT: 'p', PROJECT_Q: 'q'}.get(receiver, receiver)
         return held_relays.admit(
             self.conn, 'relay', receiver, SHA,
-            (held_relays.Recipient(receiver + '-a', 'team.implementer@' + receiver, 'to'),
-             held_relays.Recipient(receiver + '-b', 'team.planner@' + receiver, 'cc')),
+            (held_relays.Recipient(receiver_name + '-a', 'team.implementer@' + receiver_name, 'to'),
+             held_relays.Recipient(receiver_name + '-b', 'team.planner@' + receiver_name, 'cc')),
             decision, facts or held_relays.ReceiverFacts('active', False, 'present'), 1,
         )
 
     def held(self):
-        self.admit('q')
+        self.admit(PROJECT_Q)
         return held_relays.desired_asks(self.conn, {}, '')
 
     def previous(self, desired, *, state='pending', pins=None):
@@ -352,17 +355,17 @@ class TestProjection(test_schema.Store):
         return item, {key: ask}
 
     def test_desired_asks(self):
-        self.admit('q')
+        self.admit(PROJECT_Q)
         self.admit('r')
         self.admit('s', 'allowed')
         self.admit('t', 'denied')
         self.admit('u', 'allowed', held_relays.ReceiverFacts('active', True, 'not_read'))
-        got = held_relays.desired_asks(self.conn, {'q': 7}, 'J1')
+        got = held_relays.desired_asks(self.conn, {PROJECT_Q: 7}, 'J1')
         self.assertEqual(got, tuple(held_relays.DesiredAsk(
             ('relay', receiver), SHA, rev,
             {'relay_id': 'relay', 'expected_body_sha256': SHA, 'expected_allow_revision': rev,
              'expected_restore_job': 'J1'},
-        ) for receiver, rev in (('q', 7), ('r', 0))))
+        ) for receiver, rev in ((PROJECT_Q, 7), ('r', 0))))
 
     def test_plan_clears_stale(self):
         desired = self.held()
@@ -374,12 +377,12 @@ class TestProjection(test_schema.Store):
     def test_raise_only_after_confirmed_clear(self):
         desired = self.held()
         stale, asks = self.previous(desired, pins=dict(desired[0].pins, expected_allow_revision=2))
-        self.assertEqual(held_relays.plan_raises('p', desired, (stale,), {}, asks), ())
+        self.assertEqual(held_relays.plan_raises(PROJECT, desired, (stale,), {}, asks), ())
         clears = {stale.item_id: held_relays.ClearOutcome(stale.item_id, 'cleared')}
-        (raise_,) = held_relays.plan_raises('p', desired, (stale,), clears, asks)
+        (raise_,) = held_relays.plan_raises(PROJECT, desired, (stale,), clears, asks)
         self.assertEqual(raise_.incarnation, 1)
-        self.assertNotEqual(raise_.operation_key, held_relays.ask_operation_key('p', 'relay', 'q', SHA, 0, 0))
-        self.assertEqual(held_relays.plan_raises('p', (), (stale,), clears, asks), ())
+        self.assertNotEqual(raise_.operation_key, held_relays.ask_operation_key(PROJECT, 'relay', PROJECT_Q, SHA, 0, 0))
+        self.assertEqual(held_relays.plan_raises(PROJECT, (), (stale,), clears, asks), ())
 
     def test_deferred_clear_raises_nothing(self):
         desired = self.held()
@@ -388,7 +391,7 @@ class TestProjection(test_schema.Store):
         )
         self.assertEqual(held_relays.plan_clears(desired, (stale,)), (stale,))
         clears = {stale.item_id: held_relays.ClearOutcome(stale.item_id, 'clear_pending')}
-        planned = held_relays.plan_raises('p', desired, (stale,), clears, asks)
+        planned = held_relays.plan_raises(PROJECT, desired, (stale,), clears, asks)
         self.assertEqual(planned, ())
         self.assertEqual(held_relays.ask_rows_for(planned, {}, frozenset({stale.item_id})), ())
         self.assertEqual(asks[stale.key].incarnation, 0)
@@ -398,7 +401,7 @@ class TestProjection(test_schema.Store):
         item, asks = self.previous(desired, state='applying',
                                    pins=dict(desired[0].pins, expected_allow_revision=2))
         clears = {item.item_id: held_relays.ClearOutcome(item.item_id, 'already_closed')}
-        planned = held_relays.plan_raises('p', desired, (item,), clears, asks)
+        planned = held_relays.plan_raises(PROJECT, desired, (item,), clears, asks)
         self.assertEqual(len(planned), 1)
         outcome = {item.key: held_relays.RaiseOutcome('new-item', False, planned[0].operation_key)}
         self.assertEqual(held_relays.ask_rows_for(planned, outcome, frozenset({item.item_id})),
@@ -406,7 +409,7 @@ class TestProjection(test_schema.Store):
 
     def test_existing_item_is_a_fault(self):
         desired = self.held()
-        planned = held_relays.plan_raises('p', desired, (), {}, {})
+        planned = held_relays.plan_raises(PROJECT, desired, (), {}, {})
         for item_id, op in (('old-item', planned[0].operation_key), ('new-item', 'another-operation')):
             with self.subTest(item_id=item_id):
                 result = {desired[0].key: held_relays.RaiseOutcome(item_id, True, op)}
@@ -417,7 +420,7 @@ class TestProjection(test_schema.Store):
         desired = self.held()
         item, asks = self.previous(desired, state=state)
         self.assertEqual(held_relays.plan_clears(desired, (item,)), ())
-        self.assertEqual(held_relays.plan_raises('p', desired, (item,), {}, asks if has_marker else {}), ())
+        self.assertEqual(held_relays.plan_raises(PROJECT, desired, (item,), {}, asks if has_marker else {}), ())
 
     def test_pending_current_kept(self):
         self.keep('pending')
@@ -435,25 +438,25 @@ class TestProjection(test_schema.Store):
                 item, asks = self.previous(desired, state=state)
                 self.assertEqual(held_relays.plan_clears(desired, (item,)), (item,))
                 clears = {item.item_id: held_relays.ClearOutcome(item.item_id, 'closed')}
-                (raise_,) = held_relays.plan_raises('p', desired, (item,), clears, asks)
+                (raise_,) = held_relays.plan_raises(PROJECT, desired, (item,), clears, asks)
                 self.assertEqual(raise_.incarnation, 1)
 
     def test_incarnation_after_closed(self):
         desired = self.held()
         item, asks = self.previous(desired)
-        planned = held_relays.plan_raises('p', desired, (), {}, asks)
+        planned = held_relays.plan_raises(PROJECT, desired, (), {}, asks)
         result = {item.key: held_relays.RaiseOutcome('new-item', True, planned[0].operation_key)}
         self.assertEqual(held_relays.ask_rows_for(planned, result, frozenset()),
                          (held_relays.AskRow(item.key, 1, 'new-item'),))
 
     def test_restore_replay_witness(self):
         desired = self.held()
-        (first,) = held_relays.plan_raises('p', desired, (), {}, {})
+        (first,) = held_relays.plan_raises(PROJECT, desired, (), {}, {})
         seen = {first.key: held_relays.AskRow(first.key, first.incarnation, 'A')}
-        (second,) = held_relays.plan_raises('p', desired, (), {}, seen)
+        (second,) = held_relays.plan_raises(PROJECT, desired, (), {}, seen)
         self.assertEqual((first.incarnation, second.incarnation), (0, 1))
         self.assertNotEqual(first.operation_key, second.operation_key)
-        self.assertEqual(held_relays.plan_raises('p', desired, (), {}, seen), (second,))
+        self.assertEqual(held_relays.plan_raises(PROJECT, desired, (), {}, seen), (second,))
 
     def test_restore_generation_reasks(self):
         before = self.held()
@@ -461,12 +464,12 @@ class TestProjection(test_schema.Store):
         after = held_relays.desired_asks(self.conn, {}, 'J1')
         self.assertEqual(held_relays.plan_clears(after, (item,)), (item,))
         clears = {item.item_id: held_relays.ClearOutcome(item.item_id, 'cleared')}
-        (raise_,) = held_relays.plan_raises('p', after, (item,), clears, asks)
+        (raise_,) = held_relays.plan_raises(PROJECT, after, (item,), clears, asks)
         self.assertEqual(raise_.incarnation, 1)
         self.assertEqual(raise_.pins['expected_restore_job'], 'J1')
 
     def test_operation_key_form(self):
-        args = ('p', 'relay', 'q', SHA, 0, 0)
+        args = (PROJECT, 'relay', PROJECT_Q, SHA, 0, 0)
         key = held_relays.ask_operation_key(*args)
         self.assertRegex(key, r'^xpa2-[0-9a-f]{32}$')
         for index, value in enumerate(('new-source', 'new-relay', 'new-dest', 'b' * 64, 2, 1)):
@@ -474,31 +477,31 @@ class TestProjection(test_schema.Store):
                 self.assertNotEqual(key, held_relays.ask_operation_key(*args[:index], value, *args[index+1:]))
 
     def test_inbox_plan(self):
-        self.admit('q', 'allowed')
+        self.admit(PROJECT_Q, 'allowed')
         self.admit('r')
         delivered = held_relays.delivered_recipients(self.conn)
         self.assertEqual(delivered, (
-            held_relays.DeliveredRecipient('relay', 'q', 'q-a', 'to', 1),
-            held_relays.DeliveredRecipient('relay', 'q', 'q-b', 'cc', 1),
+            held_relays.DeliveredRecipient('relay', PROJECT_Q, 'q-a', 'to', 1),
+            held_relays.DeliveredRecipient('relay', PROJECT_Q, 'q-b', 'cc', 1),
         ))
-        existing = held_relays.InboxRow('p', 'relay', 'q', 'q-a', 'to', 1)
-        stale = held_relays.InboxRow('p', 'relay', 'q', 'not-on-relay', 'to', 2)
-        foreign = held_relays.InboxRow('other', 'relay', 'q', 'q-b', 'cc', 1)
-        self.assertEqual(held_relays.plan_inbox('p', delivered, (existing, stale, foreign)),
+        existing = held_relays.InboxRow(PROJECT, 'relay', PROJECT_Q, 'q-a', 'to', 1)
+        stale = held_relays.InboxRow(PROJECT, 'relay', PROJECT_Q, 'not-on-relay', 'to', 2)
+        foreign = held_relays.InboxRow('other', 'relay', PROJECT_Q, 'q-b', 'cc', 1)
+        self.assertEqual(held_relays.plan_inbox(PROJECT, delivered, (existing, stale, foreign)),
                          held_relays.InboxPlan(
-                             (held_relays.InboxRow('p', 'relay', 'q', 'q-b', 'cc', 1),), (stale,),
+                             (held_relays.InboxRow(PROJECT, 'relay', PROJECT_Q, 'q-b', 'cc', 1),), (stale,),
                          ))
 
     def test_inbox_plan_rewrites_changed_row(self):
-        existing = held_relays.InboxRow('p', 'relay', 'q', 'q-a', 'to', 1)
-        other = held_relays.InboxRow('other', 'relay', 'q', 'q-a', 'to', 1)
+        existing = held_relays.InboxRow(PROJECT, 'relay', PROJECT_Q, 'q-a', 'to', 1)
+        other = held_relays.InboxRow('other', 'relay', PROJECT_Q, 'q-a', 'to', 1)
         cases = (('time only', 'to', 2, True), ('role only', 'cc', 1, True),
                  ('equal', 'to', 1, False))
         for case, role, delivered_at, changed in cases:
             with self.subTest(case=case):
-                recipient = held_relays.DeliveredRecipient('relay', 'q', 'q-a', role, delivered_at)
-                desired = held_relays.InboxRow('p', 'relay', 'q', 'q-a', role, delivered_at)
-                plan = held_relays.plan_inbox('p', (recipient,), (existing, other))
+                recipient = held_relays.DeliveredRecipient('relay', PROJECT_Q, 'q-a', role, delivered_at)
+                desired = held_relays.InboxRow(PROJECT, 'relay', PROJECT_Q, 'q-a', role, delivered_at)
+                plan = held_relays.plan_inbox(PROJECT, (recipient,), (existing, other))
                 self.assertEqual(plan.deletes, (existing,) if changed else ())
                 self.assertEqual(plan.inserts, (desired,) if changed else ())
                 self.assertNotIn(other, plan.deletes)
@@ -571,9 +574,9 @@ class TestProjection(test_schema.Store):
         cat = sqlite3.connect(':memory:')
         self.addCleanup(cat.close)
         catalogue.init_catalogue(cat)
-        t1 = ('p', 'relay', 'q', 'q-a', 'to', 1)
-        t2 = ('p', 'relay', 'q', 'q-a', 'to', 2)
-        other = ('other', 'relay', 'q', 'q-a', 'to', 1)
+        t1 = (PROJECT, 'relay', PROJECT_Q, 'q-a', 'to', 1)
+        t2 = (PROJECT, 'relay', PROJECT_Q, 'q-a', 'to', 2)
+        other = ('other', 'relay', PROJECT_Q, 'q-a', 'to', 1)
         with cat:
             cat.executemany('INSERT INTO xproject_inbox '
                             '(source_project_id, relay_id, receiver_project_id, seat_id, role, delivered_at) '
@@ -591,22 +594,22 @@ class TestProjection(test_schema.Store):
             )) as cursor:
                 before = cursor.fetchall()
             plan = held_relays.plan_inbox(
-                'p', (held_relays.DeliveredRecipient(*t2[1:]),),
+                PROJECT, (held_relays.DeliveredRecipient(*t2[1:]),),
                 tuple(held_relays.InboxRow(*row) for row in before),
             )
             self.assertEqual(plan.deletes, (held_relays.InboxRow(*t1),))
             self.assertEqual(plan.inserts, (held_relays.InboxRow(*t2),))
-            held_relays.apply_inbox(cat, 'p', plan)
+            held_relays.apply_inbox(cat, PROJECT, plan)
             self.assertTrue(cat.in_transaction)
         with closing(cat.execute(
             'SELECT source_project_id, relay_id, receiver_project_id, seat_id, role, delivered_at '
             'FROM xproject_inbox ORDER BY source_project_id'
         )) as cursor:
             after = cursor.fetchall()
-        self.assertEqual(after, [other, t2])
+        self.assertEqual(after, [t2, other])
         self.assertEqual(len(after), len(before))
         after_seq = sequences()
-        self.assertGreater(after_seq['p'], before_seq['p'])
+        self.assertGreater(after_seq[PROJECT], before_seq[PROJECT])
         self.assertEqual(after_seq['other'], before_seq['other'])
 
     def test_apply_rows(self):
@@ -616,21 +619,21 @@ class TestProjection(test_schema.Store):
         cat.executemany('INSERT INTO xproject_inbox '
                             '(source_project_id, relay_id, receiver_project_id, seat_id, role, delivered_at) '
                             'VALUES (?,?,?,?,?,?)', (
-            ('p', 'old', 'q', 'a', 'to', 1), ('elsewhere', 'old', 'q', 'a', 'to', 2),
+            (PROJECT, 'old', PROJECT_Q, 'a', 'to', 1), ('elsewhere', 'old', PROJECT_Q, 'a', 'to', 2),
         )).close()
         cat.commit()
         cat.execute('BEGIN IMMEDIATE').close()
-        held_relays.apply_ask_rows(cat, 'p', (held_relays.AskRow(('new', 'q'), 2, 'answer-me'),))
-        held_relays.apply_inbox(cat, 'p', held_relays.InboxPlan(
-            (held_relays.InboxRow('p', 'new', 'q', 'b', 'cc', 3),),
-            (held_relays.InboxRow('p', 'old', 'q', 'a', 'to', 1),),
+        held_relays.apply_ask_rows(cat, PROJECT, (held_relays.AskRow(('new', PROJECT_Q), 2, 'answer-me'),))
+        held_relays.apply_inbox(cat, PROJECT, held_relays.InboxPlan(
+            (held_relays.InboxRow(PROJECT, 'new', PROJECT_Q, 'b', 'cc', 3),),
+            (held_relays.InboxRow(PROJECT, 'old', PROJECT_Q, 'a', 'to', 1),),
         ))
         self.assertTrue(cat.in_transaction)
         with closing(cat.execute('SELECT * FROM xproject_asks')) as cursor:
-            self.assertEqual(cursor.fetchall(), [('p', 'new', 'q', 2, 'answer-me')])
+            self.assertEqual(cursor.fetchall(), [(PROJECT, 'new', PROJECT_Q, 2, 'answer-me')])
         with closing(cat.execute('SELECT source_project_id,relay_id,seat_id,role FROM xproject_inbox '
                                  'ORDER BY source_project_id')) as cursor:
-            self.assertEqual(cursor.fetchall(), [('elsewhere', 'old', 'a', 'to'), ('p', 'new', 'b', 'cc')])
+            self.assertEqual(cursor.fetchall(), [(PROJECT, 'new', 'b', 'cc'), ('elsewhere', 'old', 'a', 'to')])
         cat.rollback()
         with closing(cat.execute('SELECT * FROM xproject_asks')) as cursor:
             self.assertEqual(cursor.fetchall(), [])

@@ -214,9 +214,31 @@ _AUTHORITY_TABLES = (
     after_handle INTEGER NOT NULL,
     UNIQUE (claim_relay_id, kind)
 ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS approval_chains (
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    chain_id TEXT NOT NULL,
+    predecessor_chain_id TEXT,
+    predecessor_m INTEGER CHECK (predecessor_m >= 0),
+    minted_at INTEGER NOT NULL,
+    settle_job_id TEXT,
+    CHECK ((predecessor_chain_id IS NULL) = (predecessor_m IS NULL)),
+    PRIMARY KEY (project_id, chain_id)
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS authority_events (
+    project_id TEXT NOT NULL,
+    chain_id TEXT NOT NULL,
+    number INTEGER NOT NULL CHECK (number >= 0),
+    kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    CHECK ((number = 0) = (kind = 'chain-start')),
+    PRIMARY KEY (project_id, chain_id, number),
+    FOREIGN KEY (project_id, chain_id) REFERENCES approval_chains (project_id, chain_id)
+) STRICT""",
 )
 TABLE_OWNERS.update({name: 'authority' for name in
-                    ('reviewer_assignments', 'verification_requests', 'waivers')})
+                    ('reviewer_assignments', 'verification_requests', 'waivers',
+                     'approval_chains', 'authority_events')})
 
 _AUTHORITY_TABLES += (
     """CREATE TABLE IF NOT EXISTS slips (
@@ -823,6 +845,10 @@ _TRIGGERS = tuple(
 WHEN NEW.handle IS NOT OLD.handle
 BEGIN SELECT RAISE(ABORT, 'a handle never changes'); END""" % (table, table)
     for table in ("relays", "findings")) + (
+    """CREATE TRIGGER IF NOT EXISTS authority_events_fixed BEFORE UPDATE ON authority_events
+        BEGIN SELECT RAISE(ABORT, 'authority_events is append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS authority_events_kept BEFORE DELETE ON authority_events
+        BEGIN SELECT RAISE(ABORT, 'authority_events is append-only'); END""",
     """CREATE TRIGGER IF NOT EXISTS foreign_edges_no_update BEFORE UPDATE ON foreign_edges
 BEGIN SELECT RAISE(ABORT, 'foreign edge is immutable'); END""",
     """CREATE TRIGGER IF NOT EXISTS foreign_edges_no_delete BEFORE DELETE ON foreign_edges

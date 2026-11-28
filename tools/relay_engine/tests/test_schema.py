@@ -19,7 +19,7 @@ from relay_engine.tests.test_claims import ClaimStore
 from relay_engine import claims
 
 
-TABLES = {"approvals", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
+TABLES = {"approvals", "approval_chains", "authority_events", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
           "finding_events", "bundles", "refusals", "seat_activity",
           "seat_sessions", "token_counts", "snapshots", "schema_version", "projects", "repositories",
           "repository_checkouts", "team_instances", "seats", "seat_occupants", "project_settings", "settings_history", "mutation_receipts",
@@ -66,16 +66,16 @@ def check_values(conn, column):
 def platform_rows(conn):
     """The platform rows the engine's foreign keys need: projects p and q, an open pair team
     in each, seats s-a (planner, with occupant o1) and s-b in p, and repository repo-1."""
-    conn.executescript("""
-        INSERT INTO projects (id, name, created_at) VALUES ('p', 'p', 1), ('q', 'q', 1);
+    conn.executescript(f"""
+        INSERT INTO projects (id, name, created_at) VALUES ('{test_submit.PROJECT}', 'p', 1), ('{test_submit.PROJECT_Q}', 'q', 1);
         INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)
-            VALUES ('t1', 'p', 'v3-engine', 'pair', 1, 'operator'),
-                   ('t9', 'q', 'v3-engine', 'pair', 1, 'operator');
+            VALUES ('t1', '{test_submit.PROJECT}', 'v3-engine', 'pair', 1, 'operator'),
+                   ('t9', '{test_submit.PROJECT_Q}', 'v3-engine', 'pair', 1, 'operator');
         INSERT INTO seats (id, team_instance_id, role, state)
             VALUES ('s-a', 't1', 'planner', 'occupied'), ('s-b', 't1', 'implementer', 'vacant');
         INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)
             VALUES ('o1', 's-a', 'k1', 'v', 1);
-        INSERT INTO repositories (id, project_id, name) VALUES ('repo-1', 'p', 'bivpak');
+        INSERT INTO repositories (id, project_id, name) VALUES ('repo-1', '{test_submit.PROJECT}', 'bivpak');
     """)
 
 
@@ -99,7 +99,7 @@ class Store(unittest.TestCase):
         ).fetchall())
 
     def relay(self, conn, rid, handle, *, kind="SITREP", verdict=None, needs="none",
-              sender="s-a", special=None, created=None, body_sha=SHA, project="p", meta_sha=SHA):
+              sender="s-a", special=None, created=None, body_sha=SHA, project=test_submit.PROJECT, meta_sha=SHA):
         conn.execute(
             "INSERT INTO relays (id, handle, project_id, kind, verdict, needs, subject,"
             " sender_seat_id, sender_special, created_at, body_sha256, meta_sha256, body_bytes,"
@@ -129,6 +129,29 @@ class TestReservedNames(Store):
         except errors.EngineError as error:
             return error
         return None
+
+    def test_pre_records_store_refused(self):
+        conn = self.connect(init=False)
+        introduced = ("approval_chains", "authority_events")
+        old_tables = tuple(ddl for ddl in schema._TABLES
+                           if not any(" " + name + " " in ddl for name in introduced))
+        old_indexes = tuple(ddl for ddl in schema._INDEXES
+                            if not any(" " + name in ddl for name in introduced))
+        old_triggers = tuple(ddl for ddl in schema._TRIGGERS
+                             if not any(" ON " + name in ddl for name in introduced))
+        old_ddl = old_tables + old_indexes + old_triggers
+        for statement in old_ddl:
+            conn.execute(statement)
+        digest = hashlib.sha256("\n".join(old_ddl).encode("utf-8")).hexdigest()
+        conn.execute("INSERT INTO schema_version (id, version, ddl_sha256) VALUES (1, ?, ?)",
+                     (schema.SCHEMA_V3, digest))
+        conn.commit()
+        before = self.catalogue(conn)
+        error = self.opening_error(conn)
+        self.assertIsNotNone(error, "the pre-records schema must not open")
+        self.assertEqual(error.code, "E-SCHEMA-MISMATCH")
+        self.assertEqual(self.catalogue(conn), before)
+        self.assertEqual(conn.execute("SELECT ddl_sha256 FROM schema_version").fetchone()[0], digest)
 
     def test_lookalike_objects_refuse(self):
         # Breaks: the catalogue skips a user object whose name only begins like SQLite's own.
@@ -495,13 +518,13 @@ class TestShape(Store):
     def test_wrong_type_refused(self):
         conn = self.connect()
         sql = ("INSERT INTO refusals (project_id, seat_id, code, line, at, draft_sha256)"
-               " VALUES ('p', 's-a', 'E-HEADER-GRAMMAR', ?, 1, ?)")
+               f" VALUES ('{test_submit.PROJECT}', 's-a', 'E-HEADER-GRAMMAR', ?, 1, ?)")
         self.refused(conn, sql, ("line three", SHA))
         conn.execute(sql, (3, SHA))  # positive control
         self.assertEqual(conn.execute("SELECT line FROM refusals").fetchone(), (3,))
         self.refused(conn, "INSERT INTO relays (id, handle, project_id, kind, needs, subject,"
                            " sender_seat_id, created_at, body_sha256, body_bytes, header_bytes)"
-                           " VALUES ('r9', 'x', 'p', 'SITREP', 'none', 's', 'a.planner', 9, ?, 0, 1)",
+                           f" VALUES ('r9', 'x', '{test_submit.PROJECT}', 'SITREP', 'none', 's', 'a.planner', 9, ?, 0, 1)",
                      (SHA,))
 
     def test_indexes_present(self):
@@ -603,7 +626,7 @@ class TestChecks(Store):
         self.relay(conn, "r1", 1, created=50)
         with self.assertRaises(sqlite3.IntegrityError):
             self.relay(conn, "r2", 2, created=50)
-        self.relay(conn, "r3", 3, created=50, project="q")  # another project may share it
+        self.relay(conn, "r3", 3, created=50, project=test_submit.PROJECT_Q)  # another project may share it
 
     def test_handle_immutable(self):
         conn = self.connect()
@@ -681,7 +704,7 @@ class TestChecks(Store):
         conn = self.connect()
         self.relay(conn, "r1", 1, kind="REVIEW", verdict="must-revise", needs="act")
         finding = ("INSERT INTO findings (id, handle, project_id, raised_in, raiser_seat_id,"
-                   " severity, summary, status) VALUES (?, ?, 'p', 'r1', 's-a', ?, ?, ?)")
+                   f" severity, summary, status) VALUES (?, ?, '{test_submit.PROJECT}', 'r1', 's-a', ?, ?, ?)")
         conn.execute(finding, ("f1", 1, "blocking", "x" * 200, "withdrawn"))
         for args in (("f2", 2, "minor", "s", "open"), ("f3", 3, "advisory", "x" * 201, "open"),
                      ("f4", 4, "advisory", "s", "fix-refused")):
@@ -859,13 +882,13 @@ class TestPlatform(Store):
             ("project name taken", "INSERT INTO projects (id, name, created_at) VALUES ('p3', 'p',"
              " 1)"),
             ("repository name taken in its project",
-             "INSERT INTO repositories (id, project_id, name) VALUES ('r2', 'p', 'bivpak')"),
+             f"INSERT INTO repositories (id, project_id, name) VALUES ('r2', '{test_submit.PROJECT}', 'bivpak')"),
             ("open team name taken", "INSERT INTO team_instances (id, project_id, name, level,"
-             " opened_at, opened_by) VALUES ('t2', 'p', 'v3-engine', 'pair', 1, 'operator')"),
+             f" opened_at, opened_by) VALUES ('t2', '{test_submit.PROJECT}', 'v3-engine', 'pair', 1, 'operator')"),
             ("unknown level", "INSERT INTO team_instances (id, project_id, name, level, opened_at,"
-             " opened_by) VALUES ('t2', 'p', 'new', 'squad', 1, 'operator')"),
+             f" opened_by) VALUES ('t2', '{test_submit.PROJECT}', 'new', 'squad', 1, 'operator')"),
             ("parent in another project", "INSERT INTO team_instances (id, project_id, name,"
-             " level, parent_instance_id, opened_at, opened_by) VALUES ('t2', 'q', 'new', 'pair',"
+             f" level, parent_instance_id, opened_at, opened_by) VALUES ('t2', '{test_submit.PROJECT_Q}', 'new', 'pair',"
              " 't1', 1, 'operator')"),
             ("seat role taken", "INSERT INTO seats (id, team_instance_id, role, state) VALUES"
              " ('s-z', 't1', 'planner', 'vacant')"),
@@ -881,10 +904,10 @@ class TestPlatform(Store):
             with self.subTest(name):
                 self.refused(conn, sql)
         # positive controls: same names elsewhere, a closed team's name reused, a sub-team
-        conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('r2', 'q', 'bivpak')")
+        conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('r2', '{test_submit.PROJECT_Q}', 'bivpak')")
         conn.execute("UPDATE team_instances SET closed_at = 5 WHERE id = 't1'")
         conn.execute("INSERT INTO team_instances (id, project_id, name, level, parent_instance_id,"
-                     " opened_at, opened_by) VALUES ('t2', 'p', 'v3-engine', 'pair', 't1', 6,"
+                     f" opened_at, opened_by) VALUES ('t2', '{test_submit.PROJECT}', 'v3-engine', 'pair', 't1', 6,"
                      " 'operator')")
         conn.execute("INSERT INTO seats (id, team_instance_id, role, state) VALUES"
                      " ('s-z', 't2', 'planner', 'vacant')")
@@ -902,11 +925,11 @@ class TestPlatform(Store):
                          " ('r-to', ?, ?, 'to')", (seat, special))
         elif table == "refusals":
             conn.execute("INSERT INTO refusals (project_id, seat_id, special, code, at,"
-                         " draft_sha256) VALUES ('p', ?, ?, 'E-HEADER-GRAMMAR', 1, ?)",
+                         f" draft_sha256) VALUES ('{test_submit.PROJECT}', ?, ?, 'E-HEADER-GRAMMAR', 1, ?)",
                          (seat, special, SHA))
         else:
             conn.execute("INSERT INTO bundles (id, project_id, name, %sseat_id, %sspecial) VALUES"
-                         " ('b-arc', 'p', 'arc', ?, ?)" % (prefix, prefix), (seat, special))
+                         f" ('b-arc', '{test_submit.PROJECT}', 'arc', ?, ?)" % (prefix, prefix), (seat, special))
 
     def test_party_arcs(self):
         for table, (_, allowed) in ARCS.items():
@@ -943,7 +966,7 @@ class TestPlatform(Store):
                 ("relay in an unknown team", "UPDATE relays SET team_instance_id = 'nope'"),
                 ("finding raised by an unknown seat", "INSERT INTO findings (id, handle,"
                  " project_id, raised_in, raiser_seat_id, severity, summary, status) VALUES"
-                 " ('f', 1, 'p', 'r1', 'nope', 'advisory', 's', 'open')"),
+                 f" ('f', 1, '{test_submit.PROJECT}', 'r1', 'nope', 'advisory', 's', 'open')"),
                 ("git state of an unknown repository", "INSERT INTO git_states (id,"
                  " repository_id, dirty_paths, porcelain_sha256, measured_at) VALUES ('g',"
                  " 'bivpak', 0, '%s', 1)" % SHA),
@@ -1157,10 +1180,11 @@ class TestTableOwners(Store):
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 53)
+        self.assertEqual(len(actual), 55)
         authority = {"reviewer_assignments", "verification_requests", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
-                     "cross_project_allows", "cross_project_decisions", "cross_project_outcomes"}
+                     "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",
+                     "approval_chains", "authority_events"}
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "authority"}, authority)
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "platform"}, platform)
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "store"}, store)
@@ -1191,7 +1215,7 @@ class TestSnapshotSchema(Store):
             self.relay(conn, f"r{n}", n)
         insert = ("INSERT INTO approvals"
                   " (id, project_id, request_relay_id, approver_seat_id, note, at,"
-                  " notice_relay_id, request_key) VALUES (?, 'p', ?, ?, ?, 20, ?, ?)")
+                  f" notice_relay_id, request_key) VALUES (?, '{test_submit.PROJECT}', ?, ?, ?, 20, ?, ?)")
         conn.execute(insert, ("a1", "r1", "s-a", "é" * 200, "r3", "key"))
         for label, args, column in (
             ("empty note", ("a2", "r2", "s-a", "", "r4", "new"), "note"),
@@ -1353,7 +1377,7 @@ class TestRepositoryField(Store):
                 sql = ("INSERT INTO relays (id, handle, project_id, kind, needs, subject,"
                        " sender_seat_id, created_at, body_sha256, meta_sha256, body_bytes,"
                        " header_bytes, repository_id)"
-                       " VALUES (?, ?, 'p', ?, ?, 's', 's-a', ?, ?, ?, 0, 10, 'repo-1')")
+                       f" VALUES (?, ?, '{test_submit.PROJECT}', ?, ?, 's', 's-a', ?, ?, ?, 0, 10, 'repo-1')")
                 params = ("repo-relay-" + str(handle), handle, kind, needs, handle, SHA, SHA)
                 if kind == "IMPL" and needs == "act":
                     conn.execute(sql, params)
@@ -1369,9 +1393,9 @@ class TestRepositoryField(Store):
         for index, name in enumerate(("Repo", "-x", "a_b", "a b", "", "a" * 33, "a\0b")):
             with self.subTest(name=name):
                 with self.assertRaises(sqlite3.IntegrityError):
-                    conn.execute("INSERT INTO repositories (id, project_id, name) VALUES (?, 'p', ?)", ("bad-repo-" + str(index), name))
+                    conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES (?, '{test_submit.PROJECT}', ?)", ("bad-repo-" + str(index), name))
         for index, name in enumerate(("a", "0", "agentic-dev-team-skills")):
-            conn.execute("INSERT INTO repositories (id, project_id, name) VALUES (?, 'p', ?)", ("good-repo-" + str(index), name))
+            conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES (?, '{test_submit.PROJECT}', ?)", ("good-repo-" + str(index), name))
 
     def test_old_ledger_refused_at_open(self):
         old = "5b8e0fb408762de241120b1850a8b3082b08bd7d4ce72dc30fada31e9c77686b"

@@ -9,10 +9,11 @@ from unittest import mock
 from relay_engine import claims, errors, header, queries, restore_cancel, submit
 from relay_engine.tests.test_submit import Store, PLANNER, IMPL, ORCH, OTHER, SEATS, draft
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 REVIEWER = submit.SeatRef('seat-reviewer', 'v3.orchestrator-reviewer',
-                          'orchestrator-reviewer', 't3', 'p')
-SECOND = submit.SeatRef('seat-reviewer-2', 'v3-other.implementer', 'implementer', 't2', 'p')
+                          'orchestrator-reviewer', 't3', PROJECT)
+SECOND = submit.SeatRef('seat-reviewer-2', 'v3-other.implementer', 'implementer', 't2', PROJECT)
 
 
 class CommitFault:
@@ -329,7 +330,7 @@ class TestClaims(ClaimStore):
         # GC-17: all candidates are off-chain; only the project's open one counts.
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
                           " opened_by, closed_at)"
-                          " VALUES ('closed-p', 'p', 'closed', 'orchestrator', 3, 'operator', 4)")
+                          f" VALUES ('closed-p', '{PROJECT}', 'closed', 'orchestrator', 3, 'operator', 4)")
         for sid, tid in (('closed-reviewer', 'closed-p'), ('foreign-reviewer', 't9')):
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                               " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (sid, tid))
@@ -342,8 +343,8 @@ class TestClaims(ClaimStore):
         claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
         self.conn.execute("UPDATE team_instances SET closed_at = 2 WHERE id = 't3'")
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('reopened', 'p', 'v3', 'orchestrator', 3, 'operator')")
-        new = submit.SeatRef('reopened-reviewer', REVIEWER.address, REVIEWER.role, 'reopened', 'p')
+                          f" VALUES ('reopened', '{PROJECT}', 'v3', 'orchestrator', 3, 'operator')")
+        new = submit.SeatRef('reopened-reviewer', REVIEWER.address, REVIEWER.role, 'reopened', PROJECT)
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, ?, 'occupied')", (new.seat_id, new.team_instance_id, new.role))
         self.conn.commit()
@@ -365,7 +366,7 @@ class TestClaims(ClaimStore):
         # RR-M3: newest project reviewer must not override the nearest ancestor.
         self.conn.execute("UPDATE team_instances SET parent_instance_id = 't3' WHERE id = 't1'")
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('other-orch', 'p', 'other-orch', 'orchestrator', 5, 'operator')")
+                          f" VALUES ('other-orch', '{PROJECT}', 'other-orch', 'orchestrator', 5, 'operator')")
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES ('other-orch-reviewer', 'other-orch', 'orchestrator-reviewer', 'occupied')")
         self.conn.commit()
@@ -484,11 +485,11 @@ class TestRuleHClaims(ClaimStore):
             self.submit(draft(to=FOREIGN.address), FOREIGN)
         highest = {project: value for project, value in self.conn.execute(
             'SELECT project_id, max(handle) FROM relays GROUP BY project_id')}
-        self.assertGreater(highest['q'], highest['p'])
+        self.assertGreater(highest[PROJECT_Q], highest[PROJECT])
         claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'own frontier', self.clock)
         recorded = self.conn.execute('SELECT after_handle FROM waivers WHERE claim_relay_id = ?',
                                      (claim.relay_id,)).fetchone()[0]
-        self.assertEqual(recorded, highest['p'])
+        self.assertEqual(recorded, highest[PROJECT])
 
     def test_standing_objection_statement_count_many_claims(self):
         # H-PER-CLAIM: one lookup pair, even with several matching claims.
@@ -497,7 +498,7 @@ class TestRuleHClaims(ClaimStore):
         statements = []
         self.conn.set_trace_callback(statements.append)
         try:
-            claims.standing_objection(self.conn, 'p', str(self.plan),
+            claims.standing_objection(self.conn, PROJECT, str(self.plan),
                                       hashlib.sha256(self.plan.read_bytes()).hexdigest())
         finally:
             self.conn.set_trace_callback(None)
@@ -517,7 +518,7 @@ class TestRuleHClaims(ClaimStore):
             def execute(self, sql, parameters=()):
                 statements.append(sql)
                 return self.conn.execute(sql, parameters)
-        claims.standing_objection(RecordingConnection(self.conn), 'p', str(self.plan),
+        claims.standing_objection(RecordingConnection(self.conn), PROJECT, str(self.plan),
                                   hashlib.sha256(self.plan.read_bytes()).hexdigest())
         self.assertEqual(statements, [claims.STANDING_VERDICTS_SQL, claims.STANDING_WAIVERS_SQL, restore_cancel.CUT_SQL])
 
@@ -526,7 +527,7 @@ class TestRuleHClaims(ClaimStore):
         for statement in (claims.STANDING_VERDICTS_SQL, claims.STANDING_WAIVERS_SQL):
             with self.subTest(statement=statement):
                 plan = self.conn.execute('EXPLAIN QUERY PLAN ' + statement,
-                                         ('p', 'a', 's')).fetchall()
+                                         (PROJECT, 'a', 's')).fetchall()
                 import re
                 self.assertEqual(len(plan), 3, plan)
                 rows = []
@@ -545,7 +546,7 @@ class TestRuleHClaims(ClaimStore):
         _, claim = self.claim()
         self.submit(draft(kind='SITREP', to=IMPL.address))
         highest = self.conn.execute('SELECT max(handle) FROM relays WHERE project_id = ?',
-                                    ('p',)).fetchone()[0]
+                                    (PROJECT,)).fetchone()[0]
         claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive', self.clock)
         recorded = self.conn.execute('SELECT after_handle FROM waivers WHERE claim_relay_id = ?',
                                      (claim.relay_id,)).fetchone()[0]
@@ -557,7 +558,7 @@ class TestRuleHClaims(ClaimStore):
         trace = []
         self.conn.set_trace_callback(trace.append)
         try:
-            claims.standing_objection(self.conn, 'p', str(self.plan),
+            claims.standing_objection(self.conn, PROJECT, str(self.plan),
                                       hashlib.sha256(self.plan.read_bytes()).hexdigest())
         finally:
             self.conn.set_trace_callback(None)
