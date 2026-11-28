@@ -11246,7 +11246,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/store_backup.py",
-    "sha256": "49fbea604b9e63d4e2b7bac944514dea06fbd3e286056c3dc6f9588e110a2fea",
+    "sha256": "8f95ee43ab9c6927446f2695d932688f42dbda44cbebef283e7625e2d8531f99",
     "source": "tools/relay_engine/store_backup.py"
   },
   {
@@ -22472,7 +22472,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/store_backup.py",
-    "sha256": "49fbea604b9e63d4e2b7bac944514dea06fbd3e286056c3dc6f9588e110a2fea",
+    "sha256": "8f95ee43ab9c6927446f2695d932688f42dbda44cbebef283e7625e2d8531f99",
     "source": "tools/relay_engine/store_backup.py"
   },
   {
@@ -33614,7 +33614,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/store_backup.py",
-    "sha256": "49fbea604b9e63d4e2b7bac944514dea06fbd3e286056c3dc6f9588e110a2fea",
+    "sha256": "8f95ee43ab9c6927446f2695d932688f42dbda44cbebef283e7625e2d8531f99",
     "source": "tools/relay_engine/store_backup.py"
   },
   {

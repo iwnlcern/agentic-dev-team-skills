@@ -1519,3 +1519,544 @@ class TestRestore(unittest.TestCase):
         self.assertEqual(lines[lines.index(missing.line())+1], offer.format(name='unlisted'))
         self.assertEqual(lines.count(offer.format(name='sample')), 1)
         self.assertNotIn(offer.format(name='unavailable'), lines)
+
+    @staticmethod
+    def _snapshot_paths(root):
+        result = {}
+        for path in root.rglob('*'):
+            info = path.lstat()
+            data = (os.readlink(path) if path.is_symlink() else
+                    path.read_bytes() if path.is_file() else None)
+            result[str(path.relative_to(root))] = (
+                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, data)
+        return result
+
+    def _command_restore(self, backup, *, job=JOB, now=NOW + 123, confirm=False, **kwargs):
+        return store_backup.restore(self.root, backup.path, job, serving_stopped=True,
+                                    confirm=confirm, now_ms=now, **kwargs)
+
+    @staticmethod
+    def _start_fields():
+        return dict(check='passed', command='restore', principal='terminal',
+                    scope='the whole store', started_at='2023-11-14T22:13:20Z')
+
+    @staticmethod
+    def _operator_rows(root):
+        from contextlib import closing
+        with closing(store_backup._offline_read(root / 'machine.sqlite3')) as conn:
+            return conn.execute('SELECT kind, subject, project_id, at, fields '
+                                'FROM store_operator_items ORDER BY id').fetchall()
+
+    def _claim_options(self):
+        return dict(expected_mode='readable', expected_store_id=store_layout.read_store_id(self.root),
+                    close_open=True, start_fields=self._start_fields())
+
+    def _take_hold(self, job):
+        from contextlib import closing
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.take_holds(conn, job, 'undo', ['root:' + P], NOW)
+
+    def test_kill_line_by_holder(self):
+        restore = ('If it never finishes, you can end it with: kill 4242. If it had begun replacing '
+                   'the store, run it again and it finishes the restore; the engine does not start '
+                   'until it has. If it had not, the store is as it was.')
+        start = 'If it never finishes, you can end it with: kill 4242. Whatever it had already finished stays done.'
+        journal = ('If it never finishes, you can end it with: kill 4242. This command keeps a journal: '
+                   'run it again and it carries on from where it stopped.')
+        for holder, expected in {
+            'adt store restore': restore, 'adt store migrate start': start,
+            'adt store migrate continue': journal, 'adt store migrate undo': journal,
+            'adt store unmark': journal, 'engine': None, 'adt engine stop': None, '': None,
+            'adt store': None, 'adt store unknown': None, 'adt store restore extra': None,
+            ' adt store restore': None, 'adt store confirm-report': None,
+        }.items():
+            with self.subTest(holder=holder):
+                self.assertEqual(store_backup.kill_line(holder, 4242), expected)
+
+    def test_unfinished_restore_states(self):
+        from contextlib import closing
+        find = store_backup.unfinished_restore
+        self.assertIsNone(find(self.root))
+        backup = self.snapshot()
+        self.restore(backup, confirm=False)
+        self.assertIsNone(find(self.root))
+        store_backup.close_restore(self.root, JOB, 'declined')
+        self.assertIsNone(find(self.root))
+        other = JOB[:-1] + '2'
+        self.restore(backup, job=other, confirm=False)
+        store_backup.close_restore(self.root, other, 'closed')
+        self.assertIsNone(find(self.root))
+        self.reset('unfinished')
+        backup = self.snapshot()
+        self.restore(backup)
+        self.assertIsNone(find(self.root))
+        for job in (JOB[:-1] + '3', JOB[:-1] + '4'):
+            path = store_steps.recovery_dir(self.root, job)
+            with closing(store_steps.open_journal(path, create=True)) as journal:
+                journal.checkpoint('restore-start', dict(job_id=job, backup=str(backup.path)))
+                journal.checkpoint('restore-swap', [])
+            if job.endswith('3'):
+                self.assertEqual(find(self.root), store_backup.UnfinishedRestore(job, str(backup.path)))
+        with self.assertRaises(store_backup.RestoreAmbiguous) as ambiguous:
+            find(self.root)
+        self.assertEqual(ambiguous.exception.job_ids, (JOB[:-1] + '3', JOB[:-1] + '4'))
+
+    def test_close_restore_repeatable_and_guarded(self):
+        from contextlib import closing
+        close = store_backup.close_restore
+        backup = self.snapshot()
+        self.restore(backup, confirm=False)
+        folder = self.journal_path()
+        (folder / 'observe-work-remnant').mkdir()
+        start = self.checkpoint_data('restore-start')
+        remove = shutil.rmtree
+
+        def cut(path, *args, **kwargs):
+            if path == folder / 'store':
+                raise self.Crash()
+            return remove(path, *args, **kwargs)
+
+        with mock.patch.object(shutil, 'rmtree', cut), self.assertRaises(self.Crash):
+            close(self.root, JOB, 'declined')
+        self.assertEqual(self.checkpoint_data('restore-close'), {'outcome': 'declined'})
+        self.assertEqual(store_backup.open_restores(self.root), (JOB,))
+        before = self._snapshot_paths(self.root)
+        with self.assertRaises(store_backup.RestoreRefused) as declined:
+            self.restore(backup, confirm=True)
+        self.assertEqual((declined.exception.reason, declined.exception.detail), ('job-open', JOB))
+        self.assertEqual(self._snapshot_paths(self.root), before)
+        close(self.root, JOB, 'closed')
+        self.assertEqual(store_backup.open_restores(self.root), ())
+        canonical = json.dumps(start, sort_keys=True, separators=(',', ':')).encode()
+        self.assertEqual(self.checkpoint_data('restore-abandoned'),
+                         dict(job_id=JOB, start_sha256=hashlib.sha256(canonical).hexdigest()))
+        with closing(store_steps.open_journal(folder)) as journal:
+            self.assertEqual(journal.last_checkpoint()[0], 'restore-abandoned')
+            self.assertEqual(journal._conn.execute(
+                "SELECT count(*) FROM checkpoints WHERE phase='restore-abandoned'").fetchone(), (1,))
+        for entry in ('store', 'observed', 'observe-work-remnant'):
+            self.assertFalse((folder / entry).exists())
+        before = self._snapshot_paths(folder)
+        close(self.root, JOB, 'declined')
+        self.assertEqual(self._snapshot_paths(folder), before)
+        job = JOB[:-1] + '2'
+        self.restore(backup, job=job, confirm=False)
+        folder = self.journal_path(job)
+        with closing(store_steps.open_journal(folder)) as journal:
+            journal.checkpoint('restore-swap', [])
+        before = self._snapshot_paths(folder)
+        with self.assertRaises(ValueError):
+            close(self.root, job, 'closed')
+        self.assertEqual(self._snapshot_paths(folder), before)
+
+    def test_restore_claim_edge(self):
+        import subprocess
+        import sys
+        from contextlib import closing
+        other = JOB[:-1] + '2'
+        blocking = JOB[:-1] + '3'
+        for case in ('busy', 'maintenance', 'undo', 'clear'):
+            with self.subTest(case=case):
+                self.reset('claim-' + case)
+                backup = self.snapshot()
+                self.restore(backup, job=other, confirm=False)
+                options = self._claim_options()
+                if case == 'maintenance':
+                    self._take_hold(blocking)
+                elif case == 'undo':
+                    migration = store_steps.migration_dir(self.root, blocking)
+                    with closing(store_steps.open_journal(migration, create=True)) as journal:
+                        journal.checkpoint('migrate-start', {'store_id': options['expected_store_id']})
+                        intent = journal.intent('undo-route', P, 'active', 'moving')
+                        journal.receipt(intent, 'moving')
+                self.assertEqual(list(self.root.glob('machine.sqlite3-*')), [])
+                before = self._snapshot_paths(self.root)
+                if case != 'clear':
+                    real_lock = store_backup.jobs_lock
+                    with ExitStack() as stack:
+                        if case == 'busy':
+                            holder_code = ('import sys\nfrom relay_engine import store_backup as b\n'
+                                           'with b.jobs_lock(sys.argv[1], wait_s=0):\n'
+                                           ' print("held", flush=True)\n sys.stdin.read()\n')
+                            holder = stack.enter_context(subprocess.Popen(
+                                [sys.executable, '-c', holder_code, str(self.root)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+                            stack.callback(holder.communicate, timeout=10)
+                            self.assertEqual(holder.stdout.readline().strip(), 'held')
+                            stack.enter_context(mock.patch.object(
+                                store_backup, 'jobs_lock', side_effect=lambda root: real_lock(root, wait_s=0)))
+                        with self.assertRaises(store_backup.RestoreRefused) as refused:
+                            self._command_restore(backup, **options)
+                    self.assertFalse(self.journal_path().exists())
+                    self.assertEqual((refused.exception.reason, refused.exception.detail),
+                                     ('jobs-busy', None) if case == 'busy' else ('job-open', blocking))
+                    self.assertEqual(store_backup.open_restores(self.root), (other,))
+                    self.assertEqual(self._operator_rows(self.root), [])
+                    self.assertEqual(self._snapshot_paths(self.root), before)
+                    continue
+
+                # A separate process attempts the real lock at both ends of the claim.
+                child_code = ('import sys\nfrom relay_engine import store_backup as b\n'
+                              'try:\n with b.jobs_lock(sys.argv[1], wait_s=0): pass\n'
+                              'except b.JobsBusy: sys.exit(23)\n')
+                events = []
+                write = store_steps.Journal.checkpoint
+                make = store_steps.recovery_dir
+                opened = store_backup.open_restores
+
+                def lock_is_held():
+                    child = subprocess.run([sys.executable, '-c', child_code, str(self.root)],
+                                           capture_output=True, timeout=10)
+                    self.assertEqual(child.returncode, 23, child.stderr)
+
+                def overlap(root):
+                    lock_is_held()
+                    events.append('overlap')
+                    return opened(root)
+
+                def checkpoint(journal, phase, data):
+                    if phase in ('restore-close', 'restore-abandoned'):
+                        self.assertEqual(self._operator_rows(self.root), [])
+                    if phase in ('restore-close', 'restore-abandoned', 'restore-start'):
+                        lock_is_held()
+                        events.append(phase)
+                    return write(journal, phase, data)
+
+                def job_dir(root, job):
+                    if job == JOB:
+                        self.assertEqual(events, ['overlap', 'restore-close', 'restore-abandoned'])
+                        self.assertEqual([row[1] for row in self._operator_rows(self.root)], [JOB])
+                        events.append('folder')
+                    return make(root, job)
+
+                with mock.patch.object(store_steps.Journal, 'checkpoint', checkpoint), \
+                        mock.patch.object(store_steps, 'recovery_dir', job_dir), \
+                        mock.patch.object(store_backup, 'open_restores', overlap):
+                    self._command_restore(backup, **options)
+                self.assertEqual(events, ['overlap', 'restore-close', 'restore-abandoned', 'folder', 'restore-start'])
+                self.assertEqual(store_backup.open_restores(self.root), (JOB,))
+
+    def test_restore_late_hold_is_changed_after_start(self):
+        real_probe = store_backup.probe_live
+        other = JOB[:-1] + '2'
+        blocking = JOB[:-1] + '3'
+        backup = self.snapshot()
+        self.restore(backup, job=other, confirm=False)
+        options = self._claim_options()
+
+        def late_hold(root):
+            result = real_probe(root)
+            self.assertIsNone(result.hold_job_id)
+            self._take_hold(blocking)
+            return result
+
+        with mock.patch.object(store_backup, 'probe_live', late_hold), \
+                self.assertRaises(store_backup.RestoreRefused) as refused:
+            self._command_restore(backup, **options)
+        self.assertEqual(refused.exception.reason, 'changed-after-start')
+        self.assertEqual(refused.exception.detail, dict(closed_jobs=(other,), live_row_written=True,
+                                                       changed=blocking))
+        self.assertEqual(self.checkpoint_data('restore-abandoned', job=other)['job_id'], other)
+        self.assertEqual([row[1] for row in self._operator_rows(self.root)], [JOB])
+        self.assertNotIn('restore-start', store_backup._probe_restore(self.root, self.journal_path())[0])
+        self.assertEqual(store_layout.read_store_id(self.root), options['expected_store_id'])
+        self.reset('late-hold-default')
+        backup = self.snapshot()
+        self._take_hold(blocking)
+        with mock.patch.object(store_backup, 'probe_live', side_effect=AssertionError('default probed')), \
+                self.assertRaises(store_backup.RestoreRefused) as refused:
+            self.restore(backup, confirm=False)
+        self.assertEqual((refused.exception.reason, refused.exception.detail), ('job-open', blocking))
+
+    def test_lost_store_check_binds_new_store_id(self):
+        from relay_engine.submit import new_uuid7
+        for case in ('lost', 'mode-changed', 'store-changed'):
+            with self.subTest(case=case):
+                self.reset('identity-' + case)
+                backup = self.snapshot()
+                options = self._claim_options()
+                selected = new_uuid7(NOW + 123)
+                if case == 'lost':
+                    (self.root / 'machine.sqlite3').unlink()
+                    options.update(expected_mode='lost', expected_store_id=None, new_store_id=selected)
+                    self.assertEqual(self._command_restore(backup, **options).new_store_id, selected)
+                    self.assertEqual(self.checkpoint_data('restore-start')['store_id'], selected)
+                    self.assertFalse((self.root / 'machine.sqlite3').exists())
+                else:
+                    if case == 'mode-changed':
+                        options.update(expected_mode='lost', expected_store_id=None, new_store_id=selected)
+                    else:
+                        options.update(expected_store_id=selected)
+                    self.assertEqual(list(self.root.glob('machine.sqlite3-*')), [])
+                    with self.assertRaises(store_backup.RestoreRefused) as refused:
+                        self._command_restore(backup, **options)
+                    self.assertEqual(refused.exception.reason, case)
+                    self.assertFalse(self.journal_path().exists())
+                    self.assertEqual(self._operator_rows(self.root), [])
+
+        self.reset('lost-observation-changed')
+        backup = self.snapshot()
+        options = self._claim_options()
+        options.update(expected_mode='lost', expected_store_id=None)
+        db = self.root / 'machine.sqlite3'
+        live_bytes = db.read_bytes()
+        db.unlink()
+        observe = store_backup._restore_observation
+
+        def catalogue_reappears(root, folder):
+            db.write_bytes(live_bytes)
+            return observe(root, folder)
+
+        with mock.patch.object(store_backup, '_restore_observation', catalogue_reappears), \
+                self.assertRaises(store_backup.RestoreRefused) as refused:
+            self._command_restore(backup, **options)
+        self.assertEqual(refused.exception.reason, 'changed-after-start')
+        self.assertEqual(refused.exception.detail, dict(closed_jobs=(), live_row_written=False, changed='readable'))
+        self.assertNotIn('restore-start', store_backup._probe_restore(self.root, self.journal_path())[0])
+        self.assertEqual(db.read_bytes(), live_bytes)
+        self.assertEqual(self._operator_rows(self.root), [])
+
+    def test_each_command_writes_one_starting_row(self):
+        from contextlib import closing
+        from relay_engine import store_items
+        for mode in ('readable', 'lost'):
+            for stop in ('before-staged', 'before-receipt'):
+                with self.subTest(mode=mode, stop=stop):
+                    self.reset(mode + stop)
+                    backup = self.snapshot()
+                    opts = self._claim_options()
+                    if mode == 'lost':
+                        opts.update(expected_mode='lost', expected_store_id=None)
+                        (self.root / 'machine.sqlite3').unlink()
+                    staged = self.journal_path() / 'store'
+                    step = 'restore-carry' if mode == 'readable' else 'restore-start-row'
+                    original_intent = store_steps.Journal.intent
+                    original_receipt = store_steps.Journal.receipt
+
+                    def intent(journal, name, *args):
+                        if stop == 'before-staged' and name == step:
+                            raise self.Crash()
+                        return original_intent(journal, name, *args)
+
+                    def receipt(journal, ident, data):
+                        name = journal._conn.execute(
+                            'SELECT step FROM intents WHERE id=?', (ident,)).fetchone()[0]
+                        if stop == 'before-receipt' and name == step:
+                            raise self.Crash()
+                        return original_receipt(journal, ident, data)
+
+                    with mock.patch.object(store_steps.Journal, 'intent', intent), \
+                            mock.patch.object(store_steps.Journal, 'receipt', receipt), \
+                            self.assertRaises(self.Crash):
+                        self._command_restore(backup, **opts)
+                    start = self.checkpoint_data('restore-start')
+                    expected = [('restore_command_started', JOB, None, NOW + 123,
+                                 json.dumps(self._start_fields(), sort_keys=True, separators=(',', ':')))]
+                    self.assertEqual(start['now_ms'], NOW + 123)
+                    self.assertEqual(start['start_fields'], self._start_fields())
+                    if mode == 'readable':
+                        self.assertEqual(self._operator_rows(self.root), expected)
+                    else:
+                        self.assertFalse((self.root / 'machine.sqlite3').exists())
+                    self.assertEqual(self._operator_rows(staged), [] if stop == 'before-staged' else expected)
+                    self._command_restore(backup, now=NOW + 9001)
+                    self.assertEqual(self._operator_rows(staged), expected)
+
+        self.reset('row-before-start')
+        backup = self.snapshot()
+        opts = self._claim_options()
+        real_checkpoint = store_steps.Journal.checkpoint
+
+        def cut_start(journal, name, data):
+            if name == 'restore-start':
+                self.assertEqual([r[1] for r in self._operator_rows(self.root)], [JOB])
+                raise self.Crash()
+            return real_checkpoint(journal, name, data)
+
+        with mock.patch.object(store_steps.Journal, 'checkpoint', cut_start), self.assertRaises(self.Crash):
+            self._command_restore(backup, **opts)
+        other = JOB[:-1] + '2'
+        self._command_restore(backup, job=other, **opts)
+        self.assertEqual([r[1] for r in self._operator_rows(self.root)], [JOB, other])
+
+        self.reset('staged-row-conflict')
+        backup = self.snapshot()
+        opts = self._claim_options()
+        self.stop_before('restore-classes', backup)
+        # A default claim does not have fields. Start a new library job with fields.
+        store_backup.close_restore(self.root, JOB, 'closed')
+        real_intent = store_steps.Journal.intent
+        staged = self.journal_path(other) / 'store'
+
+        def plant(journal, name, *args):
+            if name == 'restore-carry':
+                with closing(store_layout.open_catalogue(staged)) as conn, conn:
+                    store_items.write_raise(conn, kind='restore_command_started', subject=other,
+                                           project_id=None, fields={'check': 'other'}, at_ms=NOW)
+            return real_intent(journal, name, *args)
+
+        with mock.patch.object(store_steps.Journal, 'intent', plant), self.assertRaises(store_steps.FenceBreach):
+            self._command_restore(backup, job=other, **opts)
+
+        self.reset('carry-row-rollback')
+        backup = self.snapshot()
+        opts = self._claim_options()
+        staged = self.journal_path() / 'store'
+        real_rows = store_backup._rows
+
+        def fail_carry(conn, sql, args=()):
+            if sql == 'PRAGMA foreign_key_check':
+                self.assertEqual(real_rows(conn, 'SELECT subject FROM store_operator_items'), [(JOB,)])
+                return [('forced-check-failure',)]
+            return real_rows(conn, sql, args)
+
+        with mock.patch.object(store_backup, '_rows', fail_carry), self.assertRaises(store_steps.FenceBreach):
+            self._command_restore(backup, **opts)
+        self.assertEqual(self._operator_rows(staged), [])
+        self._command_restore(backup, now=NOW + 500)
+        self.assertEqual([r[1:4] for r in self._operator_rows(staged)], [(JOB, None, NOW + 123)])
+
+    def test_restore_live_probe_states(self):
+        import sys
+        from contextlib import closing
+        from urllib.parse import unquote, urlsplit
+
+        probe = store_backup.probe_live
+        classify = store_backup._classify_live_copy
+        audit = dict(root=None, events=[])
+
+        def record(event, args):
+            root = audit['root']
+            if root is None:
+                return
+            if event == 'open':
+                if not args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+                    return
+                paths = args[:1]
+            elif event == 'os.rename':
+                paths = args[:2]
+            elif event in ('os.mkdir', 'os.remove', 'os.rmdir', 'os.chmod',
+                           'tempfile.mkdtemp', 'sqlite3.connect'):
+                paths = args[:1]
+            else:
+                return
+            for path in paths:
+                if not isinstance(path, (bytes, str)):
+                    continue
+                value = os.fsdecode(path)
+                if value.startswith('file:'):
+                    value = unquote(urlsplit(value).path)
+                # No resolving the final component: an event can name a live symlink.
+                absolute = Path(os.path.abspath(value))
+                if absolute.is_relative_to(root) or (absolute.parent.resolve() / absolute.name).is_relative_to(root):
+                    audit['events'].append(event)
+
+        sys.addaudithook(record)
+        hold = JOB[:-1] + '7'
+        for state in ('clean', 'wal-shm', 'wal-only', 'missing', 'invalid', 'symlink', 'inside'):
+            with self.subTest(state=state):
+                self.reset('probe-' + state)
+                root = self.root
+                db = root / 'machine.sqlite3'
+                identity = store_layout.read_store_id(root)
+                if state in ('wal-shm', 'wal-only'):
+                    donor = self.scratch / ('donor-' + state)
+                    with closing(store_layout.open_catalogue(donor)) as writer:
+                        writer.execute('PRAGMA wal_autocheckpoint=0').close()
+                        writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
+                        with writer:
+                            store_layout.take_holds(writer, hold, 'undo', ['root:' + P], NOW)
+                        suffixes = ('', '-wal', '-shm') if state == 'wal-shm' else ('', '-wal')
+                        for suffix in suffixes:
+                            shutil.copyfile(donor / (db.name + suffix), root / (db.name + suffix))
+                    identity = store_layout.read_store_id(donor)
+                    with closing(sqlite3.connect(db.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+                        self.assertEqual(conn.execute('SELECT job_id FROM maintenance_holds').fetchall(), [])
+                elif state == 'missing':
+                    db.unlink()
+                elif state == 'invalid':
+                    db.write_bytes(b'not a catalogue')
+                elif state == 'symlink':
+                    (root / (db.name + '-wal')).symlink_to(db)
+
+                scratch_parent = root / 'scratch' if state == 'inside' else self.scratch / 'probe-copy'
+                scratch_parent.mkdir(exist_ok=True)
+                before = self._snapshot_paths(root)
+                audit.update(root=root, events=[])
+                try:
+                    with mock.patch.dict(os.environ, {'TMPDIR': str(scratch_parent)}), \
+                            mock.patch.object(tempfile, 'tempdir', None), \
+                            mock.patch.object(store_backup, '_classify_live_copy', wraps=classify) as classify_call:
+                        if state in ('symlink', 'inside'):
+                            with self.assertRaises(store_steps.FenceBreach) as refused:
+                                probe(root)
+                            if state == 'inside':
+                                self.assertIn(str(scratch_parent), str(refused.exception))
+                            classify_call.assert_not_called()
+                        else:
+                            result = probe(root)
+                            probe_classified = classify_call.call_args is not None
+                        self.assertEqual(audit['events'], [])
+                        self.assertEqual(self._snapshot_paths(root), before)
+                        self.assertEqual(list(scratch_parent.iterdir()), [])
+                        if state == 'inside':
+                            self.assertEqual(Path(tempfile.gettempdir()).resolve(), scratch_parent)
+                            self.assertIn('open', audit['events'])
+                            self.assertIn('os.remove', audit['events'])
+                finally:
+                    audit['root'] = None
+
+                if state == 'inside':
+                    continue
+                if state == 'clean':
+                    with self.assertRaises(store_layout.LayoutFault) as old:
+                        store_layout.open_catalogue_readonly(root)
+                    self.assertEqual(old.exception.cause, 'no-writer')
+                path = store_steps.recovery_dir(root, JOB)
+                if state in ('clean', 'missing', 'invalid'):
+                    reading = store_backup._restore_observation(root, path)
+                    expected_mode = 'readable' if state == 'clean' else 'lost'
+                    self.assertEqual(result.mode, expected_mode)
+                    self.assertEqual(reading['mode'], result.mode)
+                    self.assertEqual(reading.get('live_store_id'), result.store_id)
+                    self.assertIsNone(result.hold_job_id)
+                    self.assertEqual(probe_classified, state != 'missing')
+                    if state == 'clean':
+                        self.assertEqual(result.store_id, identity)
+                    else:
+                        self.assertTrue(result.error)
+                elif state == 'symlink':
+                    with self.assertRaises(store_steps.FenceBreach):
+                        store_backup._restore_observation(root, path)
+                else:
+                    self.assertEqual((result.mode, result.store_id, result.hold_job_id),
+                                     ('readable', identity, hold))
+                    classified = []
+
+                    def remember(copy):
+                        row = classify(copy)
+                        classified.append(row)
+                        return row
+
+                    with mock.patch.object(store_backup, '_classify_live_copy', remember), \
+                            self.assertRaises(store_backup.RestoreRefused) as blocked:
+                        store_backup._restore_observation(root, path)
+                    self.assertEqual((blocked.exception.reason, blocked.exception.detail), ('job-open', hold))
+                    self.assertEqual([(r.mode, r.store_id, r.hold_job_id) for r in classified],
+                                     [('readable', identity, hold)])
+
+    def test_restore_live_probe_propagates_hold_read_failure(self):
+        backup = self.snapshot()
+        read = store_backup._rows
+
+        def fail_holds(conn, sql, args=()):
+            if sql.startswith('SELECT job_id FROM maintenance_holds'):
+                raise sqlite3.OperationalError('fixture maintenance hold read failed')
+            return read(conn, sql, args)
+
+        for action in (lambda: store_backup.probe_live(self.root),
+                       lambda: self.restore(backup, confirm=False)):
+            with mock.patch.object(store_backup, '_rows', fail_holds), \
+                    self.assertRaisesRegex(sqlite3.OperationalError, 'fixture maintenance hold read failed'):
+                action()
+        self.assertEqual(store_backup.open_restores(self.root), ())
