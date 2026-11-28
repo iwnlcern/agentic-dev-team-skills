@@ -345,6 +345,21 @@ class StoreLocksTests(unittest.TestCase):
         self.assertEqual(self.records(), [newer])
         self.assertEqual(self.service.applied, [pe.operation_key])
 
+    def test_busy_acquire_preserves_existing_directory_mode(self):
+        import stat
+        import store_lock
+
+        store = store_lock.WINDOWS
+        folder = self.home / ".adt" / store
+        folder.chmod(0o750)
+        self.assertEqual(folder.stat().st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o750)
+        with self.held_by_child(store):
+            with self.assertRaises(store_lock.StoreLockBusy):
+                with store_lock.held(store, home=self.home, deadline=time.monotonic() + 0.1):
+                    self.fail("contender acquired the store while the child held it")
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o750)
+
     def test_lock_expiry_outcomes(self):
         for store in ("windows", "pending-ends"):
             with self.subTest(claim=store), self.held_by_child(store):

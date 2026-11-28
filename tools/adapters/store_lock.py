@@ -34,7 +34,6 @@ def held(store: str, *, home: Path, deadline: float | None) -> Iterator[None]:
     try:
         if os.fstat(fd).st_uid != os.getuid():
             raise PermissionError("adapter store directory owner")
-        os.fchmod(fd, 0o700)
         while True:
             if time.monotonic() >= until:
                 raise StoreLockBusy(store)

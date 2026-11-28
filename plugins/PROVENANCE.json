@@ -422,7 +422,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/store_lock.py",
-    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "sha256": "fa4b7c5d53d213bbd6d76eb43201835318ee269b3c63b38e62b04bc201aa2ed7",
     "source": "tools/adapters/store_lock.py"
   },
   {
@@ -584,7 +584,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_store_locks.py",
-    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -11684,7 +11684,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/store_lock.py",
-    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "sha256": "fa4b7c5d53d213bbd6d76eb43201835318ee269b3c63b38e62b04bc201aa2ed7",
     "source": "tools/adapters/store_lock.py"
   },
   {
@@ -11846,7 +11846,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_store_locks.py",
-    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -22862,7 +22862,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/store_lock.py",
-    "sha256": "dbd81276633ddcefbc7c3b8a25b7fe189b942451b1921318eb0205525d868bf1",
+    "sha256": "fa4b7c5d53d213bbd6d76eb43201835318ee269b3c63b38e62b04bc201aa2ed7",
     "source": "tools/adapters/store_lock.py"
   },
   {
@@ -23024,7 +23024,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_store_locks.py",
-    "sha256": "de0bc9848225740ea41af9a9ee242ede75c0551ca29de224b14b52e1cd6ee2bc",
+    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
