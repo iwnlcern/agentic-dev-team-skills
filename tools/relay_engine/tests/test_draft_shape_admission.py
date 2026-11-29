@@ -127,9 +127,16 @@ class TestDraftShapeAdmission(unittest.TestCase):
         bad = lane / 'SITREP-pair-planner-20261026-010001.md'
         good.write_bytes(admission.body('SITREP', ident='good'))
         bad.write_bytes(admission.body('SITREP', ident='bad', content='before\x85after'))
+        count = "SELECT COUNT(*) FROM relays"
+        before = self.f.ledger.execute(count).fetchone()[0]
         result = reconcile.reconcile(self.f.ledger, self.f.root)
         self.assertEqual(result['malformed'], ['hand/' + bad.name])
-        self.assertEqual(result['ingested'], ['hand/' + good.name])
+        self.assertEqual(result['ingested'], [])
+        self.assertEqual(result['unadmitted'], [{
+            'path': 'hand/' + good.name,
+            'body_sha256': hashlib.sha256(good.read_bytes()).hexdigest(),
+        }])
+        self.assertEqual(self.f.ledger.execute(count).fetchone()[0], before)
 
     def test_migrate_paths_list_a_shaped_file_as_malformed(self):
         f = migration.TestMigrate()

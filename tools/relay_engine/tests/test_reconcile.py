@@ -1,7 +1,9 @@
 import argparse
 import base64
 import io
+import hashlib
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,34 +93,90 @@ class TestReconcile(unittest.TestCase):
             self.assertIn(target, {entry["target"]
                                    for entry in verified["dispositions"]})
 
+    def test_active_reconcile_admits_no_hand_file(self):
+        from relay_engine.tests.test_e2e_chain import RelayProcess, SOURCE_ROOT, _relay_body
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary, "root")
+            root.mkdir()
+            process = RelayProcess([sys.executable, SOURCE_ROOT / "tools/relay"],
+                                   os.environ, temporary)
+            args = ("--root", str(root))
+            process.run("daemon", "start", *args, "--run-id", "e2e",
+                        "--seat", "e2e.orchestrator-planner")
+            try:
+                seat = "e2e.reconcile.planner"
+                registered = process.run("seat", "register", seat, "--role", "Planner",
+                                         "--dispatch", "e2e-reconcile-boot", *args,
+                                         json_result=True)
+                draft = root / ".engine" / "candidate.md"
+                draft.write_text(_relay_body("Planner", "SITREP", "report-only",
+                    "e2e-admitted", seat, "e2e.orchestrator-planner"))
+                submitted = process.run("submit", str(draft), *args, "--key",
+                    str(root / registered["key_path"]), json_result=True)["path"]
+                before = process.run("show", submitted, *args, json_result=True)
+                index = (root / "INDEX.md").read_bytes()
+                data = _relay_body("Planner", "SITREP", "report-only", "e2e-unsubmitted",
+                    seat, "e2e.orchestrator-planner").encode()
+                for folder in ("lane", ".drafts/lane", ".adapter-submit.x"):
+                    lane = root / folder
+                    lane.mkdir(parents=True)
+                    (lane / "SITREP-planner-20260808-010000.md").write_bytes(data)
+                expected = [{"path": "lane/SITREP-planner-20260808-010000.md",
+                             "body_sha256": hashlib.sha256(data).hexdigest()}]
+                result = process.run("reconcile", *args, json_result=True)
+                self.assertEqual(result["ingested"], [])
+                self.assertEqual(result["unadmitted"], expected)
+                self.assertEqual((root / "INDEX.md").read_bytes(), index)
+                self.assertEqual(process.run("show", submitted, *args, json_result=True),
+                                 before)
+                self.assertEqual(hashlib.sha256((root / submitted).read_bytes()).hexdigest(),
+                                 before["body_sha256"])
+                self.assertEqual(process.run("reconcile", *args, json_result=True), result)
+            finally:
+                process.run("daemon", "stop", *args, check=False)
+
+    def _legacy(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Root(temporary.name)
+        self.addCleanup(root.close)
+        fd = ensure_engine_dir(root.dirfd)
+        self.addCleanup(os.close, fd)
+        ledger = init_schema(fd, root.path)
+        self.addCleanup(ledger.close)
+        return root, ledger
+
     def test_reconcile_ingests_only_admissible_namespace(self):
+        root, ledger = self._legacy()
         hand = DRAFT.replace("reconcile-plan", "hand-plan")
-        lane = Path(self.temp.name, "hand")
+        lane = Path(root.path, "hand")
         lane.mkdir()
         path = lane / "PLAN-planner-20260808-010000.md"
         path.write_text(hand)
-        Path(self.temp.name, "notes.txt").write_text("inventory")
-        result = reconcile.reconcile(self.ledger, self.root)
-        self.assertEqual(result["ingested"], [
-            "hand/PLAN-planner-20260808-010000.md"])
-        self.assertIn("notes.txt", result["inventoried"])
-        again = reconcile.reconcile(self.ledger, self.root)
-        self.assertEqual(again["ingested"], [])
+        Path(root.path, "notes.txt").write_text("inventory")
+        receipt = migrate.check(ledger, root)
+        self.assertIn("notes.txt", receipt["census"]["inventory"])
+        self.assertEqual(migrate.cutover(ledger, root, receipt["receipt"])["imported"],
+                         ["hand/PLAN-planner-20260808-010000.md"])
+        self.assertEqual(migrate.check(ledger, root)["census"]["ingested"], 0)
 
     def test_reconcile_batch_is_atomic_and_path_ordered(self):
-        lane = Path(self.temp.name, "hand")
+        root, ledger = self._legacy()
+        lane = Path(root.path, "hand")
         lane.mkdir()
         for stamp in ("20260808-010002", "20260808-010001"):
             path = lane / ("PLAN-planner-%s.md" % stamp)
             path.write_text(DRAFT.replace("reconcile-plan",
                                           "batch-" + stamp))
+        receipt = migrate.check(ledger, root)
         trace = []
-        self.ledger.set_trace_callback(trace.append)
+        ledger.set_trace_callback(trace.append)
         try:
-            result = reconcile.reconcile(self.ledger, self.root)
+            result = migrate.cutover(ledger, root, receipt["receipt"])
         finally:
-            self.ledger.set_trace_callback(None)
-        self.assertEqual(result["ingested"], [
+            ledger.set_trace_callback(None)
+        self.assertEqual(result["imported"], [
             "hand/PLAN-planner-20260808-010001.md",
             "hand/PLAN-planner-20260808-010002.md"])
         self.assertEqual(sum(value == "BEGIN IMMEDIATE" for value in trace), 1)

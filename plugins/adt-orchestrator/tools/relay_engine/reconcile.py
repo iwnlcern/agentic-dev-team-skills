@@ -9,6 +9,7 @@ from relay_engine import errors, migrate
 from relay_engine.envelope import body_sha256, content_hash, parse_draft
 from relay_engine.jcs import jcs_encode
 from relay_engine.ledger import epoch_state
+from relay_engine.paths import Root
 from relay_engine.render import (index_rows, render_index, render_relay,
                                  render_seats, seats_rows, sweep_tmp,
                                  _record_events)
@@ -26,7 +27,7 @@ def admissible_paths(root):
     found = []
     inventoried = []
     for directory, names, files in os.walk(root.path):
-        names[:] = [name for name in names if name != ".engine"]
+        names[:] = [name for name in names if not name.startswith(".")]
         for name in files:
             path = os.path.join(directory, name)
             rel = os.path.relpath(path, root.path)
@@ -46,11 +47,16 @@ def reconcile(ledger, root):
         return {"epoch": "inert", "ingested": [],
                 "inventoried": inventoried + paths,
                 "hand": _hand_entries(ledger)}
-    candidates, malformed = prepare_candidates(ledger, root, paths)
-    ingested = ingest_candidates(ledger, candidates)
-    return {"epoch": "active", "ingested": ingested,
+    unadmitted, malformed = _active_inventory(ledger, root, paths)
+    return {"epoch": "active", "ingested": [],
             "inventoried": inventoried, "malformed": malformed,
-            "hand": _hand_entries(ledger)}
+            "unadmitted": unadmitted, "hand": _hand_entries(ledger)}
+
+
+def _active_inventory(ledger, root, paths):
+    candidates, malformed = prepare_candidates(ledger, root, paths)
+    return ([{"path": rel, "body_sha256": body_sha256(body)}
+             for rel, _, body, _ in candidates], malformed)
 
 
 def _hand_entries(ledger):
@@ -220,8 +226,17 @@ def status(ledger, daemon_state):
         "SELECT 1 FROM projection_events p WHERE p.relay_seq=r.seq "
         "AND p.event IN ('rendered','repaired'))").fetchone()[0]
     entries = projection_entries(ledger)
-    return {"daemon": dict(daemon_state), "epoch": epoch_state(ledger),
-            "pending_renders": pending,
+    epoch = epoch_state(ledger)
+    count = 0
+    if epoch == "active":
+        root_path = ledger.execute(
+            "SELECT value FROM meta WHERE key='canonical_root'").fetchone()[0]
+        with Root(root_path) as root:
+            paths, _ = admissible_paths(root)
+            unadmitted, _ = _active_inventory(ledger, root, paths)
+            count = len(unadmitted)
+    return {"daemon": dict(daemon_state), "epoch": epoch,
+            "unadmitted": count, "pending_renders": pending,
             "conflicts": sum(entry["event"] in {
                 "conflict", "divergence", "modified"} for entry in entries),
             "projection_events": entries}

@@ -106,6 +106,18 @@ class TestMigrate(unittest.TestCase):
             "SELECT value FROM meta WHERE key='index_arity'").fetchone()[0],
                          "8")
 
+    def test_migration_skips_dot_folders(self):
+        hidden = Path(self.temp.name, ".drafts", self.relay_path)
+        hidden.parent.mkdir(parents=True)
+        hidden.write_text(DRAFT.replace("migration-fixture", "hidden"))
+        result = self._check()
+        receipt = json.loads(self.root.open_read(result["receipt"]))
+        self.assertEqual({entry["path"] for entry in receipt["snapshot_manifest"]},
+                         {"INDEX.md", self.relay_path})
+        self.assertEqual(receipt["census"]["ingested"], 1)
+        self.assertEqual(migrate.cutover(self.ledger, self.root, result["receipt"])["imported"],
+                         [self.relay_path])
+
     def test_malformed_legacy_inventoried_green_and_cutover_excludes(self):
         bad = Path(self.temp.name,
                    "legacy/PLAN-planner-20260808-010001.md")

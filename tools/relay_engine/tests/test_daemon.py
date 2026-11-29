@@ -1,12 +1,14 @@
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -438,6 +440,53 @@ class TestRuntime(unittest.TestCase):
             with Root(root_name) as root:
                 lease = acquire_lease(root)
                 lease.close()
+
+    def test_startup_admits_no_unsubmitted_file(self):
+        from relay_engine.tests.test_e2e_chain import RelayProcess, SOURCE_ROOT, _relay_body
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary, "root")
+            root.mkdir()
+            process = RelayProcess([sys.executable, SOURCE_ROOT / "tools/relay"],
+                                   os.environ, temporary)
+            args = ("--root", str(root))
+            start = ("daemon", "start", *args, "--run-id", "startup-test",
+                     "--seat", "startup.orchestrator-planner")
+            process.run(*start)
+            try:
+                seat = "startup.pair.planner"
+                registered = process.run(
+                    "seat", "register", seat, "--role", "Planner", "--dispatch",
+                    "startup-pair-boot", *args, json_result=True)
+                draft = root / ".engine" / "candidate.md"
+
+                def submit(ident):
+                    text = _relay_body("Planner", "SITREP", "report-only", ident,
+                                       seat, "startup.orchestrator-planner")
+                    draft.write_text(text.replace("RUN_ID: e2e", "RUN_ID: startup-test"))
+                    return process.run("submit", str(draft), *args, "--key",
+                                       str(root / registered["key_path"]), json_result=True)
+
+                admitted = submit("startup-record-1")
+                process.run("daemon", "stop", *args)
+                index = (root / "INDEX.md").read_bytes()
+                for folder in ("lane", ".drafts/lane"):
+                    path = root / folder / "SITREP-planner-20261026-010000.md"
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes((root / admitted["path"]).read_bytes())
+                process.run(*start)
+                status = process.run("status", *args, json_result=True)
+                self.assertEqual(status["unadmitted"], 1)
+                self.assertEqual((root / "INDEX.md").read_bytes(), index)
+                shown = process.run("show", admitted["path"], *args, json_result=True)
+                self.assertEqual(shown["render_state"], "rendered")
+                self.assertEqual(hashlib.sha256((root / admitted["path"]).read_bytes()).hexdigest(),
+                                 shown["body_sha256"])
+                submit("startup-record-2")
+                self.assertEqual(len((root / "INDEX.md").read_bytes().splitlines()),
+                                 len(index.splitlines()) + 1)
+            finally:
+                process.run("daemon", "stop", *args, check=False)
 
     def test_pre_ready_log_failure_closes_pipe_and_releases_lock(self):
         with tempfile.TemporaryDirectory() as root_name:

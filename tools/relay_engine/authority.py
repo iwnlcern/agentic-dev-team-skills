@@ -89,6 +89,8 @@ class Evidence:
     fields: dict
     superseded: bool
     engine_authored: bool
+    origin: str
+    unadmitted_ruling: bool
     header_conflict: bool = False
 
 
@@ -100,14 +102,19 @@ def authorizations(ledger, seat: str, action: str):
     """
     if action not in {'implement', 'merge'}:
         raise errors.error_for('E-HEADER', field='ACTION')
-    superseded = {r[0] for r in ledger.execute(
-        'SELECT target_seq FROM supersession_edges WHERE applied=1')}
+    superseded = set()
+    unadmitted_rulings = set()
+    for target, origin in ledger.execute(
+            'SELECT e.target_seq,r.origin FROM supersession_edges e '
+            'LEFT JOIN relays r ON r.seq=e.ruling_seq WHERE e.applied=1'):
+        (superseded if origin in {'daemon', 'adopted'} else
+         unadmitted_rulings).add(target)
     authored = {r[0] for r in ledger.execute(
         'SELECT boot_relay_seq FROM seat_events WHERE boot_relay_seq IS NOT NULL')}
     authored.update(r[0] for r in ledger.execute('SELECT notice_seq FROM routed_notices'))
-    for seq, path, raw, sender, targets, phase, dispatch, parent in ledger.execute(
+    for seq, path, raw, sender, targets, phase, dispatch, parent, origin in ledger.execute(
             'SELECT seq,rendered_path,body,from_seat,to_seats,phase,dispatch_id,'
-            'parent_dispatch_id FROM relays ORDER BY seq'):
+            'parent_dispatch_id,origin FROM relays ORDER BY seq'):
         text = bytes(raw).decode('utf-8')
         clean = _clean(text)
         fields = {key: values[0] for key, values in _field_map(clean).items()}
@@ -138,7 +145,15 @@ def authorizations(ledger, seat: str, action: str):
                 conflict = True
         fields.update(envelope)
         yield Evidence(seq, path, text, fields, seq in superseded,
-                       seq in authored, conflict)
+                       seq in authored, origin, seq in unadmitted_rulings,
+                       conflict)
+
+
+def _admitted(item, reasons):
+    if item.origin == 'daemon':
+        return True
+    reasons.add('authority.not-admitted')
+    return False
 
 
 def _occurrences(text, key):
@@ -419,12 +434,16 @@ def _required_artifacts(rows,lineage,seat,reasons):
     direct = rules.from_is_direct_authority(grant.fields)
     base_lineage = lineage if direct else lineage[1:]
     for row in sorted(base_lineage,key=lambda row:row.seq):
+        if row.origin != 'daemon':
+            continue
         for locator, digest in _declarations(row,reasons).items():
             # A later locator-only declaration cannot erase an earlier pin.
             if digest is not None or locator not in required:
                 required[locator] = digest
     base = dict(required)
     for origin in lineage:
+        if origin.origin != 'daemon':
+            continue
         phase = origin.fields.get('PHASE')
         if phase not in {'PLAN','DESIGN'}:continue
         if not direct:
@@ -437,7 +456,8 @@ def _required_artifacts(rows,lineage,seat,reasons):
                          or (candidate.fields.get('PHASE') == phase+'-REVIEW'
                              and _same_seat(_sender(candidate), seat)))
                         and _control_refusal(candidate.text)):
-                    reasons.add('authority.lineage-incomplete')
+                    if _admitted(candidate, reasons):
+                        reasons.add('authority.lineage-incomplete')
         key = 'PLAN_LOCK_ID' if phase=='PLAN' else 'DESIGN_DOC_ID'
         lock = origin.fields.get(key)
         if not lock:continue
@@ -453,6 +473,10 @@ def _required_artifacts(rows,lineage,seat,reasons):
                           if digest is not None and any(re.fullmatch(re.escape(path0[:-3])+r'-(?:erratum|supplement|amendment)-[0-9]+\.md',path)
                                  for path0 in origin_declarations) and path not in base}
             if not amendments:continue
+            if not _admitted(carrier, reasons):
+                continue
+            if carrier.unadmitted_ruling:
+                reasons.add('authority.not-admitted')
             matches = []
             for review in rows:
                 if (review.seq > carrier.seq and review.fields.get('PHASE') == phase+'-REVIEW'
@@ -463,9 +487,13 @@ def _required_artifacts(rows,lineage,seat,reasons):
                     if not review_reasons and all(review_declarations.get(p)==d for p,d in amendments.items()):
                         matches.append(review)
             effective=max(matches,key=lambda row:row.seq,default=None)
-            if (effective is not None and _approved(effective) and not effective.superseded
-                    and not effective.engine_authored and not _conflict(effective)):
-                required.update(amendments)
+            if (effective is not None and not effective.engine_authored
+                    and not _conflict(effective)):
+                if effective.unadmitted_ruling:
+                    reasons.add('authority.not-admitted')
+                if (_admitted(effective, reasons) and _approved(effective)
+                        and not effective.superseded):
+                    required.update(amendments)
     if not direct and 'authority.lineage-incomplete' not in reasons:
         for locator, digest in _declarations(grant, reasons).items():
             if digest is None:
@@ -526,6 +554,8 @@ def _external_evidence(root, lineage, reasons, *, pair_lineage=True, ancestors=(
 
     try:
         for item in (*lineage, *ancestors):
+            if getattr(item, 'origin', 'daemon') != 'daemon':
+                continue
             if _xroot_engaged(item.text):
                 declaration = rules.xroot_declaration(item.fields, item.text)
                 identity = tuple((key, declaration.get(key)) for key in rules.XROOT_REQUIRED)
@@ -642,9 +672,16 @@ def _check(ledger, root, relay_path: str, seat: str, action: str) -> dict:
             lineage_seqs = {row.seq for row in lineage}
             ancestors = [row for row in walked if row.seq not in lineage_seqs]
             for row in ancestors:
+                if not _admitted(row, reasons):
+                    continue
+                if row.unadmitted_ruling:
+                    reasons.add('authority.not-admitted')
                 if _control_refusal(row.text):
                     reasons.add('authority.lineage-incomplete')
     for row in lineage:
+        _admitted(row, reasons)
+        if row.unadmitted_ruling:
+            reasons.add('authority.not-admitted')
         if (row is not grant and not rules.from_is_direct_authority(grant.fields)
                 and _control_refusal(row.text)):
             reasons.add('authority.lineage-incomplete')
