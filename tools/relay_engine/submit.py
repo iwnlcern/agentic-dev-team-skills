@@ -11,7 +11,7 @@ engine fault writes nothing.  No rule reads the body.
 """
 
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 import os
@@ -748,6 +748,8 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False):
             if not _turn:
                 conn.execute("ROLLBACK")
             return replay
+        if _authenticated_implementation_report(conn, checked, sender, draft):
+            _require_report_grant(conn, sender, draft, lines, parent)
         if opens_import_bundle:
             parent = _parent(conn, sender, draft, lines, before_lock=False, **reply_checks)
             _require_unbundled_import(conn, parent, draft, lines)
@@ -983,6 +985,43 @@ def _parent(conn, sender, draft, lines, *, before_lock: bool, foreign=()):
         raise errors.error_for("E-PARENT-NOT-MEMBER", line=line,
                                value=header._display(draft.parent))
     return row
+
+
+def _authenticated_implementation_report(conn, checked, sender, draft):
+    # The served writer supplied and just rechecked the current seat binding.
+    # Read the persisted role under that same lock rather than trusting draft data.
+    if not checked or (draft.kind, draft.needs) != ("IMPL", "review"):
+        return False
+    with closing(conn.execute("SELECT role FROM seats WHERE id = ?", (sender.seat_id,))) as cursor:
+        return cursor.fetchone() == ("implementer",)
+
+
+def _require_report_grant(conn, sender, draft, lines, parent):
+    if parent is None:
+        raise errors.error_for("E-FIELD-REQUIRED", field="PARENT",
+                               rule="an implementation report names its implementation dispatch")
+    # Existing rows are earlier: admission has not yet allocated the new
+    # project's handle or timestamp. Include both persisted TO arc stores.
+    with closing(conn.execute(
+        "SELECT r.kind, r.needs,"
+        " r.submission_key IS NOT NULL AND r.draft_sha256 IS NOT NULL,"
+        " NOT EXISTS (SELECT 1 FROM imported_relays i WHERE i.relay_id = r.id),"
+        " EXISTS (SELECT 1 FROM repositories p WHERE p.id = r.repository_id AND p.project_id = r.project_id),"
+        " (SELECT count(*) FROM recipients c WHERE c.relay_id = r.id AND c.role = 'to'),"
+        " EXISTS (SELECT 1 FROM recipients c WHERE c.relay_id = r.id AND c.role = 'to' AND c.seat_id = ?),"
+        " NOT EXISTS (SELECT 1 FROM xproject_recipients x WHERE x.relay_id = r.id AND x.role = 'to')"
+        " FROM relays r WHERE r.id = ? AND r.project_id = ?",
+        (sender.seat_id, parent[0], sender.project_id),
+    )) as cursor:
+        grant = cursor.fetchone()
+    params = {"line": lines.of("PARENT"), "value": header._display(draft.parent)}
+    if grant is None:
+        raise errors.error_for("E-PARENT-UNKNOWN", **params)
+    kind, needs, submitted, not_imported, repo, local_count, addressed, no_foreign_to = grant
+    if (kind, needs) != ("IMPL", "act"):
+        raise errors.error_for("E-PARENT-WRONG-KIND", **params)
+    if not (submitted and not_imported and repo and local_count == 1 and addressed and no_foreign_to):
+        raise errors.error_for("E-PARENT-NOT-GRANT", **params)
 
 
 def _require_unbundled_import(conn, parent, draft, lines):

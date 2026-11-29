@@ -216,6 +216,169 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertEqual(value, {'relay_id': row[0], 'handle': str(row[1]), 'created_at': str(row[2])})
         return value
 
+    def report_grant(self):
+        plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
+        plan_file.write_bytes(b'report parent plan\n')
+        ref = 'file:' + str(plan_file)
+        plan = self.admitted(self.call(draft(kind='PLAN', to='platform.implementer',
+                                            needs='review', refs=(ref,)), 'report-plan'))
+        review = self.admitted(self.call(draft(kind='PLAN-REVIEW', to='platform.planner',
+            parent=plan['relay_id'], verdict='approve', refs=(ref,), cc='v3.orchestrator-planner'),
+            'report-plan-review', 'implementer'))
+        grant_data = draft(kind='IMPL', needs='act', to='platform.implementer',
+                           parent=review['relay_id'])
+        grant_data = grant_data.replace(b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+        grant = self.admitted(self.call(grant_data, 'report-grant', 'orchestrator-planner'))
+        self.assertEqual(self.rows(
+            'SELECT seat_id,repository_id FROM slips WHERE kind=? AND issued_in=?',
+            ('implement', grant['relay_id'])), [('implementer', 'platform-repository')])
+        return grant, grant_data
+
+    def implementation_report(self, parent=None, **kwargs):
+        values = dict(kind='IMPL', needs='review', to='platform.planner', bundle='report-without-parent')
+        values.update(kwargs)
+        return draft(parent=parent, **values)
+
+    def assert_report_refused(self, data, key, code):
+        tables = [name for name, in self.rows("SELECT name FROM sqlite_schema"
+                  " WHERE type='table' AND name NOT IN ('refusals','sqlite_sequence') ORDER BY name")]
+        before = {table: self.rows('SELECT * FROM "' + table + '"') for table in tables}
+        prior = self.rows('SELECT project_id,seat_id,special,code,draft_sha256 FROM refusals ORDER BY id')
+        answer = self.call(data, key, 'implementer').response
+        self.assertEqual(answer['error']['code'], 'E_API_ADMISSION', answer)
+        self.assertEqual(answer['error']['cause']['engine_code'], code)
+        self.assertEqual(self.rows('SELECT project_id,seat_id,special,code,draft_sha256 FROM refusals ORDER BY id'),
+                         prior + [(P, 'implementer', None, code, hashlib.sha256(data).hexdigest())])
+        self.assertEqual({table: self.rows('SELECT * FROM "' + table + '"') for table in tables}, before)
+
+    def test_report_parent_grant_admitted(self):
+        grant, _ = self.report_grant()
+        report = self.admitted(self.call(self.implementation_report(grant['relay_id']),
+                                        'report-good', 'implementer'))
+        self.assertEqual(self.rows('SELECT parent_id FROM relays WHERE id=?',
+                                  (report['relay_id'],)), [(grant['relay_id'],)])
+        self.assertEqual(self.rows("SELECT target_relay_id FROM edges WHERE from_relay_id=? AND kind='parent'",
+                                  (report['relay_id'],)), [(grant['relay_id'],)])
+
+    def test_report_parent_wrong_kind(self):
+        grant, _ = self.report_grant()
+        wrong = self.admitted(self.call(draft(to='platform.implementer', bundle='wrong-kind'), 'wrong-kind'))
+        good = self.implementation_report(grant['relay_id'])
+        self.admitted(self.call(good, 'report-positive', 'implementer'))
+        self.assert_report_refused(good.replace(grant['relay_id'].encode(), wrong['relay_id'].encode()),
+                                   'report-wrong-kind', 'E-PARENT-WRONG-KIND')
+
+    def test_report_parent_wrong_needs(self):
+        self.report_grant()
+        note = self.admitted(self.call(draft(kind='IMPL', needs='none', to='platform.implementer',
+                                             bundle='implementation-note'), 'impl-note-parent'))
+        self.assert_report_refused(self.implementation_report(note['relay_id']),
+                                   'report-wrong-needs', 'E-PARENT-WRONG-KIND')
+
+    def test_report_parent_requires_one_to(self):
+        self.report_grant()
+        multi = draft(kind='IMPL', needs='act', to='platform.implementer, platform.reviewer',
+                      bundle='multi-to').replace(b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+        grant = self.admitted(self.call(multi, 'multi-to-parent'))
+        self.assert_report_refused(self.implementation_report(grant['relay_id']),
+                                   'report-multi-to', 'E-PARENT-NOT-GRANT')
+
+    def test_report_parent_cc_not_grant(self):
+        self.report_grant()
+        conn = store_layout.open_ledger(self.root, P)
+        try:
+            conn.execute("INSERT INTO seats (id,team_instance_id,role,state)"
+                         " VALUES ('other-impl','root-team','implementer','vacant')")
+            conn.commit()
+        finally:
+            conn.close()
+        # The grant-like shape is an isolated fixture. The report is checked
+        # only by the real served admission implementation.
+        other = self.admitted(self.call(draft(kind='IMPL', needs='act', to='v3.implementer',
+            cc='platform.implementer', bundle='cc-grant').replace(
+                b'\n\n', b'\nREPO: platform-fixture\n\n', 1), 'other-grant', 'planner'))
+        self.assert_report_refused(self.implementation_report(other['relay_id']), 'report-cc',
+                                   'E-PARENT-NOT-GRANT')
+
+    def test_report_parent_not_native(self):
+        grant, _ = self.report_grant()
+        system_data = draft(kind='IMPL', needs='act', to='platform.implementer',
+                            bundle='system-grant').replace(
+                                b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+        made = []
+
+        def system_filing(conn, admitted, draft_value, ctx):
+            made.append(submit.file_system_relay(conn, ctx, system_data))
+
+        with patch.object(slips, 'on_admitted', side_effect=system_filing):
+            self.admitted(self.call(draft(to='platform.implementer', bundle='system-producer'),
+                                    'system-producer'))
+        self.assertEqual(len(made), 1)
+        self.assertEqual(self.rows('SELECT sender_special,submission_key,draft_sha256 FROM relays WHERE id=?',
+                                  (made[0].relay_id,)), [('system', None, None)])
+        self.assert_report_refused(self.implementation_report(made[0].relay_id),
+                                   'report-system-parent', 'E-PARENT-NOT-GRANT')
+
+        # A persisted provenance row is sufficient to disqualify even a relay
+        # with populated submit columns. It is created only in this fixture.
+        conn = store_layout.open_ledger(self.root, P)
+        try:
+            conn.execute("INSERT INTO imported_relays (relay_id,root_uuid,seq,stamp,zone,utc_offset_s,"
+                         "rendered_path,origin,headers_json,source_sha256,delivery_marked_at)"
+                         " VALUES (?, ?, 1, '20261128-000000', 'UTC', 0, 'test.md', 'hand', '{}', ?, 1)",
+                         (grant['relay_id'], P, 'a' * 64))
+            conn.commit()
+        finally:
+            conn.close()
+        self.assert_report_refused(self.implementation_report(grant['relay_id']),
+                                   'report-imported-parent', 'E-PARENT-NOT-GRANT')
+
+    def test_report_parent_omitted(self):
+        self.assert_report_refused(self.implementation_report(), 'report-no-parent', 'E-FIELD-REQUIRED')
+
+    def test_report_parent_generic_outcomes(self):
+        grant, _ = self.report_grant()
+        self.assert_report_refused(self.implementation_report('#80000'), 'report-unknown', 'E-PARENT-UNKNOWN')
+        nonmember = self.admitted(self.call(draft(to='platform.reviewer', bundle='unrelated'), 'unrelated'))
+        self.assert_report_refused(self.implementation_report(nonmember['relay_id']),
+                                   'report-nonmember', 'E-PARENT-NOT-MEMBER')
+        data = self.implementation_report(grant['relay_id'])
+        first = self.admitted(self.call(data, 'report-replay', 'implementer'))
+        self.assertEqual(self.admitted(self.call(data, 'report-replay', 'implementer')), first)
+        self.assertEqual(self.rows('SELECT count(*) FROM relays WHERE submission_key = ?', ('report-replay',)),
+                         [(1,)])
+
+    def test_report_parent_refusal_audit_only(self):
+        self.report_grant()
+        wrong = self.admitted(self.call(draft(to='platform.implementer', bundle='non-grant'), 'non-grant'))
+        self.assert_report_refused(self.implementation_report(wrong['relay_id']),
+                                   'report-audit', 'E-PARENT-WRONG-KIND')
+
+    def test_report_parent_preserves_impl_needs_none(self):
+        self.admitted(self.call(self.implementation_report(needs='none'),
+                                'impl-note', 'implementer'))
+
+    def test_report_parent_preserves_other_kind(self):
+        data = self.implementation_report(kind='PLAN')
+        self.admitted(self.call(data, 'non-impl-plan', 'implementer'))
+
+    def test_report_parent_preserves_other_role(self):
+        self.admitted(self.call(self.implementation_report(to='platform.implementer'),
+                                'non-implementer-report', 'planner'))
+
+    def test_report_parent_preserves_system_filing(self):
+        made = []
+
+        def system_filing(conn, admitted, draft_value, ctx):
+            made.append(submit.file_system_relay(conn, ctx, self.implementation_report()))
+
+        with patch.object(slips, 'on_admitted', side_effect=system_filing):
+            self.admitted(self.call(draft(to='platform.implementer', bundle='system-producer'),
+                                    'system-producer'))
+        self.assertEqual(len(made), 1)
+        self.assertEqual(self.rows('SELECT kind,needs,sender_special,submission_key FROM relays WHERE id=?',
+                                  (made[0].relay_id,)), [('IMPL', 'review', 'system', None)])
+
     def test_submit_admits_once_and_runs_authority_hook(self):
         plan_file = Path(self.tmp.name) / 'plan.md'
         plan_file.write_bytes(b'one plan\n')

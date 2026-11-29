@@ -106,6 +106,17 @@ def draft(kind="SITREP", to="v3-engine.planner", needs="none", subject="s", bund
     return ("\n".join(lines) + "\n\n" + body).encode("utf-8")
 
 
+class ReportParentDiagnostics(unittest.TestCase):
+    def test_report_parent_diagnostics_render_line_and_spelling(self):
+        for code in ("E-PARENT-WRONG-KIND", "E-PARENT-NOT-GRANT"):
+            with self.subTest(code=code):
+                error = errors.error_for(code, line=4, value="#17")
+                self.assertEqual((error.code, error.cls, error.params), (code, "integrity",
+                                 {"line": 4, "value": "#17"}))
+                self.assertIn("line 4: PARENT #17", error.cause)
+                self.assertTrue(errors.explain_for(code))
+
+
 class Store(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(":memory:")
