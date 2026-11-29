@@ -2,7 +2,7 @@
 import importlib
 import unittest
 
-from relay_engine import slips
+from relay_engine import approvals, slips
 from relay_engine.tests.test_slips import SlipStore, with_repo
 from relay_engine.tests.test_submit import PLANNER, draft
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
@@ -21,7 +21,7 @@ class RestoreStore(SlipStore):
         return self.rc().cancel_all(self.conn, project, job, self.clock)
 
     def release(self):
-        self.rc().release(self.conn, PROJECT, 'operator', self.clock)
+        self.rc().release(self.conn, PROJECT, 'operator', self.clock, surface='page')
 
     def saved(self):
         return tuple((table, self.conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid').fetchall())
@@ -56,7 +56,7 @@ class TestCancel(RestoreStore):
                                      expected_allow_revision=revision, expected_restore_job=generation,
                                      facts=facts)
             self.assertEqual(result.status, 'applied')
-            conn.commit()
+            approvals.commit(conn)
 
         allow(before_relay, 'first-allow', 0, '')
         target = queries.ForeignReadTarget(before_relay.relay_id, digest(before_relay),
@@ -112,7 +112,7 @@ class TestCancel(RestoreStore):
                           " BEGIN SELECT RAISE(ABORT, 'injected'); END")
         self.addCleanup(self.conn.execute, 'DROP TRIGGER IF EXISTS fail_release')
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'injected'):
-            self.rc().release(self.conn, PROJECT, 'operator', self.clock)
+            self.rc().release(self.conn, PROJECT, 'operator', self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         self.assertFalse(self.conn.in_transaction)
         self.assertEqual(self.rc().held(self.conn, PROJECT).job_id, 'job-a')
@@ -187,10 +187,10 @@ class TestCancel(RestoreStore):
         self.cancel()
         before = self.saved()
         with self.assertRaisesRegex(ValueError, 'operator only'):
-            self.rc().release(self.conn, PROJECT, PLANNER.seat_id, self.clock)
+            self.rc().release(self.conn, PROJECT, PLANNER.seat_id, self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         with self.assertRaisesRegex(ValueError, 'no restore hold'):
-            self.rc().release(self.conn, PROJECT_Q, 'operator', self.clock)
+            self.rc().release(self.conn, PROJECT_Q, 'operator', self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         self.release()
         self.assertIsNone(self.rc().held(self.conn, PROJECT))

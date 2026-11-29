@@ -10934,7 +10934,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/approvals.py",
-    "sha256": "1c4144289b7943503422af25454afbf1debb3afdda96b7b184f24ef49442972f",
+    "sha256": "4f77530108667ab140ff00eb68f01df406a95866813f20b28595709f79fbc0c3",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -11258,7 +11258,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/restore_cancel.py",
-    "sha256": "92d92a91665f5eaaed563d2045b3a12c64c9dbee44d147062c7e2e4861fb4686",
+    "sha256": "85e80a7a0b90b6a00bf0fea3c24586f5b1938c7786ea2aef742bf184bdfe9cb2",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
@@ -11420,7 +11420,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/xproject.py",
-    "sha256": "1f607cc5289a902539e219a989c21ee015bc40c18960250059d0dd98f030b37f",
+    "sha256": "489326a3f6cfcacf638a4cfba76be319e9c5235ef1ddc7d19023b92276a9531e",
     "source": "tools/relay_engine/xproject.py"
   },
   {
@@ -22238,7 +22238,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/approvals.py",
-    "sha256": "1c4144289b7943503422af25454afbf1debb3afdda96b7b184f24ef49442972f",
+    "sha256": "4f77530108667ab140ff00eb68f01df406a95866813f20b28595709f79fbc0c3",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -22562,7 +22562,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/restore_cancel.py",
-    "sha256": "92d92a91665f5eaaed563d2045b3a12c64c9dbee44d147062c7e2e4861fb4686",
+    "sha256": "85e80a7a0b90b6a00bf0fea3c24586f5b1938c7786ea2aef742bf184bdfe9cb2",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
@@ -22724,7 +22724,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/xproject.py",
-    "sha256": "1f607cc5289a902539e219a989c21ee015bc40c18960250059d0dd98f030b37f",
+    "sha256": "489326a3f6cfcacf638a4cfba76be319e9c5235ef1ddc7d19023b92276a9531e",
     "source": "tools/relay_engine/xproject.py"
   },
   {
@@ -33446,7 +33446,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/approvals.py",
-    "sha256": "1c4144289b7943503422af25454afbf1debb3afdda96b7b184f24ef49442972f",
+    "sha256": "4f77530108667ab140ff00eb68f01df406a95866813f20b28595709f79fbc0c3",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -33770,7 +33770,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/restore_cancel.py",
-    "sha256": "92d92a91665f5eaaed563d2045b3a12c64c9dbee44d147062c7e2e4861fb4686",
+    "sha256": "85e80a7a0b90b6a00bf0fea3c24586f5b1938c7786ea2aef742bf184bdfe9cb2",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
@@ -33932,7 +33932,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/xproject.py",
-    "sha256": "1f607cc5289a902539e219a989c21ee015bc40c18960250059d0dd98f030b37f",
+    "sha256": "489326a3f6cfcacf638a4cfba76be319e9c5235ef1ddc7d19023b92276a9531e",
     "source": "tools/relay_engine/xproject.py"
   },
   {

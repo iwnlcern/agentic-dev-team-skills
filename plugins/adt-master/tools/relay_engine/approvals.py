@@ -138,9 +138,18 @@ def mint_chain(conn, project_id, *, predecessor: tuple[str, int] | None,
         raise RecordsFault('authority.transaction-required')
     chain_id = str(uuid4())
     previous, number = predecessor if predecessor is not None else (None, None)
+    cut = None
+    if job_id is not None:
+        from . import restore_cancel
+
+        row = restore_cancel.row_of(conn, project_id)
+        if row is not None and row.job_id == job_id and row.released_at is None:
+            cut = {'job_id': row.job_id, 'cut_handle': row.cut_handle, 'held_at': row.held_at}
+        elif row is not None or predecessor is not None:
+            raise ValueError('chain mint needs an unreleased cancel for this restore job')
     payload = {'predecessor': ({'chain_id': previous, 'm': number}
                                if predecessor is not None else None),
-               'restore_cancel': None}
+               'restore_cancel': cut}
     _execute(conn, 'INSERT INTO approval_chains'
                    ' (project_id, chain_id, predecessor_chain_id, predecessor_m,'
                    ' minted_at, settle_job_id) VALUES (?, ?, ?, ?, ?, ?)',
@@ -181,8 +190,8 @@ _SUBJECT_FIELDS = {
     'slip-revoked': 'slip_id',
     'branch-bound': 'slip_id',
     'restore-released': 'job_id',
-    'restore-refused': 'job_id',
-    'xproject-refused': 'relay_id',
+    'restore-refused': 'relay_id',
+    'xproject-refused': 'call',
     'xproject-allowed': 'relay_id',
     'xproject-denied': 'relay_id',
     'xproject-revoked': 'receiver_project_id',
@@ -430,6 +439,8 @@ def _settlement_shape(entries, numbers):
                    for position, entry in enumerate(entries))):
         return None
     classes = {KINDS.get(kind) for kind in kinds}
+    if classes == {'receipt'}:
+        return kinds if len(kinds) == 1 else None
     return kinds if classes in ({'removing'}, {'granting'}) else None
 
 

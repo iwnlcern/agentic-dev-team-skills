@@ -7,8 +7,8 @@ from pathlib import Path
 import sqlite3
 from unittest import mock
 
-from relay_engine import errors, held_relays, queries, restore_cancel, schema, strings
-from relay_engine.tests import test_schema
+from relay_engine import approvals, errors, held_relays, queries, schema, strings
+from relay_engine.tests import records_seal, test_schema
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 
@@ -86,7 +86,7 @@ class TestPermission(test_schema.Store):
         conn.execute('INSERT INTO projects (id,name,created_at) VALUES (?,?,1)',
                      (source, _project_name(source))).close()
         conn.commit()
-        return conn
+        return records_seal.bind_real_seal(self, conn)
 
     @contextmanager
     def turn(self, conn=None):
@@ -99,7 +99,7 @@ class TestPermission(test_schema.Store):
             conn.rollback()
             raise
         else:
-            conn.commit()
+            approvals.commit(conn)
 
     def query(self, sql, args=(), conn=None):
         with closing((self.conn if conn is None else conn).execute(sql, args)) as cursor:
@@ -151,6 +151,9 @@ class TestPermission(test_schema.Store):
         source.backup(conn)
         conn.execute('PRAGMA foreign_keys=ON').close()
         return conn
+
+    def restored(self, source, project, job, now):
+        return records_seal.adopt_copy(self, source, project, job, now)
 
     def test_decide_states(self):
         self.new()
@@ -439,8 +442,7 @@ class TestPermission(test_schema.Store):
         self.assertEqual(self.x.restore_generation(self.conn,PROJECT), '')
         self.assertEqual(self.answers(choice='always', facts=self.unread).status, 'applied')
         self.assertEqual(self.x.allow_revision(self.conn,PROJECT_Q), 1)
-        self.conn = self.backup(snapshot)
-        restore_cancel.cancel_all(self.conn,PROJECT,'J1',90)
+        self.conn = self.restored(snapshot, PROJECT, 'J1', 90)
         self.assertEqual(self.x.restore_generation(self.conn,PROJECT), 'J1')
         with mock.patch.object(held_relays,'step') as step:
             rejected = self.answers(choice='always')
@@ -452,8 +454,7 @@ class TestPermission(test_schema.Store):
         self.assertEqual(self.x.decide(self.conn,'new',PROJECT_Q,SHA), 'held')
         self.assertEqual(self.answers(choice='always', apply_key='new-choice', expected_restore_job='J1',
                                       facts=self.unread).status, 'applied')
-        self.conn = self.backup(snapshot)
-        restore_cancel.cancel_all(self.conn,PROJECT,'J2',91)
+        self.conn = self.restored(snapshot, PROJECT, 'J2', 91)
         late = self.answers(choice='always', apply_key='new-choice', expected_restore_job='J1',
                             facts=self.unread)
         self.assertEqual((late.status,late.stale_pin), ('stale','source_restored'))
@@ -461,8 +462,7 @@ class TestPermission(test_schema.Store):
     def test_restored_receipt_is_historical(self):
         self.new()
         first = self.answers(choice='always', facts=self.unread)
-        self.conn = self.backup(self.conn)
-        restore_cancel.cancel_all(self.conn,PROJECT,'J1',90)
+        self.conn = self.restored(self.conn, PROJECT, 'J1', 90)
         before = self.conn.total_changes
         with mock.patch.object(held_relays,'step') as step, mock.patch.object(self.x,'decide') as decide:
             self.assertEqual(self.answers(choice='always'), first)

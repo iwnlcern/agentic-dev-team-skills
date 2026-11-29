@@ -288,8 +288,14 @@ class FixtureSealTests(unittest.TestCase):
 
         other = self._new_case()
         source = self._ledger(other, PROJECT)
-        with self.assertRaisesRegex(RuntimeError, "^seal_already_installed$"):
-            records_seal.bind_real_seal(other, source)
+        nested = records_seal.bind_real_seal(other, source)
+        self.assertEqual(instance, approval_seal.runtime_instance_id())
+        nested.execute("BEGIN IMMEDIATE").close()
+        try:
+            approvals.check_current(nested, PROJECT)
+        finally:
+            nested.rollback()
+        other.doCleanups()
         for conn, project in ((first, PROJECT), (second, alternate)):
             conn.execute("BEGIN IMMEDIATE").close()
             try:
@@ -315,8 +321,9 @@ class FixtureSealTests(unittest.TestCase):
         first.setUp()
         renewed = approval_seal.runtime_instance_id()
         self.assertNotEqual(renewed, before)
-        with self.assertRaisesRegex(RuntimeError, "^seal_already_installed$"):
-            other.setUp()
+        other.setUp()
+        self.assertEqual(approval_seal.runtime_instance_id(), renewed)
+        other.doCleanups()
         self.assertEqual(approval_seal.runtime_instance_id(), renewed)
         first.doCleanups()
         with self.assertRaisesRegex(RuntimeError, "^seal_not_installed$"):
