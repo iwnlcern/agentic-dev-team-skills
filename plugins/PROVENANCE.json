@@ -344,7 +344,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "545918d1f401fad190604742d9bebce17ad6ca924b0e448a722fbcb5d2e9ae4e",
+    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -412,6 +412,12 @@
     "path": "adt-master/tools/adapters/shell_lex.py",
     "sha256": "b703a8cfefc089110087502a73cdf553784b9bd87383a9e64077b5a500670bf0",
     "source": "tools/adapters/shell_lex.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-master/tools/adapters/sign_in.py",
+    "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
+    "source": "tools/adapters/sign_in.py"
   },
   {
     "kit_version": "2.9.7",
@@ -565,6 +571,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-master/tools/adapters/tests/test_sign_in.py",
+    "sha256": "ebec910b3b8bf76d50be29d5e0c9c6e799f421409c7c8466a9db1ce46ad76ab5",
+    "source": "tools/adapters/tests/test_sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -590,7 +602,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adt",
-    "sha256": "e114c3ce1acc1f0bac7e2469e993cfa473519041f4d8b71f7714ff215b5e0c81",
+    "sha256": "cff890b93f1def6d36fb8bbff16d078a56253b5eb40155111cd0edf05b4e9b1c",
     "source": "tools/adt"
   },
   {
@@ -11582,7 +11594,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "545918d1f401fad190604742d9bebce17ad6ca924b0e448a722fbcb5d2e9ae4e",
+    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -11650,6 +11662,12 @@
     "path": "adt-orchestrator/tools/adapters/shell_lex.py",
     "sha256": "b703a8cfefc089110087502a73cdf553784b9bd87383a9e64077b5a500670bf0",
     "source": "tools/adapters/shell_lex.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/adapters/sign_in.py",
+    "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
+    "source": "tools/adapters/sign_in.py"
   },
   {
     "kit_version": "2.9.7",
@@ -11803,6 +11821,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/adapters/tests/test_sign_in.py",
+    "sha256": "ebec910b3b8bf76d50be29d5e0c9c6e799f421409c7c8466a9db1ce46ad76ab5",
+    "source": "tools/adapters/tests/test_sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -11828,7 +11852,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adt",
-    "sha256": "e114c3ce1acc1f0bac7e2469e993cfa473519041f4d8b71f7714ff215b5e0c81",
+    "sha256": "cff890b93f1def6d36fb8bbff16d078a56253b5eb40155111cd0edf05b4e9b1c",
     "source": "tools/adt"
   },
   {
@@ -22736,7 +22760,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "545918d1f401fad190604742d9bebce17ad6ca924b0e448a722fbcb5d2e9ae4e",
+    "sha256": "1c066a1f85de636cc00fe16648d63c22c7da3a0ac46f1f24003ade1cd80d3346",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -22804,6 +22828,12 @@
     "path": "adt-pair/tools/adapters/shell_lex.py",
     "sha256": "b703a8cfefc089110087502a73cdf553784b9bd87383a9e64077b5a500670bf0",
     "source": "tools/adapters/shell_lex.py"
+  },
+  {
+    "kit_version": "2.9.7",
+    "path": "adt-pair/tools/adapters/sign_in.py",
+    "sha256": "e7dff6566bf0c4436a34cc3baae5f1634397927b7788305c05a55bba3e55308a",
+    "source": "tools/adapters/sign_in.py"
   },
   {
     "kit_version": "2.9.7",
@@ -22957,6 +22987,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-pair/tools/adapters/tests/test_sign_in.py",
+    "sha256": "ebec910b3b8bf76d50be29d5e0c9c6e799f421409c7c8466a9db1ce46ad76ab5",
+    "source": "tools/adapters/tests/test_sign_in.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window.py",
     "sha256": "7356dad65f5989939f75c676c753c6c5ca589c7a8d474ba5b8b5653712db54a9",
     "source": "tools/adapters/tests/test_window.py"
@@ -22982,7 +23018,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adt",
-    "sha256": "e114c3ce1acc1f0bac7e2469e993cfa473519041f4d8b71f7714ff215b5e0c81",
+    "sha256": "cff890b93f1def6d36fb8bbff16d078a56253b5eb40155111cd0edf05b4e9b1c",
     "source": "tools/adt"
   },
   {
