@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import replace
+from http.client import HTTPConnection
 from itertools import count
 from pathlib import Path
 import sqlite3
@@ -10,9 +11,10 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from relay_engine import api_protocol as protocol, api_service, api_wire, api_writer
-from relay_engine import queries, store_layout
+from relay_engine import api_operator_bridge, jcs, queries, store_layout
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.tests.test_api_service import P, admitted_store_fixture, seed_service_store, wait_for_served
 
@@ -92,6 +94,61 @@ class SettingsTests(unittest.TestCase):
             for key, value in values:
                 queries.set_project_setting_step(conn, P, key, value, principal='operator',
                                                  now_ms=next(self.tick))
+
+    def test_settings_on_page_routes(self):
+        seen = []
+        schema = self.service.runtime.schemas['3.0']
+
+        def dispatch(state, request, *, principal=None):
+            seen.append((request.op, principal))
+            return self.service._dispatch(state, request, principal=principal)
+
+        def unexpected_discovery():
+            self.fail('settings should use page dispatch, not discovery')
+
+        bridge = api_operator_bridge._new_operator_bridge(
+            port=0, run_id=P, store_id=P, clock_ms=lambda: next(self.tick),
+            dispatch=dispatch, supervisor_post=None, open_backend=unexpected_discovery,
+            runtime_dir=self.service.runtime_dir, page_registry=self.service.registry,
+            page_state=lambda: protocol.ConnectionState('connected', None, '3.0', schema.digest))
+        self.addCleanup(bridge.stop)
+        origin = bridge.start()
+        browser_headers = {'Origin': origin, 'Sec-Fetch-Site': 'same-origin',
+                           'Content-Type': 'application/json'}
+
+        def request(path, *, payload=None, headers=browser_headers):
+            with closing(HTTPConnection(urlsplit(origin).netloc, timeout=4)) as conn:
+                conn.request('GET' if payload is None else 'POST', path,
+                             None if payload is None else jcs.jcs_encode(payload), headers)
+                with conn.getresponse() as response:
+                    return response.status, response.getheader('Set-Cookie'), response.read()
+
+        launch_page = self.service.runtime_dir / 'open.html'
+        link = api_operator_bridge._read_launch_url(launch_page.read_bytes())
+        status, cookie, body = request('/api/session', payload={'launch': urlsplit(link).fragment.split('=', 1)[1]})
+        self.assertEqual(status, 200, body)
+        signed = {**browser_headers, 'Cookie': cookie.split(';', 1)[0],
+                  'X-ADT-CSRF': api_wire.strict_json_loads(body)['csrf_token']}
+        read_path = '/api/read/' + GET + '?project_id=' + P
+        write_path = '/api/op/' + SET
+        update = {'project_id': P, 'expected_revision': '0', THRESHOLD: '16'}
+
+        for path, payload, expected in ((read_path, None, (15, 300, 0)),
+                                        (write_path, update, (16, 300, 1))):
+            with self.subTest(path=path):
+                status, _, body = request(path, payload=payload, headers=signed)
+                self.assertEqual(status, 200, (body, bridge.status()))
+                self.record(api_wire.strict_json_loads(body), *expected)
+        self.assertEqual(seen, [(GET, None), (SET, OperatorPrincipal('page'))])
+        self.record(self.get(), 16, 300, 1)
+
+        for path, payload in ((read_path, None), (write_path, update)):
+            with self.subTest(unsigned=path):
+                before = bridge.status().get('session', 0)
+                status, _, body = request(path, payload=payload)
+                self.assertEqual(status, 403, body)
+                self.assertEqual(bridge.status().get('session'), before + 1)
+        self.assertEqual(len(seen), 2)
 
     def test_get_defaults_and_no_write(self):
         allowed = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,

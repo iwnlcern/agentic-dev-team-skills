@@ -10778,7 +10778,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "69b1451904e497665f5a3d8b32d4e664fe080f78bc2e4fb35200d18fc623710b",
+    "sha256": "a3919d4fb69139eb2fea095a98e02b35d226b3ea899a71b5727a877fa5dfad99",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
@@ -22040,7 +22040,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "69b1451904e497665f5a3d8b32d4e664fe080f78bc2e4fb35200d18fc623710b",
+    "sha256": "a3919d4fb69139eb2fea095a98e02b35d226b3ea899a71b5727a877fa5dfad99",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
@@ -33218,7 +33218,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "69b1451904e497665f5a3d8b32d4e664fe080f78bc2e4fb35200d18fc623710b",
+    "sha256": "a3919d4fb69139eb2fea095a98e02b35d226b3ea899a71b5727a877fa5dfad99",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
