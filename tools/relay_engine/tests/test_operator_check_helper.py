@@ -13,7 +13,7 @@ PATH = TOOLS / 'adt-operator-check'
 HELPER = runpy.run_path(str(PATH))
 PURPOSES = (
     'engine_stop', 'engine_start', 'project_stop', 'project_start',
-    'restore', 'adopt_restored', 'abandonment',
+    'restore', 'migrate_start', 'migrate_continue', 'adopt_restored', 'abandonment',
     'new_folder_pass', 'answer_5d', 'report_confirmation',
     'authority.set_reapproval', 'authority.release_restore',
     'authority.assign_reviewer', 'authority.unbind_branch',

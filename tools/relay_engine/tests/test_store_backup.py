@@ -1556,6 +1556,75 @@ class TestRestore(unittest.TestCase):
         with closing(store_layout.open_catalogue(self.root)) as conn, conn:
             store_layout.take_holds(conn, job, 'undo', ['root:' + P], NOW)
 
+    def test_restore_writes_report_and_await_row(self):
+        from contextlib import closing
+        from relay_engine import store_items
+
+        for edge in ('swap', 'file', 'row', 'legacy'):
+            with self.subTest(edge=edge):
+                self.reset(edge)
+                self.make(P)
+                backup = self.snapshot()
+                folder = self.root / 'recovery' / JOB
+                path = folder / 'report.txt'
+                real_checkpoint = store_steps.Journal.checkpoint
+                real_receipt = store_steps.Journal.receipt
+
+                def checkpoint(journal, phase, state):
+                    real_checkpoint(journal, phase, state)
+                    if edge in ('swap', 'legacy') and phase == 'restore-swapped':
+                        raise self.Crash()
+
+                def ensure(*args, **kwargs):
+                    self.assertTrue(path.is_file())
+                    raise self.Crash()
+
+                def receipt(journal, ident, state):
+                    step = store_backup._rows(journal._conn, 'SELECT step FROM intents WHERE id=?', (ident,))
+                    if edge == 'row' and step == [('restore-await',)]:
+                        raise self.Crash()
+                    return real_receipt(journal, ident, state)
+
+                def item():
+                    catalogue = store_layout.catalogue_path(self.root)
+                    with closing(store_backup._offline_read(catalogue)) as conn:
+                        return store_items.find_raise(conn, kind='report_awaiting_confirmation',
+                                                      subject=JOB, project_id=None)
+
+                with ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(store_steps.Journal, 'checkpoint', checkpoint))
+                    stack.enter_context(mock.patch.object(store_steps.Journal, 'receipt', receipt))
+                    if edge == 'file':
+                        stack.enter_context(mock.patch.object(store_items, 'ensure_raise', ensure))
+                    with self.assertRaises(self.Crash):
+                        store_backup.restore(self.root, backup.path, JOB, serving_stopped=True,
+                                             confirm=True, now_ms=NOW + 100,
+                                             await_confirmation=edge != 'legacy')
+                prior = item()
+                self.assertEqual(prior is not None, edge == 'row')
+                self.assertEqual(path.exists(), edge in ('file', 'row'))
+                report = self.restore(backup)
+                row = item()
+                records, last = store_backup._probe_restore(self.root, folder)
+                self.assertEqual(last, [('restore-done',)])
+                if edge == 'legacy':
+                    self.assertNotIn('await_confirmation', records['restore-start'])
+                    self.assertIsNone(row)
+                    self.assertFalse(path.exists())
+                    continue
+                self.assertIs(records['restore-start']['await_confirmation'], True)
+                data = ''.join(line + '\n' for line in report.lines()).encode()
+                self.assertEqual(path.read_bytes(), data)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(row.fields, {'report_path': str(path),
+                                              'report_sha256': hashlib.sha256(data).hexdigest()})
+                if prior is not None:
+                    self.assertEqual(row, prior)
+                with closing(store_steps.open_journal(folder)) as journal:
+                    _, durable = store_backup._journal_record(journal, 'restore-await',
+                                                              lambda target: target == JOB)
+                    self.assertIsNotNone(durable)
+
     def test_kill_line_by_holder(self):
         restore = ('If it never finishes, you can end it with: kill 4242. If it had begun replacing '
                    'the store, run it again and it finishes the restore; the engine does not start '
@@ -1568,7 +1637,7 @@ class TestRestore(unittest.TestCase):
             'adt store migrate continue': journal, 'adt store migrate undo': journal,
             'adt store unmark': journal, 'engine': None, 'adt engine stop': None, '': None,
             'adt store': None, 'adt store unknown': None, 'adt store restore extra': None,
-            ' adt store restore': None, 'adt store confirm-report': None,
+            ' adt store restore': None, 'adt store confirm-report': start,
         }.items():
             with self.subTest(holder=holder):
                 self.assertEqual(store_backup.kill_line(holder, 4242), expected)

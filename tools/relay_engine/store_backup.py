@@ -344,7 +344,7 @@ def kill_line(holder: str, pid: int) -> str | None:
     if holder == 'adt store restore':
         return (prefix + 'If it had begun replacing the store, run it again and it finishes the restore; '
                 'the engine does not start until it has. If it had not, the store is as it was.')
-    if holder == 'adt store migrate start':
+    if holder in ('adt store migrate start', 'adt store confirm-report'):
         return prefix + 'Whatever it had already finished stays done.'
     if holder in ('adt store migrate continue', 'adt store migrate undo', 'adt store unmark'):
         return prefix + 'This command keeps a journal: run it again and it carries on from where it stopped.'
@@ -1228,11 +1228,48 @@ def _restore_move(journal, root, source, target, database, *, live_start=None, l
     store_steps.move_database(journal, prepared, source, target)
 
 
+REPORT_FILE = 'report.txt'
+
+
+def _await_report(journal, root, job_path, report, start):
+    from relay_engine import store_items
+
+    job = start['job_id']
+    path = job_path / REPORT_FILE
+    data = ''.join(line + '\n' for line in report.lines()).encode('utf-8')
+    fields = {'report_path': str(path), 'report_sha256': hashlib.sha256(data).hexdigest()}
+    intent, receipt = _journal_record(journal, 'restore-await', lambda target: target == job)
+    if intent is not None and intent.after != fields:
+        raise store_steps.FenceBreach(None, intent.after, fields)
+    if receipt is not None:
+        return
+    ident = journal.intent('restore-await', job, None, fields) if intent is None else intent.id
+    _restore_parents(path, root)
+    fd, temp = tempfile.mkstemp(dir=job_path, prefix='.report-')
+    try:
+        with open(fd, 'wb') as file:
+            os.fchmod(file.fileno(), 0o600)
+            file.write(data)
+            store_evidence._sync_file(file)
+        os.replace(temp, path)
+        store_evidence._sync_dir(job_path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    with closing(store_layout.open_catalogue(root)) as cat, cat:
+        cat.execute('BEGIN IMMEDIATE').close()
+        if _rows(cat, 'SELECT store_id FROM catalogue_identity WHERE id=1') != [(start['store_id'],)]:
+            raise RestoreRefused('store-changed', start['store_id'])
+        item_id = store_items.ensure_raise(cat, kind='report_awaiting_confirmation', subject=job,
+                                          project_id=None, fields=fields, at_ms=start['now_ms'])
+    journal.receipt(ident, {'item_id': item_id})
+
+
 def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
             confirm: bool, now_ms: int, stopped_by: str = 'restore',
             expected_mode: Literal['readable', 'lost'] | None = None,
             expected_store_id: str | None = None, new_store_id: str | None = None,
-            close_open: bool = False, start_fields: Mapping[str, str] | None = None) -> RestoreReport:
+            close_open: bool = False, start_fields: Mapping[str, str] | None = None,
+            await_confirmation: bool = False) -> RestoreReport:
     """Restore through the journaled swap; reconciliation and serving stay outside."""
     from relay_engine import submit
 
@@ -1280,6 +1317,8 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
                     for other in closable:
                         _close_held(root, other, 'closed')
                     claim = dict(backup=str(directory), sha256=digest, now_ms=now_ms, job_id=job_id)
+                    if await_confirmation:
+                        claim['await_confirmation'] = True
                     if start_fields is not None:
                         claim['start_fields'] = dict(start_fields)
                     live_row_written = start_fields is not None and probe.mode == 'readable'
@@ -1344,6 +1383,10 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
                 _restore_lost_start_row(journal, staged, start)
             checkpoint('restore-report', _restore_report(root, staged, manifest, start['store_id'], classes, start))
         report = checkpoints['restore-report']
+        result = RestoreReport(report['new_store_id'], tuple(RestoreLoss(**row) for row in report['losses']),
+                               [MovedJob(row['job_id'], row['project_name'], tuple(row['marked_roots']), row['state'])
+                                for row in report['moved_jobs']], tuple(report['held']), tuple(report['being_created']),
+                               start['mode'], tuple(checkpoints.get('restore-excluded', ())))
         if confirm and 'restore-done' not in checkpoints:
             if 'restore-swapped' not in checkpoints:
                 if 'restore-swap' not in checkpoints:
@@ -1363,8 +1406,7 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
                 checkpoint('restore-swapped', True)
             if not readable:
                 _restore_record_lost_stop(journal, root, stopped_by)
+            if start.get('await_confirmation') is True:
+                _await_report(journal, root, job_path, result, start)
             checkpoint('restore-done', True)
-        return RestoreReport(report['new_store_id'], tuple(RestoreLoss(**row) for row in report['losses']),
-                             [MovedJob(row['job_id'], row['project_name'], tuple(row['marked_roots']), row['state'])
-                              for row in report['moved_jobs']], tuple(report['held']), tuple(report['being_created']),
-                             start['mode'], tuple(checkpoints.get('restore-excluded', ())))
+        return result
