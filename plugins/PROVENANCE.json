@@ -10700,7 +10700,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/README.md",
-    "sha256": "c13addff9fdf08504035e3a0d85290378e542d60f9a42bad880b9a2440712a5b",
+    "sha256": "3744834528f6760f955a23c224c17c57ac09640cb1f78b751e3f66dda705bc91",
     "source": "tools/relay_engine/README.md"
   },
   {
@@ -10856,7 +10856,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/authority.py",
-    "sha256": "3b7afd51df11075dea7409200797f0fd091505353f1d059cc624e9c67783df60",
+    "sha256": "e265ef6d26961bb1d4c043a2a99d9f1316ae8f6136cd7f592422e28751e96e11",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -11156,7 +11156,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/reconcile.py",
-    "sha256": "28515c2d566f5f669bc824e3a60eaa3dd80292791251a9c8e8a040a1009312e0",
+    "sha256": "2c7a936f2f93c7ee581eb85b5d18e8754f7b7c208fef0a38fc7270fc05c8231a",
     "source": "tools/relay_engine/reconcile.py"
   },
   {
@@ -11294,7 +11294,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/strings.py",
-    "sha256": "7fed32e30b9b75774ef7b4e93c028c1d81506247e6b1a4a5956decad84a9dd26",
+    "sha256": "2993cfe2981fe0cc45630a427463dc6489c08e065c71ff74b29e10bbb29aac08",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -21926,7 +21926,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/README.md",
-    "sha256": "c13addff9fdf08504035e3a0d85290378e542d60f9a42bad880b9a2440712a5b",
+    "sha256": "3744834528f6760f955a23c224c17c57ac09640cb1f78b751e3f66dda705bc91",
     "source": "tools/relay_engine/README.md"
   },
   {
@@ -22082,7 +22082,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/authority.py",
-    "sha256": "3b7afd51df11075dea7409200797f0fd091505353f1d059cc624e9c67783df60",
+    "sha256": "e265ef6d26961bb1d4c043a2a99d9f1316ae8f6136cd7f592422e28751e96e11",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -22382,7 +22382,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/reconcile.py",
-    "sha256": "28515c2d566f5f669bc824e3a60eaa3dd80292791251a9c8e8a040a1009312e0",
+    "sha256": "2c7a936f2f93c7ee581eb85b5d18e8754f7b7c208fef0a38fc7270fc05c8231a",
     "source": "tools/relay_engine/reconcile.py"
   },
   {
@@ -22520,7 +22520,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/strings.py",
-    "sha256": "7fed32e30b9b75774ef7b4e93c028c1d81506247e6b1a4a5956decad84a9dd26",
+    "sha256": "2993cfe2981fe0cc45630a427463dc6489c08e065c71ff74b29e10bbb29aac08",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -33068,7 +33068,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/README.md",
-    "sha256": "c13addff9fdf08504035e3a0d85290378e542d60f9a42bad880b9a2440712a5b",
+    "sha256": "3744834528f6760f955a23c224c17c57ac09640cb1f78b751e3f66dda705bc91",
     "source": "tools/relay_engine/README.md"
   },
   {
@@ -33224,7 +33224,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/authority.py",
-    "sha256": "3b7afd51df11075dea7409200797f0fd091505353f1d059cc624e9c67783df60",
+    "sha256": "e265ef6d26961bb1d4c043a2a99d9f1316ae8f6136cd7f592422e28751e96e11",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -33524,7 +33524,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/reconcile.py",
-    "sha256": "28515c2d566f5f669bc824e3a60eaa3dd80292791251a9c8e8a040a1009312e0",
+    "sha256": "2c7a936f2f93c7ee581eb85b5d18e8754f7b7c208fef0a38fc7270fc05c8231a",
     "source": "tools/relay_engine/reconcile.py"
   },
   {
@@ -33662,7 +33662,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/strings.py",
-    "sha256": "7fed32e30b9b75774ef7b4e93c028c1d81506247e6b1a4a5956decad84a9dd26",
+    "sha256": "2993cfe2981fe0cc45630a427463dc6489c08e065c71ff74b29e10bbb29aac08",
     "source": "tools/relay_engine/strings.py"
   },
   {

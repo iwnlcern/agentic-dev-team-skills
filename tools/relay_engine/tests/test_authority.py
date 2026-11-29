@@ -303,6 +303,56 @@ class TestAuthority(LedgerFixture):
                 self.grant=SimpleNamespace(rendered_path=path)
                 self.denied('header-conflict')
 
+    def test_authority_requires_admitted_evidence(self):
+        @contextlib.contextmanager
+        def fresh_chain():
+            chain = TestAuthority()
+            chain.setUp()
+            try:
+                chain.base(design=True)
+                carrier, _, _ = chain.amendment()
+                approval = chain.ledger.execute(
+                    "SELECT seq FROM relays WHERE dispatch_id='review'"
+                ).fetchone()[0]
+                yield chain, {"grant": chain.grant.seq, "approval": approval,
+                              "artifact": carrier.seq}
+            finally:
+                chain.tearDown()
+
+        cases = (
+            ("submitted", True, []),
+            ("grant", False, ["authority.not-admitted"]),
+            ("approval", False, ["authority.not-admitted"]),
+            ("artifact", False, ["authority.not-admitted"]),
+            ("local-ruling", False, ["authority.superseded"]),
+            ("hand-ruling", False, ["authority.not-admitted"]),
+            ("adopted-ruling", False, ["authority.superseded"]),
+            ("engine-authored", False, ["authority.issuer-not-permitted"]),
+        )
+        for name, allowed, reasons in cases:
+            with self.subTest(name=name), fresh_chain() as (chain, rows):
+                if name.endswith("-ruling"):
+                    ruling = chain.add("SITREP", sender="operator", content="")
+                    rows["ruling"] = ruling.seq
+                    source = "adopted" if name == "adopted-ruling" else "local"
+                    chain.ledger.execute(
+                        "INSERT INTO supersession_edges"
+                        "(target_seq,ruling_seq,source,applied) VALUES(?,?,?,1)",
+                        (chain.plan.seq, ruling.seq, source))
+                if name in {"grant", "approval", "artifact", "hand-ruling",
+                            "adopted-ruling"}:
+                    origin = "adopted" if name == "adopted-ruling" else "hand"
+                    key = "ruling" if name.endswith("-ruling") else name
+                    chain.ledger.execute("UPDATE relays SET origin=? WHERE seq=?",
+                                         (origin, rows[key]))
+                if name == "engine-authored":
+                    chain.ledger.execute(
+                        "INSERT INTO seat_events(seq,address,event,boot_relay_seq)"
+                        " VALUES(1,'p.planner','booted',?)", (rows["grant"],))
+                answer = chain.check()
+                self.assertEqual((answer["allowed"], answer["reasons"]),
+                                 (allowed, reasons))
+
     def test_unreadable_artifact_exits_two(self):
         self.base();self.files['PL-base'].unlink()
         result=self.denied('could-not-evaluate')

@@ -111,9 +111,19 @@ class TestColdInstall(unittest.TestCase):
                 install_root)
             cid, did = cid_did(install_root, install_root)
             result = run_chain(process, root, cid, did)
-            self.assertEqual(result["bypass"]["origin"], "hand")
-            self.assertTrue(all(record["status"] == 0
-                                for record in process.log))
+            bypass = result["bypass"]
+            self.assertEqual(set(bypass), {"path", "body_sha256"})
+            self.assertRegex(bypass["path"],
+                             r"\Abypass/PLAN-planner-\d{8}-\d{6}\.md\Z")
+            self.assertRegex(bypass["body_sha256"], r"\A[0-9a-f]{64}\Z")
+            lint_command = process.relay + [
+                "lint", "--relay-root", os.fspath(root)]
+            lint_records = [record for record in process.log
+                            if record["command"] == lint_command]
+            self.assertEqual([record["status"] for record in lint_records],
+                             [1, 0])
+            self.assertEqual([record for record in process.log
+                              if record["status"] != 0], [lint_records[0]])
             _write_log(results_root / "v29-engine-cold-install.log", {
                 "install_root": os.fspath(install_root),
                 "manifest": sorted(destinations),

@@ -339,22 +339,36 @@ def run_chain(process, root, cid=None, did=None):
             "reconcile", "--root", os.fspath(root), json_result=True)
         expected = {
             "path": "bypass/" + bypass.name,
-            "origin": "hand",
-            "advisories": ["hand-authored-import"],
+            "body_sha256": hashlib.sha256(bypass.read_bytes()).hexdigest(),
         }
-        if expected not in reconciled.get("hand", []):
-            raise AssertionError("bypass was not surfaced as flagged hand input")
+        if (expected not in reconciled["unadmitted"]
+                or reconciled["ingested"]
+                or any(row["path"] == expected["path"]
+                       for row in reconciled["hand"])):
+            raise AssertionError("unsubmitted file was not surfaced as unadmitted")
         verified = process.run(
             "verify", "--root", os.fspath(root), json_result=True)
         if not verified["ok"]:
             raise AssertionError("verification did not finish green")
-        linted = process.run(
-            "lint", "--relay-root", os.fspath(root), json_result=True)
+        lint_args = ("lint", "--relay-root", os.fspath(root))
+        flagged = process.run(*lint_args, check=False)
+        expected_errors = [
+            "outside-the-record: unexpected directory: bypass",
+            "outside-the-record: foreign entry: " + expected["path"],
+        ]
+        errors = json.loads(flagged.stdout)[os.fspath(root)]["errors"]
+        if flagged.returncode != 1 or sorted(errors) != sorted(expected_errors):
+            raise AssertionError(
+                f"unsubmitted fixture lint: exit {flagged.returncode}, {errors!r}")
+        bypass.unlink()
+        bypass_lane.rmdir()
+        linted = process.run(*lint_args, json_result=True)
         if linted[os.fspath(root)]["errors"]:
             raise AssertionError("rendered relay tree did not lint green")
         return {"plan": plan, "review": review,
                 "implementation": implementation,
-                "superseding": superseding, "bypass": expected}
+                "superseding": superseding, "bypass": expected,
+                "reported_unadmitted": reconciled["unadmitted"]}
     finally:
         process.run("daemon", "stop", "--root", os.fspath(root),
                     check=False)
@@ -383,7 +397,7 @@ class TestE2EChain(unittest.TestCase):
             result = run_chain(process, root, CID, DID)
             self.assertEqual(result["review"]["advisories"], [])
             self.assertEqual(result["review"]["findings"], [])
-            self.assertEqual(result["bypass"]["origin"], "hand")
+            self.assertEqual(result["reported_unadmitted"], [result["bypass"]])
 
 
 class TestCensus(unittest.TestCase):

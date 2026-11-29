@@ -110,3 +110,8 @@ The report checks recorded bytes, foreign entries and indexes, while keeping rec
 Migration commands inventory legacy material before any explicit cutover, and
 reconcile marks bypassed material without presenting it as a supported creation
 path.
+
+Active reconciliation reports readable unsubmitted relay files as `unadmitted` with their path and body SHA-256, or as `malformed` if they fail validation.
+It does not add rows, and `status` reports the unadmitted file count.
+Dot directories are skipped; only legacy migration imports hand-authored records.
+Hand rows remain readable as history but are refused as authority evidence with `authority.not-admitted`.
