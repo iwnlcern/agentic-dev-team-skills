@@ -324,6 +324,21 @@ def check_current(conn, project_id: str, *, ledger_path=None) -> None:
         _check_current(conn, project_id, _current_chain(conn, project_id), ledger_path=ledger_path)
 
 
+def _check_act(conn, project_id) -> None:
+    _require_transaction(conn)
+    with _mark_mutex:
+        chain_id = _current_chain(conn, project_id)
+        highest = _check_current(conn, project_id, chain_id)
+        head = approval_seal.counter_head(project_id, chain_id)
+        if head > highest:
+            entries = approval_seal.reservations_above(project_id, chain_id, highest)
+            instance = approval_seal.runtime_instance_id()
+            if (tuple(entry.number for entry in entries) != tuple(range(highest + 1, head + 1))
+                    or any(not isinstance(entry, ReservationEntry) or entry.runtime_instance_id != instance
+                           for entry in entries)):
+                raise RecordsFault('authority.reservation-unresolved')
+
+
 def note_settlement(conn, project_id: str, chain_id: str, *, custody=None) -> None:
     _require_transaction(conn)
     turn = _current_turn(conn, custody) or _new_turn(conn, project_id, chain_id, custody=custody)
@@ -390,6 +405,137 @@ def void_own_open(conn, project_id, *, occasion: Literal['prompt', 'running', 's
         if occasion == 'prompt':
             return 'voided' if transaction in groups else 'already-voided'
         return tuple(entry.number for entry in entries)
+
+
+@dataclass(frozen=True)
+class Settlement:
+    outcome: Literal['nothing-open', 'rolled-forward', 'voided', 'question']
+    numbers: tuple[int, ...]
+    entries: tuple[ReservationEntry, ...]
+    events: tuple[EventRow, ...]
+
+
+def _settlement_shape(entries, numbers):
+    if (tuple(entry.number for entry in entries) != numbers
+            or any(not isinstance(entry, ReservationEntry) for entry in entries)):
+        return None
+    first = entries[0]
+    kinds = first.declared_kinds
+    if (not kinds or len(entries) > len(kinds)
+            or first.runtime_instance_id == approval_seal.runtime_instance_id()
+            or any(entry.runtime_instance_id != first.runtime_instance_id
+                   or entry.transaction != first.transaction
+                   or entry.position != position or entry.kind != kinds[position]
+                   or (position != 0 and entry.declared_kinds is not None)
+                   for position, entry in enumerate(entries))):
+        return None
+    classes = {KINDS.get(kind) for kind in kinds}
+    return kinds if classes in ({'removing'}, {'granting'}) else None
+
+
+def _settlement_effect(conn, project_id, chain_id, entry):
+    """Validate the named state and prepare a write without changing the ledger."""
+    payload = entry.payload
+    if entry.kind == 'slip-revoked':
+        sid, principal, reason = (payload.get(k) for k in ('slip_id', 'by_principal', 'reason'))
+        if not all(isinstance(value, str) for value in (sid, principal, reason)):
+            return None
+        row = _fetchone(conn, "SELECT revision FROM slips WHERE project_id=? AND id=? AND state='live'",
+                        (project_id, sid))
+        if row is None:
+            return None
+        actor = (None, 'operator') if principal == 'operator' else (principal, None)
+        if actor[0] is not None and not _fetchone(
+            conn, 'SELECT 1 FROM seats s JOIN team_instances t ON t.id=s.team_instance_id'
+                  ' WHERE s.id=? AND t.project_id=?', (principal, project_id),
+        ):
+            return None
+
+        def apply(at):
+            _execute(conn, "UPDATE slips SET state='revoked', ended_at=?, end_reason='revoked', revision=?"
+                           ' WHERE id=?', (at, row[0] + 1, sid))
+            _execute(conn, 'INSERT INTO slip_events (slip_id, revision, event, at,'
+                           " by_seat_id, by_special, detail) VALUES (?, ?, 'revoke', ?, ?, ?, ?)",
+                     (sid, row[0] + 1, at, *actor, reason))
+
+        return ('slip', sid), entry.kind, payload, apply
+
+    if entry.kind == 'branch-bound':
+        parts = tuple(payload.get(key) for key in ('repository_id', 'branch', 'seat_id', 'bundle_id'))
+        if not all(isinstance(value, str) and value for value in parts):
+            return None
+        repo, branch, seat, bundle = parts
+        if not _fetchone(conn, 'SELECT 1 FROM repositories r CROSS JOIN bundles b CROSS JOIN seats s'
+                              ' JOIN team_instances t ON t.id=s.team_instance_id'
+                              ' WHERE r.id=? AND b.id=? AND s.id=?'
+                              ' AND r.project_id=? AND b.project_id=? AND t.project_id=?',
+                         (repo, bundle, seat, project_id, project_id, project_id)):
+            return None
+        if _fetchone(conn, 'SELECT 1 FROM branch_bindings WHERE repository_id=? AND branch=?',
+                     (repo, branch)):
+            return None
+
+        def apply(at):
+            _execute(conn, 'INSERT INTO branch_bindings (repository_id, branch, seat_id, bundle_id,'
+                           ' bound_at) VALUES (?, ?, ?, ?, ?)', (*parts, at))
+
+        return ('branch', repo, branch), entry.kind, payload, apply
+
+    if entry.kind == 'verification-objected':
+        claim, request, reply, sender = (payload.get(k) for k in
+                                        ('claim_relay_id', 'request_relay_id', 'reply_relay_id', 'sender_seat_id'))
+        if not all(isinstance(value, str) and value for value in (claim, request, reply, sender)):
+            return None
+        if not _fetchone(conn,
+                         'SELECT 1 FROM verification_requests v JOIN relays c ON c.id=v.claim_relay_id'
+                         ' WHERE c.project_id=? AND v.claim_relay_id=? AND v.request_relay_id=?'
+                         ' AND v.reviewer_seat_id=?', (project_id, claim, request, sender)):
+            return None
+        interrupted = {'claim_relay_id': claim, 'reply_relay_id': reply}
+
+        def apply(_at):
+            _execute(conn, 'INSERT INTO verification_answers (claim_relay_id, request_relay_id, reply_relay_id,'
+                           " sender_seat_id, verdict, project_id, chain_id, event_number)"
+                           " VALUES (?, ?, ?, ?, 'interrupted', ?, ?, ?)",
+                     (claim, request, reply, sender, project_id, chain_id, entry.number))
+
+        return ('answer', entry.number), 'verification-interrupted', interrupted, apply
+    return None
+
+
+def settle_open(conn, project_id: str, chain_id: str, *, answer_no: bool = False) -> Settlement:
+    """Decide open numbers under Store's write lock, without committing or raising notices."""
+    _require_transaction(conn)
+    with _mark_mutex:
+        highest = _check_current(conn, project_id, chain_id)
+        head = approval_seal.counter_head(project_id, chain_id)
+        numbers = tuple(range(highest + 1, head + 1))
+        if not numbers:
+            return Settlement('nothing-open', (), (), ())
+        entries = approval_seal.reservations_above(project_id, chain_id, highest)
+        readable = tuple(entry for entry in entries if isinstance(entry, ReservationEntry))
+        effects = ()
+        if not answer_no:
+            kinds = _settlement_shape(entries, numbers)
+            if kinds is None:
+                return Settlement('question', numbers, readable, ())
+            if KINDS[kinds[0]] == 'removing' and len(entries) == len(kinds):
+                effects = tuple(_settlement_effect(conn, project_id, chain_id, entry) for entry in entries)
+                if any(effect is None for effect in effects) or len({effect[0] for effect in effects}) != len(effects):
+                    return Settlement('question', numbers, readable, ())
+        if effects:
+            for entry, (_, kind, payload, apply) in zip(entries, effects):
+                if kind != 'verification-interrupted':
+                    apply(_at_ms())
+                _write_event(conn, project_id, chain_id, entry.number, kind, jcs_encode(payload))
+                if kind == 'verification-interrupted':
+                    # The interrupted answer has an immediate FK to this event.
+                    apply(_at_ms())
+        else:
+            for number in numbers:
+                _write_event(conn, project_id, chain_id, number, 'void', b'{}')
+        rows = events_after(conn, project_id, chain_id, highest)
+        return Settlement('rolled-forward' if effects else 'voided', numbers, readable, rows)
 
 
 def commit(conn, *, transaction: AttemptToken | None = None) -> None:
@@ -476,6 +622,12 @@ def record(conn, project_id, kind, payload, *, declared_kinds: tuple[str, ...] |
         raise ValueError('event payload must be an object')
     canonical = jcs_encode(payload)
     subject = payload.get(_SUBJECT_FIELDS[kind], project_id)
+    if kind == 'branch-bound' and all(isinstance(payload.get(field), str)
+                                     for field in ('branch', 'bundle_id')):
+        bundle_id = payload['bundle_id']
+        bundle = _fetchone(conn, 'SELECT name FROM bundles WHERE id=? AND project_id=?',
+                           (bundle_id, project_id))
+        subject = f"{payload['branch']} ({bundle[0] if bundle else bundle_id})"
     if first and custody is not None:
         with _mark_mutex:
             custody.token = turn.token

@@ -3132,7 +3132,7 @@ class TestAuthoritySetupTrace(unittest.TestCase):
         pattern = re.compile(r'^\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', re.I)
         for name in ('test_claims.py', 'test_slips.py', 'test_authority_v3.py', 'lineage_tier.py',
                      'test_records_core.py', 'test_records_commit.py', 'test_records_custody.py',
-                     'test_records_slips.py', 'test_records_claims.py'):
+                     'test_records_slips.py', 'test_records_claims.py', 'test_records_settlement.py'):
             path = Path(__file__).with_name(name)
             self.assertTrue(path.is_file(), 'missing Authority fixture module: ' + name)
             for node in ast.walk(ast.parse(path.read_text())):

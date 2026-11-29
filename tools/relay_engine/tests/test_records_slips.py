@@ -231,6 +231,42 @@ class RecordsSlipTests(RecordsStore):
             signal.assert_not_called()
             drain.assert_not_called()
 
+    def assert_start_finishes_without_void_raise(self, scenario):
+        self.doCleanups()
+        self.setUp()
+        sid = self.issued_slip()
+        snapshot = self.snapshot()
+        void = approvals.void_own_open
+        def postpone(*args, **kwargs):
+            if kwargs["occasion"] == "prompt":
+                raise approvals.RecordsFault("fixture-prompt-unavailable")
+            return void(*args, **kwargs)
+        drain = approval_seal.drain
+        def unsafe_drain(project, chain, *, through):
+            if scenario == "copy-during-drain":
+                put_back_in_place(self.path, snapshot)
+                # A drain choosing its frontier from the copied ledger would raise only to here.
+                through = self.events()[-1].number
+                return drain(project, chain, through=through)
+        with mock.patch.object(approval_seal, "drain", side_effect=unsafe_drain):
+            if scenario == "running":
+                with self.fail_revoke_commit(postpone=postpone), self.assertRaises(approvals.OutcomeUnknown):
+                    self.revoke(sid)
+                with self.turn():
+                    approvals.void_own_open(self.conn, PROJECT, occasion="running")
+                    approvals.commit(self.conn)
+            else:
+                with self.fail_revoke_commit():
+                    self.assertEqual(self.revoke(sid).outcome, "held")
+        if scenario != "copy-during-drain":
+            put_back_in_place(self.path, snapshot)
+        crash(self)
+        attach_renderer(self, PROJECT, self.path)
+        settlement = StoreSteps(self).start(PROJECT)
+        self.assertEqual(settlement.outcome, "rolled-forward")
+        self.assertEqual(self.state(sid), "revoked")
+        self.assertEqual([row[:2] for row in self.notices()], [("settlement_finished", "start")])
+
     def test_failed_answer_waits_for_raise(self):
         sid = self.issued_slip()
         snapshot = self.snapshot()
@@ -251,6 +287,7 @@ class RecordsSlipTests(RecordsStore):
         self.assertEqual(approval_seal.rendered_through(PROJECT, self.chain), observed[0])
         self.assertEqual(self.notices(), [])
         self.assert_restart_refuses(snapshot)
+        self.assert_start_finishes_without_void_raise("prompt")
 
     def test_running_void_gives_one_notice(self):
         sid = self.issued_slip()
@@ -269,6 +306,7 @@ class RecordsSlipTests(RecordsStore):
         self.assertEqual(len(self.notices()), 1)
         self.assertEqual(approval_seal.rendered_through(PROJECT, self.chain), n)
         self.assert_restart_refuses(snapshot)
+        self.assert_start_finishes_without_void_raise("running")
 
     def test_drain_failure_still_answers_failed(self):
         sid = self.issued_slip()
@@ -296,6 +334,7 @@ class RecordsSlipTests(RecordsStore):
         with self.turn():
             self.assertEqual(self.entry().code, "authority.store-reverted")
         self.assert_restart_refuses(snapshot, before_start=False)
+        self.assert_start_finishes_without_void_raise("copy-during-drain")
 
     def test_record_failure_after_release_refuses_commit(self):
         self.issued_slip()

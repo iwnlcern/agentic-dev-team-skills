@@ -3,7 +3,7 @@
 from contextlib import closing
 import sqlite3
 
-from relay_engine import approval_seal, approvals
+from relay_engine import approval_seal, approvals, lifecycle_outbox
 from relay_engine.tests import records_seal
 from relay_engine.tests.test_slips import SlipStore
 
@@ -53,8 +53,25 @@ class StoreSteps:
         conn.execute("BEGIN IMMEDIATE").close()
         try:
             approvals.check_current(conn, project_id)
-            approvals.note_settlement(conn, project_id, approval_seal.current_chain(project_id))
+            chain_id = approval_seal.current_chain(project_id)
+            settlement = approvals.settle_open(conn, project_id, chain_id)
+            if settlement.outcome == "question":
+                return settlement
+            if settlement.entries:
+                entries = settlement.entries
+                lifecycle_outbox.append_settlement_row(
+                    conn, project_id=project_id,
+                    outcome="finished" if settlement.outcome == "rolled-forward" else "undone",
+                    occasion="start", chain_id=chain_id,
+                    runtime_instance_id=entries[0].runtime_instance_id,
+                    transaction_ordinal=entries[0].transaction,
+                    events=tuple(lifecycle_outbox.SettledEvent(
+                        entry.number, entry.kind, entry.subject) for entry in entries),
+                    committed_at_ms=approvals._at_ms(),
+                )
+            approvals.note_settlement(conn, project_id, chain_id)
             approvals.commit(conn)
+            return settlement
         finally:
             if conn.in_transaction:
                 conn.rollback()

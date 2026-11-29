@@ -761,14 +761,19 @@ def act_entry(conn, seat_id, effect, now_ms):
             if seat is not None:
                 project_id = seat[1]
                 try:
-                    approvals.check_current(conn, project_id)
+                    approvals._check_act(conn, project_id)
                 except SealUnusable:
                     pass
-                except approvals.RecordsFault:
+                except approvals.RecordsFault as fault:
                     conn.execute('RELEASE authority_act')
-                    return slips._answer('store-reverted',
-                                         strings.render('error-authority-store-reverted-cause',
-                                                        project=project_id), 'operator')
+                    if fault.cause == 'authority.reservation-unresolved':
+                        return slips._answer(
+                            'reservation-unresolved', strings.render(
+                                'error-authority-reservation-unresolved-cause', project=project_id),
+                            'operator')
+                    return slips._answer(
+                        'store-reverted', strings.render(
+                            'error-authority-store-reverted-cause', project=project_id), 'operator')
             before = binding() if effect.kind == 'commit' else None
             answer = slips.act(conn, seat_id, effect, now_ms, digest=working_copy_digest)
             after = (binding() if effect.kind == 'commit' and before is None
