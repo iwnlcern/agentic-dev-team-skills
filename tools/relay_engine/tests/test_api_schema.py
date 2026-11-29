@@ -890,7 +890,7 @@ class TestGeneratedConsumers(unittest.TestCase):
         self.assertEqual(manifest['schema_byte_count'], str(artifact.byte_count))
         self.assertEqual(manifest['protocol'], '3.0')
         self.assertEqual(manifest['operations'], [
-            'operator.terminal-act', 'operator.terminal-challenge',
+            'console.open-at', 'operator.terminal-act', 'operator.terminal-challenge',
             'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema', 'queue.answer', 'queue.dismiss',
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
             'queue.withdraw', 'relay.inbox', 'relay.read', 'relay.submit', 'seat.identify', 'session.end',

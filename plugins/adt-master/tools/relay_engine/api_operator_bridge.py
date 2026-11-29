@@ -76,7 +76,9 @@ _LAUNCH_PAGE = 'open.html'
 _PAGE_PREFIX = (b'<!doctype html><meta name="referrer" content="no-referrer">'
                 b'<meta http-equiv="refresh" content="0;url=')
 _PAGE_SUFFIX = b'">'
-_PAGE_URL = re.compile(rb'http://127\.0\.0\.1:([1-9][0-9]{0,4})/#launch=[A-Za-z0-9_-]{43}')
+_ITEM_ID = rb'[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+_PAGE_URL = re.compile(rb'http://127\.0\.0\.1:([1-9][0-9]{0,4})/#launch=[A-Za-z0-9_-]{43}'
+                       rb'(?:&item=' + _ITEM_ID + rb')?')
 _SECRET = re.compile(r'[A-Za-z0-9_-]{43}')
 
 
@@ -210,9 +212,9 @@ class _LaunchPage:
             except IsADirectoryError:
                 os.rmdir(name, dir_fd=directory)
 
-    def _rotate(self, directory, now):
+    def _rotate(self, directory, now, *, item_id=None):
         try:
-            return self._publish(directory, now)
+            return self._publish(directory, now, item_id=item_id)
         except (OSError, ValueError):
             with self._state:
                 if self._page_secret not in self._secrets:
@@ -220,12 +222,14 @@ class _LaunchPage:
             self._discard_stale(directory)
             raise
 
-    def _publish(self, directory, now):
+    def _publish(self, directory, now, *, item_id=None):
         status = self._page_status(directory)
         if status is not None and not _private_launch_file(status):
             raise ValueError('unsafe_launch_page')
         secret = _LaunchSecret(_new_secret(), now)
         address = f'{self._origin}/#launch={secret.value}'.encode('ascii')
+        if item_id is not None:
+            address += b'&item=' + item_id
         temporary = '.open-' + secrets.token_hex(16)
         with self._state:
             if self._dir is None:
@@ -300,6 +304,10 @@ class _LaunchPage:
         with self._operation() as directory:
             if directory is not None:
                 self._refresh(directory, self._clock_ms())
+
+    def open_at(self, item_id: bytes) -> bool:
+        with self._operation() as directory:
+            return directory is not None and self._rotate(directory, self._clock_ms(), item_id=item_id)
 
     def consume(self, value):
         if type(value) is not str or not _SECRET.fullmatch(value):
@@ -418,6 +426,15 @@ class OperatorBridge:
             if server.launch_page is not None:
                 server.launch_page.close()
             return True
+
+    def open_at(self, item_id: str) -> str:
+        data = item_id.encode('ascii')
+        if re.fullmatch(_ITEM_ID, data) is None:
+            raise ValueError('invalid_item_id')
+        server = self._server
+        if server is None or server.launch_page is None or not server.launch_page.open_at(data):
+            raise OSError('launch_page_unavailable')
+        return os.path.abspath(Path(self._launch_runtime_dir) / _LAUNCH_PAGE)
 
     def consume_launch(self, value: str) -> bool:
         server = self._server

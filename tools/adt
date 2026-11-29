@@ -434,10 +434,30 @@ def _report_incomplete_stop(instance, origin, holder, reason):
           f'holder={holder} outstanding={reason}', file=sys.stderr, flush=True)
 
 
-def console_open(ready_path: str, *, print_only: bool, run: Callable = subprocess.run) -> int:
+def console_open(ready_path: str, *, print_only: bool, run: Callable = subprocess.run,
+                 item_id: str | None = None, client: ApiClient | None = None) -> int:
+    if item_id is not None:
+        path = Path(ready_path).with_name('open.html')
+        try:
+            answer = client.call('console.open-at', {'item_id': item_id})
+        except (LocalRefusal, EndpointUnavailable) as exc:
+            reason = exc.kind if isinstance(exc, LocalRefusal) else exc.outcome
+            print(f'The engine for this store could not be reached ({reason}). Nothing was opened.',
+                  file=sys.stderr)
+            return 1
+        finally:
+            client.close()
+        if isinstance(answer, ApiErrorValue):
+            print(f'The engine refused item {item_id} ({answer.code}). Nothing was opened.',
+                  file=sys.stderr)
+            return 1
+        if not isinstance(answer, Mapping) or dict(answer) != {'path': str(path)} or not path.is_absolute():
+            print('The engine answered with an unexpected file. Nothing was opened.', file=sys.stderr)
+            return 1
     try:
-        ready = read_ready_file(ready_path)
-        path = Path(ready.path).with_name('open.html')
+        if item_id is None:
+            ready = read_ready_file(ready_path)
+            path = Path(ready.path).with_name('open.html')
         status = path.lstat()
         if not _private_launch_file(status):
             raise ValueError('unsafe_launch_page')
@@ -462,8 +482,9 @@ def console_open(ready_path: str, *, print_only: bool, run: Callable = subproces
 
 
 def _console_open_selected(args: argparse.Namespace) -> int:
+    options = {} if args.item is None else {'keep_client': True}
     if args.ready is not None:
-        target = lifecycle_paths.ready_target(args.ready)
+        target = lifecycle_paths.ready_target(args.ready, **options)
         if isinstance(target, lifecycle_paths.ReadyFileInvalid):
             print('The Console launch page could not be opened.', file=sys.stderr)
             return 1
@@ -472,17 +493,19 @@ def _console_open_selected(args: argparse.Namespace) -> int:
                   'wait a moment and run this command again. Otherwise check the operator launch terminal '
                   'for the refusal.', file=sys.stderr)
             return 1
-        return console_open(target.ready_path, print_only=args.print_only)
+        return console_open(target.ready_path, print_only=args.print_only,
+                            item_id=args.item, client=target.client)
 
     root = args.store_root if args.store_root is not None else str(store_layout.production_root())
-    target = lifecycle_paths.console_target(root)
+    target = lifecycle_paths.console_target(root, **options)
     if isinstance(target, lifecycle_paths.ConsoleTargetUnavailable):
         remedy = f'adt engine run --store-root {shlex.quote(root)} --project-id PROJECT'
         print('The selected Store is unavailable for Console. Check the operator launch terminal '
               f'for the refusal. When the Store is eligible, run {remedy} with its selected project ID.',
               file=sys.stderr)
         return 1 if target.reason == 'identity_unavailable' else 75
-    return console_open(target.ready_path, print_only=args.print_only)
+    return console_open(target.ready_path, print_only=args.print_only,
+                            item_id=args.item, client=target.client)
 
 
 def console_group(extra: Sequence[Callable[[argparse._SubParsersAction], None]] = ()) -> CommandGroup:
@@ -493,6 +516,7 @@ def console_group(extra: Sequence[Callable[[argparse._SubParsersAction], None]] 
         target = launch.add_mutually_exclusive_group()
         target.add_argument('--ready')
         target.add_argument('--store-root')
+        launch.add_argument('--item')
         launch.add_argument('--print', dest='print_only', action='store_true')
         launch.set_defaults(handler=_console_open_selected)
         for extend in extra:

@@ -1,7 +1,7 @@
 """Explicit foreground API serving for one project, with bounded request reads."""
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import io
 import json
 import os
@@ -897,6 +897,9 @@ class ApiService:
             context = ServiceContext(result.port, self.clock, self.store_root, self.project_id)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
+            platform_port = owner_ports.get('platform')
+            if isinstance(platform_port, api_platform.PlatformPort):
+                owner_ports['platform'] = replace(platform_port, open_at=self._open_console_at)
             self._queue = (owner_ports.get('console')
                            if serving and self.bridge_port is not None else None)
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
@@ -1024,6 +1027,12 @@ class ApiService:
         if not self._admits():
             raise ConnectionError('bridge is stopping')
         return self._dispatch(state, request, principal=principal)
+
+    def _open_console_at(self, item_id: str) -> str:
+        bridge = self._bridge
+        if bridge is None:
+            raise OSError('launch_page_unavailable')
+        return bridge.open_at(item_id)
 
     def _start_bridge(self, instance_id, store_id, artifact):
         from relay_engine import api_operator_bridge

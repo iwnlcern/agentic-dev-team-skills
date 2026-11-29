@@ -248,8 +248,8 @@ def discovery_definitions() -> DefinitionGraph:
     return DefinitionGraph(types, operations, TypeRef("ApiError"))
 
 
-def platform_definitions() -> DefinitionGraph:
-    """Discovery plus the native session operations, without runtime imports."""
+def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
+    """Native Platform definitions without runtime imports. Open-at requires the Queue's ItemId."""
     base = discovery_definitions()
     def record(name, fields):
         return TypeDef(name, Record(tuple(FieldDef(field, TypeRef(ref)) for field, ref in fields)))
@@ -290,6 +290,11 @@ def platform_definitions() -> DefinitionGraph:
         ('session.sign-in', 'SessionSignInArgs', 'SessionSignInResult', 'session_write', 'operation_key'),
         ('session.resume', 'SessionResumeArgs', 'SessionResumeResult', 'connection_binding', 'read_repeat'),
         ('session.end', 'SessionEndArgs', 'SessionEndResult', 'session_write', 'operation_key')))
+    if include_open_at:
+        types += (record('ConsoleOpenAtArgs', (('item_id', 'ItemId'),)),
+                  record('ConsoleOpenAtResult', (('path', 'Utf8'),)))
+        operations += (OperationDef('console.open-at', TypeRef('ConsoleOpenAtArgs'), TypeRef('ConsoleOpenAtResult'),
+                                    TypeRef('ApiError'), 'unsigned', 'session_write', 'none', 'none'),)
     return DefinitionGraph(base.types + types, base.operations + operations + (
         OperationDef('relay.submit', TypeRef('SubmitArgs'), TypeRef('SubmitResult'), TypeRef('ApiError'),
                      'seat_session', 'relay_admission', 'submission_key', 'none'),), base.error_ref)
