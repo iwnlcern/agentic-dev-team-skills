@@ -1,6 +1,7 @@
 """The window-record tier and Platform's unchanged credential precedence."""
 import ast
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 import importlib
 import importlib.util
 import io
@@ -90,7 +91,7 @@ class ResolverTests(unittest.TestCase):
     def test_resolver_empty_when_not_connected(self):
         self.assertIsNone(self.session())
         self.connected()
-        window_record.mark_not_connected(self.record.window_key, home=self.home)
+        window_record.write(replace(self.record, connected=False), home=self.home)
         self.assertIsNone(self.session())
         self.connected()
         path = self.home / ".adt" / "windows" / f"{self.record.window_key}.json"

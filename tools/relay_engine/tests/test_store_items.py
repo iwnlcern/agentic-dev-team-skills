@@ -66,3 +66,30 @@ class TestStoreItems(unittest.TestCase):
             store_items.ensure_raise(conn, **replay_key, fields={'a': 'changed'}, at_ms=30)
         self.assertIn(str(saved), str(caught.exception))
         self.assertEqual(store_items.read_item(conn, saved).fields, {'a': '1', 'b': '2'})
+
+    def test_lowest_unended_raise_covers_both_scopes(self):
+        from relay_engine import store_items
+
+        conn = sqlite3.connect(':memory:')
+        self.addCleanup(conn.close)
+        catalogue.init_catalogue(conn)
+        kind = 'report_awaiting_confirmation'
+        project = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+
+        def raise_item(subject, scope, item_kind=kind):
+            return store_items.write_raise(
+                conn, kind=item_kind, subject=subject, project_id=scope, fields={}, at_ms=1)
+
+        ended = raise_item('ended', project)
+        store_items.write_end(conn, raise_id=ended, fields={}, at_ms=2)
+        raise_item('other project', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb')
+        raise_item('other kind', project, 'restore_command_started')
+        first = raise_item('store', None)
+        second = raise_item('project', project)
+        read = getattr(store_items, 'lowest_unended_raise', None)
+        self.assertIsNotNone(read, 'lowest_unended_raise is missing')
+        self.assertEqual(read(conn, kind=kind, project_id=project), first)
+        store_items.write_end(conn, raise_id=first, fields={}, at_ms=3)
+        self.assertEqual(read(conn, kind=kind, project_id=project), second)
+        store_items.write_end(conn, raise_id=second, fields={}, at_ms=4)
+        self.assertIsNone(read(conn, kind=kind, project_id=project))

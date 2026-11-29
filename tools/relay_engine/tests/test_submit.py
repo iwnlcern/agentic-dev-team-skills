@@ -106,6 +106,17 @@ def draft(kind="SITREP", to="v3-engine.planner", needs="none", subject="s", bund
     return ("\n".join(lines) + "\n\n" + body).encode("utf-8")
 
 
+class ReportParentDiagnostics(unittest.TestCase):
+    def test_report_parent_diagnostics_render_line_and_spelling(self):
+        for code in ("E-PARENT-WRONG-KIND", "E-PARENT-NOT-GRANT"):
+            with self.subTest(code=code):
+                error = errors.error_for(code, line=4, value="#17")
+                self.assertEqual((error.code, error.cls, error.params), (code, "integrity",
+                                 {"line": 4, "value": "#17"}))
+                self.assertIn("line 4: PARENT #17", error.cause)
+                self.assertTrue(errors.explain_for(code))
+
+
 class Store(unittest.TestCase):
     def setUp(self):
         self.conn = sqlite3.connect(":memory:")
@@ -620,6 +631,36 @@ class TestProjectScope(Store):  # PR-3 fold S5: one witness per project filter
         self.assertEqual([row[0] for row in self.conn.execute(
             "SELECT target_relay_id FROM edges WHERE from_relay_id = ? ORDER BY ordinal",
             (cites.relay_id,))], [q2.relay_id, p2.relay_id, p2.relay_id])
+
+    def test_ref_suffix_is_the_project_name(self):
+        project_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        name = "handle-repro"
+        self.conn.execute("INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)",
+                          (project_id, name))
+        self.conn.execute(
+            "INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
+            " VALUES ('t-ref', ?, 'v3-engine', 'pair', 1, 'operator')", (project_id,))
+        self.conn.executemany(
+            "INSERT INTO seats (id, team_instance_id, role, state) VALUES (?, 't-ref', ?, 'vacant')",
+            [("ref-planner", "planner"), ("ref-implementer", "implementer")])
+        self.conn.commit()
+        self.directory = submit.TableDirectory(self.conn, project_id)
+        sender = submit.SeatRef("ref-planner", PLANNER.address, "planner", "t-ref", project_id)
+        to = IMPL.address
+        self.submit(draft(to=to))
+        p2 = self.submit(draft(to=to))
+        self.submit(draft(to=to), sender=sender)
+        named2 = self.submit(draft(to=to), sender=sender)
+        cited = self.submit(draft(to=to, refs=(f"#2@{name}", "#2@p")), sender=sender)
+        self.assertEqual(self.conn.execute(
+            "SELECT target_relay_id FROM edges WHERE from_relay_id = ? ORDER BY ordinal",
+            (cited.relay_id,)).fetchall(), [(named2.relay_id,), (p2.relay_id,)])
+        for target, reason in (("#1@zz", "no project zz"),
+                               (f"#9@{name}", f"no relay #9 in project {name}")):
+            with self.subTest(target=target):
+                error = self.refused("E-REF-UNRESOLVED", draft(to=to, refs=(target,)),
+                                     sender=sender)
+                self.assertEqual(error.params["reason"], reason)
 
     def review_with_finding(self, requester, reviewer, to):
         with tempfile.NamedTemporaryFile(delete=False) as handle:

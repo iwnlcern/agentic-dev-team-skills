@@ -1,11 +1,18 @@
 """v3 relay header: field registry, the one parser, and its refusal codes (DD-v3-engine § 3, § 5)."""
 
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
 import time
 import unittest
+from unittest.mock import patch
 
 from relay_engine import addresses
 from relay_engine import errors
-from relay_engine import header
+from relay_engine import header, strings
 
 
 BASE = [
@@ -707,3 +714,116 @@ class TestRepositoryField(Refused):
     def test_repo_second_line(self):
         data = self.impl("bivpak").replace(b"\n\n", b"\nREPO: bivpak\n\n", 1)
         self.refused(data, "E-HEADER-DUPLICATE", line=7)
+
+
+class TestReference(unittest.TestCase):
+    def test_reference_cli_deterministic(self):
+        relay = Path(header.__file__).resolve().parents[1] / "relay"
+        outputs = []
+        for seed in ("1", "9821"):
+            env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONIOENCODING="utf-8")
+            process = subprocess.run(
+                [sys.executable, "-B", str(relay), "reference"], env=env,
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr.decode("utf-8"))
+            self.assertEqual(process.stderr, b"")
+            outputs.append(process.stdout)
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], (header.render_reference() + "\n").encode("utf-8"))
+
+    def test_reference_contains_registered_items_and_text(self):
+        data = header.schema()
+        self.assertEqual(json.loads(json.dumps(data)), data)
+        self.assertEqual(data["fields"], [
+            {"name": field.name, "count": field.count,
+             "kinds": None if field.kinds is None else sorted(field.kinds)}
+            for field in header.FIELDS
+        ])
+        self.assertEqual(data["enums"], {
+            "KIND": sorted(header.KINDS), "NEEDS": sorted(header.NEEDS),
+            "VERDICT": {kind: sorted(values) for kind, values in header.VERDICTS.items()},
+            "FINDING.kind": sorted(header.FINDING_KINDS),
+            "FINDING.severity": sorted(header.SEVERITIES),
+            "RESOLVE.outcome": sorted(header.RESOLUTIONS),
+        })
+        specs = {(code, None): item for code, item in errors.ERRORS.items()}
+        specs.update(errors.ERROR_VARIANTS)
+        self.assertEqual(len(data["codes"]), len(specs))
+        self.assertEqual({
+            (row["code"], row["variant"]): (row["class"], row["cause"], row["remedy"])
+            for row in data["codes"]
+        }, {
+            identity: (item.cls, strings.INVENTORY[item.cause_key],
+                       strings.INVENTORY[item.remedy_key])
+            for identity, item in specs.items()
+        })
+
+    def test_reference_tracks_catalogue(self):
+        code = "E-PARENT-UNKNOWN"
+        key = errors.ERRORS[code].remedy_key
+        before = header.render_reference()
+        sentinel = "request the newly registered remedy"
+        with patch.dict(strings.INVENTORY, {key: sentinel}):
+            after = header.render_reference()
+            item = next(row for row in header.schema()["codes"]
+                        if row["code"] == code and row["variant"] is None)
+            self.assertEqual(item["remedy"], sentinel)
+        self.assertNotEqual(before, after)
+        self.assertIn("  remedy: " + sentinel, after.splitlines())
+        self.assertEqual(before, header.render_reference())
+
+    def test_reference_avoids_banned_words(self):
+        from relay_engine.tests.test_e2e_chain import _occurrences
+
+        text = [("reference", header.render_reference())]
+        for pattern in (r"sqlite", r"database", r"ledger", r"\bauth\b|\btoken\b",
+                        r"fallback|authoring mode",
+                        r"credential|tamper-proof|prevents|guarantees exclusivity"):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(_occurrences(pattern, text), [])
+        allowed = {"  remedy: " + strings.INVENTORY[key]
+                   for key in ("error-daemon-down-remedy", "error-no-root-unstarted-remedy")}
+        for line in text[0][1].splitlines():
+            if _occurrences(r"hand(?:-|[ \t]+)?relay", [("line", line)]):
+                self.assertIn(line, allowed)
+
+    def test_reference_items_exactly_match_schema(self):
+        text = header.render_reference()
+        titles = ("\n\nFields\n", "\n\nValues\n", "\n\nCodes\n")
+        _, fields = text.split(titles[0])
+        fields, values = fields.split(titles[1])
+        values, codes = values.split(titles[2])
+        data = header.schema()
+        field_pattern = re.compile(r"(\w+): (required|optional|repeatable), on (.+)")
+        count_by_word = {"required": "1", "optional": "0-1", "repeatable": "0-n"}
+        parsed_fields = []
+        for line in fields.splitlines():
+            name, count, kinds = field_pattern.fullmatch(line).groups()
+            parsed_fields.append({"name": name, "count": count_by_word[count],
+                                  "kinds": None if kinds == "any kind" else kinds.split(", ")})
+        self.assertCountEqual(parsed_fields, data["fields"])
+        enum_labels = {"KIND values": "KIND", "NEEDS values": "NEEDS",
+                       "FINDING kinds": "FINDING.kind",
+                       "FINDING severities": "FINDING.severity",
+                       "RESOLVE outcomes": "RESOLVE.outcome"}
+        expected_values = [(label, data["enums"][key]) for label, key in enum_labels.items()]
+        expected_values.extend(("VERDICT values on " + kind, items)
+                               for kind, items in data["enums"]["VERDICT"].items())
+        self.assertCountEqual([(name, fields.split(", ")) for name, fields in
+                               (line.split(": ", 1) for line in values.splitlines())],
+                              expected_values)
+        entries = re.split(r"\n(?=[^ \n])", codes)
+        parsed = []
+        for entry in entries:
+            heading, cause, remedy, *extra = entry.splitlines()
+            code, variant, cls = re.fullmatch(
+                r"(\S+)(?:, variant (\S+))? \[(\w+)\]", heading).groups()
+            self.assertTrue(cause.startswith("  cause: "), entry)
+            self.assertTrue(remedy.startswith("  remedy: "), entry)
+            self.assertLessEqual(len(extra), 1, entry)
+            if extra:
+                self.assertTrue(extra[0].startswith("  explanation: "), entry)
+            parsed.append((code, variant, cls, cause[9:], remedy[10:]))
+        self.assertCountEqual(parsed, [(item["code"], item["variant"], item["class"],
+                                        item["cause"], item["remedy"]) for item in data["codes"]])

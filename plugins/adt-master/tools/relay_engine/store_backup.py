@@ -1,6 +1,6 @@
 """Consistent, evidence-pinned backups inside the caller's declared turn."""
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -12,7 +12,9 @@ import os
 import stat
 import shutil
 import sqlite3
+import tempfile
 import time
+from typing import Literal
 import uuid
 
 from relay_engine import store_evidence, store_layout, store_steps, version
@@ -337,6 +339,18 @@ class RestoreRefused(Exception):
         super().__init__(f'restore refused: {reason}: {detail}')
 
 
+def kill_line(holder: str, pid: int) -> str | None:
+    prefix = f'If it never finishes, you can end it with: kill {pid}. '
+    if holder == 'adt store restore':
+        return (prefix + 'If it had begun replacing the store, run it again and it finishes the restore; '
+                'the engine does not start until it has. If it had not, the store is as it was.')
+    if holder == 'adt store migrate start':
+        return prefix + 'Whatever it had already finished stays done.'
+    if holder in ('adt store migrate continue', 'adt store migrate undo', 'adt store unmark'):
+        return prefix + 'This command keeps a journal: run it again and it carries on from where it stopped.'
+    return None
+
+
 @dataclass(frozen=True)
 class RestoreLoss:
     project_id: str
@@ -497,6 +511,61 @@ def open_restores(root) -> tuple[str, ...]:
     return tuple(opened)
 
 
+@dataclass(frozen=True)
+class UnfinishedRestore:
+    recovery_job_id: str
+    backup: str
+
+
+class RestoreAmbiguous(Exception):
+    def __init__(self, job_ids: tuple[str, ...]):
+        self.job_ids = job_ids
+        super().__init__('multiple unfinished restores: ' + ', '.join(job_ids))
+
+
+def unfinished_restore(root) -> UnfinishedRestore | None:
+    root = Path(root)
+    unfinished = []
+    for job in open_restores(root):
+        records, _ = _probe_restore(root, root / 'recovery' / job)
+        if 'restore-swap' in records and 'restore-done' not in records:
+            unfinished.append(UnfinishedRestore(job, records['restore-start']['backup']))
+    if len(unfinished) > 1:
+        raise RestoreAmbiguous(tuple(row.recovery_job_id for row in unfinished))
+    return unfinished[0] if unfinished else None
+
+
+def _close_held(root, recovery_job_id: str, outcome: Literal['declined', 'closed']) -> None:
+    if outcome not in ('declined', 'closed'):
+        raise ValueError('unknown restore close outcome')
+    job_id = store_layout._canonical_job(recovery_job_id)
+    folder = root / 'recovery' / job_id
+    records, last = _probe_restore(root, folder)
+    if 'restore-swap' in records:
+        raise ValueError(f'cannot close restore {job_id} after its swap began')
+    start = records.get('restore-start')
+    if start is None or _abandoned(job_id, records, last):
+        return
+    if start.get('job_id') != job_id:
+        raise ValueError(f'restore journal does not name its job: {job_id}')
+    with closing(store_steps.open_journal(folder)) as journal:
+        if 'restore-close' not in records:
+            journal.checkpoint('restore-close', {'outcome': outcome})
+        for path in (folder / 'store', folder / 'observed', *sorted(folder.glob('observe-work-*'))):
+            if os.path.lexists(path):
+                _restore_parents(path / 'unused', folder)
+                shutil.rmtree(path)
+        store_evidence._sync_dir(folder)
+        journal.checkpoint('restore-abandoned', dict(
+            job_id=job_id, start_sha256=hashlib.sha256(_canonical_restore(start)).hexdigest()))
+
+
+def close_restore(root, recovery_job_id: str, outcome: Literal['declined', 'closed']) -> None:
+    root = store_layout.resolve_root(root)
+    with jobs_lock(root):
+        _close_held(root, recovery_job_id, outcome)
+
+
 def _open_undo(root, store_id):
     migrations = root / 'migrations'
     if not migrations.is_dir() or migrations.is_symlink():
@@ -549,9 +618,65 @@ def _restore_file_stat(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _restore_observation(root, job_path):
+@dataclass(frozen=True)
+class LiveProbe:
+    mode: Literal['readable', 'lost']
+    store_id: str | None
+    hold_job_id: str | None
+    error: str | None
+
+
+def _classify_live_copy(folder) -> LiveProbe:
     from relay_engine import catalogue, errors
 
+    path = folder / _RESTORE_CATALOGUE[0]
+    with ExitStack() as stack:
+        try:
+            cat = stack.enter_context(closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)))
+            catalogue._require_matching(cat)
+            (store_id,), = _rows(cat, 'SELECT store_id FROM catalogue_identity WHERE id=1')
+        except (sqlite3.Error, errors.EngineError, ValueError) as exc:
+            return LiveProbe('lost', None, None, str(exc))
+        # A failed hold read is not proof that a readable store is lost.
+        holds = _rows(cat, 'SELECT job_id FROM maintenance_holds ORDER BY job_id LIMIT 1')
+    return LiveProbe('readable', store_id, holds[0][0] if holds else None, None)
+
+
+def _probe_scratch_parent(root):
+    env = (os.environ.get(name) for name in ('TMPDIR', 'TEMP', 'TMP'))
+    candidates = (*env, '/tmp', '/var/tmp', '/usr/tmp')
+    for candidate in candidates:
+        if candidate and os.path.isabs(candidate) and os.path.isdir(candidate):
+            parent = Path(candidate).resolve()
+            if not parent.is_relative_to(root):
+                return parent
+            break
+    else:
+        candidate = 'no absolute scratch directory'
+    raise store_steps.FenceBreach('scratch outside the store', 'scratch outside the store', candidate)
+
+
+def probe_live(root) -> LiveProbe:
+    """Classify a stopped catalogue and any committed WAL without opening it in SQLite."""
+    root = store_layout.resolve_root(root)
+    main, wal, _ = _RESTORE_CATALOGUE
+    stats = {name: _restore_file_stat(root / name) for name in _RESTORE_CATALOGUE}
+    if stats[main] is None:
+        return LiveProbe('lost', None, None, 'live catalogue is missing')
+    parent = _probe_scratch_parent(root)
+    with tempfile.TemporaryDirectory(dir=parent) as scratch:
+        folder = Path(scratch)
+        for name in (main, wal):
+            if stats[name] is not None:
+                with (root / name).open('rb') as source, (folder / name).open('xb') as copy:
+                    shutil.copyfileobj(source, copy)
+        for name, before in stats.items():
+            if _restore_file_stat(root / name) != before:
+                raise store_steps.FenceBreach(before, before, str(root / name))
+        return _classify_live_copy(folder)
+
+
+def _restore_observation(root, job_path):
     partial, observed = job_path / 'observed.partial', job_path / 'observed'
     for path in (partial, observed, *job_path.glob('observe-work-*')):
         if os.path.lexists(path):
@@ -602,23 +727,19 @@ def _restore_observation(root, job_path):
 
     work = work_copy()
     try:
-        try:
-            catalogue_file = work / _RESTORE_CATALOGUE[0]
-            with closing(sqlite3.connect(catalogue_file.as_uri() + '?mode=rw', uri=True)) as cat:
-                catalogue._require_matching(cat)
-                (store_id,), = _rows(cat, 'SELECT store_id FROM catalogue_identity WHERE id=1')
-        except (sqlite3.Error, errors.EngineError, ValueError) as exc:
-            return dict(mode='lost', observed=copies, observation_error=str(exc),
-                        lost_members=lost_members)
+        probe = _classify_live_copy(work)
     finally:
         shutil.rmtree(work)
+    if probe.mode == 'lost':
+        return dict(mode='lost', observed=copies, observation_error=probe.error,
+                    lost_members=lost_members)
+    if probe.hold_job_id is not None:
+        raise RestoreRefused('job-open', probe.hold_job_id)
+    store_id = probe.store_id
     work = work_copy()
     try:
         catalogue_file = work / _RESTORE_CATALOGUE[0]
         with closing(sqlite3.connect(catalogue_file.as_uri() + '?mode=rw', uri=True)) as cat:
-            holds = _rows(cat, 'SELECT job_id FROM maintenance_holds ORDER BY job_id LIMIT 1')
-            if holds:
-                raise RestoreRefused('job-open', holds[0][0])
             payload = dict(
                 stops=_rows(cat, 'SELECT * FROM engine_stops ORDER BY row_id'),
                 events=_rows(cat, 'SELECT * FROM engine_stop_events ORDER BY event_id'),
@@ -684,7 +805,27 @@ def _stop_sequence(conn):
     return row[0][0] if row else 0
 
 
-def _restore_carry(journal, staged, payload):
+def _raise_restore_start(conn, start, *, replay):
+    from relay_engine import store_items
+
+    write = store_items.ensure_raise if replay else store_items.write_raise
+    write(conn, kind='restore_command_started', subject=start['job_id'], project_id=None,
+          fields=start['start_fields'], at_ms=start['now_ms'])
+
+
+def _restore_lost_start_row(journal, staged, start):
+    target = 'machine.sqlite3'
+    intent, done = _journal_record(journal, 'restore-start-row', lambda value: value == target)
+    if done is not None:
+        return
+    ident = journal.intent('restore-start-row', target, 'absent', 'raised') if intent is None else intent.id
+    with closing(store_layout.open_catalogue(staged)) as cat, cat:
+        cat.execute('BEGIN IMMEDIATE').close()
+        _raise_restore_start(cat, start, replay=True)
+    journal.receipt(ident, 'raised')
+
+
+def _restore_carry(journal, staged, payload, *, start):
     from relay_engine import catalogue, errors
 
     intent, done = _journal_record(journal, 'restore-carry', lambda target: target == 'machine.sqlite3')
@@ -712,6 +853,8 @@ def _restore_carry(journal, staged, payload):
         cat.execute("INSERT INTO sqlite_sequence VALUES('engine_stop_events',?)", (sequence,)).close()
         cat.execute("DELETE FROM queue_highwaters WHERE project_id IS NULL AND source='stop_events'").close()
         cat.executemany('INSERT INTO queue_highwaters VALUES (?,?,?,?,?)', payload['cursor']).close()
+        if start.get('start_fields') is not None:
+            _raise_restore_start(cat, start, replay=True)
         try:
             catalogue._require_matching(cat)
         except errors.EngineError as exc:
@@ -1086,7 +1229,10 @@ def _restore_move(journal, root, source, target, database, *, live_start=None, l
 
 
 def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
-            confirm: bool, now_ms: int, stopped_by: str = 'restore') -> RestoreReport:
+            confirm: bool, now_ms: int, stopped_by: str = 'restore',
+            expected_mode: Literal['readable', 'lost'] | None = None,
+            expected_store_id: str | None = None, new_store_id: str | None = None,
+            close_open: bool = False, start_fields: Mapping[str, str] | None = None) -> RestoreReport:
     """Restore through the journaled swap; reconciliation and serving stay outside."""
     from relay_engine import submit
 
@@ -1105,15 +1251,62 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
             with jobs_lock(root):
                 pending, _ = _probe_restore(root, job_path)
                 if 'restore-start' not in pending:
-                    other = next((job for job in open_restores(root) if job != job_id), None)
-                    if other is not None:
+                    closable = []
+                    for other in open_restores(root):
+                        if other == job_id:
+                            continue
+                        if close_open:
+                            records, _ = _probe_restore(root, root / 'recovery' / other)
+                            if ('restore-swap' not in records
+                                    and records.get('restore-start', {}).get('job_id') == other):
+                                closable.append(other)
+                                continue
                         raise RestoreRefused('job-open', other)
+
+                    probe = None
+                    if expected_mode is not None or expected_store_id is not None or close_open or start_fields is not None:
+                        probe = probe_live(root)
+                        if probe.hold_job_id is not None:
+                            raise RestoreRefused('job-open', probe.hold_job_id)
+                        if probe.mode == 'readable':
+                            if (undo := _open_undo(root, probe.store_id)) is not None:
+                                raise RestoreRefused('job-open', undo)
+                        if expected_mode is not None and probe.mode != expected_mode:
+                            raise RestoreRefused('mode-changed', probe.mode)
+                        if (probe.mode == 'readable' and expected_store_id is not None
+                                and probe.store_id != expected_store_id):
+                            raise RestoreRefused('store-changed', probe.store_id)
+
+                    for other in closable:
+                        _close_held(root, other, 'closed')
+                    claim = dict(backup=str(directory), sha256=digest, now_ms=now_ms, job_id=job_id)
+                    if start_fields is not None:
+                        claim['start_fields'] = dict(start_fields)
+                    live_row_written = start_fields is not None and probe.mode == 'readable'
+                    if live_row_written:
+                        with closing(store_layout.open_catalogue(root)) as cat, cat:
+                            cat.execute('BEGIN IMMEDIATE').close()
+                            _raise_restore_start(cat, claim, replay=False)
                     job_path = store_steps.recovery_dir(root, job_id)
                     with closing(store_steps.open_journal(job_path, create=True)) as journal:
-                        observation = _restore_observation(root, job_path)
-                        journal.checkpoint('restore-start', dict(
-                            backup=str(directory), sha256=digest, store_id=submit.new_uuid7(now_ms),
-                            now_ms=now_ms, job_id=job_id, **observation))
+                        effects = dict(closed_jobs=tuple(closable), live_row_written=live_row_written)
+                        try:
+                            observation = _restore_observation(root, job_path)
+                        except RestoreRefused as exc:
+                            if probe is None or exc.reason != 'job-open':
+                                raise
+                            raise RestoreRefused('changed-after-start', dict(effects, changed=exc.detail)) from exc
+                        if probe is not None:
+                            changed = None
+                            if observation['mode'] != probe.mode:
+                                changed = observation['mode']
+                            elif probe.mode == 'readable' and observation['live_store_id'] != probe.store_id:
+                                changed = observation['live_store_id']
+                            if changed is not None:
+                                raise RestoreRefused('changed-after-start', dict(effects, changed=changed))
+                        claim['store_id'] = (new_store_id if observation['mode'] == 'lost' and new_store_id is not None
+                                             else submit.new_uuid7(now_ms))
+                        journal.checkpoint('restore-start', dict(claim, **observation))
         except JobsBusy as exc:
             raise RestoreRefused('jobs-busy', None) from exc
         except JobsLockError as exc:
@@ -1121,7 +1314,7 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
 
     pending, last = _probe_restore(root, job_path)
     start = pending['restore-start']
-    if start.get('job_id') != job_id or _abandoned(job_id, pending, last):
+    if start.get('job_id') != job_id or 'restore-close' in pending or _abandoned(job_id, pending, last):
         raise RestoreRefused('job-open', job_id)
     if (start['backup'], start['sha256']) != (str(directory), digest):
         raise RestoreRefused('backup-mismatch', 'recovery job already binds a different backup')
@@ -1144,9 +1337,11 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
         if 'restore-report' not in checkpoints:
             _cancel_staged(journal, staged, classes, job_id, start['now_ms'])
             if readable:
-                _restore_carry(journal, staged, start['payload'])
+                _restore_carry(journal, staged, start['payload'], start=start)
                 if 'restore-excluded' not in checkpoints:
                     checkpoint('restore-excluded', _restore_excluded(staged, start['payload']))
+            elif start.get('start_fields') is not None:
+                _restore_lost_start_row(journal, staged, start)
             checkpoint('restore-report', _restore_report(root, staged, manifest, start['store_id'], classes, start))
         report = checkpoints['restore-report']
         if confirm and 'restore-done' not in checkpoints:

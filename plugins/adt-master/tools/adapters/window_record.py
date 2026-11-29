@@ -102,10 +102,9 @@ def write(record: WindowRecord, *, home: Path) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def mark_not_connected(window_key: str, *, home: Path) -> WindowRecord | None:
-    record = read(window_key, home=home)
-    if record is None:
-        return None
-    disconnected = replace(record, connected=False)
-    write(disconnected, home=home)
-    return disconnected
+def mark_not_connected_if(expected: WindowRecord, *, home: Path) -> bool:
+    """Compare and disconnect under the caller's window-store lock."""
+    if not expected.connected or read(expected.window_key, home=home) != expected:
+        return False
+    write(replace(expected, connected=False), home=home)
+    return True

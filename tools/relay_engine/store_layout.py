@@ -119,14 +119,6 @@ def boot_path(root, project_id: str, seat_id: str, key_id: str) -> Path:
     return Path(root) / 'projects' / project_id / 'keys' / seat_id / (key_id + '.boot')
 
 
-def jev_key_path(root):
-    return Path(root) / 'jev' / 'key'
-
-
-def jev_log_dir(root, project_id: str):
-    return Path(root) / 'projects' / _canonical_id(project_id) / 'jev'
-
-
 def _row(conn, sql, parameters=()):
     cursor = conn.execute(sql, parameters) if parameters else conn.execute(sql)
     try:
@@ -992,6 +984,20 @@ class IncumbentGuard:
                 raise LayoutFault('incumbent-invalid')
         except OSError as exc:
             raise LayoutFault('incumbent-invalid') from exc
+
+    def check(self, root) -> None:
+        """Require the live incumbent lock to belong to the requested root."""
+        self._check_lock()
+        try:
+            held = os.fstat(self._root_fd)
+        except OSError as exc:
+            raise LayoutFault('incumbent-invalid') from exc
+        try:
+            target = os.stat(resolve_root(root))
+        except OSError as exc:
+            raise LayoutFault('incumbent-other-root') from exc
+        if (target.st_dev, target.st_ino) != (held.st_dev, held.st_ino):
+            raise LayoutFault('incumbent-other-root')
 
     def _root_members(self) -> frozenset[str]:
         fd = os.open('.', _DIRECTORY, dir_fd=self._root_fd)

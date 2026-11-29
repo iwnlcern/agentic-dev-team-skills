@@ -9338,7 +9338,7 @@ class DropTests(TmpEnv):
     def trace(self, op, args, deadline):
         records = self.pending()
         self.assertEqual(len(records), 1, "must persist exactly one end before any transport")
-        self.assertTrue(self.record_read().connected, "disconnect must follow the send attempt")
+        self.assertFalse(self.record_read().connected, "disconnect must precede any transport")
         self.assertGreater(deadline, time.monotonic())
         self.calls.append((op, args.copy(), deadline, records[0]))
 

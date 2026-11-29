@@ -1,4 +1,5 @@
 """Window records hold credential paths, survive temporary-folder cleanup and share a durable lock."""
+from dataclasses import replace as evolve
 import importlib
 import json
 import os
@@ -9,6 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from tools.adapters import store_lock
 from tools.adapters.tests.test_relay_monitor import load_script
 
 
@@ -67,13 +69,14 @@ class WindowRecordTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(Path(source).stat().st_mode), 0o600)
             observed.append(Path(destination))
             return real_replace(source, destination)
-        with mock.patch.object(m.os, "replace", side_effect=replace):
-            changed = m.mark_not_connected(record.window_key, home=self.home)
+        changed = evolve(record, connected=False)
+        with store_lock.held(store_lock.WINDOWS, home=self.home, deadline=None):
+            with mock.patch.object(m.os, "replace", side_effect=replace):
+                self.assertTrue(m.mark_not_connected_if(record, home=self.home))
+            self.assertFalse(m.mark_not_connected_if(evolve(record, window_key="missing-window"),
+                                                     home=self.home))
         self.assertEqual(observed, [path])
-        self.assertFalse(changed.connected)
         self.assertEqual(m.read(record.window_key, home=self.home), changed)
-        self.assertEqual(changed.key_path, record.key_path)
-        self.assertIsNone(m.mark_not_connected("missing-window", home=self.home))
         self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_window_record_survives_tmpdir_clean(self):

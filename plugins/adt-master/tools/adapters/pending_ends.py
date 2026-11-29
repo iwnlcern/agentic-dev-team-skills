@@ -13,6 +13,11 @@ import threading
 import time
 from typing import Literal
 
+if __package__:
+    from . import store_lock
+else:
+    import store_lock
+
 
 @dataclass
 class PendingEnd:
@@ -150,6 +155,34 @@ def write(pe: PendingEnd, *, home: Path) -> Path:
     return path
 
 
+def get_or_create(pe: PendingEnd, *, home: Path) -> PendingEnd | None:
+    """Publish or reuse an identity's key under the caller's pending-store lock."""
+    path = Path(home) / ".adt" / "pending-ends" / _filename(pe)
+    current = _load(path)
+    if current is None:
+        write(pe, home=home)
+        return pe
+    identity = ("host", "host_session_id", "generation", "session_id", "project_id",
+                "key_path", "ready_path")
+    if any(getattr(current, name) != getattr(pe, name) for name in identity):
+        return None
+    return current
+
+
+def replace_if(expected: PendingEnd, new: PendingEnd | None, *, home: Path) -> bool:
+    """Replace or remove the exact record under the caller's pending-store lock."""
+    path = Path(home) / ".adt" / "pending-ends" / _filename(expected)
+    if _load(path) != expected:
+        return False
+    if new is None:
+        path.unlink()
+    else:
+        if _filename(new) != path.name:
+            raise ValueError("replacement changes pending-end filename")
+        write(new, home=home)
+    return True
+
+
 _SendOutcome = Literal["deleted", "kept", "credential-failed"]
 
 
@@ -219,29 +252,35 @@ def _records(home, clock, end):
 
 
 def _attempt(record, *, home, clock, deadline_for, client_for):
-    if deadline_for() is None:
-        return None
-    path = Path(home) / ".adt" / "pending-ends" / _filename(record)
-    if _load(path) != record:
+    remaining = deadline_for()
+    if remaining is None:
         return None
     stamp = int(clock.time() * 1000)
     stamped = replace(record, last_attempt_ms=stamp)
     try:
-        write(stamped, home=home)
-    except (OSError, ValueError):
+        deadline = time.monotonic() + (remaining - clock.monotonic())
+        with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=deadline):
+            if not replace_if(record, stamped, home=home):
+                return None
+    except (store_lock.StoreLockBusy, OSError, ValueError):
         return None
+
     client = client_for(record.ready_path)
     outcome = ("kept" if client is None else
                _send(stamped, client=client, deadline_for=deadline_for))
-    if outcome != "kept" and _load(path) == stamped:
-        try:
-            if outcome == "deleted":
-                path.unlink()
-            else:
-                write(replace(stamped, credential_failed=True, next_eligible_ms=stamp + 3600000), home=home)
-        except (OSError, ValueError):
-            return "kept"
-    elif outcome != "kept":
+    if outcome == "kept":
+        return outcome
+    new = None if outcome == "deleted" else replace(
+        stamped, credential_failed=True, next_eligible_ms=stamp + 3600000)
+    remaining = deadline_for()
+    if remaining is None:
+        return "kept"
+    try:
+        deadline = time.monotonic() + (remaining - clock.monotonic())
+        with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=deadline):
+            if not replace_if(stamped, new, home=home):
+                return "kept"
+    except (store_lock.StoreLockBusy, OSError, ValueError):
         return "kept"
     return outcome
 

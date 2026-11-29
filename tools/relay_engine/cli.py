@@ -10,7 +10,7 @@ import stat
 import sys
 import time
 
-from relay_engine import client, daemon, errors, migrate, rules, strings, version
+from relay_engine import client, daemon, errors, header, migrate, rules, strings, version
 from relay_engine.ledger import open_ledger
 from relay_engine.paths import Root
 
@@ -23,6 +23,12 @@ def _cmd_explain(args):
     strings.emit("stdout", "explain-heading", code=args.code)
     strings.emit("stdout", "explain-cause", cause=explanation)
     strings.emit("stdout", "explain-remedy", remedy=remedy)
+    return 0
+
+
+def _cmd_reference(_args):
+    for line in header.render_reference().split("\n"):
+        strings.emit("stdout", "reference-line", line=line)
     return 0
 
 
@@ -429,6 +435,9 @@ def build_parser():
     explain = commands.add_parser("explain")
     explain.add_argument("code")
     explain.set_defaults(handler=_cmd_explain)
+
+    reference = commands.add_parser("reference")
+    reference.set_defaults(handler=_cmd_reference)
 
     daemon_command = commands.add_parser("daemon")
     daemon_commands = daemon_command.add_subparsers(

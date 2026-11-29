@@ -64,8 +64,7 @@ class TestStoreLayout(unittest.TestCase):
                 for call in [lambda: store_layout.ledger_path(self.root, value),
                              lambda: store_layout.evidence_dir(self.root, value),
                              lambda: store_layout.key_path(self.root, P, value, K),
-                             lambda: store_layout.key_path(self.root, P, Q, value),
-                             lambda: store_layout.jev_log_dir(self.root, value)]:
+                             lambda: store_layout.key_path(self.root, P, Q, value)]:
                     with self.assertRaises(ValueError):
                         call()
         self.assertEqual(store_layout.ledger_path(self.root, P),
@@ -75,11 +74,6 @@ class TestStoreLayout(unittest.TestCase):
         self.assertEqual(store_layout.key_path(self.root, P, Q, K),
                          self.root / 'projects' / P / 'keys' / Q / (K + '.key'))
         self.assertFalse(self.root.exists())
-
-    def test_jev_paths_unchanged(self):
-        self.assertEqual(store_layout.jev_key_path(self.root), self.root / 'jev' / 'key')
-        self.assertEqual(store_layout.jev_log_dir(self.root, P),
-                         self.root / 'projects' / P / 'jev')
 
     def test_open_missing_ledger_creates_nothing(self):
         # M1: without the mode=rw probe open_store silently initializes a file.
@@ -2078,3 +2072,28 @@ class TestRuntimeAdmission(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestIncumbentGuardRoot(unittest.TestCase):
+    def test_incumbent_check_binds_its_root(self):
+        from relay_engine.tests.test_store_lifecycle import _INCUMBENT_STORE_ID
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'store'
+            project = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+            guard, _ = store_layout.IncumbentGuard._create_new(root, _INCUMBENT_STORE_ID, project)
+            with guard:
+                alias = Path(tmp) / 'alias'
+                alias.symlink_to(root, target_is_directory=True)
+                other = Path(tmp) / 'other'
+                other.mkdir()
+                check = getattr(guard, 'check', None)
+                self.assertIsNotNone(check, 'public IncumbentGuard.check is missing')
+                check(root)
+                check(alias)
+                with self.assertRaises(store_layout.LayoutFault) as error:
+                    check(other)
+                self.assertEqual(error.exception.cause, 'incumbent-other-root')
+            with self.assertRaises(store_layout.LayoutFault) as error:
+                check(root)
+            self.assertEqual(error.exception.cause, 'incumbent-invalid')

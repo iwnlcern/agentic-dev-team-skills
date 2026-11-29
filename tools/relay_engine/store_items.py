@@ -93,3 +93,18 @@ def ensure_raise(conn, *, kind: str, subject: str, project_id: str | None,
         requested = {'id': prior.id, 'fields': dict(fields)}
         raise store_steps.FenceBreach(requested, requested, {'id': prior.id, 'fields': prior.fields})
     return prior.id
+
+
+def lowest_unended_raise(conn, *, kind: str, project_id: str) -> int | None:
+    """Read the oldest outstanding raise that covers the project."""
+    cursor = conn.execute(
+        'SELECT item.id FROM store_operator_items AS item '
+        'WHERE item.ends IS NULL AND item.kind = ? '
+        'AND (item.project_id = ? OR item.project_id IS NULL) '
+        'AND NOT EXISTS (SELECT 1 FROM store_operator_items AS ending WHERE ending.ends = item.id) '
+        'ORDER BY item.id LIMIT 1', (kind, project_id))
+    try:
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+    return None if row is None else row[0]

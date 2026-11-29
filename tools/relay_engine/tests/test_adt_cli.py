@@ -271,7 +271,14 @@ class AdtTests(unittest.TestCase):
         self.assertEqual(json.loads(err)['local'], 'endpoint_not_selected')
 
     def test_adt_sends_no_sign_in(self):
-        self.assertEqual(self.run_command(['sign-in'])[0], 2)
+        from adapters.sign_in import SIGN_IN_GROUP
+        status, out, err = self.run_command(['sign-in'], groups=(SIGN_IN_GROUP,))
+        self.assertEqual((status, out), (2, ''))
+        self.assertRegex(err, r'(?m)error: .*required: --host(?:,|$)')
+        unknown_status, _, unknown_error = self.run_command(['sign-in'])
+        self.assertEqual(unknown_status, 2)
+        self.assertIn('invalid choice', unknown_error)
+        self.assertNotIn('--host', unknown_error)
         tools = Path(__file__).resolve().parents[2]
         self.assertEqual(forbidden_sign_in((tools / 'relay_engine/adt_cli.py').read_text()), [])
         self.assertEqual(forbidden_sign_in('client.sign_in(key, host, window, operation)'), [1])
