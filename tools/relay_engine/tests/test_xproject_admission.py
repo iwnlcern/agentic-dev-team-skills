@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_submit, api_writer, errors, schema, store_layout, submit
+from relay_engine import api_submit, api_writer, errors, header, schema, store_layout, submit
 from relay_engine.tests import test_api_submit as fixtures
 from relay_engine.tests.test_api_writer import Job
 from relay_engine.tests.test_submit import draft
@@ -420,3 +420,148 @@ class CrossProjectAdmission(unittest.TestCase):
         self.assertEqual(error.cause, errors.error_for(
             'E-PARENT-UNKNOWN', variant='foreign', **error.params).cause)
         self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 1))
+
+    def call_notice(self, conn, event, kind='xproject-notice-held', *, restore=None, project=P):
+        return submit.file_xproject_notice(conn, project, event, kind, 'Delivery notice',
+                                           ['Notice line.'], 25000, restore_authorizer=restore)
+
+    def notice_event(self):
+        self.seed()
+        relay = self.admitted(self.send())
+        event = self.durable('SELECT event_id FROM xproject_events WHERE relay_id=?', (relay,))[0][0]
+        return relay, event
+
+    def test_notice_files_once(self):
+        relay, event = self.notice_event()
+        filed = []
+
+        def run(conn):
+            conn.execute('SAVEPOINT fixture_event').close()
+            filed.append(self.call_notice(conn, event))
+            self.assertIsNone(self.call_notice(conn, event))
+            conn.execute('RELEASE fixture_event').close()
+            self.assertTrue(conn.in_transaction)
+
+        self.write(run)
+        (notice,) = filed
+        self.assertEqual(self.durable(
+            "SELECT kind,needs,parent_id,sender_special,bundle_id FROM relays WHERE id=?", (notice,)),
+            [('SITREP', 'none', relay, 'system',
+              self.durable('SELECT bundle_id FROM relays WHERE id=?', (relay,))[0][0])])
+        self.assertEqual(self.durable(
+            'SELECT kind,spelling,target_relay_id FROM edges WHERE from_relay_id=?', (notice,)),
+            [('parent', relay, relay)])
+        self.assertEqual(self.durable('SELECT seat_id,role FROM recipients WHERE relay_id=?', (notice,)),
+                         [('planner', 'to')])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [(event, notice, 25000)])
+        self.assertEqual(self.durable('SELECT body FROM bodies WHERE relay_id=?', (notice,)),
+                         [(b'Notice line.\n',)])
+
+    def test_notice_restores_authorizer_and_guards(self):
+        relay, event = self.notice_event()
+
+        def authorizer(action, table, _column, _db, _source):
+            if action == sqlite3.SQLITE_READ and table == 'bodies':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def run(conn):
+            self.assertIsInstance(conn, sqlite3.Connection)
+            conn.set_authorizer(authorizer)
+            try:
+                with self.assertRaises(ValueError):
+                    self.call_notice(conn, event, 'xproject-notice-denied', restore=authorizer)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute('SELECT body FROM bodies WHERE relay_id=?', (relay,)).close()
+                self.assertIsNotNone(self.call_notice(conn, event, restore=authorizer))
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute('SELECT body FROM bodies WHERE relay_id=?', (relay,)).close()
+            finally:
+                conn.set_authorizer(None)
+
+        self.write(run)
+        self.assertEqual(len(self.durable('SELECT * FROM xproject_notices')), 1)
+
+    def test_notice_refuses_bad_kind_or_event(self):
+        relay, event = self.notice_event()
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            with self.assertRaises(RuntimeError):
+                self.call_notice(conn, event)
+
+        def run(conn):
+            for event_arg, kind, project in (
+                (event, 'other-kind', P),
+                (event + 1, 'xproject-notice-held', P),
+                (event, 'xproject-notice-denied', P),
+                (event, 'xproject-notice-held', Q),
+            ):
+                with self.subTest(event=event_arg, kind=kind, project=project):
+                    with self.assertRaises(ValueError):
+                        self.call_notice(conn, event_arg, kind, project=project)
+                    self.assertTrue(conn.in_transaction)
+
+        self.write(run)
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+
+
+    def test_notice_lineage_binds_only_the_event_relay(self):
+        relay, event = self.notice_event()
+        data = draft(to='platform.implementer', bundle=None)
+        ordinary = self.call(data, key='missing-lineage').response
+        self.refused(ordinary, 'integrity', engine='E-FIELD-REQUIRED')
+        with self.assertRaises(errors.EngineError) as missing:
+            header.parse(data)
+        self.assertEqual((missing.exception.code, missing.exception.params['field']),
+                         ('E-FIELD-REQUIRED', 'PARENT'))
+
+        bundle = self.durable('SELECT bundle_id FROM relays WHERE id=?', (relay,))[0][0]
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            directory = submit.TableDirectory(conn, P)
+            sys_sender = submit.SeatRef(submit.SYSTEM, submit.SYSTEM, submit.SYSTEM, 'team', P)
+            ctx = submit.SubmitContext(sys_sender, None, lambda: 25000, directory, 'fixture')
+            conn.execute('BEGIN IMMEDIATE').close()
+            exact = draft(to='platform.planner', parent=relay)
+            other = draft(to='platform.planner', parent='00000000-0000-7000-8000-000000000001')
+            with_bundle = exact.replace(b'NEEDS: none', b'BUNDLE: notice-bundle\nNEEDS: none')
+            for data, system in ((other, True), (with_bundle, True), (exact, False)):
+                with self.subTest(data=data, system=system):
+                    with self.assertRaises(RuntimeError):
+                        submit._admit(conn, ctx, data, 25000, _system=system,
+                                      _notice_parent=(relay, bundle))
+            with self.assertRaises(errors.EngineError) as nonmember:
+                submit._admit(conn, ctx, exact, 25000, _system=True)
+            self.assertEqual(nonmember.exception.code, 'E-PARENT-NOT-MEMBER')
+            self.assertTrue(conn.in_transaction)
+            conn.rollback()
+
+        ordinary = self.call(draft(to='platform.implementer', parent=relay),
+                             key='nonmember-parent', role='reviewer').response
+        self.refused(ordinary, 'integrity', engine='E-PARENT-NOT-MEMBER')
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+
+        with mock.patch.object(header, 'parse', wraps=header.parse) as parser:
+            self.write(lambda conn: self.assertIsNotNone(self.call_notice(conn, event)))
+            (candidate,) = parser.call_args.args
+        draft_header = candidate.split(b'\n\n', 1)[0].split(b'\n')
+        self.assertIn(f'PARENT: {relay}'.encode(), draft_header)
+        self.assertFalse(any(line.startswith(b'BUNDLE:') for line in draft_header))
+
+    def test_notice_receipt_failure_rolls_back_only_the_notice(self):
+        relay, event = self.notice_event()
+
+        def run(conn):
+            conn.execute("CREATE TEMP TRIGGER fixture_receipt_fail BEFORE INSERT ON xproject_notices"
+                         " BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END").close()
+            try:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'fixture receipt failure'):
+                    self.call_notice(conn, event)
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(conn.execute('SELECT id FROM relays').fetchall(), [(relay,)])
+            finally:
+                conn.execute('DROP TRIGGER fixture_receipt_fail').close()
+
+        self.write(run)
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])

@@ -594,6 +594,95 @@ def file_system_relay(conn, ctx, data):
         return admitted
 
 
+_NOTICE_BY_EVENT = {
+    (None, "held", None): "xproject-notice-held",
+    ("allowed", "held", None): "xproject-notice-held-again",
+}
+_NOTICE_BY_STATE = {
+    ("allowed", "receiver_stopped"): "xproject-notice-waiting-stopped",
+    ("delivered", None): "xproject-notice-delivered",
+    ("denied", None): "xproject-notice-denied",
+    ("returned", "destination_not_active"): "xproject-notice-returned-gone",
+    ("returned", "recipient_not_found"): "xproject-notice-returned-seat",
+}
+NOTICE_KINDS = frozenset((*_NOTICE_BY_EVENT.values(), *_NOTICE_BY_STATE.values()))
+
+
+def file_xproject_notice(conn_p, project_id: str, event_id: int, kind: str, subject: str,
+                         body_lines: Sequence[str], now_ms: int, *,
+                         restore_authorizer: Callable | None) -> str | None:
+    """File and receipt a known transfer event in the caller's P writer job."""
+    if (not isinstance(conn_p, sqlite3.Connection) or conn_p in _READ_GUARDS
+            or conn_p in _HOOK_FRAMES or conn_p in _CHECK_FRAMES):
+        raise RuntimeError("transfer notice requires the raw P writer connection")
+    try:
+        if not conn_p.in_transaction:
+            raise RuntimeError("transfer notice requires an open transaction")
+        if kind not in NOTICE_KINDS:
+            raise ValueError("unknown transfer notice kind")
+        with closing(conn_p.execute(
+            "SELECT e.from_state, e.to_state, e.reason, r.id, r.bundle_id,"
+            " s.id, s.role, t.id, t.name"
+            " FROM xproject_events e JOIN relays r ON r.id = e.relay_id"
+            " JOIN seats s ON s.id = r.sender_seat_id"
+            " JOIN team_instances t ON t.id = s.team_instance_id AND t.project_id = r.project_id"
+            " WHERE e.event_id = ? AND r.project_id = ?", (event_id, project_id),
+        )) as cursor:
+            row = cursor.fetchone()
+        if row is None:
+            raise ValueError("unknown transfer notice event")
+        before, state, reason, parent_id, bundle, seat, role, team_id, team = row
+        if kind != _NOTICE_BY_EVENT.get((before, state, reason), _NOTICE_BY_STATE.get((state, reason))):
+            raise ValueError("notice kind does not match transfer event")
+        with closing(conn_p.execute(
+            "SELECT 1 FROM xproject_notices WHERE event_id = ?", (event_id,),
+        )) as cursor:
+            if cursor.fetchone() is not None:
+                return None
+
+        if not isinstance(subject, str) or "\r" in subject or "\n" in subject:
+            raise ValueError("notice subject is one line")
+        if isinstance(body_lines, (str, bytes)) or any(
+                not isinstance(line, str) or "\r" in line or "\n" in line for line in body_lines):
+            raise ValueError("notice body contains lines without terminators")
+        address = addresses.render(addresses.Address(team=team, role=role))
+        sender = SeatRef(SYSTEM, SYSTEM, SYSTEM, team_id, project_id)
+        directory = TableDirectory(conn_p, project_id)
+        try:
+            recipient = directory.resolve(address, sender)
+            if recipient.seat_id != seat:
+                raise header.AddressRefused("the original sender seat no longer has that address")
+        except header.AddressRefused as refused:
+            raise errors.error_for(
+                "E-ADDRESS", line=2, field="TO", value=header._display(address), reason=refused.reason,
+            ) from None
+        ctx = SubmitContext(sender, None, lambda: now_ms, directory, f"xproject-notice-{event_id}")
+        data = ("\n".join(("KIND: SITREP", f"TO: {address}", f"PARENT: {parent_id}",
+                           "NEEDS: none", f"SUBJECT: {subject}", "")) + "\n"
+                + "".join(line + "\n" for line in body_lines)).encode("utf-8")
+
+        conn_p.set_authorizer(None)
+        conn_p.execute("SAVEPOINT engine_xproject_notice").close()
+        try:
+            admitted = _admit(conn_p, ctx, data, now_ms, _system=True,
+                              _notice_parent=(parent_id, bundle))
+            conn_p.execute(
+                "INSERT INTO xproject_notices(event_id, notice_relay_id, filed_at) VALUES (?, ?, ?)",
+                (event_id, admitted.relay_id, now_ms),
+            ).close()
+            conn_p.execute("RELEASE engine_xproject_notice").close()
+            return admitted.relay_id
+        except BaseException as error:
+            try:
+                conn_p.execute("ROLLBACK TO engine_xproject_notice").close()
+                conn_p.execute("RELEASE engine_xproject_notice").close()
+            except sqlite3.Error as rollback_error:
+                error.add_note(f"transfer notice savepoint cleanup failed: {rollback_error}")
+            raise
+    finally:
+        conn_p.set_authorizer(restore_authorizer)
+
+
 def _refusal_row(conn, ctx, data, now, error):
     line = error.params.get("line", getattr(error, "refusal_line", None))
     conn.execute(
@@ -708,13 +797,23 @@ def admit_in_turn(sender: GuardedConnection, ctx, data,
     return admitted
 
 
-def _admit(conn, ctx, data, now, *, _system=False, _turn=False):
+def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
+           _notice_parent: tuple[str, str | None] | None = None):
+    if _notice_parent is not None and (not _system or _turn):
+        raise RuntimeError("notice parent requires system filing in the P writer job")
     # With a sender check, submit has already run the checked replay lookup (D6 step 1).
     checked = not _system and ctx.sender_check is not None
     replay = None if _system or checked else _replay(conn, ctx, data, before_lock=not _system)
     if replay is not None:
         return replay
-    draft = header.parse(data)
+    try:
+        draft = header.parse(data)
+    except errors.EngineError as error:
+        if _notice_parent is not None and error.params.get("field") in {"PARENT", "BUNDLE"}:
+            raise RuntimeError("notice header must name its event's PARENT and omit BUNDLE") from error
+        raise
+    if _notice_parent is not None and (draft.parent != _notice_parent[0] or draft.bundle is not None):
+        raise RuntimeError("notice header must name its event's PARENT and omit BUNDLE")
     lines = _Lines(data, draft.header_bytes)
     opens_import_bundle = draft.parent is not None and draft.bundle is not None
     if _system and opens_import_bundle:
@@ -730,7 +829,8 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False):
     local_recipients = ([(seat.seat_id, role) for seat, role in resolved
                          if seat.project_id == sender.project_id] if _turn else recipients)
     reply_checks = {"foreign": ctx.directory.replies} if _turn else {}
-    parent = _parent(conn, sender, draft, lines, before_lock=not _system, **reply_checks)
+    parent = (_notice_parent if _notice_parent is not None
+              else _parent(conn, sender, draft, lines, before_lock=not _system, **reply_checks))
     answers = _answers(conn, sender, draft, lines, parent, before_lock=not _system, **reply_checks)
     targets = _references(conn, ctx, draft, lines, before_lock=not _system)
     transitions = _transitions(draft, lines)
@@ -796,7 +896,7 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False):
                          [(relay_id, created, h) for h in locks])
         _write_findings(conn, sender, draft, relay_id, bundle_id, edge_ids, created)
         _write_transitions(conn, sender, transitions, relay_id, created)
-        if parent is not None:
+        if parent is not None and _notice_parent is None:
             _write_answered_by(conn, parent[0], sender.seat_id, relay_id)
         for answered_id in answers:
             _write_answered_by(conn, answered_id, sender.seat_id, relay_id)
