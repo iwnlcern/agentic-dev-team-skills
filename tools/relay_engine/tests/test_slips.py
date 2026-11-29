@@ -544,7 +544,7 @@ class TestQueries(SlipStore):
         self.assertEqual(self.act().outcome, 'allow')
         self.verify(dc, 'must-revise')
         self.code('verification-objected')
-        claims.waive(self.conn, dc.relay_id, 'design', 'operator', 'skip this check', self.clock)
+        claims.waive(self.conn, dc.relay_id, 'design', 'operator', 'skip this check', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_commit_by_planner_passes(self):
@@ -1127,7 +1127,7 @@ class TestErratum3(SlipStore):
         resolve = self.directory.resolve
         self.directory.resolve = lambda address, sender: next(
             (seat for seat in roster.values() if seat.address == address), None) or resolve(address, sender)
-        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.build()
         self.assertEqual(self.act(branch='bound').outcome, 'allow')
         planners = {'planner', 'orchestrator-planner', 'master-planner', 'domain-planner'}
@@ -1414,7 +1414,7 @@ class TestErratum5(SlipStore):
         approval, impl = lineage()
         self.verify(approval, 'must-revise')
         self.code('verification-objected')
-        claims.waive(self.conn, approval.relay_id, 'plan', 'operator', 'the operator accepts this plan', self.clock)
+        claims.waive(self.conn, approval.relay_id, 'plan', 'operator', 'the operator accepts this plan', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
         self.assertEqual(self.act().slip_id, self.issued(impl))
 
@@ -1807,7 +1807,7 @@ class TestTask4PlainReview(SlipStore):
     def test_verification_reply_decides_nothing(self):
         # RV-M3: H verifies a claim, but its reply must not object an unrelated p.
         # The fresh delegation and q claim descend from H's verification reply.
-        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock, surface='page')
         original = self.approved('plan', parent=self.go().relay_id)
         path = self.plan.with_name('verification-p.md')
         path.write_bytes(b'undecided p\n')
@@ -1866,10 +1866,10 @@ class TestTask4PlainReview(SlipStore):
         issued = self.issue(claim)
         held = self.code('verification-pending')
         self.assertEqual(held.unblocker, 'operator')
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive missing reviewer', self.clock)
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive missing reviewer', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
         self.assertEqual(self.act().slip_id, self.issued(issued))
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.request(claim), (None, None))
         current = self.approved('plan', parent=claim.relay_id)
         self.assertEqual(self.request(current)[1], SECOND.seat_id)
@@ -1882,7 +1882,7 @@ class TestTask4PlainReview(SlipStore):
         first = self.approved('plan', parent=self.go().relay_id)
         self.assertEqual(self.request(first), (None, None))
         self.issue(first)
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         current = self.approved('plan', parent=first.relay_id)
         issued = self.issue(current)
         self.assertIn(('plan', current.relay_id), self.claim_artifacts(issued, 'plan'))
@@ -1907,7 +1907,7 @@ class TestTask4PlainReview(SlipStore):
         self.conn.commit()
         original = self.directory.resolve
         self.directory.resolve = lambda address, sender: old if address == old.address else original(address, sender)
-        claims.assign_reviewer(self.conn, 't1', old.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', old.seat_id, 'operator', self.clock, surface='page')
         claim = self.approved('plan', parent=self.go(bundle=team).relay_id, bundle=team)
         self.assertEqual(self.request(claim)[1], old.seat_id)
         if verdict:
@@ -1926,7 +1926,7 @@ class TestTask4PlainReview(SlipStore):
                           " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (current.seat_id, next_team))
         self.conn.commit()
         self.directory.resolve = lambda address, sender: current if address == current.address else original(address, sender)
-        claims.assign_reviewer(self.conn, 't1', current.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', current.seat_id, 'operator', self.clock, surface='page')
         return claim, issued, current
 
     def test_closed_reviewer_claim_reads_as_no_reviewer(self):
@@ -2335,7 +2335,7 @@ class TestRuleH(SlipStore):
     def digest_objection_fixture(self, case, *, pending_holder=False):
         """An off-lineage claim and a real slip binding its bytes by digest."""
         claims.assign_reviewer(self.conn, SECOND.team_instance_id, REVIEWER.seat_id,
-                               'operator', self.clock)
+                               'operator', self.clock, surface='page')
         if case == 'git':
             clean_git_environment(self)
             repo = Repo({'p.md': 'p X\n'})
@@ -2490,7 +2490,7 @@ class TestRuleH(SlipStore):
                     highest = {project: handle for project, handle in self.conn.execute(
                         'SELECT project_id, max(handle) FROM relays GROUP BY project_id')}
                     self.assertGreater(highest[PROJECT_Q], highest[PROJECT])
-                    claims.waive(self.conn, foreign.relay_id, 'plan', 'operator', 'foreign', self.clock)
+                    claims.waive(self.conn, foreign.relay_id, 'plan', 'operator', 'foreign', self.clock, surface='page')
                     self.assertEqual(self.act().outcome, 'held')
                 else:
                     self.verify(foreign, 'must-revise', sender=QREVIEWER)
@@ -2513,24 +2513,24 @@ class TestRuleH(SlipStore):
         _, first, _ = self.build(design=False)
         newer = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         self.verify(newer, 'must-revise')
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'later waiver', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'later waiver', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_newest_waiver_sets_the_frontier(self):
         # H-MIN-FRONTIER: the later of two waivers lifts the intervening objection.
         _, first, _ = self.build(design=False)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'first waiver', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'first waiver', self.clock, surface='page')
         second = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         self.verify(second, 'must-revise')
         third = self.answer(self.requested('P', second, self.plan), 'approve', self.plan)
-        claims.waive(self.conn, third.relay_id, 'plan', 'operator', 'last waiver', self.clock)
+        claims.waive(self.conn, third.relay_id, 'plan', 'operator', 'last waiver', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_newest_of_two_standing_objections_is_named(self):
         # H-OLDEST: name the newest standing review across two different seats.
         _, first, _ = self.build(design=False)
         self.verify(first, 'must-revise')
-        claims.assign_reviewer(self.conn, IMPL.team_instance_id, SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, IMPL.team_instance_id, SECOND.seat_id, 'operator', self.clock, surface='page')
         second = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         newest = self.verify(second, 'human-decision-required', sender=SECOND)
         answer = self.code('verification-objected')
@@ -2573,7 +2573,7 @@ class TestRuleH(SlipStore):
         # M2: an older waiver cannot dismiss a later objection.
         p = self.file('p.md', b'p X\n')
         first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock, surface='page')
         newer = self.answer(self.requested('P', first, p), 'approve', p)
         self.verify(newer, 'must-revise')
         self.issue(newer)
@@ -2590,7 +2590,7 @@ class TestRuleH(SlipStore):
         objection_time = self.conn.execute('SELECT created_at FROM relays WHERE id = ?',
                                            (objection.relay_id,)).fetchone()[0]
         self.assertLessEqual(self.clock, objection_time)
-        claims.waive(self.conn, newer.relay_id, 'plan', 'operator', 'waive newer', self.clock)
+        claims.waive(self.conn, newer.relay_id, 'plan', 'operator', 'waive newer', self.clock, surface='page')
         self.issue(newer)
         self.assertEqual(self.act().outcome, 'allow')
 
@@ -2627,7 +2627,7 @@ class TestRuleH(SlipStore):
                     self.setUp()
                 p = self.file('p.md', b'p X\n')
                 first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-                claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock)
+                claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock, surface='page')
                 newer = self.answer(self.requested('P', first, p), 'approve', p)
                 objection = self.verify(newer, 'must-revise')
                 self.issue(newer)
@@ -2677,7 +2677,7 @@ class TestRuleH(SlipStore):
         # H-OWN: later verdicts on the waived claim cannot stand.
         p = self.file('p.md', b'p X\n')
         first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive', self.clock, surface='page')
         self.verify(first, 'must-revise')
         issued = self.issue(first)
         self.assertEqual(self.act().outcome, 'allow')
@@ -3127,12 +3127,12 @@ class TestAnswerReasonInventory(unittest.TestCase):
 class TestAuthoritySetupTrace(unittest.TestCase):
     def test_no_direct_authority_rows(self):
         tables = {'slips', 'slip_events', 'branch_bindings', 'reviewer_assignments',
-                  'verification_requests', 'waivers', 'relays', 'edges', 'snapshots', 'recipients',
+                  'verification_requests', 'verification_answers', 'waivers', 'relays', 'edges', 'snapshots', 'recipients',
                   'approval_chains', 'authority_events'}
         pattern = re.compile(r'^\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', re.I)
         for name in ('test_claims.py', 'test_slips.py', 'test_authority_v3.py', 'lineage_tier.py',
                      'test_records_core.py', 'test_records_commit.py', 'test_records_custody.py',
-                     'test_records_slips.py'):
+                     'test_records_slips.py', 'test_records_claims.py'):
             path = Path(__file__).with_name(name)
             self.assertTrue(path.is_file(), 'missing Authority fixture module: ' + name)
             for node in ast.walk(ast.parse(path.read_text())):

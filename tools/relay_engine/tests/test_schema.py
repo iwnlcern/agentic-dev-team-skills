@@ -19,7 +19,7 @@ from relay_engine.tests.test_claims import ClaimStore
 from relay_engine import claims
 
 
-TABLES = {"approvals", "approval_chains", "authority_events", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
+TABLES = {"approvals", "approval_chains", "authority_events", "verification_answers", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
           "finding_events", "bundles", "refusals", "seat_activity",
           "seat_sessions", "token_counts", "snapshots", "schema_version", "projects", "repositories",
           "repository_checkouts", "team_instances", "seats", "seat_occupants", "project_settings", "settings_history", "mutation_receipts",
@@ -44,6 +44,7 @@ INDEXES = {
     "refusals": {("project_id", "code")},
     "seat_sessions": {("seat_id",)},
     "token_counts": {("bundle_id",)},
+    "verification_answers": {("claim_relay_id",)},
     "xproject_transfers": {("receiver_project_id", "state"), ("receiver_project_id", "admit_seq")},
 }
 
@@ -132,7 +133,7 @@ class TestReservedNames(Store):
 
     def test_pre_records_store_refused(self):
         conn = self.connect(init=False)
-        introduced = ("approval_chains", "authority_events")
+        introduced = ("approval_chains", "authority_events", "verification_answers")
         old_tables = tuple(ddl for ddl in schema._TABLES
                            if not any(" " + name + " " in ddl for name in introduced))
         old_indexes = tuple(ddl for ddl in schema._INDEXES
@@ -471,7 +472,7 @@ class TestTask4Waiver(ClaimStore):
             self.conn.execute('RELEASE seat_waiver')
         self.assertFalse(accepted, 'a seat principal must not be stored as a waiver')
         self.assertEqual(claims.verification_state(self.conn, claim.relay_id), 'pending')
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'operator waiver', self.clock)
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'operator waiver', self.clock, surface='page')
         self.assertEqual(claims.verification_state(self.conn, claim.relay_id), 'waived')
 
 
@@ -541,7 +542,7 @@ class TestShape(Store):
         stored = {name for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")}
         self.assertEqual(stored, named)
-        self.assertEqual(len(named), 33)
+        self.assertEqual(len(named), 34)
 
 
 class TestChecks(Store):
@@ -1180,8 +1181,8 @@ class TestTableOwners(Store):
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 55)
-        authority = {"reviewer_assignments", "verification_requests", "waivers",
+        self.assertEqual(len(actual), 56)
+        authority = {"reviewer_assignments", "verification_requests", "verification_answers", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
                      "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",
                      "approval_chains", "authority_events"}

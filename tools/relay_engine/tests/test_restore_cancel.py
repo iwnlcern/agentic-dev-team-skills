@@ -300,8 +300,23 @@ class TestCut(RestoreStore):
         _, old = self.claim()
         self.verify(old, 'must-revise')
         self.imported_approve(old)
-        self.assertEqual(self.state(old), 'approved')
+        self.assertEqual(self.state(old), 'objected')
         self.assertIsNone(self.standing())
+
+    def test_cut_skips_only_recorded_approves(self):
+        _, contested = self.claim()
+        self.verify(contested, 'must-revise')
+        self.verify(contested)
+        _, only_approved = self.claim()
+        self.verify(only_approved)
+        self.cancel()
+        with self.subTest(case='recorded objection survives'):
+            self.assertEqual(self.state(contested), 'objected')
+        with self.subTest(case='cut approval alone is pending'):
+            self.assertEqual(self.state(only_approved), 'pending')
+        _, fresh = self.claim()
+        self.verify(fresh)
+        self.assertEqual(self.state(fresh), 'approved')
 
     def test_zero_cut_is_a_cancellation(self):
         self.assertEqual(self.cancel().cut_handle, 0)
@@ -319,7 +334,7 @@ class TestCut(RestoreStore):
         self.assertEqual(self.state(old), 'objected')
         self.release()
         _, waived = self.claim()
-        claims.waive(self.conn, waived.relay_id, 'plan', 'operator', 'kept waiver', self.clock)
+        claims.waive(self.conn, waived.relay_id, 'plan', 'operator', 'kept waiver', self.clock, surface='page')
         self.cancel('job-b')
         self.assertEqual(self.state(waived), 'waived')
 
@@ -357,7 +372,7 @@ class TestCut(RestoreStore):
         # RC-M9: a cut alone must not replace a waived claim.
         from relay_engine import claims
         _, pc, _ = self.build()
-        claims.waive(self.conn, pc.relay_id, 'plan', 'operator', 'kept waiver', self.clock)
+        claims.waive(self.conn, pc.relay_id, 'plan', 'operator', 'kept waiver', self.clock, surface='page')
         self.cancel()
         fresh = self.approved('plan', parent=pc.relay_id)
         self.release()

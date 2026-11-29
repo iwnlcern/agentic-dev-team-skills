@@ -205,6 +205,24 @@ _AUTHORITY_TABLES = (
     CHECK ((request_relay_id IS NULL) = (reviewer_seat_id IS NULL)),
     UNIQUE (claim_relay_id, artifact)
 ) STRICT""" % _sha('content_sha256'),
+    """CREATE TABLE IF NOT EXISTS verification_answers (
+    claim_relay_id TEXT NOT NULL REFERENCES relays (id),
+    request_relay_id TEXT REFERENCES relays (id),
+    reply_relay_id TEXT,
+    body_sha256 TEXT %s,
+    sender_seat_id TEXT REFERENCES seats (id),
+    verdict TEXT NOT NULL CHECK (verdict IN (
+        'approve', 'must-revise', 'reject-narrow', 'human-decision-required', 'interrupted')),
+    project_id TEXT NOT NULL,
+    chain_id TEXT NOT NULL,
+    event_number INTEGER NOT NULL CHECK (event_number > 0),
+    CHECK ((verdict = 'interrupted') = (body_sha256 IS NULL)),
+    CHECK (verdict = 'interrupted' OR (request_relay_id IS NOT NULL AND reply_relay_id IS NOT NULL
+                                      AND sender_seat_id IS NOT NULL)),
+    PRIMARY KEY (project_id, chain_id, event_number),
+    FOREIGN KEY (project_id, chain_id, event_number)
+        REFERENCES authority_events (project_id, chain_id, number)
+) STRICT""" % _sha('body_sha256', nullable=True),
     """CREATE TABLE IF NOT EXISTS waivers (
     claim_relay_id TEXT NOT NULL REFERENCES relays (id),
     kind TEXT NOT NULL CHECK (kind IN ('design', 'plan')),
@@ -237,7 +255,7 @@ _AUTHORITY_TABLES = (
 ) STRICT""",
 )
 TABLE_OWNERS.update({name: 'authority' for name in
-                    ('reviewer_assignments', 'verification_requests', 'waivers',
+                    ('reviewer_assignments', 'verification_requests', 'verification_answers', 'waivers',
                      'approval_chains', 'authority_events')})
 
 _AUTHORITY_TABLES += (
@@ -797,6 +815,7 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS xproject_transfers_pending ON xproject_transfers "
     "(receiver_project_id, admit_seq) WHERE state IN ('held', 'allowed')",
     "CREATE INDEX IF NOT EXISTS verification_requests_bytes ON verification_requests (artifact, content_sha256)",
+    "CREATE INDEX IF NOT EXISTS verification_answers_claim ON verification_answers (claim_relay_id)",
     "CREATE UNIQUE INDEX IF NOT EXISTS relays_submission_party ON relays"
     " (coalesce(sender_seat_id, sender_special), submission_key)"
     " WHERE submission_key IS NOT NULL",

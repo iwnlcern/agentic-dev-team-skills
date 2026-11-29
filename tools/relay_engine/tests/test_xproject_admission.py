@@ -24,10 +24,14 @@ TABLES = ('relays', 'recipients', 'xproject_transfers', 'xproject_recipients',
           'xproject_events', 'xproject_deliveries', 'refusals')
 
 
-class CrossProjectAdmission(unittest.TestCase):
+class _SubmitServiceFixture:
+    _assign_reviewer_in_setup = fixtures.SubmitServiceTests._assign_reviewer_in_setup
     setUp = fixtures.SubmitServiceTests.setUp
+    seal_for_ledger = fixtures.SubmitServiceTests.seal_for_ledger
     call = fixtures.SubmitServiceTests.call
 
+
+class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
     def seed(self, project=Q, name='receiver', *, seat=True, served=True, creating=False):
         with closing(store_layout.open_ledger(self.root, project, create=True)) as conn:
             conn.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)', (project, name)).close()
@@ -566,10 +570,10 @@ class CrossProjectAdmission(unittest.TestCase):
         self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
         self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
 
-class RecordsTransferCustody(unittest.TestCase):
+class RecordsTransferCustody(_SubmitServiceFixture, unittest.TestCase):
     """Observe custody through the API, real transfer job, and sender ledger."""
 
-    call = CrossProjectAdmission.call
+    _assign_reviewer_in_setup = False
     seed = CrossProjectAdmission.seed
     send = CrossProjectAdmission.send
     durable = CrossProjectAdmission.durable
@@ -581,7 +585,7 @@ class RecordsTransferCustody(unittest.TestCase):
     def setUp(self):
         from relay_engine import approval_seal
 
-        CrossProjectAdmission.setUp(self)
+        super().setUp()
         self.seed()
         # The shared setup already minted the sender chain.
         self.enterContext(approval_seal.install(self.approval_service))

@@ -141,6 +141,8 @@ class SubmitContextTests(unittest.TestCase):
 
 
 class SubmitServiceTests(unittest.TestCase):
+    _assign_reviewer_in_setup = True
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -163,18 +165,11 @@ class SubmitServiceTests(unittest.TestCase):
                     (role, team, role)).close()
                 self.keys[role] = api_keys.issue_occupant_key(conn, role, next(self.tick))
             conn.commit()
-            self.approval_service = approval_seal.SealService(
-                Path(self.tmp.name) / 'seal', runtime_instance_id=str(uuid4()),
-                clock_ms=lambda: next(self.tick), report=lambda _report: None,
-            )
-            conn.execute('BEGIN IMMEDIATE').close()
-            chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
-            conn.commit()
-            with open(store_layout.ledger_path(self.root, P), 'rb') as ledger:
-                self.approval_service.set_current(P, chain, ledger_fd=ledger.fileno(),
-                                                  expected=None, bind='first')
-            from relay_engine import claims
-            claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick))
+            self.approval_service = self.seal_for_ledger(conn, self.root)
+            if self._assign_reviewer_in_setup:
+                from relay_engine import claims
+                with approval_seal.install(self.approval_service):
+                    claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
         finally:
             conn.close()
         self.build = api_platform.build_platform()
@@ -210,6 +205,18 @@ class SubmitServiceTests(unittest.TestCase):
             return conn.execute(sql, args).fetchall()
         finally:
             conn.close()
+
+    def seal_for_ledger(self, conn, root):
+        service = approval_seal.SealService(
+            root / 'test-seal', runtime_instance_id=str(uuid4()),
+            clock_ms=lambda: next(self.tick), report=lambda _report: None,
+        )
+        conn.execute('BEGIN IMMEDIATE').close()
+        chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+        conn.commit()
+        with open(store_layout.ledger_path(root, P), 'rb') as ledger:
+            service.set_current(P, chain, ledger_fd=ledger.fileno(), expected=None, bind='first')
+        return service
 
     def call(self, data=None, key='submission', role='planner', state=None):
         data = draft(to='platform.implementer') if data is None else data
@@ -393,7 +400,8 @@ class SubmitServiceTests(unittest.TestCase):
                                   (made[0].relay_id,)), [('IMPL', 'review', 'system', None)])
 
     def test_submit_admits_once_and_runs_authority_hook(self):
-        self.enterContext(approval_seal.install(self.approval_service))
+        active_seal = self.enterContext(ExitStack())
+        active_seal.enter_context(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'plan.md'
         plan_file.write_bytes(b'one plan\n')
         ref = 'file:' + str(plan_file)
@@ -479,9 +487,12 @@ class SubmitServiceTests(unittest.TestCase):
                         conn.execute("INSERT INTO seats(id,team_instance_id,role,state) VALUES (?,'team',?,'vacant')",
                                      (role, role)).close()
                     conn.commit()
+                    control_seal = self.seal_for_ledger(conn, root)
+                    active_seal.close()
+                    active_seal.enter_context(approval_seal.install(control_seal))
                     if no_hook:
                         from relay_engine import claims
-                        claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick))
+                        claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
                     from relay_engine.api_submit import ServiceContext
                     service = ServiceContext(None, lambda: next(self.tick), str(root), P)
                     def context(role, key):
@@ -504,6 +515,8 @@ class SubmitServiceTests(unittest.TestCase):
                         with self.assertRaises(AssertionError):
                             self.assertIsNotNone(rows[0][0])
                 finally:
+                    active_seal.close()
+                    active_seal.enter_context(approval_seal.install(self.approval_service))
                     conn.close()
 
     def test_same_key_same_bytes_replays(self):

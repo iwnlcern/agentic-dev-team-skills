@@ -114,7 +114,8 @@ ANSWER_CODES.update({
                  'merge-flag-refused', 'hook-bypass', 'hook-disable', 'key-file-read',
                  'operator-endpoint', 'operator-only', 'checkout-unregistered')
 })
-AFTER_ADMIT_WRITES = frozenset({'slips', 'slip_events', 'verification_requests', 'restore_refusals', 'authority_events'})
+AFTER_ADMIT_WRITES = frozenset({'slips', 'slip_events', 'verification_requests', 'verification_answers',
+                                'restore_refusals', 'authority_events'})
 AFTER_ADMIT_READS_DENIED = frozenset({'bodies'})
 ANSWER_CODES.update({'authority.store-reverted': 'held',
                      'authority.reservation-unresolved': 'held'})

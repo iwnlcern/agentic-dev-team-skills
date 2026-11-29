@@ -251,7 +251,7 @@ class TestPermission(test_schema.Store):
         self.assertEqual(fixture.conn.execute('SELECT count(*) FROM branch_bindings').fetchone(), (0,))
         with self.assertRaisesRegex(ValueError, 'same project'):
             claims.assign_reviewer(fixture.conn, PLANNER.team_instance_id,
-                                   QREVIEWER.seat_id, 'operator', 12)
+                                   QREVIEWER.seat_id, 'operator', 12, surface='page')
         fixture.conn.execute(f"INSERT INTO repositories (id,project_id,name) VALUES ('qrepo','{PROJECT_Q}','qrepo')").close()
         fixture.conn.commit()
         answer = fixture.act(repo='qrepo')
