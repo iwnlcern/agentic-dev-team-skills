@@ -184,6 +184,16 @@ class BundleMetrics:
 
 
 @dataclass(frozen=True)
+class ApprovalRow:
+    approval_id: str
+    request_relay_id: str
+    approver_seat_id: str
+    note: str
+    at_ms: int
+    notice_relay_id: str
+
+
+@dataclass(frozen=True)
 class SnapshotRow:
     handle: int
     relay_id: str
@@ -194,6 +204,7 @@ class SnapshotRow:
     has_bytes: bool
     locked_by: str | None
     locked_at: int | None
+    approval_id: str | None
 
 
 @dataclass(frozen=True)
@@ -834,8 +845,29 @@ def bundle_closed_at(conn, project_id: str, bundle_ids: Sequence[str]) -> dict[s
     return answers
 
 
+_APPROVAL_COLUMNS = "id, request_relay_id, approver_seat_id, note, at, notice_relay_id"
+
+
+def approvals(conn, request_relay_id: str, *, project_id: str) -> list[ApprovalRow]:
+    """Read a project's approvals for a request, oldest approval first."""
+    rows = conn.execute(
+        "SELECT " + _APPROVAL_COLUMNS + " FROM approvals"
+        " WHERE project_id = ? AND request_relay_id = ? ORDER BY at, id",
+        (project_id, request_relay_id))
+    return [ApprovalRow(*row) for row in rows]
+
+
+def approval_for_notice(conn, notice_relay_id: str, *, project_id: str) -> ApprovalRow | None:
+    """Read the approval behind a notice in this project, if any."""
+    row = conn.execute(
+        "SELECT " + _APPROVAL_COLUMNS + " FROM approvals"
+        " WHERE project_id = ? AND notice_relay_id = ?",
+        (project_id, notice_relay_id)).fetchone()
+    return None if row is None else ApprovalRow(*row)
+
+
 _SNAPSHOT_COLUMNS = ("handle, relay_id, edge_id, artifact, content_sha256, bytes_len, has_bytes,"
-                     " locked_by, locked_at")
+                     " locked_by, locked_at, approval_id")
 _SNAPSHOT_JOIN_COLUMNS = ", ".join("s." + name.strip() for name in _SNAPSHOT_COLUMNS.split(","))
 
 
