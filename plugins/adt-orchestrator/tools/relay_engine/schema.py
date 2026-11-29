@@ -65,6 +65,9 @@ def _arc(prefix, specials):
 
 SPECIALS = frozenset({"operator", "system"})  # J2: never team seats
 HOSTS = frozenset({"claude-code", "codex", "frank", "other"})  # J3 seat_sessions.host
+DOORBELL_STATES = ("armed", "unavailable", "off")
+DOORBELL_OFF_REASONS = ("window-gone", "stood-down", "project-closed", "replaced",
+                        "version-refused", "session-not-current", "new-conversation")
 _LEVELS = frozenset({"master", "domain", "orchestrator", "pair"})
 _SEAT_STATES = frozenset({"vacant", "occupied", "stood-down"})
 
@@ -129,9 +132,18 @@ _PLATFORM_TABLES = (
     signed_in_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
     ended_at INTEGER,
+    doorbell_state TEXT %s,
+    doorbell_reason TEXT,
+    doorbell_at INTEGER CHECK (doorbell_at IS NULL OR doorbell_at >= 0),
+    CHECK ((doorbell_state IS NULL) = (doorbell_at IS NULL)),
+    CHECK (coalesce(doorbell_state IS NULL AND doorbell_reason IS NULL
+        OR doorbell_state = 'armed' AND (doorbell_reason IS NULL OR doorbell_reason = 'backlog')
+        OR doorbell_state = 'unavailable' AND doorbell_reason = 'monitor-tool'
+        OR doorbell_state = 'off' AND doorbell_reason IN (%s), 0)),
     UNIQUE (seat_id, generation),
     FOREIGN KEY (occupant_id, seat_id) REFERENCES seat_occupants (id, seat_id)
-) STRICT""" % _in("host", HOSTS),
+) STRICT""" % (_in("host", HOSTS), _in("doorbell_state", DOORBELL_STATES, nullable=True),
+               ", ".join("'%s'" % reason for reason in sorted(DOORBELL_OFF_REASONS))),
     """CREATE TABLE IF NOT EXISTS mutation_receipts (
     principal_kind TEXT NOT NULL CHECK (principal_kind = 'occupant'),
     principal_id TEXT NOT NULL REFERENCES seat_occupants (id),
@@ -566,6 +578,7 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
     %s,
     role TEXT NOT NULL CHECK (role IN ('to', 'cc')),
     delivered_at INTEGER,
+    delivered_generation INTEGER CHECK (delivered_generation IS NULL OR delivered_generation >= 1),
     opened_at INTEGER,
     answered_by TEXT REFERENCES relays (id),
     UNIQUE (relay_id, seat_id),

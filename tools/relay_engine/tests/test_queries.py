@@ -149,7 +149,7 @@ class TestReads(Store):
         self.assertEqual([(e.kind, e.spelling) for e in result.meta["edges"]],
                          [("parent", "#1"), ("ref", "#1")])
         self.assertEqual(result.meta["read_state"], [
-            {"seat": IMPL.seat_id, "role": "to", "delivered_at": None, "opened_at": 7000,
+            {"seat": IMPL.seat_id, "role": "to", "delivered_at": None, "delivered_generation": None, "opened_at": 7000,
              "answered_by": None}])
         self.assertEqual(result.meta["git_state"]["head_commit"], "a" * 40)
 
@@ -446,9 +446,10 @@ class TestReads(Store):
 
     def test_marks(self):
         admitted = self.submit(draft(to="v3-engine.implementer", cc="v3-other.planner"))
-        for seat in (IMPL, OTHER):
-            queries.mark_delivered(self.conn, admitted.relay_id, seat.seat_id, 10)
-            queries.mark_delivered(self.conn, admitted.relay_id, seat.seat_id, 20)
+        queries.mark_delivered(self.conn, admitted.relay_id, IMPL.seat_id, 1, 10)
+        queries.mark_delivered(self.conn, admitted.relay_id, IMPL.seat_id, 1, 20)
+        with self.assertRaises(ValueError):
+            queries.mark_delivered(self.conn, admitted.relay_id, OTHER.seat_id, 1, 10)
         rows = dict(self.conn.execute("SELECT seat_id, delivered_at FROM recipients"
                                       " WHERE relay_id = ?", (admitted.relay_id,)).fetchall())
         self.assertEqual(rows, {IMPL.seat_id: 10, OTHER.seat_id: None})  # CC never delivered
@@ -542,7 +543,7 @@ class TestFlags(Store):
         self.assertEqual(self.flags(start + 15 * self.MIN),
                          [("unopened", review.handle, IMPL.seat_id)])  # CC, NEEDS none: never
         queries.note_activity(self.conn, IMPL.seat_id, start + 15 * self.MIN - 1)  # active seat
-        queries.mark_delivered(self.conn, review.relay_id, IMPL.seat_id, start)  # delivered
+        queries.mark_delivered(self.conn, review.relay_id, IMPL.seat_id, 1, start)  # delivered
         self.assertEqual(self.flags(start + 15 * self.MIN),
                          [("unopened", review.handle, IMPL.seat_id)])
         queries.mark_opened(self.conn, review.relay_id, IMPL.seat_id, start + 16 * self.MIN)
@@ -1540,6 +1541,124 @@ class TestAddressedTo(Store):
         page = queries.addressed_to(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual([(r.relay_id, r.state) for r in page.rows], [(target, "answered")])
         self.assertEqual((page.total, page.answered, page.unanswered, page.imported), (1, 1, 0, 0))
+
+
+class TestDeliverySteps(Store):
+    def test_set_doorbell_state_step_open_rows_only(self):
+        session = queries.record_session(self.conn, 'doorbell', 'codex', IMPL.seat_id, 10)
+        sql = "SELECT doorbell_state, doorbell_reason, doorbell_at FROM seat_sessions WHERE id = ?"
+        self.conn.execute("BEGIN IMMEDIATE")
+        queries.set_doorbell_state_step(self.conn, session, 'armed', 'backlog', 20)
+        self.assertTrue(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute(sql, (session,)).fetchone(), ('armed', 'backlog', 20))
+        self.conn.rollback()
+        self.assertEqual(self.conn.execute(sql, (session,)).fetchone(), (None, None, None))
+        with self.conn:
+            queries.set_doorbell_state_step(self.conn, session, 'armed', 'backlog', 20)
+        queries.end_session(self.conn, session, 30)
+        with self.assertRaises(ValueError):
+            queries.set_doorbell_state_step(self.conn, session, 'off', 'window-gone', 40)
+        self.assertEqual(self.conn.execute(sql, (session,)).fetchone(), ('armed', 'backlog', 20))
+
+    def test_mark_delivered_step_words(self):
+        relay = self.submit(draft(to=IMPL.address, cc=OTHER.address))
+        sql = ("SELECT delivered_at, delivered_generation FROM recipients"
+               " WHERE relay_id = ? AND seat_id = ?")
+        self.conn.execute("BEGIN IMMEDIATE")
+        for generation, at, status, stored, writes in (
+                (2, 10, 'first', 2, 1), (2, 20, 'repeat', 2, 0),
+                (3, 30, 'reoffer', 3, 1), (1, 40, 'stale', 3, 0)):
+            with self.subTest(status=status):
+                before = self.conn.total_changes
+                self.assertEqual(queries.mark_delivered_step(
+                    self.conn, relay.relay_id, IMPL.seat_id, generation, at), status)
+                self.assertEqual(self.conn.total_changes - before, writes)
+                self.assertEqual(self.conn.execute(sql, (relay.relay_id, IMPL.seat_id)).fetchone(),
+                                 (10, stored))
+        self.assertTrue(self.conn.in_transaction)
+        with self.assertRaises(ValueError):
+            queries.mark_delivered_step(self.conn, relay.relay_id, OTHER.seat_id, 1, 50)
+        self.assertEqual(self.conn.execute(sql, (relay.relay_id, OTHER.seat_id)).fetchone(), (None, None))
+        self.conn.rollback()
+        self.assertEqual(self.conn.execute(sql, (relay.relay_id, IMPL.seat_id)).fetchone(), (None, None))
+
+    def test_mark_delivered_commits_once(self):
+        relay = self.submit(draft(to=IMPL.address))
+        statements = []
+        self.conn.set_trace_callback(statements.append)
+        try:
+            queries.mark_delivered(self.conn, relay.relay_id, IMPL.seat_id, 1, 10)
+        finally:
+            self.conn.set_trace_callback(None)
+        self.assertEqual(sum(sql == 'COMMIT' for sql in statements), 1, statements)
+        self.assertEqual(sum(sql.lstrip().upper().startswith('UPDATE RECIPIENTS') for sql in statements),
+                         1, statements)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_deliverable_page_bound_exclusion_held(self):
+        first, second, third, fourth = [self.submit(draft(to=IMPL.address)) for _ in range(4)]
+        other = self.submit(draft(to=OTHER.address, cc=IMPL.address))
+        self.assertGreater(other.handle, fourth.handle)
+        queries.mark_delivered(self.conn, third.relay_id, IMPL.seat_id, 1, 10)
+        result = queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1,
+                                         after_handle=first.handle,
+                                         exclude=frozenset({first.relay_id, second.relay_id}))
+        self.assertEqual([(row.relay_id, row.reoffer) for row in result.rows], [(third.relay_id, True)])
+        self.assertEqual((result.more, result.newest_handle, result.held), (1, fourth.handle, 1))
+        result = queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1,
+                                         exclude=frozenset({first.relay_id, fourth.relay_id}))
+        self.assertEqual([row.relay_id for row in result.rows], [second.relay_id])
+        self.assertEqual((result.more, result.newest_handle, result.held), (1, third.handle, None))
+        for invalid in ({'limit': 0}, {'after_handle': -1}, {'exclude': frozenset({123})}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                queries.deliverable_page(self.conn, IMPL.seat_id, 2, **({'limit': 1} | invalid))
+        empty = queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1,
+                                        after_handle=fourth.handle)
+        self.assertEqual((empty.rows, empty.more, empty.newest_handle, empty.held), ([], 0, None, 4))
+        queries.mark_opened(self.conn, fourth.relay_id, IMPL.seat_id, 20)
+        only_new = queries.deliverable_page(self.conn, IMPL.seat_id, 1, 10)
+        self.assertEqual([row.relay_id for row in only_new.rows], [first.relay_id, second.relay_id])
+        self.assertEqual(only_new.rows[0].sender_address, PLANNER.address)
+        self.assertEqual(only_new.rows[0]._fields, (
+            "relay_id", "handle", "kind", "created_at_ms", "sender_address", "subject", "reoffer"))
+
+    def test_deliverable_page_uses_one_snapshot(self):
+        first = self.submit(draft(to=IMPL.address))
+        second = []
+        select_count = 0
+
+        class BetweenStatements(sqlite3.Connection):
+            def execute(self, sql, parameters=()):
+                nonlocal select_count
+                if sql.lstrip().upper().startswith(('SELECT', 'WITH')):
+                    select_count += 1
+                    if select_count == 2:
+                        append_relay()
+                return super().execute(sql, parameters)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / 'delivery.sqlite')
+        writer = sqlite3.connect(path)
+        self.addCleanup(writer.close)
+        self.conn.backup(writer)
+        writer.execute('PRAGMA journal_mode=WAL').close()
+        writer.execute('PRAGMA foreign_keys=ON').close()
+        reader = sqlite3.connect(path, factory=BetweenStatements)
+        self.addCleanup(reader.close)
+
+        def append_relay():
+            second.append(submit.submit(writer, self.ctx(), draft(to=IMPL.address)))
+
+        before = queries.deliverable_page(reader, IMPL.seat_id, 1, 10)
+        self.assertEqual(select_count, 2)
+        self.assertEqual(before.more, 0)
+        self.assertEqual([row.relay_id for row in before.rows], [first.relay_id])
+        self.assertEqual(before.newest_handle, first.handle)
+        self.assertFalse(reader.in_transaction)
+        later = queries.deliverable_page(reader, IMPL.seat_id, 1, 10, after_handle=before.newest_handle)
+        self.assertEqual([row.relay_id for row in later.rows], [second[0].relay_id])
+        self.assertGreater(second[0].handle, before.newest_handle)
 
 
 class TestSessionSteps(Store):
