@@ -19,8 +19,10 @@ def reads_definitions() -> d.DefinitionGraph:
     ref = d.TypeRef
     field = d.FieldDef
     error = ref('ApiError')
-    def record(name, columns):
-        return d.TypeDef(name, d.Record(tuple(field(key, ref(type_name)) for key, type_name in columns)))
+    def record(name, columns, *, optional=()):
+        return d.TypeDef(name, d.Record(tuple(field(key, ref(type_name)) for key, type_name in columns)
+                                       + tuple(field(key, ref(name), optional=True)
+                                               for key, name in optional)))
 
     types = (
         d.TypeDef('NullableUInt64', d.Nullable(ref('UInt64'))),
@@ -37,7 +39,7 @@ def reads_definitions() -> d.DefinitionGraph:
             ('parent', 'NullableUInt64'), ('parent_id', 'NullableOpaqueId'),
             ('verdict', 'NullableOpaqueId'), ('needs', 'OpaqueId'), ('created_at', 'UInt64'),
             ('imported', 'InboxFlag'),
-        )),
+        ), optional=(('parent_project', 'OpaqueId'),)),
         record('RelayPointer', (('relay_id', 'OpaqueId'), ('handle', 'UInt64'))),
         d.TypeDef('RelayPointers', d.Array(ref('RelayPointer'), 255)),
         d.TypeDef('RefSpelling', d.String(r'[^\x00]*', 0, 8192)),
