@@ -119,14 +119,6 @@ def boot_path(root, project_id: str, seat_id: str, key_id: str) -> Path:
     return Path(root) / 'projects' / project_id / 'keys' / seat_id / (key_id + '.boot')
 
 
-def jev_key_path(root):
-    return Path(root) / 'jev' / 'key'
-
-
-def jev_log_dir(root, project_id: str):
-    return Path(root) / 'projects' / _canonical_id(project_id) / 'jev'
-
-
 def _row(conn, sql, parameters=()):
     cursor = conn.execute(sql, parameters) if parameters else conn.execute(sql)
     try:

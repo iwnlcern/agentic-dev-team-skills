@@ -64,8 +64,7 @@ class TestStoreLayout(unittest.TestCase):
                 for call in [lambda: store_layout.ledger_path(self.root, value),
                              lambda: store_layout.evidence_dir(self.root, value),
                              lambda: store_layout.key_path(self.root, P, value, K),
-                             lambda: store_layout.key_path(self.root, P, Q, value),
-                             lambda: store_layout.jev_log_dir(self.root, value)]:
+                             lambda: store_layout.key_path(self.root, P, Q, value)]:
                     with self.assertRaises(ValueError):
                         call()
         self.assertEqual(store_layout.ledger_path(self.root, P),
@@ -75,11 +74,6 @@ class TestStoreLayout(unittest.TestCase):
         self.assertEqual(store_layout.key_path(self.root, P, Q, K),
                          self.root / 'projects' / P / 'keys' / Q / (K + '.key'))
         self.assertFalse(self.root.exists())
-
-    def test_jev_paths_unchanged(self):
-        self.assertEqual(store_layout.jev_key_path(self.root), self.root / 'jev' / 'key')
-        self.assertEqual(store_layout.jev_log_dir(self.root, P),
-                         self.root / 'projects' / P / 'jev')
 
     def test_open_missing_ledger_creates_nothing(self):
         # M1: without the mode=rw probe open_store silently initializes a file.
