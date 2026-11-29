@@ -714,7 +714,7 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertCountEqual([component.owner for component in api_platform.platform_components()],
                               ['platform', 'console', 'terminal'])
         platform = ('console.open-at', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
-                    'relay.inbox', 'relay.read', 'relay.submit', 'seat.identify',
+                    'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify',
                     'session.end', 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
@@ -724,6 +724,7 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertEqual(self.build.composition.owners, owners)
         self.assertIs(self.ports['relay.submit'], self.ports['session.sign-in'])
         self.assertIs(self.ports['relay.inbox'], self.ports['relay.submit'])
+        self.assertIs(self.ports['relay.inbox-foreign'], self.ports['relay.submit'])
         self.assertIs(self.ports['relay.read'], self.ports['relay.submit'])
         op = d.OperationDef('test.echo', d.TypeRef('EchoArgs'), d.TypeRef('EchoArgs'),
             d.TypeRef('ApiError'), 'unsigned', 'pure_observation', 'read_repeat', 'none')

@@ -14,6 +14,8 @@ class RelayReadsPort(Protocol):
 
     def inbox(self, args: Mapping) -> Mapping | ComponentRefusal: ...
 
+    def inbox_foreign(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal: ...
+
 
 def reads_definitions() -> d.DefinitionGraph:
     ref = d.TypeRef
@@ -24,6 +26,11 @@ def reads_definitions() -> d.DefinitionGraph:
                                        + tuple(field(key, ref(name), optional=True)
                                                for key, name in optional)))
 
+    inbox_columns = (
+        ('relay_id', 'OpaqueId'), ('handle', 'UInt64'), ('created_at', 'UInt64'),
+        ('sender', 'OpaqueId'), ('subject', 'NullableRelaySubject'),
+        ('subject_over_bound', 'InboxFlag'), ('needs', 'OpaqueId'),
+    )
     types = (
         d.TypeDef('NullableUInt64', d.Nullable(ref('UInt64'))),
         d.TypeDef('NullableOpaqueId', d.Nullable(ref('OpaqueId'))),
@@ -61,16 +68,20 @@ def reads_definitions() -> d.DefinitionGraph:
         d.TypeDef('InboxFlag', d.LiteralSet(('false', 'true'))),
         d.TypeDef('RelaySubject', d.String(r'[^\x00]*', 0, 16_384)),
         d.TypeDef('NullableRelaySubject', d.Nullable(ref('RelaySubject'))),
-        d.TypeDef('InboxRow', d.Record((
-            field('relay_id', ref('OpaqueId')),
-            field('handle', ref('UInt64')),
-            field('created_at', ref('UInt64')),
-            field('sender', ref('OpaqueId')),
-            field('subject', ref('NullableRelaySubject')),
-            field('subject_over_bound', ref('InboxFlag')),
-            field('needs', ref('OpaqueId')),
-            field('state', ref('InboxState')),
+        record('InboxRow', inbox_columns + (('state', 'InboxState'),)),
+        d.TypeDef('InboxForeignState', d.LiteralSet(('answered', 'unanswered'))),
+        record('InboxForeignRow', inbox_columns + (
+            ('state', 'InboxForeignState'), ('source_project', 'OpaqueId'),
+        )),
+        d.TypeDef('InboxForeignRows', d.Array(ref('InboxForeignRow'), 500)),
+        d.TypeDef('RelayInboxForeignArgs', d.Record((
+            field('limit', ref('InboxLimit')),
+            field('since_ms', ref('UInt64'), optional=True),
+            field('before_seq', ref('UInt64'), optional=True),
         ))),
+        record('RelayInboxForeignResult', (
+            ('next_before_seq', 'NullableUInt64'), ('rows', 'InboxForeignRows'),
+        )),
         d.TypeDef('InboxRows', d.Array(ref('InboxRow'), 500)),
         d.TypeDef('RelayInboxArgs', d.Record((
             field('seat_address', ref('OpaqueId')),
@@ -90,6 +101,9 @@ def reads_definitions() -> d.DefinitionGraph:
     operations = (
         d.OperationDef('relay.inbox', ref('RelayInboxArgs'), ref('RelayInboxResult'),
                        error, 'unsigned', 'pure_observation', 'read_repeat', 'none'),
+        d.OperationDef('relay.inbox-foreign', ref('RelayInboxForeignArgs'),
+                       ref('RelayInboxForeignResult'), error, 'seat_session',
+                       'pure_observation', 'read_repeat', 'none'),
         d.OperationDef('relay.read', ref('RelayReadArgs'), ref('RelayReadResult'),
                        error, 'seat_session', 'relay_open', 'read_repeat', 'none'),
     )
@@ -100,9 +114,13 @@ def _inbox(args, principal, port):
     return port.reads.inbox(args)
 
 
+def _inbox_foreign(args, binding, port):
+    return port.reads.inbox_foreign(args, binding)
+
+
 def _read(args, binding, port):
     return port.reads.read(args, binding)
 
 
 def reads_handlers() -> Mapping[str, Callable]:
-    return {'relay.inbox': _inbox, 'relay.read': _read}
+    return {'relay.inbox': _inbox, 'relay.inbox-foreign': _inbox_foreign, 'relay.read': _read}

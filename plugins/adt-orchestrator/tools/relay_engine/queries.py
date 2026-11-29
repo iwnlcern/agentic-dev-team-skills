@@ -423,6 +423,67 @@ def foreign_read(turn, relay_id: str, reader: ForeignReader, at_ms: int, *, rele
     return _project_read_result(conn, row, parties, [], meta, read_state)
 
 
+def foreign_candidates(conn_catalogue, receiver_project_id: str, seat_id: str, *,
+                       limit: int, since_ms: int | None = None,
+                       before_seq: int | None = None
+                       ) -> tuple[tuple[tuple[int, str, str, int], ...], int | None]:
+    """Page through the catalogue projection, without treating it as proof."""
+    clauses = ["receiver_project_id = ?", "seat_id = ?"]
+    args = [receiver_project_id, seat_id]
+    if since_ms is not None:
+        clauses.append("delivered_at >= ?")
+        args.append(since_ms)
+    if before_seq is not None:
+        clauses.append("inbox_seq < ?")
+        args.append(before_seq)
+    args.append(limit + 1)
+    with closing(conn_catalogue.execute(
+        "SELECT inbox_seq, source_project_id, relay_id, delivered_at FROM xproject_inbox"
+        " WHERE " + " AND ".join(clauses) + " ORDER BY inbox_seq DESC LIMIT ?", args,
+    )) as cursor:
+        rows = cursor.fetchall()
+    examined = tuple(rows[:limit])
+    return examined, examined[-1][0] if len(rows) > limit else None
+
+
+def foreign_rows(conn_p, receiver_project_id: str, seat_id: str, relay_ids, *,
+                 release) -> tuple[AddressedRow, ...]:
+    """Confirm the page candidates against a single source read snapshot."""
+    conn = submit.local_guarded(conn_p)
+    reader = ForeignReader(receiver_project_id, seat_id)
+    rows = []
+    for relay_id in relay_ids:
+        with closing(conn.execute(
+            "SELECT r.project_id, r.body_sha256, r.handle, r.created_at, "
+            + party_sql("r.sender_") + ", r.subject, r.needs"
+            " FROM relays r WHERE r.id = ?", (relay_id,),
+        )) as cursor:
+            row = cursor.fetchone()
+        if row is None or row[0] == receiver_project_id:
+            continue
+        project_id, digest, handle, created_at, sender, subject, needs = row
+        recipient = _foreign_recipient(conn, relay_id, reader, digest)
+        if recipient is None:
+            continue
+        target = ForeignReadTarget(relay_id, digest, project_id, receiver_project_id, seat_id,
+                                   recipient[0])
+        try:
+            _check_foreign_release(conn, target, release, in_turn=True)
+        except ValueError:
+            continue
+        rows.append(AddressedRow(relay_id, handle, created_at, sender, subject, needs, "unanswered"))
+    return tuple(rows)
+
+
+def foreign_reply_targets(conn_q, seat_id: str) -> frozenset[tuple[str, str]]:
+    with closing(conn_q.execute(
+        "SELECT e.source_project_id, e.target_relay_id FROM foreign_edges e"
+        " JOIN relays r ON r.id = e.relay_id"
+        " WHERE r.sender_seat_id = ? AND e.kind IN ('parent', 'answers')", (seat_id,),
+    )) as cursor:
+        return frozenset(cursor)
+
+
 def _check_foreign_release(conn, target, foreign_release, *, in_turn=False):
     """Run the release check in a read-only Engine guard."""
     allowed = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
