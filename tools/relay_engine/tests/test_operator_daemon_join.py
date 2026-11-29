@@ -578,6 +578,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 self.assertEqual(discovery[0], 200)
                 self.assertEqual(json.loads(discovery[2])['result']['schema_digest'], data['schema_digest'])
                 peer = self.connect(data)
+
+                def project_served():
+                    response = peer.call('seat.identify', keys['planner'])
+                    if 'result' in response:
+                        return response['result']
+                    error = response.get('error', {})
+                    self.assertEqual((error.get('code'), error.get('cause')),
+                                     ('E_API_UNAVAILABLE', {'kind': 'runtime_not_ready'}))
+                    return False
+
+                self.wait_for_host_progress(project_served, 'notifier fixture project join')
                 self.sign_in(peer, keys=keys)
                 raw = draft(kind='QUESTION', to='operator', needs='answer', subject='Local decision',
                             body='Can we proceed?\n')
