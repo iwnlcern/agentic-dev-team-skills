@@ -753,6 +753,7 @@ def act_entry(conn, seat_id, effect, now_ms):
 
     opened = False
     project_id = None
+    folder_fault = None
     try:
         conn.execute('SAVEPOINT authority_act')
         opened = True
@@ -762,8 +763,8 @@ def act_entry(conn, seat_id, effect, now_ms):
                 project_id = seat[1]
                 try:
                     approvals._check_act(conn, project_id)
-                except SealUnusable:
-                    pass
+                except SealUnusable as fault:
+                    folder_fault = fault
                 except approvals.RecordsFault as fault:
                     conn.execute('RELEASE authority_act')
                     if fault.cause == 'authority.reservation-unresolved':
@@ -778,6 +779,10 @@ def act_entry(conn, seat_id, effect, now_ms):
             answer = slips.act(conn, seat_id, effect, now_ms, digest=working_copy_digest)
             after = (binding() if effect.kind == 'commit' and before is None
                      and answer.outcome == 'allow' else None)
+        if after is not None and folder_fault is not None:
+            # An approval record cannot be reserved in this turn. Undo the
+            # speculative bind without entering the post-release record path.
+            raise folder_fault
         if answer.outcome == 'held' and answer.code == 'authority.check-unavailable':
             conn.execute('ROLLBACK TO authority_act')
         conn.execute('RELEASE authority_act')

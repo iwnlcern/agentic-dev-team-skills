@@ -10940,7 +10940,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/authority.py",
-    "sha256": "4a4becf878d762b7fe5ed5e926aeeea6a44a36ac7cf7577c7161f55702aff3ed",
+    "sha256": "68b4a1c1a9a26aa57bee8a2ab8b9b7e949dfe56d66a0f996579c05037e688d03",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -11066,7 +11066,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/guardrail.py",
-    "sha256": "e36e10fc9597a90d2873061084275c91363fbbcb936f9f3134bc41dd71a59889",
+    "sha256": "ab299f039d439b6adb4b35dea7ef0edacae684a6dcdf91e763a920b93d9647f3",
     "source": "tools/relay_engine/guardrail.py"
   },
   {
@@ -22244,7 +22244,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/authority.py",
-    "sha256": "4a4becf878d762b7fe5ed5e926aeeea6a44a36ac7cf7577c7161f55702aff3ed",
+    "sha256": "68b4a1c1a9a26aa57bee8a2ab8b9b7e949dfe56d66a0f996579c05037e688d03",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -22370,7 +22370,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/guardrail.py",
-    "sha256": "e36e10fc9597a90d2873061084275c91363fbbcb936f9f3134bc41dd71a59889",
+    "sha256": "ab299f039d439b6adb4b35dea7ef0edacae684a6dcdf91e763a920b93d9647f3",
     "source": "tools/relay_engine/guardrail.py"
   },
   {
@@ -33452,7 +33452,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/authority.py",
-    "sha256": "4a4becf878d762b7fe5ed5e926aeeea6a44a36ac7cf7577c7161f55702aff3ed",
+    "sha256": "68b4a1c1a9a26aa57bee8a2ab8b9b7e949dfe56d66a0f996579c05037e688d03",
     "source": "tools/relay_engine/authority.py"
   },
   {
@@ -33578,7 +33578,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/guardrail.py",
-    "sha256": "e36e10fc9597a90d2873061084275c91363fbbcb936f9f3134bc41dd71a59889",
+    "sha256": "ab299f039d439b6adb4b35dea7ef0edacae684a6dcdf91e763a920b93d9647f3",
     "source": "tools/relay_engine/guardrail.py"
   },
   {
