@@ -939,6 +939,8 @@ class ApiService:
                 return None
             if self._foreground is not None and not self._foreground.claim_ready_publication():
                 return None
+            if serving:
+                writer.prepare_startup_join(self.project_id)
             if self.bridge_port is None:
                 os.replace(pending, self.ready_path)
             else:
@@ -957,7 +959,7 @@ class ApiService:
                 return None
             self._install_signals()
             if serving:
-                self._join_ticket = writer.join_project(self.project_id)
+                self._join_ticket = writer.start_published_join(self.project_id)
             if (self._notifier_mode == 'configured' and self._queue is not None
                     and (self.queue_notifier is not None or self._notifier_custodian is not None)):
                 with self._notify_lock:
@@ -1258,6 +1260,9 @@ class ApiService:
                 client.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        if self.writer is not None:
+            # Drain parked callers after Unix shutdown so they observe normal transport closure.
+            self.writer.cancel_startup_join_wait()
         if self._bridge is not None:
             if not self._bridge.stop(deadline=deadline):
                 raise OSError('operator transport retirement incomplete')

@@ -1,6 +1,7 @@
 """Foreground serving, frame budgets and lifecycle on per-test scratch stores."""
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import fcntl
@@ -2600,7 +2601,7 @@ with daemon.prepare_socket(str(endpoint)):
                 root = self.base / first.name
                 admitted_store_fixture(root, P, project_name='service')
                 script = f'''
-import os, signal, sys
+import os, signal, sys, threading
 sys.path.insert(0, {str(tools)!r})
 from relay_engine import api_service
 service = api_service.ApiService({str(root)!r}, {P!r}, clock=lambda: 1)
@@ -2609,8 +2610,14 @@ for name in (signal.SIGTERM, signal.SIGINT):
     service._signals[name] = signal.getsignal(name)
     signal.signal(name, service._signal)
 class Writer:
-    calls = 0
+    cancel_startup_join_wait = api_service.StoreWriter.cancel_startup_join_wait
+    def __init__(self):
+        self.calls = 0
+        self._startup_join_cancelled = False
+        self._startup_join_wake = threading.Event()
     def settle_private_io(self, deadline):
+        assert self._startup_join_cancelled
+        assert self._startup_join_wake.is_set()
         self.calls += 1
         print('drain-entered', flush=True)
         os.kill(os.getpid(), signal.SIGTERM)
@@ -2864,15 +2871,172 @@ print('stopped', flush=True)
             self.assertIn('result', accepted.response)
             sign_in = self.m.api_wire.ApiRequest('2', 'session.sign-in', dict(
                 self.keys['planner'], host='codex', host_session_id='pre-join', operation_key='pre-join'))
-            answer = service._dispatch(accepted.state, sign_in)
-            self.assertEqual(answer.response['error'], p.api_error(service.registry, 'runtime_not_ready'))
-            with self.assertRaises(api_writer.WriterUnavailable) as not_served:
-                service.writer.read(P, lambda _conn: self.fail('unjoined project ran a ledger read'))
+            with patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS', 0.05):
+                answer = service._dispatch(accepted.state, sign_in)
+                self.assertEqual(answer.response['error'], p.api_error(service.registry, 'runtime_not_ready'))
+                with self.assertRaises(api_writer.WriterUnavailable) as not_served:
+                    service.writer.read(P, lambda _conn: self.fail('unjoined project ran a ledger read'))
             self.assertEqual(not_served.exception.reason, 'project_not_served')
         finally:
             release.set()
         self.assertEqual(tickets[0].wait(time.monotonic() + 5).state, 'served')
         self.assertEqual(service.writer.served_projects(), frozenset({P}))
+
+    @contextmanager
+    def _park_published_join(self, disposition='served', *, sign_in_arrived=None):
+        entered, release = threading.Event(), threading.Event()
+
+        def join(_port, project):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('fixture join was not released')
+            if disposition == 'held':
+                raise api_writer.ProjectHeld(project, 'other', 'fixture_hold')
+            if disposition == 'raised':
+                raise RuntimeError('fixture join raised')
+
+        api_request = self.m.api_wire.ApiRequest
+
+        class ObservedService(self.m.ApiService):
+            def _dispatch(self, state, request, **options):
+                if (sign_in_arrived is not None and isinstance(request, api_request)
+                        and request.op == 'session.sign-in'):
+                    sign_in_arrived.set()
+                return super()._dispatch(state, request, **options)
+
+        service = ObservedService(str(self.root), P, clock=lambda: next(self.tick),
+                                  admission=self.admitted.receipt, project_join=join)
+        self.addCleanup(service.stop)
+        try:
+            ready = service.start()
+            self.assertIsNotNone(ready)
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(service.writer.served_projects(), frozenset())
+            serve = threading.Thread(target=service.serve_forever)
+            serve.start()
+            self.addCleanup(serve.join, 5)
+            self.addCleanup(service.stop)
+            yield service, ready, release
+        finally:
+            release.set()
+
+    def _one_unix_sign_in(self, ready):
+        from relay_engine import api_client
+
+        deadline = time.monotonic() + 4
+        with closing(api_client.ApiClient.open(api_client.read_ready_file(ready),
+                                              deadline=deadline)) as client:
+            return client.sign_in(api_client.SeatKey(**self.keys['planner']), 'codex',
+                                  'published-join', 'published-join', deadline=deadline)
+
+    def _assert_runtime_not_ready(self, answer):
+        from relay_engine import api_client
+
+        self.assertIsInstance(answer, api_client.ApiErrorValue)
+        self.assertEqual((answer.code, answer.cause, answer.remedy), (
+            'E_API_UNAVAILABLE', {'kind': 'runtime_not_ready'}, 'restore_expected_runtime'))
+
+    @contextmanager
+    def _observe_join_wait(self, writer):
+        waiting = threading.Event()
+        real_wait = writer._startup_join_wake.wait
+
+        def observe(timeout):
+            waiting.set()
+            return real_wait(timeout)
+
+        with patch.object(writer._startup_join_wake, 'wait', side_effect=observe) as wait:
+            yield waiting, wait
+
+    def test_unix_client_sign_in_waits_for_published_project_join(self):
+        arrived = threading.Event()
+        with self._park_published_join(sign_in_arrived=arrived) as (_service, ready, release):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                answer = pool.submit(self._one_unix_sign_in, ready)
+                replied_early = False
+                try:
+                    self.assertTrue(arrived.wait(2))
+                    try:
+                        answer.result(0.15)
+                    except FutureTimeout:
+                        pass
+                    else:
+                        replied_early = True
+                finally:
+                    release.set()
+                self.assertIsInstance(answer.result(3), Mapping)
+                self.assertFalse(replied_early, 'sign-in replied while the project join was parked')
+
+    def test_unix_client_wait_ends_when_published_join_is_held(self):
+        with self._park_published_join('held') as (service, ready, release):
+            with self._observe_join_wait(service.writer) as (waiting, wait):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    answer = pool.submit(self._one_unix_sign_in, ready)
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                    finally:
+                        release.set()
+                    self._assert_runtime_not_ready(answer.result(0.6))
+                self.assertEqual(service._join_ticket.wait(time.monotonic() + 1),
+                                 api_writer.JoinOutcome('held', 'other', 'fixture_hold'))
+                self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
+                self.assertEqual(wait.call_count, 1)
+
+    def test_unix_client_wait_ends_when_published_join_raises(self):
+        with self._park_published_join('raised') as (service, ready, release):
+            with self._observe_join_wait(service.writer) as (waiting, wait):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    answer = pool.submit(self._one_unix_sign_in, ready)
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                    finally:
+                        release.set()
+                    self._assert_runtime_not_ready(answer.result(0.6))
+                self.assertEqual(service._join_ticket.wait(time.monotonic() + 1).state, 'not_served')
+                self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
+                self.assertEqual(wait.call_count, 1)
+
+    def test_unix_client_join_wait_cap_does_not_fault_join(self):
+        with self._park_published_join() as (service, ready, release):
+            with self._observe_join_wait(service.writer) as (_, wait):
+                self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
+                wait.assert_called_once_with(1.0)
+            self.assertEqual(service._join_ticket.wait(time.monotonic()).state, 'pending')
+            self.assertEqual(service.writer.served_projects(), frozenset())
+            release.set()
+            self.assertEqual(service._join_ticket.wait(time.monotonic() + 2).state, 'served')
+            self.assertIsInstance(self._one_unix_sign_in(ready), Mapping)
+
+    def test_stop_closes_unix_client_during_published_join_wait(self):
+        from relay_engine import api_client
+
+        with self._park_published_join() as (service, ready, release):
+            writer = service.writer
+            with self._observe_join_wait(writer) as (waiting, _):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    answer = pool.submit(self._one_unix_sign_in, ready)
+                    try:
+                        self.assertTrue(waiting.wait(2))
+                        stopping = pool.submit(service.stop)
+                        with self.assertRaises(api_client.EndpointUnavailable):
+                            answer.result(0.6)
+                        with service._condition:
+                            self.assertTrue(service._condition.wait_for(lambda: not service._clients, timeout=0.6))
+                        self.assertTrue(writer._startup_join_wake.is_set())
+                    finally:
+                        release.set()
+                    stopping.result(2)
+
+    def test_published_join_does_not_gate_other_projects_or_catalogue(self):
+        with self._park_published_join() as (service, _, _release):
+            writer = service.writer
+            with self._observe_join_wait(writer) as (_, wait):
+                with self.assertRaises(api_writer.WriterUnavailable) as caught:
+                    writer.read('00000000-0000-0000-0000-000000000000', lambda _conn: None)
+                self.assertEqual(caught.exception.reason, 'project_not_served')
+                self.assertEqual(writer.read_catalogue(lambda _conn: 'catalogue available'),
+                                 'catalogue available')
+                wait.assert_not_called()
 
     def test_start_joins_its_project_once(self):
         with patch.object(api_writer.StoreWriter, 'join_project', autospec=True,

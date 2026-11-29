@@ -452,16 +452,30 @@ class JoinOutcome:
     cause: str | None = None
 
 
+# Twenty real macOS startup joins took 7.866 ms median and 10.656 ms max.
+STARTUP_PROJECT_JOIN_WAIT_SECONDS = 1.0
+
+
 class JoinTicket:
     def __init__(self, result: JoinOutcome | None = None):
         self._done = threading.Event()
         self._result = None
+        self._startup_waiter = None
         if result is not None:
             self._resolve(result)
 
     def _resolve(self, result):
         self._result = result
         self._done.set()
+        if self._startup_waiter is not None:
+            self._startup_waiter.set()
+
+    def _wake_startup_waiter(self, waiter: threading.Event) -> None:
+        # The writer lock serializes attachment with resolution.
+        if self._done.is_set():
+            waiter.set()
+        else:
+            self._startup_waiter = waiter
 
     def wait(self, deadline: float) -> JoinOutcome:
         if self._done.wait(max(0, deadline - time.monotonic())):
@@ -594,6 +608,9 @@ class StoreWriter:
         self._project_join = None
         self._joining = {}
         self._join_slot = {}
+        self._startup_join_project = None
+        self._startup_join_wake = threading.Event()
+        self._startup_join_cancelled = False
         self._held = {}
         self._seal_clear_seq = {}
         self._release_intent = {}
@@ -685,7 +702,34 @@ class StoreWriter:
         if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
             raise UndeclaredFile()
 
+    def prepare_startup_join(self, project_id: str) -> None:
+        # Arm admission before publication, but leave the join itself after it.
+        self._startup_join_project = project_id
+
+    def start_published_join(self, project_id: str) -> JoinTicket:
+        with self._lock:
+            ticket = self.join_project(project_id)
+            ticket._wake_startup_waiter(self._startup_join_wake)
+            return ticket
+
+    def cancel_startup_join_wait(self) -> None:
+        self._startup_join_cancelled = True
+        self._startup_join_wake.set()
+
+    def _await_startup_join(self, project_id):
+        if (project_id is None or project_id != self._startup_join_project
+                or threading.current_thread() in (self._worker, self._join_thread, self._start_hook)):
+            return
+        # Never hold the writer lock or enqueue a project request while waiting.
+        if (not self._startup_join_wake.is_set()
+                and not self._startup_join_wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)):
+            raise WriterUnavailable('project_not_served')
+        if self._startup_join_cancelled:
+            raise WriterUnavailable('stopped')
+
     def ledger_file(self, project_id: str) -> str:
+        if not self._nested():
+            self._await_startup_join(project_id)
         with self._lock:
             self._require_served(project_id)
             return self._ledger_files[project_id]
@@ -730,6 +774,8 @@ class StoreWriter:
                     self._changed.notify_all()
 
     def read(self, project_id: str, fn: Callable[[sqlite3.Connection], T]) -> T:
+        if not self._nested():
+            self._await_startup_join(project_id)
         if self._epoch is None and self._store_guard is None:
             with self._lock:
                 self._require_served(project_id)
@@ -918,6 +964,13 @@ class StoreWriter:
     def _call(self, request):
         if self._nested():
             raise NestedWriterJob()
+        if request.join_token is None:
+            if request.kind in {'job', 'callee', 'transfer', 'read'}:
+                self._await_startup_join(request.project_id)
+            elif request.kind == 'declared' and len(request.job.declared.ledgers) == 1:
+                project_id, mode = next(iter(request.job.declared.ledgers.items()))
+                if request.job.declared.catalogue == 'written' and mode == 'read':
+                    self._await_startup_join(project_id)
         self._local.active = True
         try:
             with self._lock:
