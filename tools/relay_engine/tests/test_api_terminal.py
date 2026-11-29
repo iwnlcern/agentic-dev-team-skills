@@ -210,7 +210,7 @@ class TerminalTests(unittest.TestCase):
         self.assert_cause(self.port.act(args), 'challenge_used')
 
     def test_store_migration_purposes_are_offline_only(self):
-        for purpose in ('migrate_start', 'migrate_continue'):
+        for purpose in ('migrate_start', 'migrate_continue', 'migrate_undo', 'unmark'):
             with self.subTest(purpose=purpose):
                 self.assertIn(purpose, operator_terminal.PURPOSES)
                 challenge = self.port.challenge()

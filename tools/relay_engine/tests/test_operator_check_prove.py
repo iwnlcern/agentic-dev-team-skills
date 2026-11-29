@@ -97,7 +97,7 @@ class OperatorCheckProveTests(unittest.TestCase):
             self.assertEqual(bytes.fromhex(command[-1]).split(b'\0')[1], purpose.encode())
             return CompletedProcess(command, 2, b'', b'unknown purpose\n')
 
-        for purpose in ('migrate_start', 'migrate_continue'):
+        for purpose in ('migrate_start', 'migrate_continue', 'migrate_undo', 'unmark'):
             with self.subTest(purpose=purpose):
                 message = build_message(purpose, {}, store_id='store', value=bytes(32))
                 with self.assertRaisesRegex(OperatorCheckRefused,

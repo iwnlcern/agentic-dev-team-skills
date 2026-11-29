@@ -21,7 +21,7 @@ _MAX_FRAME = 4096
 
 PURPOSES = (
     'engine_stop', 'engine_start', 'project_stop', 'project_start',
-    'restore', 'migrate_start', 'migrate_continue', 'adopt_restored', 'abandonment',
+    'restore', 'migrate_start', 'migrate_continue', 'migrate_undo', 'unmark', 'adopt_restored', 'abandonment',
     'new_folder_pass', 'answer_5d', 'report_confirmation',
     'authority.set_reapproval', 'authority.release_restore',
     'authority.assign_reviewer', 'authority.unbind_branch',

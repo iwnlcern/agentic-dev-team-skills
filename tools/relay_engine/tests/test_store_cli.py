@@ -177,7 +177,7 @@ class TestConfirmReport(unittest.TestCase):
             status = adt_cli.main(['store', '--help'], groups=(store_cli.store_group(self.passed),))
         self.assertEqual(status, 0)
         help_text = out.getvalue()
-        self.assertIn('{confirm-report,migrate}', help_text)
+        self.assertIn('{confirm-report,migrate,unmark}', help_text)
         for term in ('sqlite', 'database', 'ledger'):
             self.assertNotIn(term, help_text.lower())
 
@@ -424,3 +424,147 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(store_cli.ask('Second?', stdin, stdout), '')
         self.assertIsNone(store_cli.ask('Third?', stdin, stdout))
         self.assertEqual(stdout.getvalue(), 'First?\nSecond?\nThird?\n')
+
+    def test_undo_command_binds_console_step(self):
+        from unittest.mock import patch
+        from relay_engine import operator_queue
+        from relay_engine.api_principals import ServicePrincipal
+        from relay_engine.operator_queue import records
+
+        migrate, root, turns, legacy, job, project, _ = self.fixtures._undo_fixture('undo-blocked')
+        origin = 'dddddddd-dddd-4ddd-8ddd-000000000098'
+        with closing(store_layout.open_catalogue(root)) as conn, conn:
+            store_layout.reserve_project(conn, origin, 'sending-project', 1)
+            store_layout.activate_project(conn, origin)
+            item = records.raise_item(
+                conn, ServicePrincipal('xproject_transfer'), records.RaiseRequest(
+                    'cross_project_permission', None, origin, {'sentence': 'Permission requested.'}, {},
+                    {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': project},
+                    'wanted-permission'), 100,
+                enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
+            )
+            self.assertIsInstance(item, records.RaiseResult)
+        before = self.fixtures._undo_files(legacy)
+        tables = ('project_routes', 'maintenance_holds', 'queue_items', 'queue_events', 'queue_highwaters')
+        def catalogue_snapshot():
+            with closing(store_backup._offline_read(store_layout.catalogue_path(root))) as conn:
+                return tuple(store_backup._rows(conn, f'SELECT * FROM {name}') for name in tables)
+        catalogue = catalogue_snapshot()
+        with patch.object(migrate, 'undo', wraps=migrate.undo) as undo:
+            status, out = self.command(root, 'undo', job)
+            self.assertIs(undo.call_args.kwargs['queue_step'], operator_queue.undo_step)
+            self.assertIs(undo.call_args.kwargs['blocked_error'], operator_queue.UndoBlocked)
+        self.assertEqual(status, 1, out)
+        self.assertIn(item.item_id, out)
+        self.assertIn('cross_project_permission', out)
+        self.assertEqual(self.fixtures._undo_files(legacy), before)
+        self.assertEqual(catalogue_snapshot(), catalogue)
+        self.assertEqual(self.fixtures._undo_route_state(turns, project), ('active', job))
+
+    def test_undo_prints_roots_back(self):
+        migrate, root, turns, legacy, job, project, before = self.fixtures._undo_fixture(
+            'undo-back', paired=True)
+        status, out = self.command(root, 'undo', job)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.fixtures._undo_route_state(turns, project), ('creating', job))
+        for path, previous in before.items():
+            self.assertIn(f'The 2.9.7 folder is back: {path}', out)
+            self.assertEqual(self.fixtures._undo_files(path), previous)
+        self.assertEqual(self.proofs[0][:2], ('migrate_undo', {
+            'store_root': str(root), 'job': job,
+        }))
+
+    def unmark_command(self, root, job, out, *, require=None):
+        from relay_engine import store_cli
+
+        (root / 'api-service.lock').touch(mode=0o600, exist_ok=True)
+        return store_cli.main(['unmark', job, '--store-root', str(root)], prove=None,
+                              require=require or self.authorize, stdin=io.StringIO(), stdout=out)
+
+    def test_unmark_prints_offer_then_checks(self):
+        from unittest.mock import patch
+        from relay_engine import store_migrate
+
+        call, root, _, bound, _, _, paths, _ = self.fixtures._unmark_fixture('unmark-lapse')
+        out = io.StringIO()
+
+        def authorize(purpose, fields, **kwargs):
+            self.assertIn(store_backup.UNMARK_OFFER_LINE.format(name=bound.project_name) + '\n',
+                          out.getvalue())
+            self.assertIn('Owner state: not-found; owner job: none', out.getvalue())
+            self.assertEqual(purpose, 'unmark')
+            self.assertEqual(fields, {'store_root': str(root), 'job': bound.job_id,
+                                      'project': bound.project_name, 'store_id': bound.store_id,
+                                      'route_state': bound.route_state, 'owner_job': bound.owner_job})
+            return self.authorize(purpose, fields, **kwargs)
+
+        lapse = store_migrate.UnmarkResult(True, bound.store_id, 'active', JOB, 'route changed')
+        before = [self.fixtures._unmark_inventory(path / '.engine') for path in paths]
+        with patch.object(store_migrate, 'unmark_after_restore', return_value=lapse) as perform:
+            self.assertEqual(self.unmark_command(root, bound.job_id, out, require=authorize), 1,
+                             out.getvalue())
+            self.assertEqual(perform.call_args.args[2], bound)
+        self.assertIn(f'Owner state: active; owner job: {JOB}', out.getvalue())
+        self.assertEqual([self.fixtures._unmark_inventory(path / '.engine') for path in paths], before)
+
+    def test_undo_and_unmark_check_before_writing(self):
+        from unittest.mock import patch
+
+        def refuse(*args, **kwargs):
+            raise operator_terminal.OperatorCheckRefused('not_installed')
+
+        migrate, root, _, _, job, _, _ = self.fixtures._undo_fixture('undo-proof')
+        journal = root / 'migrations' / job / 'job.sqlite3'
+        before = journal.read_bytes()
+        with patch.object(migrate, 'undo') as undo:
+            status, out = self.command(root, 'undo', job, require=refuse)
+            self.assertEqual(status, 1, out)
+            undo.assert_not_called()
+        self.assertEqual(journal.read_bytes(), before)
+
+        _, root, _, bound, _, _, paths, _ = self.fixtures._unmark_fixture('unmark-proof')
+        migrations = tuple((root / 'migrations').iterdir())
+        before = [self.fixtures._unmark_inventory(path / '.engine') for path in paths]
+        out = io.StringIO()
+        with patch.object(migrate, 'unmark_after_restore') as unmark:
+            self.assertEqual(self.unmark_command(root, bound.job_id, out, require=refuse), 1,
+                             out.getvalue())
+            unmark.assert_not_called()
+        self.assertEqual(tuple((root / 'migrations').iterdir()), migrations)
+        self.assertEqual([self.fixtures._unmark_inventory(path / '.engine') for path in paths], before)
+
+    def test_unmark_reopens_legacy_roots(self):
+        _, root, turns, bound, _, _, paths, preimages = self.fixtures._unmark_fixture('unmark-real')
+        before = set((root / 'migrations').iterdir())
+        out = io.StringIO()
+        self.assertEqual(self.unmark_command(root, bound.job_id, out), 0, out.getvalue())
+        jobs = set((root / 'migrations').iterdir()) - before
+        self.assertEqual(len(jobs), 1)
+        for path, expected in zip(paths, preimages, strict=True):
+            actual = self.fixtures._undo_files(path / '.engine')
+            self.assertEqual(actual, expected)
+        self.assertEqual(store_layout.read_store_id(root), bound.store_id)
+        out = io.StringIO()
+        self.assertEqual(self.unmark_command(root, bound.job_id, out), 0, out.getvalue())
+        self.assertEqual(set((root / 'migrations').iterdir()), before | jobs)
+
+    def test_main_injects_the_one_argument_proof(self):
+        from relay_engine import store_cli
+
+        root, _, legacy = self.fixtures.fixture('injected-proof')
+        (root / 'api-service.lock').touch(mode=0o600)
+        trace = []
+
+        def sign(message):
+            trace.append(message)
+            return b'fixture-proof'
+
+        def authorize(purpose, fields, *, prove, **kwargs):
+            self.assertEqual(prove(b'scoped act'), b'fixture-proof')
+            return self.authorize(purpose, fields, prove=prove, **kwargs)
+
+        out = io.StringIO()
+        status = store_cli.main(['migrate', 'start', 'fixture', str(legacy), '--store-root', str(root)],
+                                prove=sign, require=authorize, stdin=io.StringIO(), stdout=out)
+        self.assertEqual(status, 0, out.getvalue())
+        self.assertEqual(trace, [b'scoped act'])

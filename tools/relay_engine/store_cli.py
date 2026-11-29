@@ -2,14 +2,15 @@
 
 from contextlib import closing, contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import time
 
-from relay_engine import adt_cli, client, lifecycle_lock, store_backup, store_items
-from relay_engine import store_layout, store_migrate, store_steps, strings
+from relay_engine import adt_cli, client, lifecycle_lock, operator_queue, store_backup, store_items
+from relay_engine import store_layout, store_migrate, store_steps, strings, submit
 from relay_engine.adt_cli import CommandGroup
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.operator_check_words import describe_act, refusal_line, render_act_line
@@ -180,7 +181,11 @@ def store_group(confirm, *, prove=None, require=require_operator,
         start.add_argument('--takeover', action='store_true')
         resume = actions.add_parser('continue', help='Continue a migration')
         resume.add_argument('job', metavar='JOB')
-        for action in (start, resume):
+        undo = actions.add_parser('undo', help='Put the project back before its first v3 write')
+        undo.add_argument('job', metavar='JOB')
+        unmark = nested.add_parser('unmark', help='Put back 2.9.7 folders after a store restore')
+        unmark.add_argument('job', metavar='JOB')
+        for action in (start, resume, undo, unmark):
             action.add_argument('--store-root', default=str(Path.home() / '.adt'), metavar='PATH')
             action.set_defaults(handler=lambda args: _run_migration(
                 args, require=require, prove=prove, stdin=sys.stdin if stdin is None else stdin,
@@ -196,12 +201,15 @@ def _terminal_check(require, prove, stdout, purpose, fields, store_id, act_line)
 
 
 def main(argv, *, prove, require=require_operator, stdin=None, stdout=None):
-    """Run the offline Store group with injectable terminal I/O and proof."""
+    """Run with an injected byte-to-byte proof and terminal streams."""
+    terminal_prove = None if prove is None else lambda message, _act_line: prove(message)
+
     def confirm(purpose, fields, *, store_id):
-        return _terminal_check(require, prove, stdout, purpose, fields, store_id, describe_act(purpose, fields))
+        return _terminal_check(require, terminal_prove, stdout, purpose, fields, store_id,
+                               describe_act(purpose, fields))
 
     return adt_cli.main(['store', *argv], groups=(
-        store_group(confirm, prove=prove, require=require, stdin=stdin, stdout=stdout),
+        store_group(confirm, prove=terminal_prove, require=require, stdin=stdin, stdout=stdout),
     ))
 
 
@@ -211,14 +219,23 @@ def ask(prompt: str, stdin, stdout) -> str | None:
     return line.removesuffix('\n') if line else None
 
 
-def _job_state(root, job):
+@contextmanager
+def _job_read(root, job):
     journal_path = store_migrate._job_path(root, job) / 'job.sqlite3'
     store_backup._ordinary_file(journal_path, root)
     with closing(store_backup._offline_read(journal_path)) as conn:
+        yield conn
+
+
+def _job_state(root, job):
+    with _job_read(root, job) as conn:
         checkpoint = store_steps.Journal(conn).last_checkpoint()
         if checkpoint is None:
             return None, None, False
         phase, data = checkpoint
+        if phase.startswith('unmark-'):
+            # Unmark has its own journal shapes and is not a migration start.
+            return phase, None, False
         started = store_layout._row(
             conn, "SELECT 1 FROM intents WHERE step LIKE 'cutover-%' OR step='move' "
             "OR step LIKE 'marker-%' LIMIT 1",
@@ -372,6 +389,123 @@ def _resume(root, job, turns, check, stdin, stdout):
     return 0
 
 
+def _undo(root, job, turns, check, stdout):
+    phase, data, _ = _job_state(root, job)
+    if phase not in ('cutover', 'undo'):
+        raise ValueError(f'Undo requires a completed cutover, not {phase}.')
+    store_id = store_layout.read_store_id(root)
+    if data['store_id'] != store_id:
+        raise store_migrate.JobOrphaned(f'Store changed for migration {job}')
+    name = data['project_name']
+    for item in data['roots']:
+        strings.emit('stdout', 'store-legacy-folder', path=field(item['path']), output=stdout)
+    check('migrate_undo', {'store_root': str(root), 'job': job},
+          f'Undo the move of project {name} (job {job}) in store {root}', store_id)
+    try:
+        result = store_migrate.undo(root, turns, job, queue_step=operator_queue.undo_step,
+                                    blocked_error=operator_queue.UndoBlocked,
+                                    now_ms=time.time_ns() // 1_000_000)
+    except store_migrate.UndoRefused as error:
+        if error.reason == 'queue-blocked':
+            for item in error.items:
+                strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
+                             state=field(item.state), names_as=field(item.names_as), output=stdout)
+        else:
+            for kind in error.items:
+                strings.emit('stdout', 'store-undo-first-write', kind=field(kind), output=stdout)
+        return 1
+    for path in result.restored_roots:
+        strings.emit('stdout', 'store-undo-root-back', path=field(path), output=stdout)
+    return 0
+
+
+def _unmark_offer(root, job, store_id):
+    recovery = root / 'recovery'
+    try:
+        store_backup._restore_parents(recovery / 'job.sqlite3', root)
+    except FileNotFoundError:
+        return None
+    offers = []
+    for folder in sorted(recovery.iterdir()):
+        try:
+            store_layout._canonical_job(folder.name)
+        except ValueError:
+            continue
+        records, last = store_backup._probe_restore(root, folder)
+        report = records.get('restore-report')
+        if last != [('restore-done',)] or report is None or report['new_store_id'] != store_id:
+            continue
+        offers.extend(row for row in report['moved_jobs'] if
+                      row['job_id'] == job and row['state'] == 'journal' and row['marked_roots'])
+    if len(offers) > 1:
+        raise ValueError(f'More than one completed restore offers to put back the folders for job {job}.')
+    return offers[0] if offers else None
+
+
+def _prior_unmark(root, confirmation):
+    jobs = []
+    for folder in sorted((root / 'migrations').iterdir()):
+        try:
+            job_id = store_layout._canonical_job(folder.name)
+        except ValueError:
+            continue
+        try:
+            with _job_read(root, job_id) as conn:
+                row = store_layout._row(conn, "SELECT data FROM checkpoints WHERE phase='unmark-confirmation'")
+                if row is not None and json.loads(row[0]) == vars(confirmation):
+                    jobs.append(job_id)
+        except FileNotFoundError:
+            continue
+    if len(jobs) > 1:
+        raise ValueError(f'More than one unmark job has the same confirmation for {confirmation.job_id}.')
+    return jobs[0] if jobs else None
+
+
+def _show_owner(store_id, state, owner, stdout):
+    strings.emit('stdout', 'store-unmark-owner', state=field(state or 'unknown'),
+                 owner=field(owner or 'none'), output=stdout)
+    if store_id is not None:
+        strings.emit('stdout', 'store-unmark-identity', store_id=field(store_id), output=stdout)
+
+
+def _unmark(root, job, turns, check, stdout):
+    store_id = store_layout.read_store_id(root)
+    offer = _unmark_offer(root, job, store_id)
+    if offer is None:
+        strings.emit('stdout', 'store-unmark-no-offer', job=job, output=stdout)
+        return 1
+    name = offer['project_name']
+    _, source, _ = _job_state(root, job)
+    if source is None or source['project_name'] != name or source['store_id'] == store_id:
+        raise ValueError(f'The restore offer for {job} no longer names an orphaned migration.')
+    catalogue = store_layout.catalogue_path(root)
+    store_backup._ordinary_file(catalogue, root)
+    with closing(store_backup._offline_read(catalogue)) as conn:
+        route = store_migrate._cutover_route(conn, name)
+    state = 'not-found' if route is None else route[1]
+    owner = None if route is None else route[2]
+    confirmation = store_migrate.UnmarkConfirmation(job, name, store_id, state, owner)
+    existing = _prior_unmark(root, confirmation)
+    strings.emit('stdout', 'store-unmark-offer',
+                 line=store_backup.UNMARK_OFFER_LINE.format(name=field(name)), output=stdout)
+    _show_owner(store_id, state, owner, stdout)
+    check('unmark', {'store_root': str(root), 'job': job, 'project': name, 'store_id': store_id,
+                     'route_state': state, 'owner_job': owner},
+          f'Put back the 2.9.7 folders of project {name} (job {job}) in store {root}', store_id)
+    now = time.time_ns() // 1_000_000
+    result = store_migrate.unmark_after_restore(root, turns, confirmation,
+                                                existing or submit.new_uuid7(now), now)
+    if result.lapsed:
+        strings.emit('stdout', 'store-unmark-lapsed', output=stdout)
+        _show_owner(result.store_id, result.route_state, result.owner_job, stdout)
+        if result.detail:
+            strings.emit('stdout', 'store-migration-refusal', line=field(result.detail), output=stdout)
+        return 1
+    for path in offer['marked_roots']:
+        strings.emit('stdout', 'store-undo-root-back', path=field(path), output=stdout)
+    return 0
+
+
 def _run_migration(args, *, require, prove, stdin, stdout):
     def check(purpose, fields, description, store_id):
         principal = _terminal_check(require, prove, stdout, purpose, fields, store_id,
@@ -379,7 +513,7 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         _require_terminal_principal(principal)
         guard._check_lock()
 
-    command = args.migration_command
+    command = 'unmark' if args.store_command == 'unmark' else args.migration_command
     if command != 'start':
         try:
             job = store_layout._canonical_job(args.job)
@@ -388,10 +522,15 @@ def _run_migration(args, *, require, prove, stdin, stdout):
             return 2
     root = store_layout.resolve_root(args.store_root)
     try:
-        with held_store(root, f'adt store migrate {command}') as guard:
+        holder = 'adt store unmark' if command == 'unmark' else f'adt store migrate {command}'
+        with held_store(root, holder) as guard:
             turns = store_steps.DirectTurns(root)
             if command == 'start':
                 return _start(root, args, turns, check, stdout)
+            if command == 'undo':
+                return _undo(root, job, turns, check, stdout)
+            if command == 'unmark':
+                return _unmark(root, job, turns, check, stdout)
             return _resume(root, job, turns, check, stdin, stdout)
     except StoreBusy as error:
         _show_busy(error.record, stdout)

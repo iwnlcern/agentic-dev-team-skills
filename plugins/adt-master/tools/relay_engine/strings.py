@@ -464,6 +464,15 @@ INVENTORY.update({
                            'or abandon it if it has stopped for you.'),
     'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
     'store-command-error': 'Cannot {command} migration in store {root}.',
+    'store-undo-blocker': 'Item {item} ({kind}, {state}) names this project as {names_as}.',
+    'store-undo-first-write': 'This project has its first v3 write ({kind}); the move cannot be undone.',
+    'store-undo-root-back': 'The 2.9.7 folder is back: {path}',
+    'store-unmark-offer': '{line}',
+    'store-unmark-no-offer': 'No completed restore offers to put back the 2.9.7 folders for job {job}.',
+    'store-unmark-owner': 'Owner state: {state}; owner job: {owner}',
+    'store-unmark-identity': 'Store ID: {store_id}',
+    'store-unmark-lapsed': 'The folders were not put back under this confirmation.',
+
 })
 
 
