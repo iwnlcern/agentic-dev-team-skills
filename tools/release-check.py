@@ -1465,6 +1465,59 @@ def _parse_image_id(value):
     return value
 
 
+STAGE_R_SELECTIONS = {"consumers": "R1,R3,R4", "docs": "R6", "frank": "R5", "all": "all"}
+
+
+def _run_stage_r(args, parser, repo, environ, exclusions, history):
+    # The legacy full path does not need the Stage R registry.
+    from release_stage_r import rows
+
+    try:
+        names = args.rows if args.command == "stage-r" else STAGE_R_SELECTIONS[args.command]
+        selected = rows.select(names)
+        if not _under_home(args.out, environ):
+            raise SetupError("Stage R --out must be a new directory under $HOME")
+        out = Path(args.out)
+        try:
+            out.mkdir(parents=True)
+        except FileExistsError as error:
+            raise SetupError(f"--out {out} exists; choose a new directory") from error
+
+        legs = {}
+        full_failed = False
+        if args.command == "all":
+            full_out = out / "full"
+            full_argv = ["full", "--leg", "both", "--release", "--out", str(full_out)]
+            if args.image is not None:
+                full_argv.extend(("--image", args.image))
+            full_exit = _run_host(parser.parse_args(full_argv), repo, environ, exclusions, history)
+            full_report = full_out / "release-check.json"
+            if full_report.is_file():
+                legs = json.loads(full_report.read_text())["legs"]
+            # A preflight refusal leaves no summary. Retain both legs as not run
+            # and never let that absence be mistaken for green.
+            legs = {leg: legs.get(leg, {"exit": None, "results": None}) for leg in ("mac", "linux")}
+            full_failed = full_exit != 0 or any(value["exit"] != 0 for value in legs.values())
+
+        present = ()
+        if getattr(args, "frank_runner", None) and args.frank_arg:
+            present = (rows.FRANK_HANDOFF,)
+        results = rows.run_rows(selected, present)
+        status = rows.exit_status(results, full_failed=full_failed)
+        report = {"command": args.command, "commit": _commit(repo), "exit": status,
+                  "rows": [dataclasses.asdict(result) for result in results]}
+        if args.command == "all":
+            report["full_exit"] = full_exit
+            report["legs"] = legs
+        report_path = out / "stage-r.json"
+        _write_json(report_path, report)
+        print(f"release-check: {args.command} exit {status} ({report_path})", file=sys.stderr)
+        return status
+    except (OSError, SetupError, ValueError) as error:
+        print(f"release-check: {error}", file=sys.stderr)
+        return 2
+
+
 def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=PINNED_HISTORY):
     environ = dict(os.environ if environ is None else environ)
     parser = argparse.ArgumentParser(prog="release-check.py", description=__doc__.split("\n\n")[0])
@@ -1478,6 +1531,18 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=P
                       help="release-head run: require the reviewed exact exclusion policy")
     full.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
     full.add_argument("--image", type=_parse_image_id, help="pin the resolved image by immutable ID")
+    stage_r = commands.add_parser("stage-r", help="run named Stage R rows")
+    stage_r.add_argument("--rows", required=True, help="comma-separated row names, or all")
+    for name, subcommand in (("stage-r", stage_r), *(
+        (name, commands.add_parser(name, help=f"run Stage R {name} checks"))
+        for name in STAGE_R_SELECTIONS
+    )):
+        subcommand.add_argument("--out", required=True, help="new results directory under $HOME")
+        if name in ("stage-r", "frank", "all"):
+            subcommand.add_argument("--frank-runner", type=Path, help="Frank runner from the external handoff")
+            subcommand.add_argument("--frank-arg", action="append", help="repeat for each handoff argument")
+        if name == "all":
+            subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
     image = commands.add_parser("image", help="inspect or explicitly build the release check image")
     image_commands = image.add_subparsers(dest="image_command", required=True)
     image_commands.add_parser("show", help="resolve the tag and print its probe record")
@@ -1493,6 +1558,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=P
     try:
         if args.command == "image":
             return _run_image_command(args, environ)
+        if args.command == "stage-r" or args.command in STAGE_R_SELECTIONS:
+            return _run_stage_r(args, parser, repo, environ, exclusions, history)
         if args.in_container:
             return _run_in_container(args, repo, environ)
         return _run_host(args, repo, environ, exclusions, history)
