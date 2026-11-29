@@ -13,7 +13,6 @@ from relay_engine.jcs import jcs_encode
 
 POLICY_CODES = {
     "E-SETTING-OPERATOR-ONLY",
-    "E-JEV-ACT-NEEDS-RECORD",
     "E-DELIVERY-INTERVAL-MARGIN",
     "E-KEY-MISMATCH",
     "E-ID-COLLISION",
@@ -139,12 +138,20 @@ class TestErrorRegistry(unittest.TestCase):
         from relay_engine import queries
         text = errors.explain_for("E-SETTING-VALUE")[0]
         self.assertEqual(text, (
-            "jev_record and jev_act require booleans, doorbell_off_minutes requires an integer from 1 to 1440, "
+            "doorbell_off_minutes requires an integer from 1 to 1440, "
             "and delivery_interval_seconds requires an integer from 0 to 600"))
         for key, spec in queries.SETTINGS.items():
             self.assertIn(key, text)
             if spec.minimum is not None:
                 self.assertIn("from %s to %s" % (spec.minimum, spec.maximum), text)
+
+    def test_retired_setting_code_is_unknown(self):
+        code = "-".join(("E", "JEV", "ACT", "NEEDS", "RECORD"))
+        self.assertNotIn(code, errors.ERRORS)
+        self.assertNotIn(code, strings._CODE_VALUES)
+        with self.assertRaises(KeyError) as unknown:
+            errors.explain_for(code)
+        self.assertEqual(unknown.exception.args, (code,))
 
     def test_repo_unknown_code(self):
         # Breaks: unknown repository is absent, misclassified or gives the wrong remedy.
@@ -167,7 +174,7 @@ class TestErrorRegistry(unittest.TestCase):
             "send the same draft again with the same submission key"))
 
     def test_setting_codes(self):
-        codes = {"E-SETTING-OPERATOR-ONLY": "policy", "E-JEV-ACT-NEEDS-RECORD": "policy",
+        codes = {"E-SETTING-OPERATOR-ONLY": "policy",
                  "E-SETTING-UNKNOWN": "command", "E-SETTING-VALUE": "command",
                  "E-DELIVERY-INTERVAL-MARGIN": "policy"}
         self.assertTrue(set(codes) <= set(errors.ERRORS))
@@ -182,7 +189,7 @@ class TestErrorRegistry(unittest.TestCase):
                 if code in {"E-SETTING-UNKNOWN", "E-SETTING-VALUE"}:
                     for key in queries.SETTINGS:
                         self.assertIn(key, exc.remedy)
-                    for fixed in ("bool", "int", "1", "1440", "0", "600"):
+                    for fixed in ("int", "1", "1440", "0", "600"):
                         self.assertIn(fixed, exc.remedy)
 
 
@@ -574,6 +581,14 @@ class TestExplainCLI(unittest.TestCase):
         self.assertEqual(out.returncode, 2)
         self.assertEqual(out.stdout, "")
         self.assertNotIn("NO-SUCH-CODE", out.stderr)
+
+    def test_explain_retired_setting_code_is_usage(self):
+        retired = "-".join(("E", "JEV", "ACT", "NEEDS", "RECORD"))
+        actual = self.run_relay("explain", retired)
+        unknown = self.run_relay("explain", "NO-SUCH-CODE")
+        self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                         (unknown.returncode, unknown.stdout, unknown.stderr))
+        self.assertEqual(actual.returncode, 2)
 
     def test_every_registered_code_is_explainable_without_incident_values(self):
         for code in sorted(ALL_CODES):

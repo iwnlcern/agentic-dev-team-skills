@@ -350,10 +350,6 @@ E-ID-COLLISION [policy]
   cause: dispatch id is not reusable in this run scope
   remedy: use a new id, or rerun with --admits-against <root-relative path of the relay currently holding this id>
   explanation: dispatch ids are reusable only inside their current open id scope
-E-JEV-ACT-NEEDS-RECORD [policy]
-  cause: Jev act requires Jev record
-  remedy: enable jev_record before jev_act, and disable jev_act before disabling jev_record
-  explanation: the setting step refuses either change that would leave Jev act enabled without Jev record
 E-KEY-MISMATCH [policy]
   cause: registration tag does not name the current seat occupancy
   remedy: re-register or run from the occupying session
@@ -464,12 +460,12 @@ E-SETTING-OPERATOR-ONLY [policy]
   explanation: the setting step accepts only the operator principal supplied by the authenticated caller
 E-SETTING-UNKNOWN [command]
   cause: the setting key is not registered
-  remedy: use jev_record (bool), jev_act (bool), doorbell_off_minutes (int from 1 to 1440), or delivery_interval_seconds (int from 0 to 600)
-  explanation: project settings accept only the four registered keys
+  remedy: use doorbell_off_minutes (int from 1 to 1440), or delivery_interval_seconds (int from 0 to 600)
+  explanation: project settings accept only the two registered keys
 E-SETTING-VALUE [command]
   cause: the setting value has the wrong type or is outside its range
-  remedy: use jev_record (bool), jev_act (bool), doorbell_off_minutes (int from 1 to 1440), or delivery_interval_seconds (int from 0 to 600); bool is not an int for this setting
-  explanation: jev_record and jev_act require booleans, doorbell_off_minutes requires an integer from 1 to 1440, and delivery_interval_seconds requires an integer from 0 to 600
+  remedy: use doorbell_off_minutes (int from 1 to 1440), or delivery_interval_seconds (int from 0 to 600); bool is not an int for this setting
+  explanation: doorbell_off_minutes requires an integer from 1 to 1440, and delivery_interval_seconds requires an integer from 0 to 600
 E-SNAPSHOT-NO-BYTES [command]
   cause: snapshot {handle} holds no bytes: {reason}
   remedy: read the artifact at the recorded digest from where it lives, such as Git at the cited commit

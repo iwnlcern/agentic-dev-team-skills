@@ -297,7 +297,11 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.history(), history)
 
     def test_refused_before_handler(self):
-        self.refused(self.set_values(0, jev_act=True), 'invalid_args', 'E_API_PROTOCOL')
+        for suffix in ('record', 'act'):
+            key = '_'.join(('jev', suffix))
+            with self.subTest(key=key):
+                self.refused(self.set_values(0, **{key: True}), 'invalid_args', 'E_API_PROTOCOL')
+        self.assertEqual(self.history(), [])
         signed = self.dispatch('session.sign-in', self.keys['implementer'] | {
             'host': 'codex', 'host_session_id': 'settings-fixture', 'operation_key': 'settings-fixture'})
         self.assertIn('result', signed.response, signed.response)

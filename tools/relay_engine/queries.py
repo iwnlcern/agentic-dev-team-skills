@@ -1172,8 +1172,6 @@ class SettingSpec:
 
 
 SETTINGS: Mapping[str, SettingSpec] = MappingProxyType({
-    "jev_record": SettingSpec(bool, False),
-    "jev_act": SettingSpec(bool, False),
     "doorbell_off_minutes": SettingSpec(int, 15, 1, 1440),
     "delivery_interval_seconds": SettingSpec(int, 300, 0, 600),
 })
@@ -1236,9 +1234,6 @@ def set_project_setting_step(conn, project_id: str, key: str, value: bool | int,
             (spec.minimum is not None and not spec.minimum <= value <= spec.maximum)):
         raise errors.error_for("E-SETTING-VALUE")
     current = project_settings(conn, project_id)
-    if ((key == "jev_act" and value is True and not current.values["jev_record"]) or
-            (key == "jev_record" and value is False and current.values["jev_act"])):
-        raise errors.error_for("E-JEV-ACT-NEEDS-RECORD")
     if ((key == "delivery_interval_seconds" and
             value > current.values["doorbell_off_minutes"] * 60 - 60) or
             (key == "doorbell_off_minutes" and
