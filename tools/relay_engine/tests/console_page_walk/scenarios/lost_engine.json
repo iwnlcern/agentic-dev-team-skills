@@ -4,7 +4,6 @@
       "args": {
         "scope": "machine",
         "state": "pending",
-        "kind": "question",
         "page_size": "100"
       },
       "status": 200,

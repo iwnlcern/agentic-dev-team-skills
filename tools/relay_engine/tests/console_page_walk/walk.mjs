@@ -26,7 +26,114 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const sessions = requests => requests.filter(request => new URL(request.url()).pathname === '/api/session');
 const acts = requests => requests.filter(request => new URL(request.url()).pathname.startsWith('/api/op/'));
 
+const timezoneId = process.env.ADT_PAGE_WALK_TZ === 'America/Los_Angeles'
+  ? 'America/Los_Angeles' : 'UTC';
+const isLA = timezoneId === 'America/Los_Angeles';
+const queueRows = page => page.locator('article');
+const queueReady = (page, count) =>
+  page.getByRole('heading', { name: 'Waiting for you · ' + count, exact: true }).waitFor();
+const readOperations = (requests, operation) => requests
+  .filter(request => new URL(request.url()).pathname === '/api/read/' + operation)
+  .map(request => new URL(request.url()).searchParams);
+const rowText = async row => [
+  await row.getByRole('heading', { level: 2 }).textContent(),
+  await row.locator('.message').textContent(),
+].filter(Boolean).join('\n');
+
+const task3 = {
+  async list_newest_first(page, requests) {
+    await page.goto(launchUrl());
+    await queueReady(page, 24);
+    const rows = queueRows(page);
+    const lines = await Promise.all((await rows.all()).map(rowText));
+    assert.equal(lines.length, 24);
+    assert.equal(lines.at(-1), 'Summer\nBody');
+    assert.equal(lines.at(-2), 'Winter\nBody');
+    assert.equal(lines.at(-3), 'payments finished.\nSubject: Deploy\nCaused by: the program');
+    assert.equal(lines.at(-4), 'Popup first.');
+    assert.equal(lines.at(-5), "payments was stopped at " +
+      (isLA ? "2026-11-12 08:23" : "2026-11-12 16:23") +
+      ". A stopped project's agents cannot send relays, get approvals, or commit or merge where the engine's permission is needed.");
+    const restart = value => "This project's top seat asked v3 to restart at " + value + ".";
+    assert.equal(lines.at(-6), restart(isLA ? '2026-11-04 02:12' : '2026-11-04 10:12'));
+    assert.equal(lines.at(-7), 'v3 was not running from ' +
+      (isLA ? '2026-11-04 02:12 to 2026-11-04 02:20' : '2026-11-04 10:12 to 2026-11-04 10:20') +
+      '; nothing was lost. Run adt engine status if it stops again.');
+    assert.equal(lines.at(-8), restart('"1793787120000"'));
+    assert.equal(lines.at(-9), restart('true'));
+    assert.equal(lines.at(-10), restart('<time>'));
+    assert.deepEqual(lines.slice(-16, -10), [
+      'Landed target release/<project>.', '{"subject": "s"}', '{"title": "x"}', '{}',
+      'not json', 'Sentence not ring.',
+    ]);
+    assert.equal(lines.at(-17), restart('"2026-02-30T10:12:00Z"'));
+    assert.equal(lines.at(-18), restart('"2026-11-04T10:12:00+05:60"'));
+    assert.equal(lines.at(-19), restart(isLA ? '2028-02-29 02:12' : '2028-02-29 10:12'));
+    assert.equal(lines.at(-20), restart('"0001-01-01T00:00:00Z"'));
+    assert.equal(lines.at(-21), restart('"9999-12-31T23:59:00-23:59"'));
+    assert.equal(lines.at(-22), restart('253370764800000'));
+    assert.equal(lines.at(-23), restart(isLA ? '9998-12-30 16:00' : '9998-12-31 00:00'));
+    assert.equal(lines.at(-24), restart(isLA ? '9998-12-31 15:59' : '9998-12-31 23:59'));
+    assert.equal(await rows.nth(23).locator('time').textContent(),
+      isLA ? '2026-07-01 05:00' : '2026-07-01 12:00');
+    assert.equal(await rows.nth(22).locator('time').textContent(),
+      isLA ? '2026-11-04 02:12' : '2026-11-04 10:12');
+    for (const value of ['Question', 'payments', 'from payments.planner'])
+      assert.ok(await rows.nth(23).getByText(value, { exact: true }).count());
+    assert.equal(readOperations(requests, 'queue.list')[0].has('kind'), false);
+  },
+  async project_filter(page, requests) {
+    await page.goto(launchUrl());
+    await queueReady(page, 3);
+    assert.equal(await page.getByText('all projects', { exact: true }).count(), 1);
+    await page.getByRole('combobox', { name: 'Project', exact: true }).selectOption('payments');
+    await queueReady(page, 1);
+    assert.equal(await page.getByText('Global notice.', { exact: true }).count(), 0);
+    assert.equal(await page.getByText('Ledger project', { exact: true }).count(), 0);
+    assert.ok(readOperations(requests, 'queue.list').some(query => query.get('scope') === 'payments'));
+  },
+  async message_whole(page) {
+    await page.goto(launchUrl());
+    await queueReady(page, 1);
+    assert.equal(await queueRows(page).first().locator('.message').textContent(), '0123456789'.repeat(400));
+  },
+  async message_markup_is_text(page) {
+    await page.goto(launchUrl());
+    await queueReady(page, 1);
+    const row = queueRows(page).first();
+    assert.equal(await row.locator('.message').textContent(),
+      '<img src=x onerror="window.__x=1"><script>window.__y=1</script>');
+    assert.equal(await row.locator('img,script').count(), 0);
+    assert.deepEqual(await page.evaluate(() => [typeof window.__x, typeof window.__y]),
+      ['undefined', 'undefined']);
+  },
+  async item_history(page, requests) {
+    await page.goto(launchUrl());
+    await queueReady(page, 1);
+    await page.getByRole('button', { name: 'Answer: History question', exact: true }).click();
+    await heading(page, 'History question').waitFor();
+    assert.equal(await send(page).count(), 1);
+    assert.deepEqual((await page.locator('.history li').allTextContents())
+      .map(text => text.split(' · ')[1]), ['raised', 'answered']);
+    const reads = readOperations(requests, 'queue.get');
+    assert.equal(reads.length, 2);
+    assert.equal(reads[1].get('history_continuation'), 'opaque-history-2');
+  },
+  async list_paged(page, requests) {
+    await page.goto(launchUrl());
+    await queueReady(page, 1250);
+    assert.equal(await queueRows(page).count(), 1250);
+    assert.equal(await queueRows(page).first().getByRole('heading').textContent(), 'Question 1250');
+    assert.equal(await queueRows(page).last().getByRole('heading').textContent(), 'Question 1');
+    const reads = readOperations(requests, 'queue.list');
+    assert.deepEqual(reads.slice(0, 13).map(query => query.get('continuation')),
+      [null, ...Array.from({length: 12}, (_, i) => 'opaque-page-' + ((i + 1) * 100))]);
+    assert.ok(reads.every(query => query.get('page_size') === '100'));
+  },
+};
+
 const walks = new Map(Object.entries({
+  ...task3,
   async smoke(page) {
     await page.goto(origin);
     assert.equal(await page.locator('#smoke').count(), 1);
@@ -214,7 +321,7 @@ await test(name, async () => {
     throw error;
   }
   try {
-    const context = await browser.newContext({ timezoneId: 'UTC', serviceWorkers: 'block' });
+    const context = await browser.newContext({ timezoneId, serviceWorkers: 'block' });
     try {
       await context.route('**/*', async route => {
         const url = new URL(route.request().url());

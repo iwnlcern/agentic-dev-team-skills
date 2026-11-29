@@ -123,7 +123,11 @@ function formatTime(value, form) {
   } else {
     return value;
   }
-  if (Number.isNaN(date.getTime())) return value;
+  return localTime(date) ?? value;
+}
+
+function localTime(date) {
+  if (Number.isNaN(date.getTime())) return null;
   const pad = number => String(number).padStart(2, '0');
   return String(date.getFullYear()).padStart(4, '0') + '-' + pad(date.getMonth() + 1) +
     '-' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
@@ -137,12 +141,81 @@ function parsed(value) {
   }
 }
 
-function messageLines(item) {
-  const texts = parsed(item.texts);
-  if (typeof texts?.subject === 'string' && typeof texts?.body === 'string') {
-    return [texts.subject, texts.body];
+function pinTime(value) {
+  const fallback = JSON.stringify(value);
+  if (Number.isInteger(value) && value >= 0 && value <= 253370764799999) {
+    return localTime(new Date(value)) ?? fallback;
   }
-  return [item.texts ?? ''];
+  if (typeof value !== 'string') return fallback;
+  const parts = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?(Z|([+-])([0-9]{2}):([0-9]{2}))$/.exec(value);
+  if (!parts || parts[0] !== value) return fallback;
+  const [year, month, day, hour, minute, second] = parts.slice(1, 7).map(Number);
+  const offsetHour = Number(parts[10] ?? 0);
+  const offsetMinute = Number(parts[11] ?? 0);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > days[month - 1] ||
+      hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) {
+    return fallback;
+  }
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(hour, minute, second, 0);
+  const offset = (offsetHour * 60 + offsetMinute) * (parts[9] === '-' ? -1 : 1);
+  date.setTime(date.getTime() - offset * 60_000);
+  const utcYear = date.getUTCFullYear();
+  return utcYear >= 2 && utcYear <= 9998 ? localTime(date) ?? fallback : fallback;
+}
+
+const projectToken = ['<project>', 'project'];
+const timeToken = ['<time>', 'at'];
+const fromToken = ['<from>', 'from'];
+const toToken = ['<to>', 'to'];
+const tokensBySubkind = new Map([
+  ...['settlement_finished', 'settlement_undone', 'seat_registered', 'seat_replaced', 'seat_stood_down']
+    .map(kind => [kind, [projectToken]]),
+  ...['seat_unseated', 'engine_stopped', 'engine_started', 'engine_restart_requested']
+    .map(kind => [kind, [timeToken]]),
+  ['project_stopped', [projectToken, timeToken]],
+  ['project_started', [projectToken, timeToken]],
+  ['engine_was_down', [['<time>', 'started_at'], ['<time>', 'ended_at']]],
+  ['engine_updated', [fromToken, toToken, timeToken]],
+  ['engine_update_failed', [fromToken, toToken, fromToken, timeToken]],
+]);
+
+function displaySentence(sentence, subkind, pins, projectName) {
+  let rest = sentence;
+  let rendered = '';
+  for (const [token, pin] of tokensBySubkind.get(subkind) ?? []) {
+    const index = rest.indexOf(token);
+    if (index === -1) break;
+    let replacement;
+    if (token === '<project>') replacement = projectName;
+    else if (token === '<time>' && pins && Object.hasOwn(pins, pin)) replacement = pinTime(pins[pin]);
+    else if (typeof pins?.[pin] === 'string') replacement = pins[pin];
+    rendered += rest.slice(0, index) + (replacement ?? token);
+    rest = rest.slice(index + token.length);
+  }
+  return rendered + rest;
+}
+
+function messageLines(item, projectName) {
+  const texts = parsed(item.texts);
+  const fallback = [item.texts ?? ''];
+  if (!texts || typeof texts !== 'object' || Array.isArray(texts)) return fallback;
+  if (item.kind === 'question') {
+    return typeof texts.subject === 'string' && typeof texts.body === 'string'
+      ? [texts.subject, texts.body] : fallback;
+  }
+  let first = item.popup_text;
+  if (typeof first !== 'string') {
+    if (typeof texts.sentence !== 'string') return fallback;
+    first = displaySentence(texts.sentence, item.subkind, parsed(item.pins), projectName);
+  }
+  const lines = [first];
+  if (typeof texts.subject === 'string') lines.push('Subject: ' + texts.subject);
+  if (typeof texts.caused_by === 'string') lines.push('Caused by: ' + texts.caused_by);
+  return lines;
 }
 
 function errorText(error) {
@@ -192,8 +265,20 @@ function renderNotice() {
   }
 }
 
+const kinds = new Map([
+  ['question', 'Question'],
+  ['cross_project_permission', 'Cross-project permission'],
+  ['merge_go_ahead', 'Merge go-ahead'],
+  ['verification_held', 'Verification held'],
+  ['notice', 'Notice'],
+]);
+
+function kindName(item) {
+  return kinds.get(item.kind) ?? 'Queue item';
+}
+
 function metadata(item) {
-  const parts = [element('span', 'Question', 'kind'), element('span', item.project_id ?? 'all projects')];
+  const parts = [element('span', kindName(item), 'kind'), element('span', item.project_id ?? 'all projects')];
   const asker = item.actor_address ?? item.answer_to;
   if (asker) parts.push(element('span', 'from ' + asker));
   parts.push(element('time', formatTime(item.raised_at_ms, 'ms')));
@@ -207,8 +292,9 @@ function listView(snapshot) {
   const toolbar = element('div', undefined, 'toolbar');
   const heading = element('h1', 'Waiting for you · ' + snapshot.items.length);
   const select = element('select');
+  select.id = 'queue-project';
   const label = element('label', 'Project');
-  label.append(select);
+  label.htmlFor = select.id;
   const scopes = [['machine', 'All projects'], ...snapshot.projects.map(project => [project, project])];
   for (const [scope, name] of scopes) {
     const option = element('option', name);
@@ -219,14 +305,14 @@ function listView(snapshot) {
   select.addEventListener('change', () => {
     if (canAct()) views.show('list', { scope: select.value });
   });
-  toolbar.append(heading, label);
+  toolbar.append(heading, label, select);
   section.append(toolbar);
-  if (snapshot.items.length === 0) section.append(element('p', 'No pending questions.'));
+  if (snapshot.items.length === 0) section.append(element('p', 'No pending items.'));
   for (const item of snapshot.items) {
-    const lines = messageLines(item);
-    const row = element('article', undefined, 'question');
-    const title = lines[0] || 'Question';
-    const canReply = Boolean(item.answer_to);
+    const lines = messageLines(item, item.project_id);
+    const row = element('article', undefined, 'queue-item');
+    const title = lines[0] || kindName(item);
+    const canReply = item.kind === 'question' && Boolean(item.answer_to);
     const open = button(canReply ? 'Answer' : 'Open', () => {
       if (canAct()) views.show('item', { itemId: item.item_id });
     }, canReply ? 'primary' : undefined);
@@ -284,10 +370,11 @@ function detailView({ item, events }) {
   const back = button('Back to the list', () => {
     if (canAct()) views.show('list');
   }, 'back');
-  const lines = messageLines(item);
-  section.append(back, metadata(item), element('h1', lines[0] || 'Question'),
+  const lines = messageLines(item, item.project_id);
+  section.append(back, metadata(item), element('h1', lines[0] || kindName(item)),
     element('p', lines.slice(1).join('\n'), 'message'));
-  const status = answerStatus(item);
+  const isQuestion = item.kind === 'question';
+  const status = isQuestion ? answerStatus(item) : '';
   if (status) {
     const warning = item.state === 'refused' || item.state === 'faulted';
     const line = element('p', status, warning ? 'status warning' : 'status');
@@ -304,8 +391,8 @@ function detailView({ item, events }) {
     const draft = state.draft;
     section.append(element('h2', 'Your draft'), element('p', draft, 'message'), copyButton('Copy my text', draft));
   }
-  if (item.state === 'pending' && item.answer_to) section.append(answerForm(item));
-  if (item.state === 'pending' && !item.answer_to) {
+  if (isQuestion && item.state === 'pending' && item.answer_to) section.append(answerForm(item));
+  if (isQuestion && item.state === 'pending' && !item.answer_to) {
     section.append(element('p', 'No answer can be sent: the agent that asked this has left its team.', 'hint'));
   }
   if (events.length) {
@@ -366,9 +453,9 @@ async function refresh() {
   const { itemId, scope } = state;
   try {
     if (!state.csrf) await session();
-    const list = await pages('queue.list', { scope, state: 'pending', kind: 'question', page_size: '100' },
+    const list = await pages('queue.list', { scope, state: 'pending', page_size: '100' },
       'continuation', 'items');
-    const items = list.values.filter(item => item.kind === 'question' && item.state === 'pending')
+    const items = list.values.filter(item => item.state === 'pending')
       .sort((a, b) => Number(b.raised_position) - Number(a.raised_position));
     const projects = scope === 'machine'
       ? [...new Set(items.map(item => item.project_id).filter(Boolean))].sort()
@@ -377,10 +464,9 @@ async function refresh() {
     if (itemId) {
       try {
         const detail = await pages('queue.get', { item_id: itemId, history_page_size: '100' }, 'history_continuation', 'events');
-        if (detail.first.item.kind !== 'question') throw { kind: 'missing' };
         next = { ...next, item: detail.first.item, events: detail.values };
       } catch (failure) {
-        if (failure.kind !== 'missing' && failure.error?.cause?.kind !== 'item_not_found') throw failure;
+        if (failure.error?.cause?.kind !== 'item_not_found') throw failure;
         if (requestId !== state.request) return;
         state.itemId = null;
         state.message = 'That question is no longer available.';

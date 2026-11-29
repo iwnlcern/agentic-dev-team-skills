@@ -10988,13 +10988,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/console_page/page.css",
-    "sha256": "819c9bff981c9654d2aadb8c47becb4d4abdadfa83b8ae220fa46d0fea0be06f",
+    "sha256": "fc63291212dedebdc15d42569984837e072606bd43411b93a6c44217880af1d5",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/console_page/page.js",
-    "sha256": "d605bcede28d0b3010c60d291f97018f9e449569eea71884ac256d6b46af0aef",
+    "sha256": "a6fe74a65561e3cef7b045e670c45aa9ba54fae38ffebd366914b4a1565f9f85",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -22280,13 +22280,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/console_page/page.css",
-    "sha256": "819c9bff981c9654d2aadb8c47becb4d4abdadfa83b8ae220fa46d0fea0be06f",
+    "sha256": "fc63291212dedebdc15d42569984837e072606bd43411b93a6c44217880af1d5",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/console_page/page.js",
-    "sha256": "d605bcede28d0b3010c60d291f97018f9e449569eea71884ac256d6b46af0aef",
+    "sha256": "a6fe74a65561e3cef7b045e670c45aa9ba54fae38ffebd366914b4a1565f9f85",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -33476,13 +33476,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/console_page/page.css",
-    "sha256": "819c9bff981c9654d2aadb8c47becb4d4abdadfa83b8ae220fa46d0fea0be06f",
+    "sha256": "fc63291212dedebdc15d42569984837e072606bd43411b93a6c44217880af1d5",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/console_page/page.js",
-    "sha256": "d605bcede28d0b3010c60d291f97018f9e449569eea71884ac256d6b46af0aef",
+    "sha256": "a6fe74a65561e3cef7b045e670c45aa9ba54fae38ffebd366914b4a1565f9f85",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
