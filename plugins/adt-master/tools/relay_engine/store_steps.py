@@ -571,11 +571,21 @@ class MarkerManifest:
     daemon_sha256: str
 
 
-def _copy_marker_tree(source: Path, target: Path, *, writable_levels: int) -> None:
-    if source.is_symlink() or not source.is_dir():
+_MARKER_FOLDERS = {'seats': 0, 'drafts': 2}
+
+
+def _copy_marker_tree(source: Path, target: Path, *, writable_levels: int,
+                      allow_absent: bool = False) -> None:
+    try:
+        source_mode = source.lstat().st_mode
+    except FileNotFoundError:
+        if not allow_absent:
+            raise
+        source_mode = None
+    if source_mode is not None and not stat.S_ISDIR(source_mode):
         raise ValueError(f'expected a marker source directory: {source}')
     target.mkdir(mode=0o700)
-    for entry in source.iterdir():
+    for entry in (() if source_mode is None else source.iterdir()):
         destination = target / entry.name
         if entry.is_symlink():
             raise ValueError(f'unexpected symlink in marker source: {entry}')
@@ -592,6 +602,11 @@ def _copy_marker_tree(source: Path, target: Path, *, writable_levels: int) -> No
     _sync_dir(target)
 
 
+def _copy_marker_folders(engine: Path, marker: Path) -> None:
+    for name, levels in _MARKER_FOLDERS.items():
+        _copy_marker_tree(engine / name, marker / name, writable_levels=levels, allow_absent=True)
+
+
 def place_marker(root_path: str | Path) -> MarkerManifest:
     """Place the moved-layout marker for a caller-held legacy root."""
     root = Path(root_path)
@@ -605,8 +620,7 @@ def place_marker(root_path: str | Path) -> MarkerManifest:
     with tempfile.TemporaryDirectory(prefix='.marker-', dir=root) as staging:
         # A finalized Darwin directory can move to its sibling at mode 0500.
         marker = Path(staging)
-        _copy_marker_tree(engine / 'seats', marker / 'seats', writable_levels=0)
-        _copy_marker_tree(engine / 'drafts', marker / 'drafts', writable_levels=2)
+        _copy_marker_folders(engine, marker)
         daemon = marker / 'daemon.json'
         daemon.write_bytes(MARKER_DAEMON_JSON)
         daemon.chmod(0o400)
@@ -805,18 +819,30 @@ def _marker_preimage(path):
     return inventory, hashlib.sha256(raw).hexdigest()
 
 
+def _present_marker_folders(inventory):
+    present = set()
+    for row in inventory:
+        name = row['path']
+        if name in _MARKER_FOLDERS:
+            if row['kind'] != 'directory':
+                raise ValueError(f'marker source entry {name} is not a directory')
+            present.add(name)
+    return present
+
+
 def _expected_marker(inventory):
     marker = [{'path': '.', 'kind': 'directory', 'mode': 0o500}]
-    copied_dirs = {row['path'] for row in inventory
-                   if row['kind'] == 'directory' and row['path'] in ('seats', 'drafts')}
-    if copied_dirs != {'seats', 'drafts'}:
-        raise ValueError('marker preimage lacks seats or drafts')
+    present = _present_marker_folders(inventory)
+    # Missing folders belong to the new marker only, never to the preimage.
+    for name, levels in _MARKER_FOLDERS.items():
+        if name not in present:
+            marker.append(dict(path=name, kind='directory', mode=0o700 if levels else 0o500))
     for row in inventory:
         parts = Path(row['path']).parts
-        if parts and parts[0] in copied_dirs:
+        if parts and parts[0] in present:
             mode = 0o400
             if row['kind'] == 'directory':
-                mode = 0o700 if parts[0] == 'drafts' and len(parts) <= 2 else 0o500
+                mode = 0o700 if len(parts) <= _MARKER_FOLDERS[parts[0]] else 0o500
             marker.append({**row, 'mode': mode})
     marker.append(dict(path='daemon.json', kind='file', mode=0o400, size=len(MARKER_DAEMON_JSON),
                        sha256=hashlib.sha256(MARKER_DAEMON_JSON).hexdigest()))
@@ -1106,6 +1132,7 @@ def _write_marker_step(journal, target, history, inverse, preimage, *, source=No
         inventory, digest = _marker_preimage(path)
         if preimage is None or inventory != list(preimage.entries):
             raise ValueError('published marker preimage differs from captured preimage')
+        _present_marker_folders(inventory)
         observed = _observe_marker(root)
         authority = dict(**binding, version=_MARKER_WIRE_VERSION, preimage_path=str(path),
                          preimage_manifest_sha256=digest, root_identity=observed['root_identity'],
@@ -1137,8 +1164,7 @@ def write_inverse_intent(journal: Journal, target: MarkerTarget,
 
 
 def _fill_marker(engine, build):
-    _copy_marker_tree(engine / 'seats', build / 'seats', writable_levels=0)
-    _copy_marker_tree(engine / 'drafts', build / 'drafts', writable_levels=2)
+    _copy_marker_folders(engine, build)
     daemon = build / 'daemon.json'
     with daemon.open('xb') as file:
         file.write(MARKER_DAEMON_JSON)

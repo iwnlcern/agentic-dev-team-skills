@@ -938,6 +938,22 @@ def _cutover_before_reserve(conn, data, root):
         raise store_layout.NameTaken(name, observed[0])
 
 
+def _preflight_marker_sources(roots):
+    for item in roots:
+        engine = Path(item['path']) / '.engine'
+        try:
+            with _legacy_dir(engine) as fd:
+                for name in store_steps._MARKER_FOLDERS:
+                    try:
+                        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise NotQuiet(f'marker source entry is not a directory: {engine / name}')
+        except LegacySourceLink as error:
+            raise NotQuiet(str(error)) from error
+
+
 def _cutover_marker(data, job, journal, index, item, expected):
     target = store_steps.MarkerTarget(
         data['store_id'], data['job_id'], job, index, item['root_uuid'], item['path'],
@@ -1044,6 +1060,10 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
             finish_refused(refused, refusal_done)
         release, released = _cutover_log(journal, 'cutover-release')
         if release is None:
+            move, moved = _cutover_log(journal, 'move')
+            if not moved:
+                # Check every source before backup, holds or the first move.
+                _preflight_marker_sources(data['roots'])
             backup, backed_up = _cutover_log(journal, 'cutover-backup')
             if not backed_up:
                 def before_backup(conns):
@@ -1112,7 +1132,6 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
                     finish_refused(refused, True)
                 journal.receipt(reserve.id, reserve.after)
 
-            move, moved = _cutover_log(journal, 'move')
             if not moved:
                 turn('read', lambda cat: route_is(cat, creating))
                 staging = job / 'staging' / 'ledger.sqlite3'

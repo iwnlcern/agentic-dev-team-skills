@@ -1579,6 +1579,51 @@ class TestNativeMarkerCuts(unittest.TestCase):
                                                 '.marker-discard-')) for p in root.iterdir()
                              if p.name not in getattr(self, 'foreign', ())))
 
+    def test_marker_source_not_a_directory_refuses(self):
+        from contextlib import closing
+        import os
+
+        for name in ('drafts', 'seats'):
+            for kind in ('file', 'symlink', 'fifo'):
+                with self.subTest(name=name, kind=kind):
+                    label = f'{name}-{kind}'
+                    root = self.root / label
+                    engine = root / '.engine'
+                    engine.mkdir(parents=True)
+                    other = 'seats' if name == 'drafts' else 'drafts'
+                    (engine / other).mkdir()
+                    malformed = engine / name
+                    if kind == 'file':
+                        malformed.write_bytes(b'not a directory')
+                    elif kind == 'symlink':
+                        malformed.symlink_to(other, target_is_directory=True)
+                    else:
+                        os.mkfifo(malformed, 0o600)
+                    original, malformed_before = engine.stat(), malformed.lstat()
+                    entries = set(root.iterdir())
+                    job = store_steps.migration_dir(self.root / f'store-{label}', JOB)
+                    with closing(store_steps.open_journal(job, create=True)) as journal:
+                        preimage_path = job / 'originals' / '0'
+                        if kind == 'file':
+                            preimage = store_steps.capture_preimage(root, preimage_path)
+                            target = store_steps.MarkerTarget(
+                                'cccccccc-cccc-4ccc-8ccc-cccccccccccc', JOB, job, 0, P, root)
+                            with self.assertRaisesRegex(
+                                    ValueError, f'marker source entry {name} is not a directory'):
+                                store_steps.write_marker_intent(journal, target, preimage)
+                            self.assertEqual(malformed.read_bytes(), b'not a directory')
+                        else:
+                            with self.assertRaisesRegex(
+                                    ValueError, f'unsupported legacy preimage entry: {name}'):
+                                store_steps.capture_preimage(root, preimage_path)
+                            self.assertFalse(preimage_path.exists())
+                        self.assertEqual(journal.pending(), [])
+                    self.assertEqual(set(root.iterdir()), entries)
+                    self.assertEqual((engine.stat().st_dev, engine.stat().st_ino),
+                                     (original.st_dev, original.st_ino))
+                    self.assertEqual((malformed.lstat().st_ino, malformed.lstat().st_mode),
+                                     (malformed_before.st_ino, malformed_before.st_mode))
+
     def _foreign_control(self, fixture):
         from contextlib import contextmanager
         import os
