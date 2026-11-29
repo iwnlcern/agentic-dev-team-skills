@@ -779,7 +779,7 @@ class TestSqlVersion(unittest.TestCase):
     def test_old_sqlite_refused(self):
         with self.assertRaises(errors.EngineError) as caught:
             schema.require_sqlite((999, 0, 0))
-        self.assertEqual(caught.exception.code, "E-SQLITE-VERSION")
+        self.assertEqual(caught.exception.code, "E-SQL-VERSION")
         self.assertIn("999.0.0", caught.exception.cause)
         self.assertNotIn("3.37.0", caught.exception.remedy)  # the remedy names no fixed number
         schema.require_sqlite()

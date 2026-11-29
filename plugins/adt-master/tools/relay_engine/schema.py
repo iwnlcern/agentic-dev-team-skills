@@ -895,7 +895,7 @@ def require_sqlite(minimum=_MINIMUM):
     found = tuple(sqlite3.sqlite_version_info)
     if found < tuple(minimum):
         raise errors.error_for(
-            "E-SQLITE-VERSION", found=".".join(map(str, found)),
+            "E-SQL-VERSION", found=".".join(map(str, found)),
             minimum=".".join(map(str, minimum)))
 
 

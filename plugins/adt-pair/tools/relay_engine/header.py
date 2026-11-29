@@ -8,7 +8,7 @@ import re
 import unicodedata
 
 from relay_engine import addresses
-from relay_engine import errors
+from relay_engine import errors, strings
 from relay_engine import refs as reference
 
 
@@ -95,6 +95,70 @@ FIELDS = (
               "submit.submit -> findings status transition"),
 )
 _SPECS = {spec.name: spec for spec in FIELDS}
+
+def schema() -> dict:
+    """Return the field, enum and error reference as fresh plain data."""
+    inventory = strings.INVENTORY
+    variants = {}
+    for (code, variant), spec in sorted(errors.ERROR_VARIANTS.items()):
+        variants.setdefault(code, []).append((variant, spec))
+
+    def describe(code, variant, spec):
+        return {"code": code, "variant": variant, "class": spec.cls,
+                "cause": inventory[spec.cause_key], "remedy": inventory[spec.remedy_key],
+                "explanation": inventory[spec.explain_key] if variant is None else None}
+
+    codes = []
+    for code, spec in sorted(errors.ERRORS.items()):
+        codes.append(describe(code, None, spec))
+        codes.extend(describe(code, variant, detail)
+                     for variant, detail in variants.get(code, ()))
+
+    return {
+        "fields": [{"name": spec.name, "count": spec.count,
+                    "kinds": None if spec.kinds is None else sorted(spec.kinds)}
+                   for spec in FIELDS],
+        "enums": {"KIND": sorted(KINDS), "NEEDS": sorted(NEEDS),
+                  "VERDICT": {kind: sorted(values) for kind, values in sorted(VERDICTS.items())},
+                  "FINDING.kind": sorted(FINDING_KINDS),
+                  "FINDING.severity": sorted(SEVERITIES),
+                  "RESOLVE.outcome": sorted(RESOLUTIONS)},
+        "codes": codes,
+    }
+
+
+_COUNT_WORDS = {"1": "required", "0-1": "optional", "0-n": "repeatable"}
+
+
+def render_reference() -> str:
+    """Render the same inventory as deterministic human-readable text."""
+    data = schema()
+    enums = data["enums"]
+    lines = ["relay reference, generated from the engine's field, value and error tables",
+             "", "Fields"]
+    for field in data["fields"]:
+        where = ("on any kind" if field["kinds"] is None
+                 else "on " + ", ".join(field["kinds"]))
+        lines.append(f"{field['name']}: {_COUNT_WORDS[field['count']]}, {where}")
+
+    lines.extend(("", "Values", "KIND values: " + ", ".join(enums["KIND"]),
+                  "NEEDS values: " + ", ".join(enums["NEEDS"])))
+    lines.extend(f"VERDICT values on {kind}: {', '.join(values)}"
+                 for kind, values in enums["VERDICT"].items())
+    lines.extend(("FINDING kinds: " + ", ".join(enums["FINDING.kind"]),
+                  "FINDING severities: " + ", ".join(enums["FINDING.severity"]),
+                  "RESOLVE outcomes: " + ", ".join(enums["RESOLVE.outcome"]),
+                  "", "Codes"))
+    for item in data["codes"]:
+        name = item["code"]
+        if item["variant"] is not None:
+            name += ", variant " + item["variant"]
+        lines.extend((f"{name} [{item['class']}]", "  cause: " + item["cause"],
+                      "  remedy: " + item["remedy"]))
+        if item["explanation"] is not None:
+            lines.append("  explanation: " + item["explanation"])
+    return "\n".join(lines)
+
 
 _LINE = re.compile(r"([A-Z][A-Z_]*): (\S(?:.*\S)?)", re.DOTALL)
 _EMPTY = re.compile(r"[A-Z][A-Z_]*:[ \t]*")

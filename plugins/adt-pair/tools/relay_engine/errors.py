@@ -843,7 +843,7 @@ ERRORS = {
     "E-FIELD-SHAPE": _spec("field-shape", "integrity"),
     "E-DRAFT-UTF8": _spec("draft-utf8", "integrity"),
     "E-QUESTION-ADDRESS": _spec("question-address", "integrity"),
-    "E-SQLITE-VERSION": _spec("sql-version", "client"),
+    "E-SQL-VERSION": _spec("sql-version", "client"),
     "E-SCHEMA-MISMATCH": _spec("schema-mismatch", "integrity"),
     "E-PARENT-UNKNOWN": _spec("parent-unknown", "integrity"),
     "E-BUNDLE-PARENT-HAS-BUNDLE": _spec("bundle-parent-has-bundle", "integrity"),
