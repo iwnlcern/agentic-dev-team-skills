@@ -3007,6 +3007,25 @@ print('stopped', flush=True)
             self.assertEqual(service._join_ticket.wait(time.monotonic() + 2).state, 'served')
             self.assertIsInstance(self._one_unix_sign_in(ready), Mapping)
 
+    def test_unix_client_join_wait_cap_defers_to_current_served_state(self):
+        initial_ticket = api_writer.JoinTicket()
+        with patch.object(api_writer.StoreWriter, 'join_project', return_value=initial_ticket):
+            ready = self.service.start()
+        self.assertIsNotNone(ready)
+        writer = self.service.writer
+        self.assertIs(self.service._join_ticket, initial_ticket)
+        self.assertEqual(writer.join_project(P).wait(time.monotonic() + 2).state, 'served')
+        self.assertEqual(writer.served_projects(), frozenset({P}))
+        serve = threading.Thread(target=self.service.serve_forever)
+        serve.start()
+        self.addCleanup(serve.join, 5)
+        self.addCleanup(self.service.stop)
+        with (patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS', 0.05),
+              self._observe_join_wait(writer) as (_, wait)):
+            self.assertIsInstance(self._one_unix_sign_in(ready), Mapping)
+            wait.assert_called_once_with(0.05)
+        self.assertEqual(initial_ticket.wait(time.monotonic()).state, 'pending')
+
     def test_stop_closes_unix_client_during_published_join_wait(self):
         from relay_engine import api_client
 

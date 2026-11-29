@@ -721,9 +721,9 @@ class StoreWriter:
                 or threading.current_thread() in (self._worker, self._join_thread, self._start_hook)):
             return
         # Never hold the writer lock or enqueue a project request while waiting.
-        if (not self._startup_join_wake.is_set()
-                and not self._startup_join_wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)):
-            raise WriterUnavailable('project_not_served')
+        if not self._startup_join_wake.is_set():
+            self._startup_join_wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)
+        # Even at the cap, normal admission owns the current served-state decision.
         if self._startup_join_cancelled:
             raise WriterUnavailable('stopped')
 
