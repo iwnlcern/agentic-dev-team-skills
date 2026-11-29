@@ -132,7 +132,86 @@ const task3 = {
   },
 };
 
+const oldNotice = '22222222-2222-7222-8222-000000000001';
+const newNotice = '22222222-2222-7222-8222-000000000002';
+const keys = ['00000000000040008000000000000001', '00000000000040008000000000000002'];
+const actNames = requests => acts(requests).map(r => new URL(r.url()).pathname.slice('/api/op/'.length));
+const actLookups = snapshot => snapshot.lookups.filter(op =>
+  ['queue.open', 'queue.dismiss', 'queue.dismiss-all', 'queue.dismiss_all'].includes(op));
+async function fixOperationKeys(page) {
+  await page.addInitScript(values => {
+    let at = 0;
+    const real = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => values[at++] ?? real();
+  }, keys.map(key => key.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')));
+}
+const findRow = (page, text) => page.locator('article').filter({ hasText: text });
+const button = (target, name) => target.getByRole('button', { name, exact: true });
+
+async function dismissAllWalk(page, requests, n) {
+  await fixOperationKeys(page);
+  await page.goto(launchUrl());
+  await queueReady(page, 1);
+  const before = await evidence();
+  assert.deepEqual(before.requests, []);
+  const dismissAll = button(page, 'Dismiss all notices');
+  const [response] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname.startsWith('/api/op/')),
+    dismissAll.click(),
+  ]);
+  if (!response.ok()) {
+    const refusal = await evidence();
+    assert.fail('notice act ' + new URL(response.url()).pathname + ' returned ' + response.status() +
+      '; fixture act lookups: ' + JSON.stringify(actLookups(refusal)));
+  }
+  await findRow(page, 'New notice after read.').waitFor();
+  assert.equal(await findRow(page, 'Old notice.').count(), 0);
+  const expected = Array.from({ length: n }, () => 'queue.dismiss-all');
+  const result = await evidence();
+  assert.deepEqual(actNames(requests), expected, 'wrong operation or unexpected third request');
+  assert.deepEqual(result.requests.map(request => request.operation), expected);
+  assert.deepEqual(actLookups(result), expected);
+  assert.deepEqual(result.requests.map(request => request.body), keys.slice(0, n).map(key => ({
+    scope: 'machine', up_to_event_position: '999999999999998', operation_key: key,
+  })));
+}
+
+const task5 = {
+  async notice_open_and_dismiss(page, requests) {
+    await fixOperationKeys(page);
+    await page.goto(launchUrl() + '&item=' + oldNotice);
+    await heading(page, 'Old notice.').waitFor();
+    assert.deepEqual(actNames(requests), [], 'a notice deep link must never post');
+    assert.deepEqual((await evidence()).requests, []);
+    await button(page, 'Back to the list').click();
+    await queueReady(page, 2);
+    assert.deepEqual(actNames(requests), [], 'a notice list must never post');
+    await button(findRow(page, 'Old notice.'), 'Open').click();
+    await heading(page, 'Old notice.').waitFor();
+    assert.deepEqual(actNames(requests), ['queue.open']);
+    assert.match(await page.locator('.history li').first().textContent(), / · opened$/);
+    await button(page, 'Back to the list').click();
+    await queueReady(page, 1);
+    await button(findRow(page, 'New notice after read.'), 'Dismiss').click();
+    await queueReady(page, 0);
+    const result = await evidence();
+    assert.deepEqual(actNames(requests), ['queue.open', 'queue.dismiss']);
+    assert.deepEqual(actLookups(result), ['queue.open', 'queue.dismiss']);
+    assert.deepEqual(result.requests.map(request => request.body),
+      [oldNotice, newNotice].map((id, i) => ({
+        expected_revision: '7', item_id: id, operation_key: keys[i],
+      })));
+  },
+  async dismiss_all_bounded_by_seen_position(page, requests) {
+    await dismissAllWalk(page, requests, 1);
+  },
+  async dismiss_all_continues(page, requests) {
+    await dismissAllWalk(page, requests, 2);
+  },
+};
+
 const walks = new Map(Object.entries({
+  ...task5,
   ...task3,
   async smoke(page) {
     await page.goto(origin);

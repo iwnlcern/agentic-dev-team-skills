@@ -64,6 +64,7 @@ p { margin: 0; }
   margin-bottom: 8px;
 }
 .queue-item h2, .detail h1 { white-space: pre-wrap; }
+.queue-item .actions { gap: 6px; }
 .message {
   white-space: pre-wrap;
   overflow-wrap: anywhere;

@@ -306,18 +306,31 @@ function listView(snapshot) {
     if (canAct()) views.show('list', { scope: select.value });
   });
   toolbar.append(heading, label, select);
+  if (snapshot.items.some(item => item.kind === 'notice') && isQueueInteger(snapshot.noticeBound)) {
+    toolbar.append(button('Dismiss all notices', () => dismissNotices(snapshot.scope, snapshot.noticeBound)));
+  }
   section.append(toolbar);
   if (snapshot.items.length === 0) section.append(element('p', 'No pending items.'));
   for (const item of snapshot.items) {
     const lines = messageLines(item, item.project_id);
     const row = element('article', undefined, 'queue-item');
     const title = lines[0] || kindName(item);
-    const canReply = item.kind === 'question' && Boolean(item.answer_to);
-    const open = button(canReply ? 'Answer' : 'Open', () => {
-      if (canAct()) views.show('item', { itemId: item.item_id });
-    }, canReply ? 'primary' : undefined);
-    open.setAttribute('aria-label', open.textContent + ': ' + title);
-    row.append(metadata(item), element('h2', title), element('p', lines.slice(1).join('\n'), 'message'), open);
+    row.append(metadata(item), element('h2', title), element('p', lines.slice(1).join('\n'), 'message'));
+    if (item.kind === 'notice') {
+      const actions = element('div', undefined, 'actions');
+      actions.append(
+        button('Open', () => actOnNotice(item, true), 'primary'),
+        button('Dismiss', () => actOnNotice(item, false)),
+      );
+      row.append(actions);
+    } else {
+      const canReply = item.kind === 'question' && Boolean(item.answer_to);
+      const open = button(canReply ? 'Answer' : 'Open', () => {
+        if (canAct()) views.show('item', { itemId: item.item_id });
+      }, canReply ? 'primary' : undefined);
+      open.setAttribute('aria-label', open.textContent + ': ' + title);
+      row.append(open);
+    }
     section.append(row);
   }
   return section;
@@ -371,7 +384,13 @@ function detailView({ item, events }) {
     if (canAct()) views.show('list');
   }, 'back');
   const lines = messageLines(item, item.project_id);
-  section.append(back, metadata(item), element('h1', lines[0] || kindName(item)),
+  section.append(back);
+  if (item.kind === 'notice' && events.some(event => event.event_kind === 'opened')) {
+    const status = element('p', 'Opened: this notice is cleared from the list. It stays in the history.', 'status');
+    status.setAttribute('role', 'status');
+    section.append(status);
+  }
+  section.append(metadata(item), element('h1', lines[0] || kindName(item)),
     element('p', lines.slice(1).join('\n'), 'message'));
   const isQuestion = item.kind === 'question';
   const status = isQuestion ? answerStatus(item) : '';
@@ -460,7 +479,7 @@ async function refresh() {
     const projects = scope === 'machine'
       ? [...new Set(items.map(item => item.project_id).filter(Boolean))].sort()
       : state.snapshot?.projects ?? [scope];
-    let next = { items, projects };
+    let next = { items, projects, scope, noticeBound: list.first.queue_event_position };
     if (itemId) {
       try {
         const detail = await pages('queue.get', { item_id: itemId, history_page_size: '100' }, 'history_continuation', 'events');
@@ -530,6 +549,79 @@ const poll = {
     document.removeEventListener('visibilitychange', pollWhenVisible);
   },
 };
+
+function isQueueInteger(value) {
+  return typeof value === 'string' && /^(?:0|[1-9][0-9]{0,14})$/.test(value);
+}
+
+function newOperationKey() {
+  return crypto.randomUUID().replaceAll('-', '');
+}
+
+async function noticeAction(act, itemId = null) {
+  if (!canAct() || state.itemId !== null) return;
+  state.sending = true;
+  ++state.request; // Ignore any poll that began before the deliberate action.
+  state.message = '';
+  render();
+  try {
+    state.message = await act();
+  } catch (failure) {
+    if (failure.kind === 'refused') {
+      state.message = 'The engine refused the request.';
+      if (!await recheckSession() && !state.signedOut) state.lost = true;
+    } else if (failure.kind === 'typed') {
+      state.message = errorText(failure.error);
+    } else {
+      state.message = 'Could not tell whether the notice action was recorded. Checking again.';
+      state.lost = true;
+    }
+  } finally {
+    state.sending = false;
+    if (!state.signedOut) {
+      if (itemId) state.itemId = itemId;
+      state.loading = true;
+      render();
+      await refresh();
+      if (itemId && !state.lost) {
+        const heading = view.querySelector('h1');
+        if (heading) {
+          heading.tabIndex = -1;
+          heading.focus();
+        }
+      }
+    }
+  }
+}
+
+function actOnNotice(item, open) {
+  return noticeAction(async () => {
+    await api.act(open ? 'queue.open' : 'queue.dismiss', {
+      expected_revision: item.revision,
+      item_id: item.item_id,
+      operation_key: newOperationKey(),
+    });
+    return open ? '' : 'Notice dismissed.';
+  }, open ? item.item_id : null);
+}
+
+function dismissNotices(scope, bound) {
+  return noticeAction(async () => {
+    let result;
+    let count = 0n;
+    // Keep the rendered high-water mark across every successful continuation.
+    do {
+      result = await api.act('queue.dismiss-all', {
+        operation_key: newOperationKey(),
+        scope,
+        up_to_event_position: bound,
+      });
+      count += BigInt(result.count);
+    } while (result.more_remaining === 'true');
+    return count === 1n ? 'Dismissed 1 notice from the list you saw.' :
+      'Dismissed ' + count + ' notices from the list you saw.';
+  });
+}
 
 async function sendAnswer(answer) {
   const item = state.snapshot?.item;
