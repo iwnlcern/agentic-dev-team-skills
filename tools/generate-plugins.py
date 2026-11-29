@@ -10,6 +10,7 @@ import json
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -189,6 +190,7 @@ ROLE_SKILLS = (
 SHARED_MAP = {
     "harness-codex.md": ROLE_SKILLS,
     "protocol.md": ROLE_SKILLS,
+    "reference.md": ROLE_SKILLS,
     "review-panels.md": ("pair-planner", "orchestrator-planner", "orchestrator-reviewer", "master-reviewer"),
     "reviewer-spawn-prompts.md": ("pair-planner", "orchestrator-planner", "orchestrator-reviewer", "master-reviewer"),
     "design-request-template.md": ("pair-planner", "orchestrator-planner"),
@@ -211,7 +213,7 @@ TOOLS_SET = (
 VERBATIM_COPY_ROOTS = (
     tuple(f"tools/{path}" for path in TOOLS_SET)
     + tuple(f"tools/{path}" for path in ENGINE_SET)
-    + ("vendor",)
+    + ("shared/reference.md", "vendor")
 )
 HOOKS_SOURCE = ROOT / "tools" / "adapters" / "plugin-hooks.json"
 MONITORS_SOURCE = ROOT / "tools" / "adapters" / "plugin-monitors.json"
@@ -553,11 +555,30 @@ def check_tree(expected: Path, actual: Path) -> int:
     return 0
 
 
+def materialize_reference(check: bool) -> int:
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tools" / "relay"), "reference"],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+    )
+    if result.returncode:
+        print("relay reference failed", file=sys.stderr)
+        return 1
+    path = ROOT / "shared" / "reference.md"
+    if path.is_file() and path.read_bytes() == result.stdout:
+        return 0
+    if check:
+        print("shared/reference.md differs from fresh relay reference output", file=sys.stderr)
+        return 1
+    path.write_bytes(result.stdout)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="fail when plugins/ has generation drift")
+    parser.add_argument("--check", action="store_true", help="fail when plugins/ or a generated source has drift")
     arguments = parser.parse_args()
-    if materialize_variants(arguments.check):
+    if materialize_reference(arguments.check) or materialize_variants(arguments.check):
         return 1
     with tempfile.TemporaryDirectory(prefix="agentic-dev-team-skills-plugins-") as temporary:
         staging = Path(temporary) / "plugins"
