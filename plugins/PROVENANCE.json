@@ -10921,6 +10921,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-master/tools/relay_engine/api_xproject.py",
+    "sha256": "ff2a81d5e60ae8f53f40b2c92b8fccbc57a4d4fed9c38f4fd9166c6843d57e3e",
+    "source": "tools/relay_engine/api_xproject.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/approval_seal.py",
     "sha256": "6650678c0a2a64ca2b0e0432f373fe9acf90b4f92c4f48526f59b8101a6dd813",
     "source": "tools/relay_engine/approval_seal.py"
@@ -11396,7 +11402,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/version.py",
-    "sha256": "169b27f3987f705d96f1fa704b49817728cccab5d76d06551f3c9b5c2e62210d",
+    "sha256": "f4a8106fb8da023ff74934c2c5c04e2e3853395c60d73ff7c1221144aaa2b7a9",
     "source": "tools/relay_engine/version.py"
   },
   {
@@ -22207,6 +22213,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/relay_engine/api_xproject.py",
+    "sha256": "ff2a81d5e60ae8f53f40b2c92b8fccbc57a4d4fed9c38f4fd9166c6843d57e3e",
+    "source": "tools/relay_engine/api_xproject.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/approval_seal.py",
     "sha256": "6650678c0a2a64ca2b0e0432f373fe9acf90b4f92c4f48526f59b8101a6dd813",
     "source": "tools/relay_engine/approval_seal.py"
@@ -22682,7 +22694,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/version.py",
-    "sha256": "169b27f3987f705d96f1fa704b49817728cccab5d76d06551f3c9b5c2e62210d",
+    "sha256": "f4a8106fb8da023ff74934c2c5c04e2e3853395c60d73ff7c1221144aaa2b7a9",
     "source": "tools/relay_engine/version.py"
   },
   {
@@ -33397,6 +33409,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-pair/tools/relay_engine/api_xproject.py",
+    "sha256": "ff2a81d5e60ae8f53f40b2c92b8fccbc57a4d4fed9c38f4fd9166c6843d57e3e",
+    "source": "tools/relay_engine/api_xproject.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/approval_seal.py",
     "sha256": "6650678c0a2a64ca2b0e0432f373fe9acf90b4f92c4f48526f59b8101a6dd813",
     "source": "tools/relay_engine/approval_seal.py"
@@ -33872,7 +33890,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/version.py",
-    "sha256": "169b27f3987f705d96f1fa704b49817728cccab5d76d06551f3c9b5c2e62210d",
+    "sha256": "f4a8106fb8da023ff74934c2c5c04e2e3853395c60d73ff7c1221144aaa2b7a9",
     "source": "tools/relay_engine/version.py"
   },
   {

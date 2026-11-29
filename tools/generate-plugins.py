@@ -50,6 +50,7 @@ assert ENGINE_SET == (
     "relay_engine/api_terminal.py",
     "relay_engine/api_wire.py",
     "relay_engine/api_writer.py",
+    "relay_engine/api_xproject.py",
     "relay_engine/approval_seal.py",
     "relay_engine/authority.py",
     "relay_engine/authority_bench.py",
