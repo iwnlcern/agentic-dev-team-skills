@@ -86,6 +86,14 @@ For this legacy direction only, `status` and `daemon stop` retain bounded v1 adm
 Use that compatibility only to stop the old daemon, refresh the daemon route from the released engine surface, run `relay version` at both the client and daemon installations, start the refreshed daemon, and retry the record operation.
 Do not use the administrative compatibility as a record-operation downgrade or as evidence that the mixed generation is safe.
 
+## Recovering an earlier copy
+
+Never put a store file or a project's approval folder back by hand, whether the engine is running or stopped; to go back to an earlier copy, stop the engine and restore through the restore steps, which report what the restore removed.
+
+If an older copy of the store file is put back by hand in place of the one the engine uses, while the engine is running or after it stopped suddenly (a crash, a power loss or a forced quit), and the approval folder had not yet caught up with a go-ahead issued just before, that go-ahead can be lost, and the go-ahead it replaced is back in force; the 'undone' notice names the lost go-ahead; no view lists a seat's live go-aheads yet.
+
+If the approval folder breaks at the same moment a failed change is being undone, and then an older store file is put back by hand in place of the one the engine uses, while the engine is running or after it stopped, and the folder is repaired with its old entries before the engine starts again, the change the operator was told failed may be completed at that start, with a notice saying so.
+
 ## Typical flow
 
 1. Run `relay daemon start --root <root> --run-id <run> --seat <top-seat>`.
