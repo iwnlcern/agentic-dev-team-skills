@@ -14,7 +14,7 @@ from unittest.mock import patch
 from relay_engine import api_protocol as protocol, api_service, api_wire, api_writer
 from relay_engine import queries, store_layout
 from relay_engine.api_principals import OperatorPrincipal
-from relay_engine.tests.test_api_service import P, admitted_store_fixture, seed_service_store
+from relay_engine.tests.test_api_service import P, admitted_store_fixture, seed_service_store, wait_for_served
 
 Q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 MISSING = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -43,6 +43,7 @@ class SettingsTests(unittest.TestCase):
                                               clock=lambda: next(self.tick), admission=receipt)
         self.addCleanup(self.service.stop)
         self.service.start()
+        wait_for_served(self.service)
         self.writer = self.service.writer
         self.page = OperatorPrincipal('page')
 

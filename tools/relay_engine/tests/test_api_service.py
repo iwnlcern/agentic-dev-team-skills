@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from relay_engine import api_compose, api_keys, api_platform
@@ -54,6 +54,15 @@ def admitted_store_fixture(root, project_id, *, project_name, seed=None):
         proof = guard._retirement_proof(armed, b'disposable fixture Store handles closed')
         idle = guard.retire(armed, proof)
     return AdmissionFixture(idle, proof)
+
+
+def wait_for_served(service):
+    ticket = service._join_ticket
+    if ticket is None:
+        raise AssertionError('fixture startup did not issue a project join ticket')
+    outcome = ticket.wait(time.monotonic() + 5)
+    if outcome.state != 'served':
+        raise AssertionError(f'fixture join for {service.project_id}: {outcome.state} ({outcome.cause})')
 
 
 @contextmanager
@@ -752,14 +761,14 @@ class ApiServiceTests(unittest.TestCase):
 
     def test_member_inode_substitution_after_protected_read_fences_writer(self):
         ledger = store_layout.ledger_path(self.root, P)
-        obtain = store_layout.IncumbentGuard._admit_members
+        obtain = store_layout.IncumbentGuard.admit_start
 
         def substitute(guard, arm):
             members = obtain(guard, arm)
             self._replace_member(ledger)
             return members
 
-        with (patch.object(store_layout.IncumbentGuard, '_admit_members', substitute),
+        with (patch.object(store_layout.IncumbentGuard, 'admit_start', substitute),
               self._sqlite_trace(lambda: 'armed' if self.service._owned_arm else 'preflight') as trace):
             with self.assertRaisesRegex(store_layout.LayoutFault, 'member-changed'):
                 self.service.start()
@@ -933,7 +942,7 @@ def park_preflight(path):
 store_layout.sqlite3.connect = trace
 store_layout.IncumbentGuard.arm = arm_cut
 if phase == 'unresolved':
-    store_layout.IncumbentGuard._admit_members = park
+    store_layout.IncumbentGuard.admit_start = park
 if phase == 'preflight':
     store_layout._immutable_incumbent_read = park_preflight
 service = api_service.ApiService(str(root), {P!r}, clock=lambda: 1, bridge_port={port!r},
@@ -1031,7 +1040,7 @@ service.start()
             os.close(reader)
             os.close(writer)
 
-    def test_stop_after_admitted_open_before_ready_withdraws_publication(self):
+    def test_stop_after_admitted_catalogue_before_ready_withdraws_publication(self):
         for port in (None, 0):
             with self.subTest(bridge=port):
                 root = self.base / f'late-{port}'
@@ -1057,9 +1066,12 @@ service.start()
                 with (patch.object(service, 'is_stopping', side_effect=stop_after_last_sample),
                       patch.object(os, publish.__name__, wraps=publish) as published,
                       patch.object(service, '_publish_locator', wraps=service._publish_locator) as locator,
-                      patch.object(store_layout, 'open_ledger_runtime', wraps=store_layout.open_ledger_runtime) as opens):
+                      patch.object(store_layout, 'open_ledger_runtime', wraps=store_layout.open_ledger_runtime) as opens,
+                      patch.object(api_writer.StoreWriter, 'join_project', autospec=True) as joins):
                     self.assertIsNone(service.start())
-                    opens.assert_called_once()
+                    self.assertTrue(service._start_identity_proved)
+                    opens.assert_not_called()
+                    joins.assert_not_called()
                     self.assertTrue(triggered)
                     self.assertFalse(any(Path(call.args[1]).name == 'ready.json'
                                          for call in published.call_args_list))
@@ -1120,6 +1132,8 @@ service.start()
         service = service or self.service
         ready = Path(service.start())
         data = json.loads(ready.read_bytes())
+        if service._join_ticket is not None:
+            self.assertNotEqual(service._join_ticket.wait(time.monotonic() + 5).state, 'pending')
         thread = threading.Thread(target=service.serve_forever)
         thread.start()
         self.addCleanup(thread.join, 5)
@@ -1630,7 +1644,7 @@ else:
     def test_foreground_arm_unwind(self):
         script = """
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 case, _, mode = sys.argv[1].partition(':')
 svc = service()
 signal_pair = (signal.SIGTERM, signal.SIGINT)
@@ -1787,7 +1801,7 @@ else:
     def test_foreground_stale_handler_and_cli_cleanup(self):
         self.check_watchdog_child("""
 from relay_engine import adt_cli
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 old = signal.getsignal(signal.SIGTERM)
 svc = service()
 svc.arm_foreground()
@@ -2276,6 +2290,7 @@ service.serve_forever()
     def test_stop_retains_a_reader_parked_before_open(self):
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
+        self.assertEqual(self.service._join_ticket.wait(time.monotonic() + 5).state, 'served')
         writer = self.service.writer
         parked, release = threading.Event(), threading.Event()
         original = store_layout.open_ledger_readonly
@@ -2305,6 +2320,7 @@ service.serve_forever()
     def test_admitted_callee_remains_original_owned_after_waiter_cut(self):
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
+        self.assertEqual(self.service._join_ticket.wait(time.monotonic() + 5).state, 'served')
         writer = self.service.writer
         parked, release = threading.Event(), threading.Event()
 
@@ -2349,7 +2365,9 @@ service.serve_forever()
             ready = Path(self.service.start())
         data = json.loads(ready.read_bytes())
         self.assertEqual(observed, [True])
-        self.assertEqual(set(data), {'format', 'socket', 'store_id', 'build_id', 'schema_digest', 'pid'})
+        self.assertEqual(set(data), {'format', 'socket', 'store_id', 'build_id', 'schema_digest',
+                                     'pid', 'store_state', 'held_causes'})
+        self.assertEqual((data['store_state'], data['held_causes']), ('serving', []))
         self.assertEqual(data['format'], 'adt-ready-v1')
         self.assertEqual(stat.S_IMODE(ready.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(ready.parent.stat().st_mode), 0o700)
@@ -2747,23 +2765,393 @@ print('stopped', flush=True)
                 lambda: len(self.service._clients) < self.m.MAX_CONNECTIONS, timeout=5))
         self.connect()
 
+    def test_start_uses_service_mode_with_hooks(self):
+        calls = []
+        real = api_writer.StoreWriter
+        hook_calls = []
+
+        class Hooks:
+            def catalogue_opened(self):
+                hook_calls.append('catalogue')
+
+            def ledger_opened(self, project):
+                hook_calls.append(('open', project))
+
+            def ledger_serving(self, project):
+                hook_calls.append(('serve', project))
+
+            def ledger_closing(self, project, *, deadline=None):
+                return True
+
+            def catalogue_closing(self, *, deadline=None):
+                return True
+
+        hooks = Hooks()
+
+        def join(_port, _project):
+            pass
+
+        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, writer_hooks=hooks, project_join=join)
+        self.addCleanup(service.stop)
+
+        def construct(*args, **kwargs):
+            calls.append(('construct', kwargs.get('hooks')))
+            return real(*args, **kwargs)
+
+        def start(writer, **kwargs):
+            calls.append(('start', kwargs))
+            return real_start(writer, **kwargs)
+
+        real_start = real.start
+        startup_impl = self.m.ingest.startup_callback
+        startup_callback = []
+        project_callback = self.m.ingest.project_start_callback()
+
+        def configure_startup(path):
+            callback = startup_impl(path)
+            startup_callback.append(callback)
+            return callback
+
+        with (patch.object(self.m, 'StoreWriter', side_effect=construct),
+              patch.object(real, 'start', start),
+              patch.object(self.m.ingest, 'startup_callback', side_effect=configure_startup) as startup,
+              patch.object(self.m.ingest, 'project_start_callback',
+                           return_value=project_callback) as project_start):
+            self.assertIsNotNone(service.start())
+        path = service.runtime_dir / 'lifecycle.log'
+        self.assertFalse(path.exists())
+        startup.assert_called_once_with(path)
+        project_start.assert_called_once_with()
+        self.assertEqual(calls, [('construct', hooks), ('start', {
+            'mode': 'service', 'before_joins': startup_callback[0],
+            'before_project_join': project_callback, 'project_join': join})])
+        self.assertEqual(hook_calls[0], 'catalogue')
+
+    def test_join_called_after_publication(self):
+        entered, release = threading.Event(), threading.Event()
+        snapshots, tickets = [], []
+        real_join = api_writer.StoreWriter.join_project
+        locator = self.root / lifecycle_paths._LIVE_LOCATOR
+
+        def join(_port, _project):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('fixture join was not released')
+
+        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, project_join=join)
+        self.addCleanup(service.stop)
+
+        def record(writer, project):
+            ready = Path(service.ready_path) if service.ready_path else None
+            snapshots.append((project, locator.exists(),
+                              json.loads(ready.read_bytes())['store_state'] if ready and ready.exists() else None))
+            ticket = real_join(writer, project)
+            tickets.append(ticket)
+            return ticket
+
+        try:
+            with patch.object(api_writer.StoreWriter, 'join_project', record):
+                self.assertIsNotNone(service.start())
+            self.assertEqual(snapshots, [(P, True, 'serving')])
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(service.writer.served_projects(), frozenset())
+            connect = self.m.api_wire.ApiRequest('1', 'protocol.connect', {
+                'supported': {'min': '3.0', 'max': '3.0'},
+            })
+            accepted = service._dispatch(p.initial_connection_state(), connect)
+            self.assertIn('result', accepted.response)
+            sign_in = self.m.api_wire.ApiRequest('2', 'session.sign-in', dict(
+                self.keys['planner'], host='codex', host_session_id='pre-join', operation_key='pre-join'))
+            answer = service._dispatch(accepted.state, sign_in)
+            self.assertEqual(answer.response['error'], p.api_error(service.registry, 'runtime_not_ready'))
+            with self.assertRaises(api_writer.WriterUnavailable) as not_served:
+                service.writer.read(P, lambda _conn: self.fail('unjoined project ran a ledger read'))
+            self.assertEqual(not_served.exception.reason, 'project_not_served')
+        finally:
+            release.set()
+        self.assertEqual(tickets[0].wait(time.monotonic() + 5).state, 'served')
+        self.assertEqual(service.writer.served_projects(), frozenset({P}))
+
+    def test_start_joins_its_project_once(self):
+        with patch.object(api_writer.StoreWriter, 'join_project', autospec=True,
+                          side_effect=api_writer.StoreWriter.join_project) as join:
+            self.assertIsNotNone(self.service.start())
+            join.assert_called_once_with(self.service.writer, P)
+
+    def test_start_serves_with_join_not_served(self):
+        def refuse(_port, _project):
+            raise RuntimeError('fixture join refused')
+
+        tickets = []
+        real_join = api_writer.StoreWriter.join_project
+
+        def capture(writer, project):
+            ticket = real_join(writer, project)
+            tickets.append(ticket)
+            return ticket
+
+        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, project_join=refuse)
+        self.addCleanup(service.stop)
+        with patch.object(api_writer.StoreWriter, 'join_project', capture):
+            _ready, data = self.start(service)
+        self.assertEqual(tickets[0].wait(time.monotonic() + 5).state, 'not_served')
+        self.assertEqual(data['store_state'], 'serving')
+        self.assertEqual(service.writer.served_projects(), frozenset())
+        self.connect(data)
+
+    def test_stopped_store_direct_start_stops(self):
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            store_layout.record_stop(conn, 'store', None, by='operator')
+            conn.commit()
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, retirement_fd=writer)
+        self.addCleanup(service.stop)
+        self.assertIsNone(service.start())
+        self.assertIsNone(service.writer)
+        self.assertFalse((self.root / lifecycle_paths._LIVE_LOCATOR).exists())
+        self.assertTrue(os.read(reader, 65536))
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=self.admitted.idle.lock) as guard:
+            self.assertEqual(guard.read().phase, 'idle')
+
+    @staticmethod
+    def _failing_ingest(_port):
+        raise RuntimeError('fixture ingest refused')
+
+    def _held_start(self, *, bridge_port=None):
+        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, bridge_port=bridge_port, notifier_mode='off')
+        self.addCleanup(service.stop)
+        with (patch.object(self.m.ingest, 'startup_callback', return_value=self._failing_ingest),
+              patch.object(api_writer.StoreWriter, 'join_project') as join):
+            ready, data = self.start(service)
+            join.assert_not_called()
+        return service, ready, data
+
+    def _held_wire_cases(self):
+        initial = p.initial_connection_state()
+        args = {'supported': {'min': '3.0', 'max': '3.0'}}
+        return (
+            (initial, frame('protocol.connect', args, 1), 'runtime_not_ready'),
+            (initial, b'\0\0\0\x02{}', 'invalid_envelope'),
+            (replace(initial, last_request_id=1), frame('protocol.connect', args, 1),
+             'non_increasing_request_id'),
+            (initial, frame('session.end', {}, 1), 'handshake_required'),
+        )
+
+    def test_ingest_fault_start_answers_not_ready(self):
+        service, _ready, data = self._held_start()
+        self.assertEqual((data.get('store_state'), data.get('held_causes')), ('held', ['ingest_fault']))
+        self.assertTrue((self.root / lifecycle_paths._LIVE_LOCATOR).exists())
+        with patch.dict(service.operation_ports, {'session.end': Mock()}) as ports:
+            for state, payload, kind in self._held_wire_cases():
+                with self.subTest(kind=kind), patch.object(p, 'initial_connection_state', return_value=state):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(5)
+                        conn.connect(data['socket'])
+                        conn.sendall(payload)
+                        answer = response(conn)
+                        self.assertEqual(answer['error'], p.api_error(service.registry, kind))
+                        self.m.api_wire.encode_api_response(answer, service.registry, None, None)
+                        self.assertEqual(conn.recv(1), b'')
+            self.assertEqual(ports['session.end'].mock_calls, [])
+        service.stop()
+        self.assertIsNotNone(service._retired_admission)
+
+    def test_ingest_fault_bridge_answers_not_ready(self):
+        service, _ready, _data = self._held_start(bridge_port=0)
+        with patch.dict(service.operation_ports, {'session.end': Mock()}) as ports:
+            for state, payload, kind in self._held_wire_cases():
+                with self.subTest(kind=kind):
+                    request = self.m.api_wire.decode_api_frame(payload[4:], service.registry)
+                    outcome = service._page_dispatch(state, request)
+                    self.assertEqual(outcome.response['error'], p.api_error(service.registry, kind))
+                    self.m.api_wire.encode_api_response(outcome.response, service.registry, None, None)
+                    self.assertTrue(outcome.close)
+            self.assertEqual(ports['session.end'].mock_calls, [])
+
+    def test_project_hold_does_not_block_store_start(self):
+        from relay_engine import restore_cancel
+
+        q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+        with closing(store_layout.open_catalogue(self.root)) as catalogue:
+            store_layout.reserve_project(catalogue, q, 'other', 1)
+            store_layout.activate_project(catalogue, q)
+            catalogue.commit()
+        with closing(store_layout.open_ledger(self.root, q, create=True)) as ledger:
+            ledger.execute("INSERT INTO projects (id,name,created_at) VALUES (?, 'other', 1)", (q,)).close()
+            ledger.commit()
+        store_layout.ledger_path(self.root, q).chmod(0o600)
+        with closing(store_layout.open_ledger(self.root, P)) as ledger:
+            restore_cancel.cancel_all(ledger, P, str(uuid4()), 1)
+        _ready, data = self.start()
+        self.assertEqual(data['store_state'], 'serving')
+        outcome = self.service._join_ticket.wait(time.monotonic() + 5)
+        self.assertEqual((outcome.state, outcome.kind, outcome.cause), ('held', 'other', 'restore_held'))
+        self.assertEqual(self.service.writer.join_project(q).wait(time.monotonic() + 5).state, 'served')
+        self.assertEqual(self.service.writer.served_projects(), frozenset({q}))
+        self.connect(data)
+
+    def _assert_faulted_start_refusal(self, cause, original, *, stop_error=None):
+        class Port:
+            def __getattribute__(self, name):
+                if name == 'error':
+                    return original
+                raise AssertionError('read faulted port: ' + name)
+
+        result = api_writer.StartResult('held', (cause,), Port())
+        with patch.object(api_writer.StoreWriter, 'wait_started', return_value=result):
+            if stop_error is None:
+                with self.assertRaises(self.m.ServiceStartRefused) as caught:
+                    self.service.start()
+            else:
+                with patch.object(self.service, 'stop', side_effect=stop_error):
+                    with self.assertRaises(self.m.ServiceStartRefused) as caught:
+                        self.service.start()
+        self.assertEqual(caught.exception.reason, cause)
+        self.assertIs(caught.exception.__cause__, original)
+        self.assertIsNone(self.service._listener)
+        self.assertIsNone(self.service.ready_path)
+        self.assertIsNone(self.service._bridge)
+        self.assertIsNone(self.service._retired_admission)
+        self.assertFalse((self.root / lifecycle_paths._LIVE_LOCATOR).exists())
+        return caught.exception
+
+    def test_faulted_start_refuses_without_publication(self):
+        self._assert_faulted_start_refusal('start_fault', RuntimeError('fixture start fault'))
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=self.admitted.idle.lock) as guard:
+            self.assertEqual(guard.read().phase, 'armed')
+
+    def test_catalogue_unopenable_start_refuses_without_publication(self):
+        self._assert_faulted_start_refusal('catalogue_unopenable', OSError('fixture catalogue fault'))
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=self.admitted.idle.lock) as guard:
+            self.assertEqual(guard.read().phase, 'armed')
+
+    def test_faulted_start_refusal_keeps_cause_when_stop_fails(self):
+        caught = self._assert_faulted_start_refusal('start_fault', RuntimeError('fixture start fault'),
+                                                    stop_error=OSError('fixture stop failure'))
+        self.assertIn('fixture stop failure', '\n'.join(caught.__notes__))
+
+    def test_stop_during_start_is_kept(self):
+        waited = []
+
+        def wait(_writer):
+            waited.append(True)
+            self.service._stopping.set()
+            raise api_writer.WriterUnavailable('closed')
+
+        with patch.object(api_writer.StoreWriter, 'wait_started', wait):
+            self.assertIsNone(self.service.start())
+        self.assertEqual(waited, [True])
+
+    def test_wait_ends_before_blocked_hook(self):
+        tools = Path(__file__).resolve().parents[2]
+        for released in (True, False):
+            with self.subTest(released=released):
+                root = self.base / f'blocked-{released}'
+                admission = admitted_store_fixture(root, P, project_name='blocked')
+                reader, writer = os.pipe()
+                script = """
+import os
+import sys
+import threading
+from relay_engine import adt_cli, api_writer
+from relay_engine.operator_queue import ingest
+
+release = threading.Event()
+def hook(_port):
+    print('hook', flush=True)
+    sys.stdin.readline()
+    release.set()
+
+wait_started = api_writer.StoreWriter.wait_started
+def wait(writer):
+    try:
+        return wait_started(writer)
+    except api_writer.WriterUnavailable as error:
+        print(f'wait:{error.reason}:released={release.is_set()}', flush=True)
+        raise
+
+settle_stop = api_writer.StoreWriter.settle_service_stop
+def settle(writer, attempt):
+    result = settle_stop(writer, attempt)
+    print(f'settle:{result}', flush=True)
+    return result
+
+api_writer.StoreWriter.wait_started = wait
+api_writer.StoreWriter.settle_service_stop = settle
+ingest.startup_callback = lambda _log_path: hook
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+"""
+                try:
+                    with private_idle(admission) as (fd, env), subprocess.Popen(
+                        [sys.executable, '-c', script, str(root), P], pass_fds=(fd, writer),
+                        env=dict(env, PYTHONPATH=str(tools), ADT_PRIVATE_RETIREMENT_FD=str(writer)),
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    ) as child:
+                        os.close(writer)
+                        writer = None
+                        try:
+                            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                            self.assertEqual(child.stdout.readline().strip(), 'hook')
+                            child.terminate()
+                            self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+                            self.assertEqual(child.stdout.readline().strip(), 'wait:closed:released=False')
+                            if released:
+                                child.stdin.write('release\n')
+                                child.stdin.flush()
+                            self.assertTrue(select.select([child.stdout], [], [], 6)[0])
+                            self.assertEqual(child.stdout.readline().strip(), f'settle:{released}')
+                            _out, err = child.communicate(timeout=6)
+                            self.assertEqual(child.returncode, 75, err)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                                child.communicate(timeout=5)
+                    self.assertEqual(os.read(reader, 1), b'')
+                finally:
+                    os.close(reader)
+                    if writer is not None:
+                        os.close(writer)
+                self.assertFalse((root / lifecycle_paths._LIVE_LOCATOR).exists())
+                with store_layout.IncumbentGuard.acquire(root, expected_lock=admission.idle.lock) as guard:
+                    self.assertEqual(guard.read().phase, 'armed')
+
+    def test_no_dependent_assumes_per_store(self):
+        from uuid import UUID
+
+        wrong = str(UUID(int=1, version=4))
+        service = self.m.ApiService(str(self.root), wrong, clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, project_join=lambda _port, _project: None)
+        self.addCleanup(service.stop)
+        with self.assertRaises(store_layout.LayoutFault) as caught:
+            service.start()
+        self.assertEqual(caught.exception.cause, 'wrong-project')
+
     def test_only_the_service_calls_writer_lifecycle(self):
         calls = []
         real = api_writer.StoreWriter
-        class RecordingWriter:
-            def __init__(owner, *args, **kwargs):
-                owner.actual = real(*args, **kwargs)
-            def __getattr__(owner, name):
-                return getattr(owner.actual, name)
-            def start(owner):
-                calls.append('start')
-                return owner.actual.start()
-            def open_project(owner, project):
-                calls.append('open_project')
-                return owner.actual.open_project(project)
-            def settle_private_io(owner, deadline):
-                calls.append('close')
-                return owner.actual.settle_private_io(deadline)
+        class RecordingWriter(real):
+            def start(self, **kwargs):
+                calls.append(('start', kwargs.get('mode')))
+                return super().start(**kwargs)
+
+            def join_project(self, project):
+                calls.append(('join_project', project))
+                return super().join_project(project)
+
+            def open_project(self, project):
+                calls.append(('open_project', project))
+                return super().open_project(project)
+
+            def settle_private_io(self, deadline):
+                calls.append(('settle',))
+                return super().settle_private_io(deadline)
+
         with patch.object(self.m, 'StoreWriter', RecordingWriter):
             self.start()
             baseline = list(calls)
@@ -2774,9 +3162,9 @@ print('stopped', flush=True)
             self.assertIn('result', resumed.call('session.resume', dict(self.keys['planner'], session_id=signed['session_id'])))
             self.assertIn('result', resumed.call('session.end', dict(self.keys['planner'], session_id=signed['session_id'], operation_key='end')))
             self.assertEqual(calls, baseline)
-            self.assertEqual(baseline, ['start', 'open_project'])
+            self.assertEqual(baseline, [('start', 'service'), ('join_project', P)])
             self.service.stop()
-            self.assertEqual(calls, baseline + ['close'])
+            self.assertEqual(calls, baseline + [('settle',)])
             platform = api_platform.platform_component()
             factory = platform.port_factory
             def wrong_factory(context):
@@ -2787,9 +3175,8 @@ print('stopped', flush=True)
                                         components=(replace(platform, port_factory=wrong_factory),),
                                         admission=self.service._retired_admission)
             self.addCleanup(control.stop)
-            control.start()
-            with self.assertRaises(AssertionError):
-                self.assertEqual(calls, ['start', 'open_project'])
+            self.assertIsNotNone(control.start())
+            self.assertEqual(calls, [('start', 'service'), ('open_project', P), ('join_project', P)])
 
     def test_ready_file_build_id_is_the_install_fingerprint(self):
         ready, data = self.start()

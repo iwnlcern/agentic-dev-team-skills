@@ -18,10 +18,11 @@ import time
 import uuid
 
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
-from relay_engine import api_wire, catalogue, errors, lifecycle_paths, owner_start, store_layout, version
+from relay_engine import api_wire, catalogue, errors, lifecycle_paths, owner_start
+from relay_engine import store_layout, store_steps, version
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_submit import ServiceContext
-from relay_engine.api_writer import StoreWriter, WriterUnavailable
+from relay_engine.api_writer import JoinPort, StoreWriter, WriterHooks, WriterUnavailable
 from relay_engine.operator_queue import ingest, notifier, records, saga
 
 REQUEST_BUDGET_UNBOUND = 16384
@@ -350,7 +351,8 @@ class _ForegroundEpoch:
 class ServiceStartRefused(Exception):
     def __init__(self, reason):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
-                          'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable'}:
+                          'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
+                          'store_held', 'start_fault', 'catalogue_unopenable'}:
             raise ValueError('unknown service start refusal')
         self.reason = reason
         super().__init__(reason)
@@ -485,6 +487,8 @@ class ApiService:
                  queue_notifier: QueueNotifier | None = None,
                  admission=None, idle_fd=None, retirement_fd=None, notifier_setup=None,
                  notifier_mode=None, startup_socket=None,
+                 writer_hooks: WriterHooks | None = None,
+                 project_join: Callable[[JoinPort, str], None] | None = None,
                  stop_report: Callable[[str | None, float, tuple[int, int] | None, str], None] | None = None):
         self._requested_store_root = Path(store_root)
         self.store_root = str(self._requested_store_root.resolve())
@@ -496,6 +500,10 @@ class ApiService:
         self._notifier_custodian = None
         self._admission = admission
         self._admission_unresolved = False
+        self._start_identity_proved = False
+        self._writer_hooks = writer_hooks
+        self._project_join = project_join
+        self._join_ticket = None
         self._early_admission_members = None
         self._idle_fd = idle_fd
         self._retirement_fd = retirement_fd
@@ -827,25 +835,56 @@ class ApiService:
             self._early_admission_members = None
             if self.is_stopping():
                 return None
-            members = self._guard._admit_members(self._owned_arm)
+            admission = self._guard.admit_start(self._owned_arm)
             if self.is_stopping():
                 return None
-            if members != preflight_members:
+            if admission.members != preflight_members:
                 raise store_layout.LayoutFault('member-changed')
             self._guard._check_admitted_members(self._owned_arm, preflight_members)
             if self.is_stopping():
                 return None
-            writer = StoreWriter(self.store_root, runtime_instance_id=instance_id)
+            if admission.state != 'clear':
+                self._start_identity_proved = True
+                self._early_admission_members = preflight_members
+                if admission.state == 'store_held':
+                    raise ServiceStartRefused('store_held')
+                if self._foreground is None:
+                    self.stop()
+                return None
+            writer = StoreWriter(self.store_root, runtime_instance_id=instance_id,
+                                 hooks=self._writer_hooks)
             holder = (self._lock_fd, Path(self.store_root) / 'api-service.lock', self._lock_identity)
             writer.bind_service_owner(holder, self._foreground)
             writer.bind_store_arm(self._guard, self._owned_arm, self.is_stopping, preflight_members)
             self.writer = writer
-            writer.start()
-            try:
-                self.writer.open_project(self.project_id)
-            except (store_layout.LayoutFault, OSError):
-                raise ServiceStartRefused('ledger_unavailable') from None
-            self._admission_unresolved = False
+            writer.start(mode='service',
+                         before_joins=ingest.startup_callback(self.runtime_dir / 'lifecycle.log'),
+                         before_project_join=ingest.project_start_callback(),
+                         project_join=self._project_join)
+            result = writer.wait_started()
+            if self.is_stopping():
+                return None
+            if cause := next((cause for cause in result.causes
+                              if cause in ('start_fault', 'catalogue_unopenable')), None):
+                raise ServiceStartRefused(cause) from result.port.error
+
+            def identity(conn):
+                with closing(conn.execute('SELECT store_id, kind FROM catalogue_identity WHERE id=1')) as cursor:
+                    return cursor.fetchone()
+
+            observed = result.port.read_catalogue(identity)
+            if observed is None or observed[0] != idle.store:
+                raise store_layout.LayoutFault('member-unproved')
+            store_id, kind = observed
+            self._start_identity_proved = True
+            serving = result.state == 'serving'
+            if serving and writer.read_declared(
+                    store_steps.Declared(catalogue='read', ledgers={}),
+                    lambda conns: any(stop.scope == 'store'
+                                      for stop in store_layout.open_stops(conns['catalogue']))):
+                if self._foreground is None:
+                    self.stop()
+                return None
             if self.is_stopping():
                 return None
             if self.components is None:
@@ -855,10 +894,11 @@ class ApiService:
                 build = api_platform.PlatformBuild(api_registry.compile_registry(
                     composition.definitions, composition.handlers, (errors.api_error_catalog(),)), composition)
             self.registry = build.registry
-            context = ServiceContext(self.writer, self.clock, self.store_root, self.project_id)
+            context = ServiceContext(result.port, self.clock, self.store_root, self.project_id)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
-            self._queue = owner_ports.get('console') if self.bridge_port is not None else None
+            self._queue = (owner_ports.get('console')
+                           if serving and self.bridge_port is not None else None)
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
             self.operation_ports = {}
             for operation in operations:
@@ -871,19 +911,9 @@ class ApiService:
                 self.operation_ports[operation] = port
             if set(self.operation_ports) != operations:
                 raise ServiceStartRefused('port_unrouted')
-            def identity(conn):
-                cursor = conn.execute('SELECT store_id, kind FROM catalogue_identity WHERE id=1')
-                try:
-                    return cursor.fetchone()
-                finally:
-                    cursor.close()
-
-            store_id, kind = writer.read_catalogue(identity)
             artifact = api_schema.export_schema(self.registry, '3.0')
             self.runtime = api_protocol.RuntimeContext(store_id, kind, instance_id, '3.0.0',
-                                                       build_id, True, {'3.0': artifact})
-            if store_id != idle.store:
-                raise store_layout.LayoutFault('member-unproved')
+                                                       build_id, serving, {'3.0': artifact})
             self._schema_digest = artifact.digest
             self.socket_path = str(self.runtime_dir / 'api.sock')
             self.ready_path = str(self.runtime_dir / 'ready.json')
@@ -893,7 +923,8 @@ class ApiService:
             self._listener.listen(MAX_CONNECTIONS)
             self._listener.settimeout(0.1)
             ready = {'format': 'adt-ready-v1', 'socket': self.socket_path, 'store_id': store_id,
-                     'build_id': build_id, 'schema_digest': artifact.digest, 'pid': os.getpid()}
+                     'build_id': build_id, 'schema_digest': artifact.digest, 'pid': os.getpid(),
+                     **asdict(lifecycle_paths.ReadyFields(result.state, result.causes))}
             if self.bridge_port is not None:
                 ready['bridge_origin'] = self._start_bridge(instance_id, store_id, artifact)
             pending = self.runtime_dir / 'ready.pending'
@@ -925,6 +956,8 @@ class ApiService:
             if self._foreground is not None and not self._foreground.acknowledge_ready():
                 return None
             self._install_signals()
+            if serving:
+                self._join_ticket = writer.join_project(self.project_id)
             if (self._notifier_mode == 'configured' and self._queue is not None
                     and (self.queue_notifier is not None or self._notifier_custodian is not None)):
                 with self._notify_lock:
@@ -940,8 +973,15 @@ class ApiService:
                 self.stop()
             raise
         except WriterUnavailable as error:
-            if self.is_stopping() and error.reason == 'stopped':
+            if self.is_stopping() and error.reason in ('stopped', 'closed'):
                 return None
+            raise
+        except ServiceStartRefused as refusal:
+            if self._foreground is None:
+                try:
+                    self.stop()
+                except BaseException as error:
+                    refusal.add_note(f'Service stop after refusal failed: {error}')
             raise
         except BaseException:
             if self._foreground is None:
@@ -1069,7 +1109,9 @@ class ApiService:
                 if isinstance(self._notify_error, records.JobUnavailable):
                     self._queue.runtime.ready = False
                 raise self._notify_error
-            if self._queue is not None and time.monotonic() >= next_queue_pass:
+            writer = self.writer
+            if (self._queue is not None and time.monotonic() >= next_queue_pass
+                    and writer is not None and self.project_id in writer.served_projects()):
                 self._queue_pass()
                 next_queue_pass = time.monotonic() + QUEUE_INTERVAL
             try:
@@ -1251,6 +1293,8 @@ class ApiService:
         if deadline is not None and time.monotonic() >= deadline:
             raise OSError('retirement deadline reached')
         self.writer = None
+        if self._start_identity_proved:
+            self._admission_unresolved = False
         if self._locator_inode is not None:
             name = lifecycle_paths._LIVE_LOCATOR
             locator = Path(self.store_root) / name

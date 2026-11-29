@@ -900,6 +900,12 @@ class IncumbentRecord:
     disposition: _IncumbentDisposition | None
 
 
+@dataclass(frozen=True)
+class StartAdmission:
+    members: tuple
+    state: Literal['clear', 'store_stopped', 'store_held']
+
+
 class IncumbentGuard:
     """Private Store owner seam. This guard never opens an ordinary Store."""
 
@@ -1343,7 +1349,8 @@ class IncumbentGuard:
                 or (retained.root, retained.lock) != (self._root_identity, self.lock_identity)):
             raise LayoutFault('enrollment-unproved')
         self._current(None)
-        self._protected_read(retained.store, retained.project, proof.members)
+        self._protected_read(retained.store, retained.project, proof.members,
+                             observe=self._require_serving)
         return self._publish_idle(None, retained.summary()), retained
 
     def retire(self, expected_arm, proof):
@@ -1394,7 +1401,8 @@ class IncumbentGuard:
                 or publication.armed != expected_arm):
             raise LayoutFault('publication-unresolved')
         operation = checkpoint.operation
-        self._protected_read(expected_arm.store, expected_arm.project, checkpoint.members, operation)
+        self._protected_read(expected_arm.store, expected_arm.project, checkpoint.members, operation,
+                             observe=self._require_serving)
         evidence = _canonical_frame({
             'arm': asdict(expected_arm),
             'exit': child.process.exitcode,
@@ -1411,15 +1419,42 @@ class IncumbentGuard:
         return self._publish_idle(expected_arm, proof.summary()), proof
 
     def _protected_identity(self, armed):
-        self._admit_members(armed)
+        self._observe_admission(armed)
         return armed.store
 
     def _admit_members(self, armed):
+        members, _ = self._observe_admission(armed, self._require_serving)
+        return members
+
+    def admit_start(self, armed: IncumbentRecord) -> StartAdmission:
+        """Prove startup custody without applying any per-project join policy."""
+        members, state = self._observe_admission(armed, self._start_state)
+        return StartAdmission(members, state)
+
+    def _observe_admission(self, armed, observe=None):
         self._current(armed)
         members = self._member_identities(armed.project)
-        self._protected_read(armed.store, armed.project, members)
+        state = self._protected_read(armed.store, armed.project, members, observe=observe)
         self._current(armed)
-        return members
+        return members, state
+
+    @staticmethod
+    def _start_state(catalogue, _ledger, _project):
+        if any_hold(catalogue) is not None:
+            return 'store_held'
+        if any(stop.scope == 'store' for stop in open_stops(catalogue)):
+            return 'store_stopped'
+        return 'clear'
+
+    @staticmethod
+    def _require_serving(catalogue, ledger, project):
+        from relay_engine import restore_cancel
+
+        if (any_hold(catalogue) is not None
+                or any(stop.scope == 'store' or stop.project_id == project
+                       for stop in open_stops(catalogue))
+                or restore_cancel.held(ledger, project) is not None):
+            raise LayoutFault('incumbent-hold')
 
     def _check_admitted_members(self, armed, members):
         self._current(armed)
@@ -1503,8 +1538,8 @@ class IncumbentGuard:
         self._check_lock()
         return (*parent_ids, catalogue, ledger)
 
-    def _protected_read(self, store, project, members, operation=None):
-        from relay_engine import catalogue, errors, queries, restore_cancel
+    def _protected_read(self, store, project, members, operation=None, *, observe=None):
+        from relay_engine import catalogue, errors, queries
 
         if self._member_identities(project) != members:
             raise LayoutFault('member-changed')
@@ -1521,11 +1556,7 @@ class IncumbentGuard:
                 with closing(ledger.execute(
                         "SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")) as tables:
                     schema._require_matching(ledger, {name for (name,) in tables})
-                if (any_hold(catalog) is not None
-                        or any(stop.scope == 'store' or stop.project_id == project
-                               for stop in open_stops(catalog))
-                        or restore_cancel.held(ledger, project) is not None):
-                    raise LayoutFault('incumbent-hold')
+                state = observe(catalog, ledger, project) if observe is not None else None
                 if operation is not None:
                     observed = queries.operator_admission(ledger, operation.key, operation.draft)
                     if observed is None or observed != operation.admitted:
@@ -1534,6 +1565,7 @@ class IncumbentGuard:
             raise LayoutFault('protected-read-unproved') from exc
         if self._member_identities(project) != members:
             raise LayoutFault('member-changed')
+        return state
 
 
 @dataclass(frozen=True)

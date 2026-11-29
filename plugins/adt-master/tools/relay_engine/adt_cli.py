@@ -266,6 +266,10 @@ def _serve_refusal(error, root, project):
         strings.emit('stderr', 'serve-install-mismatch', path=path, cause=str(error))
     elif error.reason == 'store_locked':
         strings.emit('stderr', 'serve-store-locked', path=path)
+    elif error.reason in ('start_fault', 'catalogue_unopenable', 'store_held'):
+        strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
+        if error.reason == 'store_held':
+            return 75
     elif error.reason == 'ledger_unavailable':
         strings.emit('stderr', 'serve-project-unavailable', path=path, project=project)
     elif error.reason == 'runtime_dir_unsafe':

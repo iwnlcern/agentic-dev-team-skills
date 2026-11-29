@@ -1829,6 +1829,55 @@ class TestRuntimeAdmission(unittest.TestCase):
         store_layout.record_stop(self.catalogue, scope, project, 'test')
         self.catalogue.commit()
 
+    def _start_state(self, state):
+        self.catalogue.close()
+        result = self.guard.admit_start(self.armed)
+        self.assertEqual((result.state, result.members),
+                         (state, self.guard._member_identities(P)))
+        self.assertEqual(self.guard.read(), self.armed)
+
+    def _retire_start(self):
+        proof = self.guard._retirement_proof(self.armed, b'all startup I/O settled')
+        self.assertEqual(self.guard.retire(self.armed, proof).phase, 'idle')
+
+    def test_start_admission_clear_ignores_other_project_stop(self):
+        self._stop('project', Q)
+        self._start_state('clear')
+
+    def test_start_admission_store_stop_allows_retirement(self):
+        self._stop('store', None)
+        self._start_state('store_stopped')
+        self._retire_start()
+
+    def test_start_admission_project_stop_stays_clear(self):
+        self._stop('project', P)
+        self._start_state('clear')
+        self._retire_start()
+
+    def test_start_admission_maintenance_hold_allows_retirement(self):
+        store_layout.take_holds(self.catalogue, TestMaintenanceHolds.A, 'cutover',
+                                [store_layout.project_scope(Q)], 1)
+        self.catalogue.commit()
+        self._start_state('store_held')
+        self._retire_start()
+
+    def test_start_admission_restore_hold_stays_clear(self):
+        from relay_engine import restore_cancel
+
+        with closing(store_layout.open_ledger(self.root, P)) as ledger:
+            restore_cancel.cancel_all(ledger, P, str(uuid.uuid4()), 1)
+            ledger.commit()
+        self._start_state('clear')
+        self._retire_start()
+
+    def test_start_admission_checks_identity_even_for_store_stop(self):
+        self._stop('store', None)
+        self.catalogue.close()
+        with closing(store_layout.open_ledger(self.root, P)) as ledger:
+            ledger.execute('UPDATE projects SET id=? WHERE id=?', (Q, P)).close()
+            ledger.commit()
+        self._fault('member-unproved', self.guard.admit_start, self.armed)
+
     def test_runtime_admission_joins_new_active_route(self):
         self.assertIsNone(self._admission(Q, 'join'))
 

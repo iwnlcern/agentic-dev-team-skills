@@ -11,7 +11,7 @@ import sqlite3
 import threading
 
 from relay_engine import api_client, api_keys, api_service, imports, store_layout
-from relay_engine.tests.test_api_service import admitted_store_fixture
+from relay_engine.tests.test_api_service import admitted_store_fixture, wait_for_served
 
 
 PROJECT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -104,6 +104,7 @@ def _serve(root, *, teams=1, seed_history=None):
                                      admission=admission.receipt)
     try:
         ready = api_client.read_ready_file(service.start())
+        wait_for_served(service)
         acceptor = threading.Thread(target=service.serve_forever, name='m0-fixture-acceptor')
         acceptor.start()
         try:
