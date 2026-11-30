@@ -7,6 +7,7 @@ bundle metrics, loop flags and refusal counts.  Lookups go through the
 schema's indexes; no query reads every body.
 """
 
+from contextlib import closing
 from dataclasses import dataclass
 import json
 from types import MappingProxyType
@@ -27,6 +28,7 @@ from typing import Callable, NamedTuple, Sequence
 from relay_engine import addresses
 from relay_engine import errors
 from relay_engine import fileacl
+from relay_engine import held_relays
 from relay_engine import refs
 from relay_engine import schema
 from relay_engine import submit
@@ -234,6 +236,16 @@ class ReadResult:
 
 
 @dataclass(frozen=True)
+class ForeignReader:
+    project_id: str
+    seat_id: str
+
+
+class ForeignReadRefused(Exception):
+    """The relay is not available to this reader."""
+
+
+@dataclass(frozen=True)
 class ForeignReadTarget:
     relay_id: str
     body_sha256: str
@@ -293,13 +305,18 @@ def read(conn, relay_id, seat_id, at_ms, meta=False, *, foreign_release: Foreign
         raise
 
 
-def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
-    row = conn.execute(
+def _read_row(conn, relay_id):
+    with closing(conn.execute(
         "SELECT r.handle, r.kind, " + party_sql("r.sender_") + ", r.subject, p.handle, r.verdict, r.needs,"
         " r.created_at, b.body, r.body_sha256, r.meta_sha256, r.git_state_id, r.project_id, r.id,"
         " r.submission_key, r.sender_special, r.parent_id, r.repository_id"
         " FROM relays r JOIN bodies b ON b.relay_id = r.id"
-        " LEFT JOIN relays p ON p.id = r.parent_id WHERE r.id = ?", (relay_id,)).fetchone()
+        " LEFT JOIN relays p ON p.id = r.parent_id WHERE r.id = ?", (relay_id,))) as cursor:
+        return cursor.fetchone()
+
+
+def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
+    row = _read_row(conn, relay_id)
     if row is None:
         raise KeyError(relay_id)
     if seat_id != OPERATOR_SEAT_ID:
@@ -322,6 +339,19 @@ def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
     seats = conn.execute("SELECT " + party_sql() + ", role FROM recipients WHERE relay_id = ?"
                          " ORDER BY rowid",
                          (relay_id,)).fetchall()
+    unopened = (unopened_in_lineage(conn, relay_id, seat_id)
+                if row[6] == "review" and (seat_id, "to") in seats else [])
+    read_state = None
+    if meta:
+        read_state = conn.execute(
+            "SELECT " + party_sql() + ", role, delivered_at, opened_at, answered_by"
+            " FROM recipients"
+            " WHERE relay_id = ? ORDER BY rowid", (relay_id,)).fetchall()
+    return _project_read_result(conn, row, seats, unopened, meta, read_state)
+
+
+def _project_read_result(conn, row, seats, unopened, meta, read_state):
+    relay_id = row[13]
     envelope = {
         "handle": row[0], "kind": row[1], "sender": row[2],
         "to": [seat for seat, role in seats if role == "to"],
@@ -331,8 +361,6 @@ def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
         "created_at": row[7],
         "imported": row[14] is None and row[15] != "system",
     }
-    unopened = (unopened_in_lineage(conn, relay_id, seat_id)
-                if row[6] == "review" and (seat_id, "to") in seats else [])
     ref_lines = tuple(RefLine(*item) for item in conn.execute(
         "SELECT ordinal, spelling FROM edges WHERE from_relay_id = ? AND kind = 'ref'"
         " ORDER BY ordinal", (relay_id,)))
@@ -348,10 +376,7 @@ def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
             "read_state": [
                 {"seat": seat, "role": role, "delivered_at": delivered, "opened_at": opened,
                  "answered_by": answered}
-                for seat, role, delivered, opened, answered in conn.execute(
-                    "SELECT " + party_sql() + ", role, delivered_at, opened_at, answered_by"
-                    " FROM recipients"
-                    " WHERE relay_id = ? ORDER BY rowid", (relay_id,))],
+                for seat, role, delivered, opened, answered in read_state],
             "git_state": _git_state(conn, row[11]),
         }
     repository = None
@@ -360,6 +385,103 @@ def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
                                   (row[17],)).fetchone()[0]
     return ReadResult(bytes(row[8]), envelope, extra, unopened, ref_lines, raised_findings,
                       repository)
+
+
+def _foreign_recipient(conn, relay_id, reader, digest):
+    with closing(conn.execute(
+        "SELECT c.role, d.delivered_at, c.opened_at"
+        " FROM xproject_recipients c JOIN xproject_deliveries d"
+        " ON d.relay_id = c.relay_id AND d.receiver_project_id = c.receiver_project_id"
+        " WHERE c.relay_id = ? AND c.receiver_project_id = ? AND c.seat_id = ?"
+        " AND d.body_sha256 = ?", (relay_id, reader.project_id, reader.seat_id, digest),
+    )) as cursor:
+        return cursor.fetchone()
+
+
+def foreign_read(turn, relay_id: str, reader: ForeignReader, at_ms: int, *, release,
+                 meta: bool = False) -> ReadResult:
+    """Release and first-open on P, within the writer's transfer turn."""
+    conn = turn.sender
+    row = _read_row(conn, relay_id)
+    if row is None or row[12] == reader.project_id:
+        raise ForeignReadRefused()
+    recipient = _foreign_recipient(conn, relay_id, reader, row[9])
+    if recipient is None:
+        raise ForeignReadRefused()
+    role, delivered_at, opened_at = recipient
+    target = ForeignReadTarget(relay_id, row[9], row[12], reader.project_id, reader.seat_id, role)
+    try:
+        _check_foreign_release(conn, target, release, in_turn=True)
+    except ValueError:
+        raise ForeignReadRefused() from None
+
+    turn.open_sender_writes()
+    if held_relays.mark_opened(conn, relay_id, reader.project_id, reader.seat_id, at_ms):
+        opened_at = at_ms
+    parties = [(reader.seat_id, role)]
+    read_state = [(reader.seat_id, role, delivered_at, opened_at, None)] if meta else None
+    return _project_read_result(conn, row, parties, [], meta, read_state)
+
+
+def foreign_candidates(conn_catalogue, receiver_project_id: str, seat_id: str, *,
+                       limit: int, since_ms: int | None = None,
+                       before_seq: int | None = None
+                       ) -> tuple[tuple[tuple[int, str, str, int], ...], int | None]:
+    """Page through the catalogue projection, without treating it as proof."""
+    clauses = ["receiver_project_id = ?", "seat_id = ?"]
+    args = [receiver_project_id, seat_id]
+    if since_ms is not None:
+        clauses.append("delivered_at >= ?")
+        args.append(since_ms)
+    if before_seq is not None:
+        clauses.append("inbox_seq < ?")
+        args.append(before_seq)
+    args.append(limit + 1)
+    with closing(conn_catalogue.execute(
+        "SELECT inbox_seq, source_project_id, relay_id, delivered_at FROM xproject_inbox"
+        " WHERE " + " AND ".join(clauses) + " ORDER BY inbox_seq DESC LIMIT ?", args,
+    )) as cursor:
+        rows = cursor.fetchall()
+    examined = tuple(rows[:limit])
+    return examined, examined[-1][0] if len(rows) > limit else None
+
+
+def foreign_rows(conn_p, receiver_project_id: str, seat_id: str, relay_ids, *,
+                 release) -> tuple[AddressedRow, ...]:
+    """Confirm the page candidates against a single source read snapshot."""
+    conn = submit.local_guarded(conn_p)
+    reader = ForeignReader(receiver_project_id, seat_id)
+    rows = []
+    for relay_id in relay_ids:
+        with closing(conn.execute(
+            "SELECT r.project_id, r.body_sha256, r.handle, r.created_at, "
+            + party_sql("r.sender_") + ", r.subject, r.needs"
+            " FROM relays r WHERE r.id = ?", (relay_id,),
+        )) as cursor:
+            row = cursor.fetchone()
+        if row is None or row[0] == receiver_project_id:
+            continue
+        project_id, digest, handle, created_at, sender, subject, needs = row
+        recipient = _foreign_recipient(conn, relay_id, reader, digest)
+        if recipient is None:
+            continue
+        target = ForeignReadTarget(relay_id, digest, project_id, receiver_project_id, seat_id,
+                                   recipient[0])
+        try:
+            _check_foreign_release(conn, target, release, in_turn=True)
+        except ValueError:
+            continue
+        rows.append(AddressedRow(relay_id, handle, created_at, sender, subject, needs, "unanswered"))
+    return tuple(rows)
+
+
+def foreign_reply_targets(conn_q, seat_id: str) -> frozenset[tuple[str, str]]:
+    with closing(conn_q.execute(
+        "SELECT e.source_project_id, e.target_relay_id FROM foreign_edges e"
+        " JOIN relays r ON r.id = e.relay_id"
+        " WHERE r.sender_seat_id = ? AND e.kind IN ('parent', 'answers')", (seat_id,),
+    )) as cursor:
+        return frozenset(cursor)
 
 
 def _check_foreign_release(conn, target, foreign_release, *, in_turn=False):
@@ -463,6 +585,11 @@ def note_activity(conn, seat_id, at_ms):
         return
     _note_activity(conn, seat_id, at_ms)
     conn.commit()
+
+
+def note_foreign_activity(conn_q, seat_id: str, at_ms: int) -> None:
+    """Record activity in the caller's separate Q writer transaction."""
+    _note_activity(conn_q, seat_id, at_ms)
 
 
 def _note_activity(conn, seat_id, at_ms):

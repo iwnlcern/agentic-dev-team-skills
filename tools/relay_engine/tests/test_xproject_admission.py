@@ -1,7 +1,9 @@
 """Cross-project relay admission through the real StoreWriter."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from pathlib import Path
 import sqlite3
 import threading
 import time
@@ -9,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_submit, api_writer, errors, schema, store_layout, submit
+from relay_engine import api_submit, api_writer, approval_seal, approvals, errors, header, schema, slips, store_layout, submit
 from relay_engine.tests import test_api_submit as fixtures
 from relay_engine.tests.test_api_writer import Job
 from relay_engine.tests.test_submit import draft
@@ -24,9 +26,26 @@ TABLES = ('relays', 'recipients', 'xproject_transfers', 'xproject_recipients',
           'xproject_events', 'xproject_deliveries', 'refusals')
 
 
-class CrossProjectAdmission(unittest.TestCase):
+class _SubmitServiceFixture:
+    _assign_reviewer_in_setup = fixtures.SubmitServiceTests._assign_reviewer_in_setup
     setUp = fixtures.SubmitServiceTests.setUp
+    seal_for_ledger = fixtures.SubmitServiceTests.seal_for_ledger
     call = fixtures.SubmitServiceTests.call
+
+    def without_transfer_recovery(self):
+        real = api_submit.ServiceContext.submit_context
+
+        def context(service, *args, **kwargs):
+            ctx = real(service, *args, **kwargs)
+            return replace(ctx, after_rollback=None) if kwargs.get('in_transfer') else ctx
+
+        self.enterContext(mock.patch.object(api_submit.ServiceContext, 'submit_context', context))
+
+
+class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.without_transfer_recovery()
 
     def seed(self, project=Q, name='receiver', *, seat=True, served=True, creating=False):
         with closing(store_layout.open_ledger(self.root, project, create=True)) as conn:
@@ -194,11 +213,18 @@ class CrossProjectAdmission(unittest.TestCase):
         self.enterContext(mock.patch.dict(schema.TABLE_OWNERS, {'rollback_witness': 'authority'}))
         real = api_submit.ServiceContext.submit_context
 
-        def fail(_conn, _admitted, _draft, _ctx):
+        holders, refusals = [], []
+        marker = object()
+
+        def fail(_conn, _admitted, _draft, ctx):
+            holders.append(ctx.hook_state)
+            ctx.hook_state.token = marker
             raise ValueError('test hook failure')
 
         for label in ('already-voided', 'voided', None):
-            def repair(conn, _ctx):
+            def repair(conn, ctx):
+                self.assertIs(ctx.hook_state, holders[-1])
+                self.assertIs(ctx.hook_state.token, marker)
                 conn.execute('INSERT INTO rollback_witness VALUES (?)', (label,)).close()
                 return label
 
@@ -206,15 +232,28 @@ class CrossProjectAdmission(unittest.TestCase):
                 return replace(real(service, *args, **kwargs), after_admit=fail, after_rollback=repair,
                                after_admit_writes=frozenset({'rollback_witness'}))
 
-            with self.subTest(label=label), self.intercept() as outcomes, mock.patch.object(
-                    api_submit.ServiceContext, 'submit_context', configure):
-                remote = self.send(key='remote-' + str(label))['error']
+            refuse = api_submit.map_refusal
+
+            def record_refusal(error):
+                refusals.append(error)
+                return refuse(error)
+
+            with (self.subTest(label=label), self.intercept() as outcomes,
+                  mock.patch.object(api_submit.ServiceContext, 'submit_context', configure),
+                  mock.patch.object(api_submit, 'map_refusal', side_effect=record_refusal)):
+                before = self.counts()
+                with (mock.patch.object(approvals, 'commit', wraps=approvals.commit) as commit,
+                      mock.patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+                    remote = self.send(key='remote-' + str(label))['error']
+                self.assertEqual(outcomes, [api_writer.JobOutcome(False, None)])
+                self.assertEqual(follow.call_count, 1)
+                self.assertEqual(len(commit.call_args_list), 1)
+                self.assertEqual(commit.call_args.kwargs, {})
+                self.assertEqual(self.counts(), (*before[:-1], before[-1] + 1))
+                err = refusals[-1]
                 local = self.send(to='platform.implementer', key='local-' + str(label))['error']
                 self.assertEqual(local['cause'], {'kind': 'authority_unavailable'})
                 self.assertEqual(remote, local)
-                self.assertEqual(len(outcomes), 1)
-                self.assertTrue(outcomes[0].commit)
-                err = outcomes[0].value.error
                 self.assertEqual(err.code, 'E-ADMISSION-HOOK')
                 if label == 'already-voided':
                     self.assertEqual(err.reservation, 'undone-with-notice')
@@ -227,6 +266,456 @@ class CrossProjectAdmission(unittest.TestCase):
         self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 6))
         self.assertEqual(self.durable('SELECT label FROM rollback_witness'),
                          [(x,) for x in ('already-voided', 'already-voided', 'voided', 'voided', None, None)])
+
+    def prepare(self, key='a'):
+        source = Path(self.tmp.name) / f'{key}.md'
+        source.write_bytes(b'plan\n')
+        refs = ('file:' + str(source),)
+        plan = self.call(draft('PLAN', to='platform.implementer', needs='review',
+                               bundle=key, refs=refs), key + '-plan').response
+        self.assertIn('result', plan, plan)
+        review = self.call(draft('PLAN-REVIEW', to='platform.planner', verdict='approve',
+                                 refs=refs, parent=plan['result']['relay_id'],
+                                 cc='v3.orchestrator-planner'), key + '-review', 'implementer').response
+        self.assertIn('result', review, review)
+        payload = draft('IMPL', to='platform.implementer', cc=REMOTE, needs='act',
+                        parent=review['result']['relay_id'])
+        self.grants[key] = payload.replace(b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+
+    def issue(self, key='a'):
+        return self.call(self.grants[key], key, 'orchestrator-planner').response
+
+    def issued(self, response, key='a'):
+        self.assertIn('result', response, response)
+        receipt = response['result']
+        row, = self.durable('SELECT id,handle,created_at FROM relays WHERE submission_key=?', (key,))
+        self.assertEqual(receipt, dict(relay_id=row[0], handle=str(row[1]), created_at=str(row[2])))
+        self.assertEqual(self.durable('SELECT issuer_seat_id,seat_id FROM slips WHERE issued_in=?',
+                                      (row[0],)), [('orchestrator-planner', 'implementer')])
+        return receipt
+
+    @contextmanager
+    def with_recovery(self, after_admit, after_rollback, *, writes=frozenset(), transform=lambda ctx: ctx):
+        real = api_submit.ServiceContext.submit_context
+
+        def context(service, *args, **kwargs):
+            return transform(replace(real(service, *args, **kwargs), after_admit=after_admit,
+                                     after_rollback=after_rollback, after_admit_writes=frozenset(writes)))
+
+        with mock.patch.object(api_submit.ServiceContext, 'submit_context', context):
+            yield
+
+    def test_verified_empty_holder_refuses_ordinarily(self):
+        self.seed()
+        holders = []
+
+        def fail(_conn, _admitted, _draft, ctx):
+            holders.append(ctx.hook_state)
+            raise ValueError('fixture')
+
+        def repair(_conn, ctx):
+            self.assertIs(ctx.hook_state, holders[0])
+            self.assertIsNone(ctx.hook_state.token)
+
+        recovery = mock.Mock(side_effect=repair)
+        with self.with_recovery(fail, recovery), self.intercept() as outcomes:
+            self.refused(self.send(), 'authority_unavailable')
+        recovery.assert_called_once()
+        self.assertEqual(outcomes, [api_writer.JobOutcome(False, None)])
+        self.assertEqual(self.durable('SELECT code FROM refusals'), [('E-ADMISSION-HOOK',)])
+
+    def test_commit_raised_read_back_answers(self):
+        self.seed()
+        self.write(lambda conn: (
+            conn.execute('CREATE TABLE fk_target (id INTEGER PRIMARY KEY)').close(),
+            conn.execute('CREATE TABLE fk_deferred (id INTEGER REFERENCES fk_target(id)'
+                         ' DEFERRABLE INITIALLY DEFERRED)').close()))
+        real_commit = api_writer._commit_sender
+
+        def stored(conn, **kwargs):
+            real_commit(conn, **kwargs)
+            raise sqlite3.IntegrityError('COMMIT answer lost')
+
+        def orphan(turn, outcome):
+            turn.sender.execute('INSERT INTO fk_deferred VALUES (1)').close()
+            return outcome
+
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                repair = mock.Mock(return_value=None)
+                with (self.with_recovery(mock.Mock(), repair),
+                      self.intercept((lambda _t, outcome: outcome) if committed else orphan) as outcomes,
+                      mock.patch.object(api_writer, '_commit_sender',
+                                        side_effect=stored if committed else real_commit),
+                      mock.patch.object(approvals, 'resolve_commit_raised') as resolve):
+                    result = self.send(key=f'read-back-{committed}')
+                resolve.assert_not_called()
+                if committed:
+                    self.assertEqual(outcomes[0].fault, 'commit_unknown')
+                    relay = self.admitted(result)
+                    self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+                    repair.assert_not_called()
+                else:
+                    self.assertEqual(outcomes[0].fault, 'commit_failed')
+                    self.refused(result, 'admission_not_stored')
+                    repair.assert_called_once()
+                self.assertEqual(self.durable('SELECT code FROM refusals'), [('E-ADMISSION-COMMIT',)])
+
+        for committed in (False, True):
+            with self.subTest(callee_unavailable=True, committed=committed):
+                recover = mock.Mock(return_value=None)
+                refuse = api_submit.map_refusal
+                seen = []
+
+                def capture(error):
+                    seen.append(error)
+                    return refuse(error)
+
+                with (self.with_recovery(mock.Mock(), recover),
+                      self.intercept((lambda _t, outcome: outcome) if committed else orphan) as outcomes,
+                      mock.patch.object(api_writer, '_commit_sender',
+                                        side_effect=stored if committed else real_commit),
+                      mock.patch.object(self.writer, 'submit_callee',
+                                        side_effect=api_writer.WriterUnavailable('stopped')) as follow,
+                      mock.patch.object(api_submit, 'map_refusal', side_effect=capture)):
+                    self.refused(self.send(key=f'no-read-back-{committed}'), 'admission_unknown')
+                follow.assert_called_once()
+                recover.assert_not_called()
+                expected = errors.error_for('E-ADMISSION-UNKNOWN',
+                    variant='commit-unconfirmed' if committed else None, **seen[0].params)
+                self.assertEqual(seen[0].cause, expected.cause)
+                self.assertEqual(len(outcomes), 1)
+                self.assertEqual(self.durable('SELECT code FROM refusals'), [('E-ADMISSION-COMMIT',)])
+
+        with self.subTest(published_token=True):
+            self.doCleanups()
+            # Use the real production context, not the no-recovery control above.
+            fixtures.SubmitServiceTests.setUp(self)
+            self.seed()
+            self.grants = {}
+            self.enterContext(approval_seal.install(self.approval_service))
+            self.prepare()
+            hook = slips.on_admitted
+            resolver = approvals.resolve_commit_raised
+            holders, transactions = [], []
+
+            def remember(conn, admitted, parsed, ctx):
+                hook(conn, admitted, parsed, ctx)
+                holders.append(ctx.hook_state)
+
+            def resolve(conn, token):
+                transactions.append(conn.in_transaction)
+                resolver(conn, token)
+
+            def phase(site):
+                if site == 'returned':
+                    transactions.append(self.writer._conn.in_transaction)
+
+            with (mock.patch.object(slips, 'on_admitted', side_effect=remember),
+                  mock.patch.object(approvals, 'resolve_commit_raised', side_effect=resolve) as readback,
+                  mock.patch.object(api_writer, '_commit_sender', side_effect=stored),
+                  mock.patch.object(self.writer, '_phase_hook', side_effect=phase)):
+                self.issued(self.issue())
+            readback.assert_called_once()
+            self.assertIs(readback.call_args.args[1], holders[0].token)
+            self.assertEqual(transactions, [True, False])
+            self.assertEqual(self.durable('SELECT code FROM refusals'), [])
+
+        for phase in ('began', 'finishing', 'commit_permitted'):
+            with self.subTest(stopped_at=phase):
+                self.doCleanups()
+                self.setUp()
+                self.seed()
+                hook, recover = mock.Mock(), mock.Mock()
+                with self.with_recovery(hook, recover):
+                    result, outcome = self.stop_at(phase, 'transfer')
+                self.refused(result, 'admission_not_stored' if phase == 'began' else 'admission_unknown')
+                self.assertEqual(hook.call_count, int(phase != 'began'))
+                self.assertEqual(outcome.fault,
+                                 'stop_commit_unknown' if phase == 'commit_permitted' else 'stop_unwritten')
+                recover.assert_not_called()
+
+    def stop_at(self, phase, kind, *, call=None):
+        parked, release = threading.Event(), threading.Event()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        real = getattr(self.writer, 'submit_' + kind)
+        outcomes = []
+
+        def pause(site):
+            if site == phase and getattr(self.writer._active_request, 'kind', None) == kind:
+                parked.set()
+                if not release.wait(10):
+                    raise RuntimeError('test did not release the parked writer')
+
+        def submit_job(*args):
+            result = real(*args)
+            outcomes.append(result)
+            return result
+
+        worker = self.writer._worker
+        with (mock.patch.object(self.writer, '_epoch', epoch),
+              mock.patch.object(self.writer, '_phase_hook', pause),
+              mock.patch.object(self.writer, 'submit_' + kind, side_effect=submit_job),
+              ThreadPoolExecutor(1) as pool):
+            pending = pool.submit(call or (lambda: self.send(key=f'{kind}-{phase}')))
+            try:
+                self.assertTrue(parked.wait(4),
+                                f'{kind} did not reach {phase}: {pending.result() if pending.done() else ""}')
+                now = time.monotonic()
+                epoch.attempt = SimpleNamespace(active=now, work=now + 3)
+                epoch.admission_closed = True
+                self.assertTrue(self.writer.fence_for_stop(epoch.attempt))
+                response = pending.result(4)
+            finally:
+                release.set()
+            worker.join(10)
+            self.assertFalse(worker.is_alive(), 'writer did not join after its stop')
+        outcome, = outcomes
+        return response, outcome
+
+    def test_custody_failure_writes_nothing(self):
+        self.seed()
+        for follow_up in (False, True):
+            for changed in ('foreign-holder', 'context-empty', 'attempt-empty', 'both-empty', 'reference'):
+                with self.subTest(follow_up=follow_up, changed=changed):
+                    ran = mock.Mock(side_effect=ValueError('fixture'))
+                    repair = mock.Mock(return_value=None)
+                    admit = api_submit._run_transfer
+                    callee = self.writer.submit_callee
+
+                    def damage(ctx):
+                        if changed == 'foreign-holder':
+                            return replace(ctx, hook_state=submit.HookState(ledger_path=None))
+                        if changed in ('context-empty', 'both-empty'):
+                            return replace(ctx, hook_state=None)
+                        return ctx
+
+                    def turn(*args, **kwargs):
+                        if not follow_up and 'attempt' in kwargs:
+                            if changed == 'reference':
+                                kwargs['attempt'] = None
+                            if changed in ('attempt-empty', 'both-empty'):
+                                kwargs['attempt'].holder = None
+                        return admit(*args, **kwargs)
+
+                    def follow(project, job):
+                        if follow_up:
+                            if changed == 'reference':
+                                job = replace(job, attempt=None)
+                            if changed in ('attempt-empty', 'both-empty'):
+                                job.attempt.holder = None
+                        return callee(project, job)
+
+                    # Alter the job's context only at the requested job entry;
+                    # replay reads may also construct a context but never use custody.
+                    def transform(ctx):
+                        if bool(ran.call_count) == follow_up:
+                            return damage(ctx)
+                        return ctx
+
+                    trace = self.trace_sender()
+                    with (self.with_recovery(ran, repair, transform=transform),
+                          mock.patch.object(api_submit, '_run_transfer', side_effect=turn),
+                          mock.patch.object(self.writer, 'submit_callee', side_effect=follow) as recovery_job):
+                        self.refused(self.send(key=f'{follow_up}-{changed}'), 'admission_unknown')
+                    repair.assert_not_called()
+                    self.assertEqual(ran.call_count, int(follow_up))
+                    self.assertEqual(recovery_job.call_count, int(follow_up))
+                    self.assertEqual(trace.count('BEGIN IMMEDIATE'), 1)
+                    self.assertEqual(self.counts(), (0,) * len(TABLES))
+
+    def test_before_hook_answers_unchanged_with_rollback(self):
+        # Check the adapter boundary, separately from the writer's own file
+        # validation after dispatch. The transfer holder needs no local read.
+        port = mock.Mock(spec=api_writer.StorePort)
+        port.ledger_file.side_effect = api_writer.WriterUnavailable('store_held')
+        port.submit_callee.return_value = {'local': 'dispatched'}
+        service = api_submit.SubmitService(replace(self.context, port=port))
+        binding = self.states['planner'].binding
+        local = base64.b64encode(draft(to='platform.implementer')).decode()
+        with self.subTest(local_adapter=True):
+            self.assertEqual(service.run({'submission_key': 'local', 'draft_base64': local}, binding),
+                             {'local': 'dispatched'})
+            port.ledger_file.assert_not_called()
+            port.submit_callee.assert_called_once()
+        port.reset_mock()
+        with self.subTest(malformed_local=True):
+            refusal = service.run({'submission_key': 'bad', 'draft_base64': '!'}, binding)
+            self.assertEqual((refusal.code, refusal.cause_kind), ('E_API_INTERNAL', 'handler_fault'))
+            self.assertEqual(port.mock_calls, [])
+
+        for case in ('proof', 'foreign-parent', 'receiver-required', 'route-changed', 'stop-unwritten'):
+            results = []
+            for recovery in (False, True):
+                with self.subTest(case=case, recovery=recovery):
+                    self.doCleanups()
+                    self.setUp()
+                    self.seed(seat=case != 'proof', served=case != 'receiver-required')
+                    recover = mock.Mock()
+                    real = self.writer.submit_transfer
+
+                    def withdraw_route(job):
+                        with closing(store_layout.open_catalogue(self.root)) as conn:
+                            conn.execute("UPDATE project_routes SET name='moved' WHERE project_id=?", (Q,)).close()
+                            conn.commit()
+                        return real(job)
+
+                    with (self.with_recovery(mock.Mock(), recover if recovery else None),
+                          mock.patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+                        if case == 'stop-unwritten':
+                            response, _ = self.stop_at('began', 'transfer')
+                        elif case == 'foreign-parent':
+                            response = self.send(to='platform.implementer', parent='#1@receiver')
+                        elif case == 'route-changed':
+                            with mock.patch.object(self.writer, 'submit_transfer', side_effect=withdraw_route):
+                                response = self.send()
+                        else:
+                            response = self.send()
+                    refusals = self.durable('SELECT code, draft_sha256 FROM refusals')
+                    results.append((response['error'], self.counts(), refusals))
+                    recover.assert_not_called()
+                    follow.assert_not_called()
+            self.assertEqual(len(results), 2)
+            self.assertEqual(*results)
+
+    def ended_fixture(self):
+        def initialize(conn):
+            conn.execute('CREATE TABLE ended_witness (id INTEGER PRIMARY KEY)').close()
+            conn.execute('INSERT INTO ended_witness VALUES (1)').close()
+        self.write(initialize)
+        self.enterContext(mock.patch.dict(schema.TABLE_OWNERS, {'ended_witness': 'authority'}))
+
+    def end_in_hook(self, conn):
+        # SQLite's progress guard can interrupt as ROLLBACK ends the turn,
+        # yielding OperationalError with the UNIQUE diagnostic on macOS.
+        with self.assertRaisesRegex(sqlite3.DatabaseError, r'UNIQUE constraint failed: ended_witness\.id'):
+            conn.execute('INSERT OR ROLLBACK INTO ended_witness VALUES (1)').close()
+        self.assertFalse(conn.in_transaction)
+
+    def test_indeterminate_after_hook_answers_unknown(self):
+        self.seed()
+        self.ended_fixture()
+        recovery = mock.Mock()
+
+        def hook(conn, *_args):
+            self.end_in_hook(conn)
+            raise ValueError('fixture')
+
+        real_cleanup = self.writer._cleanup_transfer_connections
+
+        def cleanup(*args, **kwargs):
+            failures = real_cleanup(*args, **kwargs)
+            if fault == 'rollback_failed':
+                self.assertEqual(failures, {})
+                return {P: sqlite3.OperationalError('fixture cleanup failure')}
+            return failures
+
+        for fault in ('job_ended_transaction', 'rollback_failed'):
+            with (self.subTest(fault=fault), self.with_recovery(hook, recovery, writes={'ended_witness'}),
+                  self.intercept() as outcomes,
+                  mock.patch.object(self.writer, '_cleanup_transfer_connections', side_effect=cleanup),
+                  mock.patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+                self.refused(self.send(key=fault), 'admission_unknown')
+            self.assertEqual(outcomes[0].fault, fault)
+            self.assertTrue(outcomes[0].indeterminate)
+            recovery.assert_not_called()
+            follow.assert_not_called()
+            self.assertEqual(self.counts(), (0,) * len(TABLES))
+
+    def test_base_exception_after_hook_propagates(self):
+        self.seed()
+        self.ended_fixture()
+        real_commit = api_writer._commit_sender
+        recovery = mock.Mock()
+
+        class Abandon(BaseException):
+            pass
+
+        for mode in ('live', 'ended', 'committed'):
+            with self.subTest(mode=mode):
+                failure = Abandon(mode)
+
+                def hook(conn, *_args):
+                    if mode == 'ended':
+                        self.end_in_hook(conn)
+                    if mode != 'committed':
+                        raise failure
+
+                def commit(conn, **kw):
+                    real_commit(conn, **kw)
+                    raise failure
+
+                with (self.with_recovery(hook, recovery, writes={'ended_witness'}),
+                      self.intercept() as outcomes,
+                      mock.patch.object(api_writer, '_commit_sender', side_effect=commit)):
+                    with self.assertRaises(Abandon) as caught:
+                        response = self.send(key=mode)
+                        self.fail(f'expected abandonment, got {response!r} from {outcomes!r}')
+                self.assertIs(caught.exception, failure)
+                if mode != 'live':
+                    self.assertEqual(outcomes[0].fault,
+                                     'job_ended_transaction' if mode == 'ended' else 'commit_unknown')
+                self.assertEqual(self.durable('SELECT submission_key FROM relays'),
+                                 [('committed',)] if mode == 'committed' else [])
+                self.assertEqual(self.durable('SELECT code FROM refusals'), [])
+        recovery.assert_not_called()
+
+    def test_follow_up_result_only_after_commit(self):
+        self.seed()
+        marker = object()
+
+        class Abandon(BaseException):
+            pass
+
+        def fail(_conn, _admitted, _draft, ctx):
+            ctx.hook_state.token = marker
+            raise ValueError('fixture')
+
+        def raises(conn, _ctx):
+            self.assertIsInstance(conn, sqlite3.Connection)
+            if mode == 'closed':
+                conn.close()
+            raise failure
+
+        self.write(lambda conn: conn.execute('CREATE TABLE rollback_witness (label TEXT)').close())
+        self.enterContext(mock.patch.dict(schema.TABLE_OWNERS, {'rollback_witness': 'authority'}))
+
+        def write_witness(conn, _ctx):
+            conn.execute("INSERT INTO rollback_witness VALUES ('settled')").close()
+            return 'voided'
+
+        with (self.with_recovery(fail, write_witness, writes={'rollback_witness'}),
+              mock.patch.object(approvals, 'commit', wraps=approvals.commit) as commit):
+            response, outcome = self.stop_at('handed', 'callee')
+        self.refused(response, 'admission_unknown')
+        self.assertEqual(outcome, api_writer.JobOutcome(False, None, True, 'stop_commit_unknown'))
+        self.assertLessEqual(self.counts()[-1], 1)
+        self.assertLessEqual(len(self.durable('SELECT label FROM rollback_witness')), 1)
+        for call in commit.call_args_list:
+            self.assertEqual(call.kwargs, {})
+
+        self.doCleanups()
+        self.setUp()
+        self.seed()
+
+        for mode in ('ordinary', 'unrecognized', 'open', 'closed'):
+            with self.subTest(mode=mode):
+                failure = ValueError('fixture') if mode == 'ordinary' else Abandon('fixture')
+                opts = {'return_value': object()} if mode == 'unrecognized' else {'wraps': self.writer.submit_callee}
+                with (self.with_recovery(fail, raises),
+                      mock.patch.object(self.writer, 'submit_callee', **opts) as follow):
+                    if mode in ('open', 'closed'):
+                        with self.assertRaises(Abandon) as caught:
+                            self.send(key=mode)
+                        self.assertIs(caught.exception, failure)
+                        self.assertEqual(failure.args, ('fixture',))
+                        if mode == 'closed':
+                            self.assertEqual(failure.__notes__, ['writer handle closed by the job'])
+                    else:
+                        self.refused(self.send(key=mode), 'admission_unknown')
+                    follow.assert_called_once()
+                self.assertEqual(self.counts(), (0,) * len(TABLES))
+        self.refused(self.send(key='after-closed'), 'runtime_not_ready')
 
     def test_committed_outcome_survives_cleanup_failure(self):
         for admit in (True, False):
@@ -420,3 +909,333 @@ class CrossProjectAdmission(unittest.TestCase):
         self.assertEqual(error.cause, errors.error_for(
             'E-PARENT-UNKNOWN', variant='foreign', **error.params).cause)
         self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 1))
+
+    def call_notice(self, conn, event, kind='xproject-notice-held', *, restore=None, project=P):
+        return submit.file_xproject_notice(conn, project, event, kind, 'Delivery notice',
+                                           ['Notice line.'], 25000, restore_authorizer=restore)
+
+    def notice_event(self):
+        self.seed()
+        relay = self.admitted(self.send())
+        event = self.durable('SELECT event_id FROM xproject_events WHERE relay_id=?', (relay,))[0][0]
+        return relay, event
+
+    def test_notice_files_once(self):
+        relay, event = self.notice_event()
+        filed = []
+
+        def run(conn):
+            conn.execute('SAVEPOINT fixture_event').close()
+            filed.append(self.call_notice(conn, event))
+            self.assertIsNone(self.call_notice(conn, event))
+            conn.execute('RELEASE fixture_event').close()
+            self.assertTrue(conn.in_transaction)
+
+        self.write(run)
+        (notice,) = filed
+        self.assertEqual(self.durable(
+            "SELECT kind,needs,parent_id,sender_special,bundle_id FROM relays WHERE id=?", (notice,)),
+            [('SITREP', 'none', relay, 'system',
+              self.durable('SELECT bundle_id FROM relays WHERE id=?', (relay,))[0][0])])
+        self.assertEqual(self.durable(
+            'SELECT kind,spelling,target_relay_id FROM edges WHERE from_relay_id=?', (notice,)),
+            [('parent', relay, relay)])
+        self.assertEqual(self.durable('SELECT seat_id,role FROM recipients WHERE relay_id=?', (notice,)),
+                         [('planner', 'to')])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [(event, notice, 25000)])
+        self.assertEqual(self.durable('SELECT body FROM bodies WHERE relay_id=?', (notice,)),
+                         [(b'Notice line.\n',)])
+
+    def test_notice_restores_authorizer_and_guards(self):
+        relay, event = self.notice_event()
+
+        def authorizer(action, table, _column, _db, _source):
+            if action == sqlite3.SQLITE_READ and table == 'bodies':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def run(conn):
+            self.assertIsInstance(conn, sqlite3.Connection)
+            conn.set_authorizer(authorizer)
+            try:
+                with self.assertRaises(ValueError):
+                    self.call_notice(conn, event, 'xproject-notice-denied', restore=authorizer)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute('SELECT body FROM bodies WHERE relay_id=?', (relay,)).close()
+                self.assertIsNotNone(self.call_notice(conn, event, restore=authorizer))
+                with self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute('SELECT body FROM bodies WHERE relay_id=?', (relay,)).close()
+            finally:
+                conn.set_authorizer(None)
+
+        self.write(run)
+        self.assertEqual(len(self.durable('SELECT * FROM xproject_notices')), 1)
+
+    def test_notice_refuses_bad_kind_or_event(self):
+        relay, event = self.notice_event()
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            with self.assertRaises(RuntimeError):
+                self.call_notice(conn, event)
+
+        def run(conn):
+            for event_arg, kind, project in (
+                (event, 'other-kind', P),
+                (event + 1, 'xproject-notice-held', P),
+                (event, 'xproject-notice-denied', P),
+                (event, 'xproject-notice-held', Q),
+            ):
+                with self.subTest(event=event_arg, kind=kind, project=project):
+                    with self.assertRaises(ValueError):
+                        self.call_notice(conn, event_arg, kind, project=project)
+                    self.assertTrue(conn.in_transaction)
+
+        self.write(run)
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+
+
+    def test_notice_lineage_binds_only_the_event_relay(self):
+        relay, event = self.notice_event()
+        data = draft(to='platform.implementer', bundle=None)
+        ordinary = self.call(data, key='missing-lineage').response
+        self.refused(ordinary, 'integrity', engine='E-FIELD-REQUIRED')
+        with self.assertRaises(errors.EngineError) as missing:
+            header.parse(data)
+        self.assertEqual((missing.exception.code, missing.exception.params['field']),
+                         ('E-FIELD-REQUIRED', 'PARENT'))
+
+        bundle = self.durable('SELECT bundle_id FROM relays WHERE id=?', (relay,))[0][0]
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            directory = submit.TableDirectory(conn, P)
+            sys_sender = submit.SeatRef(submit.SYSTEM, submit.SYSTEM, submit.SYSTEM, 'team', P)
+            ctx = submit.SubmitContext(sys_sender, None, lambda: 25000, directory, 'fixture')
+            conn.execute('BEGIN IMMEDIATE').close()
+            exact = draft(to='platform.planner', parent=relay)
+            other = draft(to='platform.planner', parent='00000000-0000-7000-8000-000000000001')
+            with_bundle = exact.replace(b'NEEDS: none', b'BUNDLE: notice-bundle\nNEEDS: none')
+            for data, system in ((other, True), (with_bundle, True), (exact, False)):
+                with self.subTest(data=data, system=system):
+                    with self.assertRaises(RuntimeError):
+                        submit._admit(conn, ctx, data, 25000, _system=system,
+                                      _notice_parent=(relay, bundle))
+            with self.assertRaises(errors.EngineError) as nonmember:
+                submit._admit(conn, ctx, exact, 25000, _system=True)
+            self.assertEqual(nonmember.exception.code, 'E-PARENT-NOT-MEMBER')
+            self.assertTrue(conn.in_transaction)
+            conn.rollback()
+
+        ordinary = self.call(draft(to='platform.implementer', parent=relay),
+                             key='nonmember-parent', role='reviewer').response
+        self.refused(ordinary, 'integrity', engine='E-PARENT-NOT-MEMBER')
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+
+        with mock.patch.object(header, 'parse', wraps=header.parse) as parser:
+            self.write(lambda conn: self.assertIsNotNone(self.call_notice(conn, event)))
+            (candidate,) = parser.call_args.args
+        draft_header = candidate.split(b'\n\n', 1)[0].split(b'\n')
+        self.assertIn(f'PARENT: {relay}'.encode(), draft_header)
+        self.assertFalse(any(line.startswith(b'BUNDLE:') for line in draft_header))
+
+    def test_notice_receipt_failure_rolls_back_only_the_notice(self):
+        relay, event = self.notice_event()
+
+        def run(conn):
+            conn.execute("CREATE TEMP TRIGGER fixture_receipt_fail BEFORE INSERT ON xproject_notices"
+                         " BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END").close()
+            try:
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'fixture receipt failure'):
+                    self.call_notice(conn, event)
+                self.assertTrue(conn.in_transaction)
+                self.assertEqual(conn.execute('SELECT id FROM relays').fetchall(), [(relay,)])
+            finally:
+                conn.execute('DROP TRIGGER fixture_receipt_fail').close()
+
+        self.write(run)
+        self.assertEqual(self.durable('SELECT * FROM xproject_notices'), [])
+        self.assertEqual(self.durable('SELECT id FROM relays'), [(relay,)])
+
+class RecordsTransferCustody(_SubmitServiceFixture, unittest.TestCase):
+    """Observe custody through the API, real transfer job, and sender ledger."""
+
+    _assign_reviewer_in_setup = False
+    seed = CrossProjectAdmission.seed
+    send = CrossProjectAdmission.send
+    durable = CrossProjectAdmission.durable
+    counts = CrossProjectAdmission.counts
+    refused = CrossProjectAdmission.refused
+    admitted = CrossProjectAdmission.admitted
+    intercept = CrossProjectAdmission.intercept
+
+    def setUp(self):
+        from relay_engine import approval_seal
+
+        super().setUp()
+        self.without_transfer_recovery()
+        self.seed()
+        # The shared setup already minted the sender chain.
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.chain = approval_seal.current_chain(P)
+
+    def record(self, conn, admitted, draft, ctx):
+        from relay_engine import approvals
+
+        self.assertIsNotNone(ctx.hook_state, "API transfer did not supply its Records holder")
+        approvals.record(conn, P, "slip-revoked", {"slip_id": admitted.relay_id},
+                         custody=ctx.hook_state)
+
+    def test_transfer_records_has_one_commit_helper(self):
+        import ast
+        import inspect
+
+        tree = ast.parse(inspect.getsource(api_writer))
+        definitions = [node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == "_commit_sender"]
+        self.assertEqual(len(definitions), 1)
+
+    def test_transfer_records_holder_ends_only_after_token_commit(self):
+        from relay_engine import approvals, slips
+
+        def see_before_commit(turn, outcome):
+            self.assertTrue(turn.sender.in_transaction)
+            ended.assert_not_called()
+            self.assertIsNotNone(outcome.records)
+            return outcome
+
+        with (self.intercept(see_before_commit),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended,
+              mock.patch.object(approvals, "commit", wraps=approvals.commit) as committed):
+            relay = self.admitted(self.send())
+        holder, outcome = ended.call_args.args
+        ended.assert_called_once_with(holder, "committed")
+        self.assertEqual(outcome, "committed")
+        self.assertEqual(committed.call_args.kwargs["transaction"], holder.token)
+        self.assertEqual(self.durable("SELECT id FROM relays"), [(relay,)])
+        self.assertEqual(self.durable("SELECT kind FROM authority_events ORDER BY number"),
+                         [("chain-start",), ("slip-revoked",)])
+
+    def test_transfer_records_refusal_preserves_landed_response_without_prompt_void(self):
+        from relay_engine import approvals, slips
+
+        def fail(conn, admitted, draft, ctx):
+            self.assertIsNone(ctx.after_rollback)
+            self.record(conn, admitted, draft, ctx)
+            raise ValueError("refuse recorded admission")
+
+        def see_before_commit(turn, outcome):
+            self.assertTrue(turn.sender.in_transaction)
+            ended.assert_not_called()
+            self.assertIsInstance(outcome.value, submit.TurnRefusal)
+            self.assertIsNone(outcome.records)
+            return outcome
+
+        with (self.intercept(see_before_commit),
+              mock.patch.object(slips, "on_admitted", side_effect=fail),
+              mock.patch.object(slips, "after_rollback", wraps=slips.after_rollback) as recovery,
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "authority_unavailable")
+        recovery.assert_not_called()
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertIsNotNone(holder.token)
+        self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 1))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+
+    def test_transfer_records_early_exit_discards_holder(self):
+        from relay_engine import approvals, slips
+
+        def fail(_turn, _outcome):
+            ended.assert_not_called()
+            raise submit.RouteChanged()
+
+        with (self.intercept(fail),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_not_stored")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertIsNotNone(holder.token)
+        self.assertEqual(self.counts(), (0,) * len(TABLES))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+
+    def test_transfer_records_preflight_refusal_is_definite_and_discards_holder(self):
+        from relay_engine import approvals, slips
+
+        def fail(turn, outcome):
+            ended.assert_not_called()
+            return replace(outcome, records=replace(outcome.records, ordinal=-1))
+
+        with (self.intercept(fail) as outcomes,
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_not_stored")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        self.assertFalse(outcomes[0].commit)
+        self.assertFalse(outcomes[0].indeterminate)
+        self.assertEqual(outcomes[0].fault, "commit_failed")
+        self.assertEqual(self.counts(), (0,) * len(TABLES))
+        self.assertEqual(self.durable("SELECT kind FROM authority_events"), [("chain-start",)])
+        self.assertEqual(self.durable("SELECT count(*) FROM lifecycle_outbox"), [(0,)])
+
+    def check_unknown(self, fault, stored):
+        from relay_engine import approvals, slips
+
+        real_execute = approvals._execute
+        real_transfer = self.writer.submit_transfer
+        precommit_void_calls = []
+
+        def raise_at_commit(conn, sql, arguments=()):
+            if sql != "COMMIT":
+                return real_execute(conn, sql, arguments)
+            precommit_void_calls[:] = void.call_args_list
+            if stored:
+                real_execute(conn, sql, arguments)
+            raise sqlite3.OperationalError("commit answer lost")
+
+        def transfer(job):
+            outcome = real_transfer(job)
+            self.assertEqual(outcome.fault, "commit_unknown")
+            # The active-stop fence publishes this alternate outcome to the adapter.
+            return replace(outcome, fault=fault)
+
+        with (mock.patch.object(self.writer, "submit_transfer", side_effect=transfer),
+              mock.patch.object(api_writer, "_sender_in_transaction", side_effect=ValueError("probe lost")),
+              mock.patch.object(slips, "on_admitted", side_effect=self.record),
+              mock.patch.object(slips, "after_rollback", wraps=slips.after_rollback) as recovery,
+              mock.patch.object(approvals, "_execute", side_effect=raise_at_commit),
+              mock.patch.object(approvals, "void_own_open", wraps=approvals.void_own_open) as void,
+              mock.patch.object(approvals, "resolve_commit_raised",
+                                wraps=approvals.resolve_commit_raised) as readback,
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            self.refused(self.send(), "admission_unknown")
+        holder, _ = ended.call_args.args
+        ended.assert_called_once_with(holder, "discarded")
+        recovery.assert_not_called()
+        self.assertEqual(void.call_args_list, precommit_void_calls)
+        readback.assert_not_called()
+        self.assertEqual(self.durable("SELECT count(*) FROM relays"), [(int(stored),)])
+        self.assertEqual(self.durable("SELECT count(*) FROM authority_events WHERE kind='slip-revoked'"),
+                         [(int(stored),)])
+        mark = approvals._marks[holder.token.ordinal]
+        self.assertEqual(mark.outcome, "commit-raised")
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute("BEGIN").close()
+            try:
+                approvals.check_current(conn, P)
+            finally:
+                conn.rollback()
+        self.assertEqual(mark.outcome, "committed" if stored else "rolled-back")
+
+    def test_transfer_records_commit_unknown_stored(self):
+        self.check_unknown("commit_unknown", stored=True)
+
+    def test_transfer_records_commit_unknown_absent(self):
+        self.check_unknown("commit_unknown", stored=False)
+
+    def test_transfer_records_stop_commit_unknown_stored(self):
+        self.check_unknown("stop_commit_unknown", stored=True)
+
+    def test_transfer_records_stop_commit_unknown_absent(self):
+        self.check_unknown("stop_commit_unknown", stored=False)

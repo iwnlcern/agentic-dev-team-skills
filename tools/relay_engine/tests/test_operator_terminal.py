@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine import operator_terminal as terminal
+from relay_engine.tests.test_submit import PROJECT
 
 ADT = runpy.run_path(str(Path(__file__).parents[2] / 'adt'))
 FIXTURES = Path(__file__).parent / 'fixtures' / 'sshsig'
@@ -322,7 +323,7 @@ class OperatorTerminalClientTests(unittest.TestCase):
         error = terminal.OperatorCheckRefused('not_installed')
         expected = 'The operator check is missing. Run adt operator install-check.'
         self.assertEqual(refusal_line(error), expected)
-        args = SimpleNamespace(store_root='root', project_id='p', initialize=False, project_name='p', bridge_port=0)
+        args = SimpleNamespace(store_root='root', project_id=PROJECT, initialize=False, project_name='p', bridge_port=0)
         err = StringIO()
         with patch.object(owner_start, 'run_owner', side_effect=error), redirect_stderr(err):
             self.assertEqual(ADT['_run_selected_owner'](args), 1)

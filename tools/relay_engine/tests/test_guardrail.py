@@ -10,13 +10,13 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
-from relay_engine import api_operator_bridge, lifecycle_paths
+from relay_engine import api_operator_bridge, errors, lifecycle_paths
 from relay_engine import guardrail as g
 
 
 HEAD = "a" * 40
 ZERO = "0" * 40
-REFUSED = ("/keys/operator.key", "/keys/jev.key", "/keys/prompt.key", "/seats/other.key")
+REFUSED = ("/keys/operator.key", "/keys/prompt.key", "/seats/other.key")
 
 
 class TestGuardrail(unittest.TestCase):
@@ -158,140 +158,93 @@ class TestGuardrail(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.command(command))
 
-    def test_configure_shape_opaque_and_malformed(self):
-        for tail in ("", " --jev-key-fd", " --jev-key-fd 3", " --jev-key-fd3",
-                     " --jev-key-fd 0", " --jev-key-fd not-a-number",
-                     " --jev-key-fd 3 --jev-key-fd 4", " --unknown option",
-                     " --jev-key-fd 3 --store-root /fake/existing-store"):
-            with self.subTest(tail=tail):
-                self.assertEqual(self.command("adt engine configure" + tail), g.Match("operator-only"))
+    def test_removed_configure_is_ordinary_command(self):
+        ordinary = self.command("adt engine status")
+        self.assertIsNone(ordinary)
+        for command in ("adt engine configure", "/opt/bin/adt engine configure",
+                        "env FOO=1 adt engine configure", "adt engine configure '"):
+            with self.subTest(command=command):
+                payload = {"command": command, "actor": "seat"}
+                self.assertEqual(g.classify_tool("Bash", payload, REFUSED), ordinary)
+        table = g.table()
+        self.assertNotIn("configure", table["operator_commands"])
+        self.assertNotIn("adt engine configure",
+                         table["effects"]["operator-only"]["command_shapes"])
 
-    def test_configure_normalization(self):
-        command = "adt engine configure --jev-key-fd 3"
-        commands = ["tools/" + command, "/opt/bin/" + command,
-                    "'adt' 'engine' 'configure' --jev-key-fd 3",
-                    "FOO=1 " + command, "env -u FOO BAR=1 " + command]
-        for wrapper in ("command", "builtin", "exec", "nohup", "time -p", "nice -n 5",
-                        "timeout 10", "stdbuf -oL", "sudo -u fake", "xargs -n 1"):
-            commands.append(wrapper + " " + command)
-        for shell in ("bash", "sh", "zsh", "dash", "ksh"):
-            commands.append(shell + " -c " + shlex.quote(command))
-        commands += ["env " * 10 + command, "env -S " + shlex.quote(command),
-                     "echo " + shlex.quote(command) + " | sh",
-                     "printf '%s' " + shlex.quote(command) + " | bash",
-                     "echo $(" + command + ")", "true && " + command,
-                     f"gh pr merge 12 --match-head-commit {HEAD}; " + command]
-        commands += ['rg "$(' + command + ')" docs/',
-                     'grep -F "`' + command + '`" README.md']
-        for value in commands:
-            with self.subTest(command=value):
-                self.assertEqual(self.command(value), g.Match("operator-only"))
-        for field in ("command", "cmd"):
-            self.assertEqual(g.classify_tool("Bash", {field: command}, REFUSED), g.Match("operator-only"))
+    def test_remaining_key_refusals_preserve_words(self):
+        table = g.table()["effects"]["key-file-read"]
+        self.assertEqual((table["hook_codes"], table["no_seat"]),
+                         (["authority.key-file-read"], "refuse"))
+        self.assertEqual(errors.hook_words("authority.key-file-read"), (
+            "an agent session may not read this key file",
+            "Leave the file unopened, and carry on with work that does not need it.",
+            "No agent reads this file; tell the operator what your task needs from it, and they do that step themselves.",
+        ))
+        for path in REFUSED:
+            for tool, payload in (("Read", {"path": path}), ("Bash", {"command": f"cat {path}"})):
+                with self.subTest(path=path, tool=tool):
+                    self.assertEqual(g.classify_tool(tool, payload, REFUSED),
+                                     g.Match("key-file-read", path=path))
+        home = "/home/operator"
+        page = home + "/.adt/run/0123456789abcdef/open.html"
+        for tool, payload in (("Read", {"path": page}), ("Bash", {"command": f"cat {page}"})):
+            with self.subTest(tool=tool):
+                match = g.classify_tool(tool, payload, REFUSED, runtime_bases=(home + "/.adt/run",))
+                self.assertIsNotNone(match)
+                self.assertEqual(match.effect, "key-file-read")
+                self.assertIn(page, match.path)
 
-    def test_configure_named_fallback_closed(self):
-        command = "adt engine configure --jev-key-fd 3"
-        nested = command
-        for _ in range(12):
-            nested = "bash -c " + shlex.quote(nested)
-        for value in (command + " '", "adt 'engine' configure '3",
-                      "mystery " + command, "mystery /opt/bin/" + command,
-                      "env " * 11 + command, nested,
-                      "gh pr merge '12; " + command,
-                      "rg -n 'adt engine configure",
-                      "env " * 11 + "rg -n 'adt engine configure' docs/",
-                      "mystery rg -n 'adt engine configure' docs/",
-                      "rg --pre 'adt engine configure' -e value docs/",
-                      "rg --pre='adt engine configure' value docs/",
-                      "rg --pre helper -e 'adt engine configure' docs/",
-                      "rg --hostname-bin 'adt engine configure' value docs/"):
-            with self.subTest(command=value):
-                self.assertEqual(self.command(value), g.Match("operator-only", flags=frozenset({"unparsed"})))
+    def test_remaining_operator_only_commands_preserve_words(self):
+        table = g.table()["effects"]["operator-only"]
+        self.assertEqual((table["hook_codes"], table["no_seat"], table["slip_kind"]),
+                         (["authority.operator-only"], "refuse", None))
+        self.assertEqual(errors.hook_words("authority.operator-only"), (
+            "this command is the operator's alone",
+            "ask the operator to run it from their own terminal",
+            "The operator runs this command themselves, in their own terminal; tell them which command you need run and why.",
+        ))
+        expected = ("adt engine stop", "relay engine off", "relay team open",
+                    "relay team open-next", "adt engine start", "adt engine update",
+                    "adt engine install", "adt checkout register",
+                    "adt checkout unregister", "adt seat unseat")
+        for command in expected:
+            for actor in ("operator", "seat", "top-seat", "service"):
+                with self.subTest(command=command, actor=actor):
+                    payload = {"command": command, "actor": actor,
+                               "operator": True, "credential_kind": actor}
+                    self.assertEqual(g.classify_tool("Bash", payload, REFUSED), g.Match("operator-only"))
+        copy = g.table()
+        copy["operator_commands"]["stop"][0][0] = "changed"
+        copy["effects"]["operator-only"]["command_shapes"].clear()
+        fresh = g.table()
+        self.assertEqual(fresh["operator_commands"]["stop"], [["adt", "engine", "stop"]])
+        self.assertIn("adt engine stop", fresh["effects"]["operator-only"]["command_shapes"])
 
-    def test_configure_data_restart_positive(self):
-        for value in ("echo 'adt engine configure --jev-key-fd 3'",
-                      "printf '%s' 'adt engine configure'", "echo ready # adt engine configure",
-                      "cat <<'EOF'\nIt's a runbook: adt engine configure --jev-key-fd 3\nEOF\n",
-                      "echo '$(adt engine configure)'", "cat <&3", "echo ready 3>/fake/output",
-                      "adt engine restart", "tools/adt engine restart", "adt engine status",
-                      "adt show engine configure", "adt engine configure-extra",
-                      "mystery not-adt engine configure", "mystery adt engine configure-extra"):
-            with self.subTest(command=value):
-                self.assertIsNone(self.command(value))
-        searches = ("rg -n 'adt engine configure' docs/",
-                    "grep -F 'adt engine configure' README.md",
-                    "rg -e 'adt engine configure' docs/",
-                    "grep -e 'adt engine configure' README.md",
-                    "rg -nFe'adt engine configure' docs/",
-                    "grep --regexp='adt engine configure' README.md",
-                    "rg -n -- 'adt engine configure' docs/",
-                    "rg -e --pre 'adt engine configure'",
-                    "rg '$(adt engine configure)' docs/",
-                    "grep -F '`adt engine configure`' README.md")
-        for value in searches:
-            for prefix in ("", "/opt/bin/", "env FOO=1 ", "command ", "sudo -u fake "):
-                with self.subTest(command=prefix + value):
-                    self.assertIsNone(self.command(prefix + value))
-        self.assertIsNone(self.command("env " * 10 + searches[0]))
-
-    def test_configure_list_boundary(self):
-        for payload in ({"command": ["adt", "engine", "configure", "--jev-key-fd", "3"]},
-                        {"cmd": ["adt engine configure"]}, {"examples": ["adt engine configure"]}):
-            with self.subTest(payload=payload):
-                self.assertIsNone(g.classify_tool("Bash", payload, REFUSED))
-        for payload in ({"examples": ["adt engine configure", REFUSED[1]]},
-                        {"command": ["adt", "engine", "configure", REFUSED[1]]}):
-            self.assertEqual(g.classify_tool("Bash", payload, REFUSED), g.Match("key-file-read", path=REFUSED[1]))
-
-    def test_configure_precedence_and_purity(self):
-        self.assertEqual(self.command("adt engine configure " + REFUSED[1]),
-                         g.Match("key-file-read", path=REFUSED[1]))
-        for value in ("rg -n 'adt engine configure' " + REFUSED[1],
-                      "grep -F 'adt engine configure' " + REFUSED[1]):
-            self.assertEqual(self.command(value), g.Match("key-file-read", path=REFUSED[1]))
-        for value, effect in (("rg -e 'git push' docs/", "protected-push"),
-                              ("grep -F 'gh pr merge 12' README.md", "pr-merge"),
-                              ("rg -n 'adt engine configure; gh pr merge 12' docs/", "pr-merge"),
-                              ("grep -F 'adt engine configure git push' README.md", "protected-push")):
-            self.assertEqual(self.command(value), g.Match(effect, flags=frozenset({"unparsed"})))
+    def test_classifier_purity_and_refusal_precedence(self):
+        values = ("adt engine stop " + REFUSED[1], "rg -n notes " + REFUSED[1],
+                  "rg -e 'git push' docs/", "grep -F 'gh pr merge 12' README.md",
+                  "env FOO=1 /opt/bin/adt engine stop", "adt engine restart",
+                  "cat <&3", "echo ready 3>/fake/output")
+        expected = (
+            g.Match("key-file-read", path=REFUSED[1]), g.Match("key-file-read", path=REFUSED[1]),
+            g.Match("protected-push", flags=frozenset({"unparsed"})),
+            g.Match("pr-merge", flags=frozenset({"unparsed"})),
+            g.Match("operator-only"), None, None, None,
+        )
 
         class NoEnvironment(dict):
             def forbidden(self, *args, **kwargs):
                 raise AssertionError("classifier read environment")
             __getitem__ = __contains__ = __iter__ = __len__ = get = copy = forbidden
 
-        commands = ("adt engine configure --jev-key-fd 3",
-                    "env FOO=1 /opt/bin/adt engine configure --store-root /fake/store",
-                    "adt engine configure '", "rg -n 'adt engine configure' docs/")
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(os, "environ", NoEnvironment()))
             for target in ("builtins.open", "io.open", "os.open", "os.fdopen", "os.read",
                            "os.write", "os.close", "os.stat", "os.lstat", "os.fstat", "os.getenv"):
                 stack.enter_context(mock.patch(target, side_effect=AssertionError("classifier performed I/O")))
-            matches = [g.classify_tool("Bash", {"command": value}, REFUSED,
-                                       home="/fake/home", cwd="/fake/cwd") for value in commands]
-        self.assertEqual(matches, [g.Match("operator-only"), g.Match("operator-only"),
-                                  g.Match("operator-only", flags=frozenset({"unparsed"})), None])
-
-    def test_configure_actor_separation(self):
-        for actor in ("operator", "seat", "top-seat", "service"):
-            payload = {"command": "adt engine configure --jev-key-fd 3", "actor": actor,
-                       "operator": True, "credential_kind": actor}
-            with self.subTest(actor=actor):
-                self.assertEqual(g.classify_tool("Bash", payload, REFUSED), g.Match("operator-only"))
-
-    def test_configure_table_and_regression(self):
-        table = g.table()
-        self.assertEqual(table["operator_commands"].get("configure"), [["adt", "engine", "configure"]])
-        self.assertIn("adt engine configure", table["effects"]["operator-only"]["command_shapes"])
-        self.assertIsNone(table["effects"]["operator-only"]["slip_kind"])
-        table["operator_commands"]["configure"][0][0] = "changed"
-        table["effects"]["operator-only"]["command_shapes"].clear()
-        fresh = g.table()
-        self.assertEqual(fresh["operator_commands"]["configure"], [["adt", "engine", "configure"]])
-        self.assertIn("adt engine configure", fresh["effects"]["operator-only"]["command_shapes"])
-        self.assertEqual(self.command("adt engine stop"), g.Match("operator-only"))
-        self.assertIsNone(self.command("adt engine restart"))
+            answers = tuple(g.classify_tool("Bash", {"command": value}, REFUSED,
+                                            home="/fake/home", cwd="/fake/cwd") for value in values)
+        self.assertEqual(answers, expected)
 
     def test_command_spellings(self):
         plain = self.command(f"gh pr merge 12 --match-head-commit {HEAD}")
@@ -407,10 +360,10 @@ class TestGuardrail(unittest.TestCase):
                              g.Match("pr-merge", repository="O/R", pr=12, head=HEAD, flags=frozenset({"pinned"})))
             self.assertIsNone(g.classify_tool("mcp__github__push_files", {"owner": "O", "repo": "R", "branch": "feature/x", "files": [{"path": "src/a.py", "content": "hello"}]}, REFUSED, cwd=cwd))
         self.assertIsNone(g.classify_tool("Edit", {"new_string": "prose mentions /keys/operator.key here"}, REFUSED))
-        refused = ("/scratch/jev/key",)
+        refused = ("/scratch/prompt/key",)
         for cwd, flags in ((None, frozenset({"unparsed"})), ("/scratch", frozenset())):
-            self.assertEqual(g.classify_tool("Read", {"path": "jev/key"}, refused, cwd=cwd), g.Match("key-file-read", path=refused[0], flags=flags))
-        self.assertIsNone(g.classify_tool("Read", {"path": "jev/key"}, refused, cwd="/other"))
+            self.assertEqual(g.classify_tool("Read", {"path": "prompt/key"}, refused, cwd=cwd), g.Match("key-file-read", path=refused[0], flags=flags))
+        self.assertIsNone(g.classify_tool("Read", {"path": "prompt/key"}, refused, cwd="/other"))
         self.assertEqual(g.classify_tool("mcp__github__merge_pull_request", {**merge, "body": REFUSED[0]}, REFUSED).effect, "key-file-read")
         self.assertEqual(g.classify_tool("mcp__github__merge_pull_request", {**merge, "body": "mention " + REFUSED[0]}, REFUSED).effect, "pr-merge")
         self.assertEqual(g.classify_tool("FutureTool", {"unknown_paths": [REFUSED[0]]}, REFUSED).effect, "key-file-read")
@@ -532,7 +485,6 @@ class TestGuardrail(unittest.TestCase):
         self.assertEqual(table["operator_commands"],
                          {"stop": [["adt", "engine", "stop"]],
                           "restart": [["adt", "engine", "restart"]],
-                          "configure": [["adt", "engine", "configure"]],
                           "start": [["adt", "engine", "start"]],
                           "update": [["adt", "engine", "update"]],
                           "install": [["adt", "engine", "install"]],
@@ -571,7 +523,7 @@ class TestRulesR22(unittest.TestCase):
                          'adt engine update', 'adt engine install',
                          'adt checkout register --project p --repository r',
                          'adt checkout unregister', 'adt seat unseat s',
-                         'adt engine configure x', 'relay team open', 'relay team open-next')
+                         'relay team open', 'relay team open-next')
 
     def context(self, **values):
         defaults = dict(hooks_dir=None, git_config_paths=(), host_config_paths=(),
@@ -619,11 +571,11 @@ class TestRulesR22(unittest.TestCase):
         self.assertEqual(table['effects']['commit']['command_shapes'], ['git reference-transaction (prepared)'])
         self.assertEqual(table['effects']['top-seat-init']['command_shapes'], ['adt seat claim'])
         self.assertEqual(table['effects']['operator-only']['command_shapes'],
-                         ['adt engine stop', 'adt engine configure', 'relay engine off', 'relay team open',
+                         ['adt engine stop', 'relay engine off', 'relay team open',
                           'adt engine start', 'adt engine update', 'adt engine install',
                           'adt checkout register', 'adt checkout unregister', 'adt seat unseat'])
         expected = {name: [text.split()] for name, text in {
-            'stop': 'adt engine stop', 'restart': 'adt engine restart', 'configure': 'adt engine configure',
+            'stop': 'adt engine stop', 'restart': 'adt engine restart',
             'start': 'adt engine start', 'update': 'adt engine update', 'install': 'adt engine install',
             'checkout_register': 'adt checkout register', 'checkout_unregister': 'adt checkout unregister',
             'unseat': 'adt seat unseat', 'seat_claim': 'adt seat claim'}.items()}
@@ -999,5 +951,5 @@ class TestAnswerRouteRules(unittest.TestCase):
             "console launch page shape under runtime bases",
         ])
         self.assertEqual(table["refused_paths"],
-                         ["frank operator key", "Jev key", "prompt-hook key", "other seat keys"])
+                         ["frank operator key", "prompt-hook key", "other seat keys", "approval-seal folder"])
         self.assertEqual(table["design"], "DD-v3-authority-20261104-r22")

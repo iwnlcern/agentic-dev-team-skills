@@ -14,9 +14,10 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from relay_engine import api_keys, api_sessions, queries, slips, store_evidence, store_layout
-from relay_engine import submit
+from relay_engine import approval_seal, approvals, submit
 from relay_engine import api_platform, api_protocol as p, api_schema, api_wire, api_writer
 from relay_engine import api_registry, api_definitions as d, api_compose, errors, strings
 from relay_engine.tests.writer_support import serve_for_test
@@ -57,7 +58,7 @@ class SubmitContextTests(unittest.TestCase):
         self.assertEqual(ctx.after_admit_writes, slips.AFTER_ADMIT_WRITES)
         self.assertEqual(ctx.after_admit_reads_denied, slips.AFTER_ADMIT_READS_DENIED)
         self.assertIs(ctx.sender_check, check)
-        self.assertIsNone(ctx.after_rollback)
+        self.assertIs(ctx.after_rollback, slips.after_rollback)
         self.assertIs(ctx.directory.conn, self.conn)
         self.assertEqual(ctx.directory.project_id, P)
         self.assertEqual(ctx.directory.resolve('platform.implementer', self.sender), self.sender)
@@ -140,6 +141,8 @@ class SubmitContextTests(unittest.TestCase):
 
 
 class SubmitServiceTests(unittest.TestCase):
+    _assign_reviewer_in_setup = True
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -162,8 +165,11 @@ class SubmitServiceTests(unittest.TestCase):
                     (role, team, role)).close()
                 self.keys[role] = api_keys.issue_occupant_key(conn, role, next(self.tick))
             conn.commit()
-            from relay_engine import claims
-            claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick))
+            self.approval_service = self.seal_for_ledger(conn, self.root)
+            if self._assign_reviewer_in_setup:
+                from relay_engine import claims
+                with approval_seal.install(self.approval_service):
+                    claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
         finally:
             conn.close()
         self.build = api_platform.build_platform()
@@ -200,6 +206,18 @@ class SubmitServiceTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def seal_for_ledger(self, conn, root):
+        service = approval_seal.SealService(
+            root / 'test-seal', runtime_instance_id=str(uuid4()),
+            clock_ms=lambda: next(self.tick), report=lambda _report: None,
+        )
+        conn.execute('BEGIN IMMEDIATE').close()
+        chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+        conn.commit()
+        with open(store_layout.ledger_path(root, P), 'rb') as ledger:
+            service.set_current(P, chain, ledger_fd=ledger.fileno(), expected=None, bind='first')
+        return service
+
     def call(self, data=None, key='submission', role='planner', state=None):
         data = draft(to='platform.implementer') if data is None else data
         state = self.states[role] if state is None else state
@@ -217,6 +235,8 @@ class SubmitServiceTests(unittest.TestCase):
         return value
 
     def report_grant(self):
+        # The caller may submit or refuse more relays after creating the grant.
+        self.enterContext(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
         plan_file.write_bytes(b'report parent plan\n')
         ref = 'file:' + str(plan_file)
@@ -380,6 +400,8 @@ class SubmitServiceTests(unittest.TestCase):
                                   (made[0].relay_id,)), [('IMPL', 'review', 'system', None)])
 
     def test_submit_admits_once_and_runs_authority_hook(self):
+        active_seal = self.enterContext(ExitStack())
+        active_seal.enter_context(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'plan.md'
         plan_file.write_bytes(b'one plan\n')
         ref = 'file:' + str(plan_file)
@@ -465,15 +487,18 @@ class SubmitServiceTests(unittest.TestCase):
                         conn.execute("INSERT INTO seats(id,team_instance_id,role,state) VALUES (?,'team',?,'vacant')",
                                      (role, role)).close()
                     conn.commit()
+                    control_seal = self.seal_for_ledger(conn, root)
+                    active_seal.close()
+                    active_seal.enter_context(approval_seal.install(control_seal))
                     if no_hook:
                         from relay_engine import claims
-                        claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick))
+                        claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
                     from relay_engine.api_submit import ServiceContext
                     service = ServiceContext(None, lambda: next(self.tick), str(root), P)
                     def context(role, key):
                         sender = submit.SeatRef(role, 'platform.' + role, role, 'team', P)
                         ctx = service.submit_context(conn, P, sender, key)
-                        return dataclasses.replace(ctx, after_admit=None) if no_hook else ctx
+                        return dataclasses.replace(ctx, after_admit=None, after_rollback=None) if no_hook else ctx
                     control_plan = submit.submit(conn, context('planner', 'plan'), plan_data)
                     control_review = draft(kind='PLAN-REVIEW', to='platform.planner', parent=control_plan.relay_id,
                                            verdict='approve', refs=(ref,))
@@ -490,6 +515,8 @@ class SubmitServiceTests(unittest.TestCase):
                         with self.assertRaises(AssertionError):
                             self.assertIsNotNone(rows[0][0])
                 finally:
+                    active_seal.close()
+                    active_seal.enter_context(approval_seal.install(self.approval_service))
                     conn.close()
 
     def test_same_key_same_bytes_replays(self):
@@ -714,7 +741,7 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertCountEqual([component.owner for component in api_platform.platform_components()],
                               ['platform', 'console', 'terminal'])
         platform = ('console.open-at', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
-                    'relay.inbox', 'relay.read', 'relay.submit', 'seat.identify',
+                    'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify',
                     'session.end', 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
@@ -724,6 +751,7 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertEqual(self.build.composition.owners, owners)
         self.assertIs(self.ports['relay.submit'], self.ports['session.sign-in'])
         self.assertIs(self.ports['relay.inbox'], self.ports['relay.submit'])
+        self.assertIs(self.ports['relay.inbox-foreign'], self.ports['relay.submit'])
         self.assertIs(self.ports['relay.read'], self.ports['relay.submit'])
         op = d.OperationDef('test.echo', d.TypeRef('EchoArgs'), d.TypeRef('EchoArgs'),
             d.TypeRef('ApiError'), 'unsigned', 'pure_observation', 'read_repeat', 'none')

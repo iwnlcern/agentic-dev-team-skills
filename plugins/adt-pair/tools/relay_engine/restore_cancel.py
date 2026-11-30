@@ -1,7 +1,8 @@
 """Project restore cancellation, approval cuts and operator-only release."""
+from contextlib import closing
 from dataclasses import dataclass
 
-from . import submit, xproject
+from . import approvals, submit, xproject
 
 CUT_SQL = 'SELECT cut_handle FROM restore_cancels WHERE project_id = ?'
 
@@ -18,6 +19,25 @@ class Held:
     job_id: str
     cut_handle: int
     held_at: int
+
+
+@dataclass(frozen=True)
+class CancelRow:
+    job_id: str
+    cut_handle: int
+    held_at: int
+    released_at: int | None
+    released_by: str | None
+
+
+def row_of(conn, project_id: str) -> CancelRow | None:
+    with submit.read_guard(conn):
+        with closing(conn.execute(
+            'SELECT job_id, cut_handle, held_at, released_at, released_by'
+            ' FROM restore_cancels WHERE project_id = ?', (project_id,),
+        )) as cursor:
+            row = cursor.fetchone()
+    return CancelRow(*row) if row is not None else None
 
 
 def cut_of(conn, project_id: str) -> int | None:
@@ -73,22 +93,42 @@ def cancel_all(conn, project_id: str, job_id: str, now_ms: int) -> Cancelled:
         raise
 
 
-def release(conn, project_id: str, by_principal: str, now_ms: int) -> None:
+def release(conn, project_id: str, by_principal: str, now_ms: int, *, surface: str) -> None:
     if conn.in_transaction:
         raise ValueError('release needs a clean connection')
     if by_principal != 'operator':
         raise ValueError('operator only')
-    conn.execute('BEGIN IMMEDIATE')
+    principal = approvals._principal_fields(by_principal, surface=surface)
+    conn.execute('BEGIN IMMEDIATE').close()
+    ordinal = None
     try:
         with submit.read_guard(conn):
-            if held(conn, project_id) is None:
+            row = held(conn, project_id)
+            if row is None:
                 raise ValueError('no restore hold')
             conn.execute("UPDATE restore_cancels SET released_at = ?, released_by = 'operator'"
-                         ' WHERE project_id = ?', (now_ms, project_id))
-            conn.execute('COMMIT')
-    except BaseException:
+                         ' WHERE project_id = ?', (now_ms, project_id)).close()
+            approvals.record(conn, project_id, 'restore-released', {
+                'project_id': project_id, 'job_id': row.job_id, **principal,
+            })
+        ordinal = approvals._current_turn(conn).ordinal
+        approvals.commit(conn)
+    except BaseException as fault:
         if conn.in_transaction:
-            conn.execute('ROLLBACK')
+            conn.execute('ROLLBACK').close()
+        if (ordinal is None or isinstance(fault, approvals.CommitRefused)
+                or not isinstance(fault, Exception)):
+            raise
+        try:
+            conn.execute('BEGIN IMMEDIATE').close()
+            settled = approvals.void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
+            approvals.commit(conn)
+        except Exception as unresolved:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK').close()
+            raise approvals.OutcomeUnknown('authority.outcome-unknown') from unresolved
+        if settled == 'already-voided':
+            fault.add_note('restore release failed with an undone notice raised')
         raise
 
 
@@ -135,7 +175,13 @@ def record_refusal(conn, relay_id: str, project_id: str, seat_id: str, bundle_id
     conn.execute('INSERT INTO restore_refusals'
                  ' (relay_id, project_id, seat_id, bundle_id, repository_id, job_id)'
                  ' VALUES (?, ?, ?, ?, ?, ?)',
-                 (relay_id, project_id, seat_id, bundle_id, repository_id, job_id))
+                 (relay_id, project_id, seat_id, bundle_id, repository_id, job_id)).close()
+    # The admission hook owns the guarded ledger path and the commit token.
+    frame = submit._HOOK_FRAMES.get(conn)
+    approvals.record(conn, project_id, 'restore-refused', {
+        'relay_id': relay_id, 'seat_id': seat_id, 'bundle_id': bundle_id,
+        'repository_id': repository_id, 'job_id': job_id,
+    }, custody=frame[0].hook_state if frame is not None else None)
 
 
 def held_refusal(conn, seat_id: str, bundle_id: str | None, repository_id: str,

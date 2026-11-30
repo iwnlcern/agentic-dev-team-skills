@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import hashlib
 from typing import Literal
 
-from . import held_relays, jcs, submit
+from . import approvals, held_relays, jcs, submit
 
 __all__ = (
     'Decision', 'ApplyOutcome', 'ApplyRefused', 'decide', 'allow_revision',
@@ -98,6 +98,15 @@ def _record(conn, key, call, digest, now_ms, stale_pin=None):
     return outcome
 
 
+def _record_stale(conn, project, key, call, digest, now_ms, pin):
+    outcome = _record(conn, key, call, digest, now_ms, pin)
+    approvals.record(conn, project, 'xproject-refused', {
+        'call': call, 'apply_key': key, 'arguments_sha256': digest,
+        'stale_pin': pin, 'receipt_id': outcome.receipt_id, 'recorded_at': now_ms,
+    })
+    return outcome
+
+
 def _require_operator(by_principal, surface, surfaces):
     if by_principal != 'operator':
         raise ApplyRefused('not-operator')
@@ -143,7 +152,7 @@ def answer(conn, relay_id, receiver_project_id, choice, by_principal, now_ms, *,
         elif facts.route == 'not_active':
             pin = 'destination_unavailable'
     if pin is not None:
-        return _record(conn, apply_key, 'answer', digest, now_ms, pin)
+        return _record_stale(conn, subject[0], apply_key, 'answer', digest, now_ms, pin)
 
     if choice == 'always':
         conn.execute(
@@ -161,6 +170,15 @@ def answer(conn, relay_id, receiver_project_id, choice, by_principal, now_ms, *,
         ).close()
     decision = decide(conn, relay_id, receiver_project_id, transfer.body_sha256)
     held_relays.step(conn, relay_id, receiver_project_id, decision, facts, now_ms)
+    fields = {
+        'relay_id': relay_id, 'receiver_project_id': receiver_project_id,
+        'body_sha256': transfer.body_sha256, 'apply_key': apply_key,
+        **approvals._principal_fields(by_principal, surface=surface),
+    }
+    kind = 'xproject-denied' if choice == 'deny' else 'xproject-allowed'
+    if kind == 'xproject-allowed':
+        fields.update(choice=choice, revision=allow_revision(conn, receiver_project_id))
+    approvals.record(conn, subject[0], kind, fields)
     return _record(conn, apply_key, 'answer', digest, now_ms)
 
 
@@ -188,10 +206,11 @@ def revoke_always(conn, receiver_project_id, by_principal, now_ms, *, surface, a
                          'WHERE receiver_project_id=? AND revoked_at IS NULL', (receiver_project_id,))
     if current is None:
         raise ApplyRefused('subject-unknown')
-    if restore_generation(conn, _sender_project(conn)) != expected_restore_job:
-        return _record(conn, apply_key, 'revoke_always', digest, now_ms, 'source_restored')
+    project = _sender_project(conn)
+    if restore_generation(conn, project) != expected_restore_job:
+        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms, 'source_restored')
     if current[0] != expected_allow_revision:
-        return _record(conn, apply_key, 'revoke_always', digest, now_ms, 'allow_changed')
+        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms, 'allow_changed')
 
     conn.execute(
         "UPDATE cross_project_allows SET revoked_at=?,revoked_by='operator',revision=revision+1 "
@@ -204,6 +223,10 @@ def revoke_always(conn, receiver_project_id, by_principal, now_ms, *, surface, a
         if transfer.state == 'allowed' and decide(conn, key.relay_id, receiver_project_id,
                                                   transfer.body_sha256) == 'held':
             held_relays.step(conn, key.relay_id, receiver_project_id, 'held', unread, now_ms)
+    approvals.record(conn, project, 'xproject-revoked', {
+        'receiver_project_id': receiver_project_id, 'revision': current[0] + 1,
+        'apply_key': apply_key, **approvals._principal_fields(by_principal, surface=surface),
+    })
     return _record(conn, apply_key, 'revoke_always', digest, now_ms)
 
 

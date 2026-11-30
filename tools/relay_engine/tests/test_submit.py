@@ -27,7 +27,8 @@ from relay_engine import submit
 from relay_engine.tests.test_addresses import ACCEPTED, REFUSALS
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
 
-PROJECT = "p"
+PROJECT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+PROJECT_Q = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 TEAMS = {"v3-engine": "t1", "v3-other": "t2", "v3": "t3"}
 SEATS = {
     address: submit.SeatRef("seat-" + address, address, address.partition(".")[2],
@@ -36,17 +37,17 @@ SEATS = {
                     "v3.orchestrator-planner")
 }
 SEATS["operator"] = submit.SeatRef(submit.OPERATOR_SEAT_ID, "operator", "operator", None, PROJECT)
-FOREIGN = submit.SeatRef("seat-x", "v3-engine.planner@q", "planner", "t9", "q")
+FOREIGN = submit.SeatRef("seat-x", "v3-engine.planner@q", "planner", "t9", PROJECT_Q)
 
 
 def platform_rows(conn):
     """The platform rows the engine's keys need (J3): projects p and q, one open team instance
     per fixture team, every fixture seat with an open occupant, and repository bivpak."""
     conn.executemany("INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)",
-                     [("p", "p"), ("q", "q")])
+                     [(PROJECT, "p"), (PROJECT_Q, "q")])
     conn.executemany("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
                      " opened_by) VALUES (?, ?, ?, 'pair', 1, 'operator')",
-                     [(tid, PROJECT, name) for name, tid in TEAMS.items()] + [("t9", "q", "v3-engine")])
+                     [(tid, PROJECT, name) for name, tid in TEAMS.items()] + [("t9", PROJECT_Q, "v3-engine")])
     for seat in [seat for seat in SEATS.values() if seat.team_instance_id] + [FOREIGN]:
         conn.execute("INSERT INTO seats (id, team_instance_id, role, state) VALUES (?, ?, ?,"
                      " 'occupied')", (seat.seat_id, seat.team_instance_id, seat.role))
@@ -54,7 +55,7 @@ def platform_rows(conn):
                      " VALUES (?, ?, ?, 'v', 1)", ("o-" + seat.seat_id, seat.seat_id,
                                                    "k-" + seat.seat_id))
     # the same name in q first, so a lookup that ignored the project would find it
-    conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('repo-q', 'q', 'bivpak')")
+    conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('repo-q', '{PROJECT_Q}', 'bivpak')")
     conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('repo-1', ?, 'bivpak')",
                  (PROJECT,))
     conn.commit()
@@ -611,7 +612,7 @@ class TestProjectScope(Store):  # PR-3 fold S5: one witness per project filter
         self.assertNotEqual(self.relay(mine.relay_id)["bundle_id"],
                             self.relay(theirs.relay_id)["bundle_id"])
         self.assertEqual(sorted(self.conn.execute("SELECT project_id, name FROM bundles")),
-                         [("p", "b1"), ("q", "b1")])
+                         [(PROJECT, "b1"), (PROJECT_Q, "b1")])
 
     def test_handle_per_project(self):  # M4
         self.submit(draft(), sender=FOREIGN)  # q's #1 is the store's first row
@@ -633,7 +634,7 @@ class TestProjectScope(Store):  # PR-3 fold S5: one witness per project filter
             (cites.relay_id,))], [q2.relay_id, p2.relay_id, p2.relay_id])
 
     def test_ref_suffix_is_the_project_name(self):
-        project_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        project_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
         name = "handle-repro"
         self.conn.execute("INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)",
                           (project_id, name))
@@ -677,11 +678,11 @@ class TestProjectScope(Store):  # PR-3 fold S5: one witness per project filter
         self.review_with_finding(FOREIGN, FOREIGN, "v3-engine.planner")  # q's F1 comes first
         review = self.review_with_finding(PLANNER, IMPL, "v3-engine.planner")
         self.assertEqual(self.conn.execute("SELECT project_id, handle FROM findings ORDER BY rowid")
-                         .fetchall(), [("q", 1), ("p", 1)])
+                         .fetchall(), [(PROJECT_Q, 1), (PROJECT, 1)])
         self.submit(draft(parent="#%d" % review.handle, resolves=("F1 withdrawn moot",)),
                     sender=IMPL)
         self.assertEqual(sorted(self.conn.execute("SELECT project_id, status FROM findings")),
-                         [("p", "withdrawn"), ("q", "open")])
+                         [(PROJECT, "withdrawn"), (PROJECT_Q, "open")])
 
 
 def _hammer(path, address, count, barrier, queue):
@@ -1013,11 +1014,11 @@ class TestSubmitCost(Store):  # PR-3 fold S7
         self.conn.executemany(
             "INSERT INTO relays (id, handle, project_id, kind, needs, subject, sender_seat_id,"
             " created_at, body_sha256, meta_sha256, body_bytes, header_bytes)"
-            " VALUES (?, ?, 'p', 'SITREP', 'none', 's', '%s', ?, ?, ?, 0, 0)" % OTHER.seat_id,
+            f" VALUES (?, ?, '{PROJECT}', 'SITREP', 'none', 's', '%s', ?, ?, ?, 0, 0)" % OTHER.seat_id,
             [(rid, n, at, "a" * 64, "a" * 64) for rid, n, at in rows])
         self.conn.executemany(
             "INSERT INTO findings (id, handle, project_id, raised_in, raiser_seat_id, severity,"
-            " summary, status) VALUES (?, ?, 'p', ?, '%s', 'advisory', 's', 'withdrawn')" % OTHER.seat_id,
+            f" summary, status) VALUES (?, ?, '{PROJECT}', ?, '%s', 'advisory', 's', 'withdrawn')" % OTHER.seat_id,
             [("f%07d" % n, n // 10 + 1, rid) for rid, n, _ in rows if n % 10 == 0])
         self.conn.commit()
 
@@ -1227,7 +1228,7 @@ class TestTableDirectory(Store):
     def test_reopened_team_resolves_to_new_instance(self):
         self.conn.execute("UPDATE team_instances SET closed_at = 5 WHERE id = 't2'")
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
-                          " opened_by) VALUES ('t2b', 'p', 'v3-other', 'pair', 6, 'operator')")
+                          f" opened_by) VALUES ('t2b', '{PROJECT}', 'v3-other', 'pair', 6, 'operator')")
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state) VALUES"
                           " ('seat-new', 't2b', 'planner', 'vacant')")
         seat = self.table.resolve("v3-other.planner", PLANNER)
@@ -1246,7 +1247,7 @@ class TestTableDirectory(Store):
         self.assertIsNone(self.table.checkout("nope"))
         self.assertTrue(self.table.has_repository("bivpak"))
         self.assertFalse(self.table.has_repository("nope"))
-        self.assertIsNone(submit.TableDirectory(self.conn, "q").checkout("bivpak"))
+        self.assertIsNone(submit.TableDirectory(self.conn, PROJECT_Q).checkout("bivpak"))
 
     def test_submit_through_tables(self):
         admitted = submit.submit(self.conn, submit.SubmitContext(
@@ -1267,14 +1268,14 @@ class TestParties(Store):
         work=self.submit(draft(to=PLANNER.address,needs='act'),sender=IMPL)
         q=self.submit(draft(kind='QUESTION',to='operator',needs='answer'))
         now=self.clock+24*60*60_000
-        self.assertEqual([f for f in queries.unopened_flags(self.conn,'p',now)
+        self.assertEqual([f for f in queries.unopened_flags(self.conn,PROJECT,now)
                           if f.seat_id==PLANNER.seat_id],[])
         data=draft(parent='#%d'%q.handle,to=PLANNER.address,kind='SITREP',needs='none')
         receipt=self.submit(data,sender=operator,submission_key='operator-answer')
         self.assertEqual(self.conn.execute("SELECT answered_by FROM recipients WHERE relay_id=?"
                                            " AND special='operator'",(q.relay_id,)).fetchone(),
                          (receipt.relay_id,))
-        self.assertIn(work.relay_id,{f.relay_id for f in queries.unopened_flags(self.conn,'p',now)})
+        self.assertIn(work.relay_id,{f.relay_id for f in queries.unopened_flags(self.conn,PROJECT,now)})
         self.assertEqual(self.submit(data,sender=operator,submission_key='operator-answer'),receipt)
         with self.assertRaises(errors.EngineError) as caught:
             self.submit(data+b'other',sender=operator,submission_key='operator-answer')
@@ -2321,7 +2322,7 @@ class TestAdmissionHookAtomicity(Store):
             self.assertEqual(str(attempts[0]),
                              "system filing requires this connection's active admission hook")
             self.assertEqual(conn.execute("SELECT project_id, count(*) FROM relays GROUP BY project_id").fetchall(),
-                             [("p", 1)])
+                             [(PROJECT, 1)])
             self.assert_file_free(conn)
 
 
@@ -2788,7 +2789,7 @@ class TestApprovalStamps(Snapshots):
             with self.subTest(relay=not_notice.relay_id):
                 self.assertIsNone(queries.approval_for_notice(
                     self.conn, not_notice.relay_id, project_id=PROJECT))
-        self.assertIsNone(queries.approval_for_notice(self.conn, notice.relay_id, project_id="q"))
+        self.assertIsNone(queries.approval_for_notice(self.conn, notice.relay_id, project_id=PROJECT_Q))
         self.conn.execute("UPDATE snapshots SET locked_by=?, locked_at=10, approval_id='a1'"
                           " WHERE relay_id=?", (notice.relay_id, request.relay_id))
         locked = queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT)
@@ -2809,7 +2810,7 @@ class TestApprovalStamps(Snapshots):
             queries.ApprovalRow("a2", request.relay_id, OTHER.seat_id, "validé", 20,
                                 second.relay_id),
         ])
-        self.assertEqual(queries.approvals(self.conn, request.relay_id, project_id="q"), [])
+        self.assertEqual(queries.approvals(self.conn, request.relay_id, project_id=PROJECT_Q), [])
 
     def test_relay_approve_unchanged(self):
         from relay_engine import queries
@@ -4318,7 +4319,7 @@ class TestImportStep(Store):
         for mode in ("early", "late", "caller rollback"):
             with self.subTest(mode=mode):
                 self.conn.execute("BEGIN IMMEDIATE")
-                self.conn.execute("UPDATE projects SET name = 'caller' WHERE id = 'p'")
+                self.conn.execute(f"UPDATE projects SET name = 'caller' WHERE id = '{PROJECT}'")
                 relay = self.imported(imports, kind="BOOT" if mode == "early" else "SITREP")
                 trace = []
                 if mode == "late":
@@ -4343,7 +4344,7 @@ class TestImportStep(Store):
                 else:
                     self.assertIsNone(error, repr(error))
                 self.assertTrue(self.conn.in_transaction)
-                self.assertEqual(self.conn.execute("SELECT name FROM projects WHERE id = 'p'")
+                self.assertEqual(self.conn.execute(f"SELECT name FROM projects WHERE id = '{PROJECT}'")
                                  .fetchone(), ("caller",))
                 if mode == "caller rollback":
                     self.conn.rollback()
@@ -4353,7 +4354,7 @@ class TestImportStep(Store):
                     self.assertEqual(self.conn.execute("SELECT count(*) FROM " + table).fetchone(),
                                      (0,), table)
                 if mode != "caller rollback":
-                    self.assertEqual(self.conn.execute("SELECT name FROM projects WHERE id = 'p'")
+                    self.assertEqual(self.conn.execute(f"SELECT name FROM projects WHERE id = '{PROJECT}'")
                                      .fetchone(), ("caller",))
 
     def test_import_handles_increase(self):
@@ -4461,7 +4462,7 @@ class TestImportStep(Store):
 
     def _answer_import(self, module, answers, **changes):
         created = self.conn.execute("SELECT coalesce(max(created_at), 0)+1"
-                                    " FROM relays WHERE project_id='p'").fetchone()[0]
+                                    f" FROM relays WHERE project_id='{PROJECT}'").fetchone()[0]
         values = dict(created_at=created, sender=IMPL.seat_id, sender_role=IMPL.role,
                       team_instance_id=IMPL.team_instance_id, to=(PLANNER.seat_id,), cc=())
         values.update(changes)
@@ -4475,7 +4476,7 @@ class TestImportStep(Store):
         self.conn.execute("BEGIN IMMEDIATE")
         for i, (to, cc) in enumerate(((IMPL, OTHER), (OTHER, IMPL), (IMPL, OTHER))):
             relay = self.imported(module, created_at=100+i, to=(to.seat_id,), cc=(cc.seat_id,))
-            ids.append(module.import_relay_step(self.conn, "p", relay,
+            ids.append(module.import_relay_step(self.conn, PROJECT, relay,
                                                 marked_at_ms=self.clock+100))
         self.conn.commit()
         return ids
@@ -4488,7 +4489,7 @@ class TestImportStep(Store):
                                     parent_id=parent, parent_spelling="#3")
         before = self.tables()
         self.conn.execute("BEGIN IMMEDIATE")
-        rid = imports.import_relay_step(self.conn, "p", relay, marked_at_ms=self.clock+100)
+        rid = imports.import_relay_step(self.conn, PROJECT, relay, marked_at_ms=self.clock+100)
         self.conn.commit()
         after = self.tables()
         for table, rows in before.items():
@@ -4527,10 +4528,10 @@ class TestImportStep(Store):
         for i, (answers, changes) in enumerate(cases):
             relay = self._answer_import(imports, answers, **changes)
             self.conn.execute("BEGIN IMMEDIATE")
-            self.conn.execute("UPDATE projects SET name=? WHERE id='p'", ("caller-"+str(i),))
+            self.conn.execute(f"UPDATE projects SET name=? WHERE id='{PROJECT}'", ("caller-"+str(i),))
             before = self.tables()
             _, error = self.attempt(lambda: imports.import_relay_step(
-                self.conn, "p", relay, marked_at_ms=self.clock+100))
+                self.conn, PROJECT, relay, marked_at_ms=self.clock+100))
             self.assertIsInstance(error, ValueError, repr(error))
             self.assertEqual(str(error), message)
             self.assertEqual(self.tables(), before)
@@ -4550,11 +4551,11 @@ class TestImportStep(Store):
                 raise RuntimeError("fixture answer fault")
             return original(conn, target, sender, reply)
         self.conn.execute("BEGIN IMMEDIATE")
-        self.conn.execute("UPDATE projects SET name='caller' WHERE id='p'")
+        self.conn.execute(f"UPDATE projects SET name='caller' WHERE id='{PROJECT}'")
         before = self.tables()
         with mock.patch.object(submit, "_write_answered_by", side_effect=fail_second):
             _, error = self.attempt(lambda: imports.import_relay_step(
-                self.conn, "p", relay, marked_at_ms=self.clock+100))
+                self.conn, PROJECT, relay, marked_at_ms=self.clock+100))
         self.assertIsInstance(error, RuntimeError, repr(error))
         self.assertEqual(str(error), "fixture answer fault")
         self.assertEqual(calls, [first, second])
@@ -4568,7 +4569,7 @@ class TestAnswers(Store):
         self.conn.execute("UPDATE projects SET name = 'local-name' WHERE id = ?", (PROJECT,))
         self.conn.commit()
         self.assertEqual(self.conn.execute(
-            "SELECT name FROM projects WHERE id = ?", ("q",)).fetchone(), ("q",))
+            "SELECT name FROM projects WHERE id = ?", (PROJECT_Q,)).fetchone(), ("q",))
         target = self.submit(draft(to=IMPL.address))
         answered = self.submit(draft(to=IMPL.address))
         self._open(answered)
@@ -4751,7 +4752,7 @@ class TestRepositoryField(Store):
         self.assertNotEqual(row["meta_sha256"], old)
 
     def test_repo_refusals_write_one_row(self):
-        self.conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('only-q', 'q', 'elsewhere')")
+        self.conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('only-q', '{PROJECT_Q}', 'elsewhere')")
         self.conn.commit()
         cases = []
         for kind, needs, verdict in (("PLAN", "none", None), ("SITREP", "none", None),
@@ -4778,7 +4779,7 @@ class TestRepositoryField(Store):
         with self.assertRaises(errors.EngineError) as caught:
             submit.submit(self.conn, ctx, data)
         self.assertEqual(caught.exception.code, "E-REPO-UNKNOWN")
-        self.conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('later-id', 'p', 'later')")
+        self.conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('later-id', '{PROJECT}', 'later')")
         self.conn.commit()
         admitted = submit.submit(self.conn, ctx, data)
         self.assertEqual(self.relay(admitted.relay_id)["repository_id"], "later-id")
@@ -4828,3 +4829,74 @@ class TestRepositoryField(Store):
                 other.rollback()
                 other.close()
                 conn.close()
+
+
+class TestAdmissionOperatorContext(Store):
+    def test_submit_context_operator_default_none(self):
+        self.assertIsNone(self.ctx().operator)
+
+    def test_submit_context_operator_is_typed(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        with self.assertRaises(ValueError):
+            replace(self.ctx(), operator="page")
+        with self.assertRaises(ValueError):
+            replace(self.ctx(), operator=type("Subclass", (OperatorPrincipal,), {})("page"))
+
+    def test_submit_context_operator_passed_unread(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        principal = OperatorPrincipal("page")
+        observed = []
+        def hook(_c, _a, _d, ctx):
+            observed.append(ctx.operator)
+        submit.submit(self.conn, replace(self.ctx(), operator=principal, after_admit=hook), draft())
+        self.assertEqual(observed, [principal])
+        self.assertIs(observed[0], principal)
+
+    def test_system_relay_context_has_no_operator(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        real = submit._admit
+        def hook(c, _a, _d, ctx):
+            submit.file_system_relay(c, ctx, draft(bundle="operator-system"))
+        with mock.patch.object(submit, "_admit", wraps=real) as admit:
+            submit.submit(self.conn, replace(self.ctx(), operator=OperatorPrincipal("page"),
+                                             after_admit=hook), draft())
+        system, = [call for call in admit.call_args_list if call.kwargs.get("_system")]
+        self.assertIsNone(system.args[1].operator)
+
+    def test_unreserved_commit_needs_no_seal(self):
+        from contextlib import ExitStack
+        from relay_engine import approval_seal, approvals
+
+        with ExitStack() as stack:
+            sealed = [stack.enter_context(mock.patch.object(
+                approval_seal, name, side_effect=AssertionError(name)))
+                for name in dir(approval_seal)
+                if not name.startswith("_") and callable(getattr(approval_seal, name))]
+            commit = stack.enter_context(mock.patch.object(approvals, "commit", wraps=approvals.commit))
+            receipt = submit.submit(self.conn, replace(self.ctx(), after_admit=lambda *args: None),
+                                    draft())
+        commit.assert_called_once_with(self.conn)
+        for spy in sealed:
+            spy.assert_not_called()
+        self.assertIsNotNone(self.relay(receipt.relay_id))
+
+    def test_recording_hook_without_chain_refuses_by_engine(self):
+        from relay_engine import approval_seal, approvals, slips
+
+        def hook(c, _a, _d, ctx):
+            approvals.record(c, PROJECT, "slip-revoked", {"slip_id": "fixture"},
+                             custody=ctx.hook_state)
+        ctx = replace(self.ctx(), after_admit=hook, after_rollback=slips.after_rollback,
+                      after_admit_writes=frozenset({"authority_events"}))
+        with (mock.patch.object(approval_seal, "reserve") as reserve,
+              self.assertRaises(errors.EngineError) as caught):
+            submit.submit(self.conn, ctx, draft())
+        reserve.assert_not_called()
+        self.assertEqual(caught.exception.code, "E-ADMISSION-HOOK")
+        self.assertEqual(caught.exception.reservation, None)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM refusals").fetchone(), (1,))
+        for table in ("relays", "slips", "slip_events", "authority_events"):
+            self.assertEqual(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))

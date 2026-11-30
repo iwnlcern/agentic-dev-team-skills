@@ -119,6 +119,7 @@ INVENTORY.update({
     "authority-no-merge": "merge slips are not issued by this build",
     "authority-guardrail": "the guardrail rules are the decider for this effect; this check cannot answer it",
     "authority-fault": "the permission check could not answer; report the fault to the operator",
+    "authority-revoke-undone-notice": "failed; the system undid it and a notice was raised",
     "authority-not-issuer": "only the issuer, the project's orchestrator or the operator can revoke this slip",
 })
 
@@ -129,6 +130,8 @@ CONTEXT_FRAME_MARGIN = 1024 * 1024
 CONTEXT_PAGE_BUDGET = (16 * 1024 * 1024) - CONTEXT_FRAME_MARGIN
 CONTEXT_ENTRY_CAP = 4096
 _CODE_VALUES = {
+    'E-AUTHORITY-STORE-REVERTED',
+    'E-AUTHORITY-RESERVATION-UNRESOLVED',
     'E-AUTHORITY-PROJECT-STOPPED',
     'E-AUTHORITY-CROSS-PROJECT-COMMIT',
     'E-AUTHORITY-SESSION-NOT-CURRENT',

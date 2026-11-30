@@ -133,16 +133,19 @@ from pathlib import Path
 import re
 import sqlite3
 
-from relay_engine import claims, errors, header, queries, slips, submit
+from relay_engine import approvals, claims, errors, header, queries, slips, submit
+from relay_engine.api_principals import OperatorPrincipal
 from relay_engine import addresses
 from relay_engine.tests.test_claims import BodyReader, ClaimStore, CommitFault, REVIEWER, SECOND
-from relay_engine.tests.test_submit import PLANNER, IMPL, ORCH, OTHER, FOREIGN, GIT_STATE, draft
+from relay_engine.tests.test_submit import (
+    PLANNER, IMPL, ORCH, OTHER, FOREIGN, GIT_STATE, PROJECT, PROJECT_Q, draft,
+)
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
 
-MASTER = submit.SeatRef('seat-master', 'v3-master.master-planner', 'master-planner', 'tm', 'p')
-UNRELATED = submit.SeatRef('seat-master-other', 'v3-unrelated.master-planner', 'master-planner', 'tu', 'p')
-QIMPL = submit.SeatRef('seat-q-impl', 'v3-engine.implementer@q', 'implementer', 't9', 'q')
-QREVIEWER = submit.SeatRef('seat-q-reviewer', 'v3.orchestrator-reviewer@q', 'orchestrator-reviewer', 'tq', 'q')
+MASTER = submit.SeatRef('seat-master', 'v3-master.master-planner', 'master-planner', 'tm', PROJECT)
+UNRELATED = submit.SeatRef('seat-master-other', 'v3-unrelated.master-planner', 'master-planner', 'tu', PROJECT)
+QIMPL = submit.SeatRef('seat-q-impl', 'v3-engine.implementer@q', 'implementer', 't9', PROJECT_Q)
+QREVIEWER = submit.SeatRef('seat-q-reviewer', 'v3.orchestrator-reviewer@q', 'orchestrator-reviewer', 'tq', PROJECT_Q)
 
 
 def with_repo(text: str | bytes, name: str = 'bivpak') -> str | bytes:
@@ -166,9 +169,9 @@ class SlipStore(ClaimStore):
     """
     def setUp(self):
         super().setUp()
-        for tid, project, name, level in [('tm', 'p', 'v3-master', 'master'),
-                                           ('tu', 'p', 'v3-unrelated', 'master'),
-                                           ('tq', 'q', 'v3', 'orchestrator')]:
+        for tid, project, name, level in [('tm', PROJECT, 'v3-master', 'master'),
+                                           ('tu', PROJECT, 'v3-unrelated', 'master'),
+                                           ('tq', PROJECT_Q, 'v3', 'orchestrator')]:
             self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
                               " VALUES (?, ?, ?, ?, 1, 'operator')", (tid, project, name, level))
         self.conn.execute("UPDATE team_instances SET parent_instance_id = 'tm' WHERE id = 't1'")
@@ -177,11 +180,11 @@ class SlipStore(ClaimStore):
                               (seat.seat_id, seat.team_instance_id, seat.role))
             self.conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)"
                               " VALUES (?, ?, ?, 'v', 1)", ('o-' + seat.seat_id, seat.seat_id, 'k-' + seat.seat_id))
-        self.conn.execute("INSERT INTO repositories (id, project_id, name) VALUES ('repo-2', 'p', 'other')")
+        self.conn.execute(f"INSERT INTO repositories (id, project_id, name) VALUES ('repo-2', '{PROJECT}', 'other')")
         self.conn.commit()
         original = self.directory.resolve
         def resolve(address, sender):
-            if sender.project_id == 'q':
+            if sender.project_id == PROJECT_Q:
                 candidates = (FOREIGN, QIMPL, QREVIEWER)
                 for seat in candidates:
                     if address in (seat.address, seat.address.partition('@')[0]):
@@ -195,6 +198,8 @@ class SlipStore(ClaimStore):
 
     def ctx(self, sender=PLANNER, **kwargs):
         return replace(super().ctx(sender, **kwargs), after_admit=slips.on_admitted,
+                       after_rollback=slips.after_rollback,
+                       operator=OperatorPrincipal('page') if sender.seat_id == 'operator' else None,
                        after_admit_writes=slips.AFTER_ADMIT_WRITES,
                        after_admit_reads_denied=slips.AFTER_ADMIT_READS_DENIED)
 
@@ -306,9 +311,9 @@ class TestStanding(SlipStore):
         _, _, old = self.build(bundle='replaced', design=False)
         _, _, revoked = self.build(bundle='revoked', design=False)
         self.assertEqual(slips.revoke(self.conn, self.issued(revoked), 'operator', 'stop',
-                                     self.clock).outcome, 'allow')
+                                     self.clock, surface='page').outcome, 'allow')
         _, _, live = self.build(bundle='replaced', design=False)
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         other = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='another',
                                            to=SECOND.address)), operator)
         self.issued(other)
@@ -368,7 +373,7 @@ class TestStanding(SlipStore):
         from relay_engine import restore_cancel
 
         self.build()
-        restore_cancel.cancel_all(self.conn, 'p', 'fixture-job-7', self.clock)
+        restore_cancel.cancel_all(self.conn, PROJECT, 'fixture-job-7', self.clock)
         answer = self.standing()
         self.assertEqual(answer.slips, ())
         self.assertIsNotNone(answer.hold)
@@ -386,7 +391,7 @@ class TestStanding(SlipStore):
 
         for job_id in ('', '\n', 'a\u2028b'):
             with self.subTest(witness='refused-job', job_id=job_id):
-                restore_cancel.cancel_all(self.conn, 'p', job_id, self.clock)
+                restore_cancel.cancel_all(self.conn, PROJECT, job_id, self.clock)
                 answer = self.standing()
                 self.assertEqual(answer.slips, ())
                 self.assertIsNotNone(answer.hold)
@@ -438,7 +443,7 @@ class TestScope(SlipStore):
 
     def test_scope_ref_bound_to_other_seat(self):
         _, _, ours = self.build(bundle='shared', design=False)
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         theirs = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='shared',
                                             to=SECOND.address)), operator)
         self.assertEqual(self.act(seat=SECOND, branch='theirs').slip_id, self.issued(theirs))
@@ -465,7 +470,7 @@ class TestScope(SlipStore):
     def test_scope_ignores_ended_slips(self):
         _, _, issued = self.build()
         self.assertEqual(slips.revoke(self.conn, self.issued(issued), 'operator', 'stop',
-                                     self.clock).outcome, 'allow')
+                                     self.clock, surface='page').outcome, 'allow')
         self.assertIsNone(self.scope(ref='work'))
         self.assertIsNone(self.scope(path='src/file'))
 
@@ -494,7 +499,7 @@ class TestQueries(SlipStore):
         impl = self.issue(request, ORCH)
         self.assertIsNone(self.slip(impl))
         self.code('lineage-incomplete')
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         impl = self.submit(with_repo(draft(kind='IMPL', needs='act', to=IMPL.address, bundle='operator')), operator)
         row = self.conn.execute('SELECT binds FROM slips WHERE issued_in = ?', (impl.relay_id,)).fetchone()
         self.assertTrue(json.loads(row[0])['waived'])
@@ -506,7 +511,7 @@ class TestQueries(SlipStore):
         self.assertEqual(self.act().slip_id, self.slip(valid)[0])
         invalid = self.issue(pc, UNRELATED)
         self.assertIsNone(self.slip(invalid))
-        slips.revoke(self.conn, self.slip(valid)[0], 'operator', 'stop', self.clock)
+        slips.revoke(self.conn, self.slip(valid)[0], 'operator', 'stop', self.clock, surface='page')
         # A fresh fixture without an existing slip shows the failed issuer diagnostic.
         self.conn.close()
         self.setUp()
@@ -539,7 +544,7 @@ class TestQueries(SlipStore):
         self.assertEqual(self.act().outcome, 'allow')
         self.verify(dc, 'must-revise')
         self.code('verification-objected')
-        claims.waive(self.conn, dc.relay_id, 'design', 'operator', 'skip this check', self.clock)
+        claims.waive(self.conn, dc.relay_id, 'design', 'operator', 'skip this check', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_commit_by_planner_passes(self):
@@ -570,7 +575,7 @@ class TestQueries(SlipStore):
         self.assertEqual(self.act(branch='b').outcome, 'allow')
         self.code('slip-invalid', repo='repo-2')
         for sid in (a1id, self.slip(a2)[0]):
-            slips.revoke(self.conn, sid, 'operator', 'stop A', self.clock)
+            slips.revoke(self.conn, sid, 'operator', 'stop A', self.clock, surface='page')
         self.assertIn('revoked', self.code('slip-invalid', branch='a').reason)
         self.assertEqual(self.act(branch='b').outcome, 'allow')
 
@@ -803,7 +808,7 @@ class TestQueries(SlipStore):
         held = self.code('slip-invalid', seat=SECOND, branch='owned')
         self.assertIn('seat', held.reason)
         self.assertEqual(held.slip_id, sid)
-        slips.revoke(self.conn, sid, 'operator', 'stop', self.clock)
+        slips.revoke(self.conn, sid, 'operator', 'stop', self.clock, surface='page')
         self.assertIn('revoked', self.code('slip-invalid').reason)
 
     def test_merge_kinds_have_no_slip(self):
@@ -835,11 +840,11 @@ class TestQueries(SlipStore):
         _, _, impl = self.build(); sid = self.slip(impl)[0]
         self.conn.execute('BEGIN IMMEDIATE'); before = self.conn.total_changes
         with self.assertRaises(ValueError):
-            slips.revoke(self.conn, sid, 'operator', 'stop', self.clock)
+            slips.revoke(self.conn, sid, 'operator', 'stop', self.clock, surface='page')
         self.assertEqual(self.conn.total_changes, before); self.assertTrue(self.conn.in_transaction)
         self.conn.rollback()
-        with self.assertRaises(sqlite3.DatabaseError):
-            slips.revoke(CommitFault(self.conn), sid, 'operator', 'stop', self.clock)
+        with self.assertRaises(approvals.OutcomeUnknown):
+            slips.revoke(CommitFault(self.conn), sid, 'operator', 'stop', self.clock, surface='page')
         self.assertFalse(self.conn.in_transaction)
         self.assertEqual(self.conn.execute('SELECT state FROM slips WHERE id = ?', (sid,)).fetchone()[0], 'live')
         self.assertEqual(self.conn.execute('SELECT count(*) FROM slip_events WHERE slip_id = ?', (sid,)).fetchone()[0], 1)
@@ -867,32 +872,6 @@ class TestQueries(SlipStore):
         held = self.code('verification-pending')
         self.assertEqual(held.slip_id, self.slip(impl)[0]); self.assertEqual(held.revision, 1)
         self.assertIsNone(missing.slip_id)
-
-    def test_no_direct_authority_rows(self):
-        tables = {'slips', 'slip_events', 'branch_bindings', 'reviewer_assignments',
-                  'verification_requests', 'waivers', 'relays', 'edges', 'snapshots', 'recipients'}
-        pattern = re.compile(r'^\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', re.I)
-        for name in ('test_claims.py', 'test_slips.py', 'test_authority_v3.py', 'lineage_tier.py'):
-            path = Path(__file__).with_name(name)
-            self.assertTrue(path.is_file(), 'missing Authority fixture module: ' + name)
-            for node in ast.walk(ast.parse(path.read_text())):
-                if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                    match = pattern.match(node.value)
-                    self.assertFalse(match and match.group(1).lower() in tables, (name, node.lineno))
-        # The shared setup helper, run as a fixture, writes only identity tables.
-        written = set()
-        connect = sqlite3.connect
-        def traced(*args, **kwargs):
-            conn = connect(*args, **kwargs)
-            conn.set_trace_callback(lambda sql: written.update(m.group(1).lower() for m in [pattern.match(sql)] if m))
-            return conn
-        fixture = TestQueries('test_commit_without_slip')
-        with mock.patch.object(sqlite3, 'connect', side_effect=traced):
-            fixture.setUp()
-        fixture.doCleanups()
-        self.assertTrue(written)
-        self.assertLessEqual(written, {'schema_version', 'projects', 'team_instances', 'seats',
-                                       'seat_occupants', 'repositories'})
 
 
 def sha(data):
@@ -1131,14 +1110,14 @@ class TestErratum3(SlipStore):
         self.assertIsNotNone(rule, 'slips.COMMIT_ROLE_RULE is not defined')
         self.assertEqual(set(rule), set(addresses.ROLE_WORDS))
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('tr', 'p', 'v3-roster', 'pair', 1, 'operator'),"
-                          " ('tz', 'p', 'v3-unlisted', 'pair', 1, 'operator')")
+                          f" VALUES ('tr', '{PROJECT}', 'v3-roster', 'pair', 1, 'operator'),"
+                          f" ('tz', '{PROJECT}', 'v3-unlisted', 'pair', 1, 'operator')")
         roster = {}
         for role in sorted(addresses.ROLE_WORDS) + ['unlisted-role']:
             # An unlisted role word cannot appear in a TO address (E-ADDRESS), so that seat is
             # reached through a parseable address whose directory entry is that seat.
             team, address = ('tz', 'v3-unlisted.implementer') if role == 'unlisted-role' else ('tr', 'v3-roster.' + role)
-            seat = submit.SeatRef('seat-roster-' + role, address, role, team, 'p')
+            seat = submit.SeatRef('seat-roster-' + role, address, role, team, PROJECT)
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state) VALUES (?, ?, ?, 'occupied')",
                               (seat.seat_id, team, role))
             self.conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)"
@@ -1148,7 +1127,7 @@ class TestErratum3(SlipStore):
         resolve = self.directory.resolve
         self.directory.resolve = lambda address, sender: next(
             (seat for seat in roster.values() if seat.address == address), None) or resolve(address, sender)
-        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.build()
         self.assertEqual(self.act(branch='bound').outcome, 'allow')
         planners = {'planner', 'orchestrator-planner', 'master-planner', 'domain-planner'}
@@ -1245,7 +1224,7 @@ class TestErratum3(SlipStore):
         self.plan.write_bytes(b'plan Y\n')
         objection = self.answer(self.ask('plan', base, self.plan), 'must-revise', self.plan,
                                 cc=self.issuers + ', operator')
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         impl = self.submit(with_repo(draft(kind='IMPL', needs='act', parent=objection.relay_id, to=IMPL.address)), operator)
         self.assertIn('objected:' + str(self.plan), self.binds(impl)['waived'])
         # Erratum 5 r4 S3: B2's plan-lock waiver stays beside it (erratum 4 r3 R2).
@@ -1417,7 +1396,7 @@ class TestErratum5(SlipStore):
         self.assertEqual(self.act().slip_id, self.issued(impl))
 
     def test_operator_slip_checks_verification(self):
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         def lineage():
             _, dc = self.designed()
             approval = self.answer(self.ask('plan', dc, self.plan), 'approve', self.plan,
@@ -1435,7 +1414,7 @@ class TestErratum5(SlipStore):
         approval, impl = lineage()
         self.verify(approval, 'must-revise')
         self.code('verification-objected')
-        claims.waive(self.conn, approval.relay_id, 'plan', 'operator', 'the operator accepts this plan', self.clock)
+        claims.waive(self.conn, approval.relay_id, 'plan', 'operator', 'the operator accepts this plan', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
         self.assertEqual(self.act().slip_id, self.issued(impl))
 
@@ -1828,7 +1807,7 @@ class TestTask4PlainReview(SlipStore):
     def test_verification_reply_decides_nothing(self):
         # RV-M3: H verifies a claim, but its reply must not object an unrelated p.
         # The fresh delegation and q claim descend from H's verification reply.
-        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock, surface='page')
         original = self.approved('plan', parent=self.go().relay_id)
         path = self.plan.with_name('verification-p.md')
         path.write_bytes(b'undecided p\n')
@@ -1874,7 +1853,7 @@ class TestTask4PlainReview(SlipStore):
         # RR-M1: no reviewer must hold the claim, never refuse admission.
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
                           " opened_by, closed_at)"
-                          " VALUES ('closed-reviewer-team', 'p', 'closed-reviewer', 'orchestrator',"
+                          f" VALUES ('closed-reviewer-team', '{PROJECT}', 'closed-reviewer', 'orchestrator',"
                           " 1, 'operator', 2)")
         self.conn.execute("UPDATE seats SET team_instance_id = 'closed-reviewer-team' WHERE id = ?",
                           (REVIEWER.seat_id,))
@@ -1887,10 +1866,10 @@ class TestTask4PlainReview(SlipStore):
         issued = self.issue(claim)
         held = self.code('verification-pending')
         self.assertEqual(held.unblocker, 'operator')
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive missing reviewer', self.clock)
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive missing reviewer', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
         self.assertEqual(self.act().slip_id, self.issued(issued))
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.request(claim), (None, None))
         current = self.approved('plan', parent=claim.relay_id)
         self.assertEqual(self.request(current)[1], SECOND.seat_id)
@@ -1903,7 +1882,7 @@ class TestTask4PlainReview(SlipStore):
         first = self.approved('plan', parent=self.go().relay_id)
         self.assertEqual(self.request(first), (None, None))
         self.issue(first)
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         current = self.approved('plan', parent=first.relay_id)
         issued = self.issue(current)
         self.assertIn(('plan', current.relay_id), self.claim_artifacts(issued, 'plan'))
@@ -1920,15 +1899,15 @@ class TestTask4PlainReview(SlipStore):
         team = 't5-' + state + ('-objected' if verdict else '-pending')
         name = 'reviewer-' + team
         old = submit.SeatRef('s-' + team, name + '.orchestrator-reviewer',
-                             'orchestrator-reviewer', team, 'p')
+                             'orchestrator-reviewer', team, PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES (?, 'p', ?, 'orchestrator', 1, 'operator')", (team, name))
+                          f" VALUES (?, '{PROJECT}', ?, 'orchestrator', 1, 'operator')", (team, name))
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (old.seat_id, team))
         self.conn.commit()
         original = self.directory.resolve
         self.directory.resolve = lambda address, sender: old if address == old.address else original(address, sender)
-        claims.assign_reviewer(self.conn, 't1', old.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', old.seat_id, 'operator', self.clock, surface='page')
         claim = self.approved('plan', parent=self.go(bundle=team).relay_id, bundle=team)
         self.assertEqual(self.request(claim)[1], old.seat_id)
         if verdict:
@@ -1940,14 +1919,14 @@ class TestTask4PlainReview(SlipStore):
             self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (old.seat_id,))
         next_team, next_name = team + '-new', name if state == 'closed' else name + '-new'
         current = submit.SeatRef('s-' + next_team, next_name + '.orchestrator-reviewer',
-                                 'orchestrator-reviewer', next_team, 'p')
+                                 'orchestrator-reviewer', next_team, PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES (?, 'p', ?, 'orchestrator', 3, 'operator')", (next_team, next_name))
+                          f" VALUES (?, '{PROJECT}', ?, 'orchestrator', 3, 'operator')", (next_team, next_name))
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (current.seat_id, next_team))
         self.conn.commit()
         self.directory.resolve = lambda address, sender: current if address == current.address else original(address, sender)
-        claims.assign_reviewer(self.conn, 't1', current.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', current.seat_id, 'operator', self.clock, surface='page')
         return claim, issued, current
 
     def test_closed_reviewer_claim_reads_as_no_reviewer(self):
@@ -2001,9 +1980,9 @@ class TestTask4PlainReview(SlipStore):
         self.assertEqual(self.conn.execute('SELECT state FROM slips WHERE id = ?',
                                            (direct_slip,)).fetchone()[0], 'live')
         # A new open issuer can delegate on the retained lineage without changing it.
-        fresh = submit.SeatRef('new-orch', 'new.orchestrator-planner', ORCH.role, 'new-orch-team', 'p')
+        fresh = submit.SeatRef('new-orch', 'new.orchestrator-planner', ORCH.role, 'new-orch-team', PROJECT)
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('new-orch-team', 'p', 'new', 'orchestrator', 3, 'operator')")
+                          f" VALUES ('new-orch-team', '{PROJECT}', 'new', 'orchestrator', 3, 'operator')")
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, ?, 'occupied')", (fresh.seat_id, fresh.team_instance_id, fresh.role))
         self.conn.commit()
@@ -2356,7 +2335,7 @@ class TestRuleH(SlipStore):
     def digest_objection_fixture(self, case, *, pending_holder=False):
         """An off-lineage claim and a real slip binding its bytes by digest."""
         claims.assign_reviewer(self.conn, SECOND.team_instance_id, REVIEWER.seat_id,
-                               'operator', self.clock)
+                               'operator', self.clock, surface='page')
         if case == 'git':
             clean_git_environment(self)
             repo = Repo({'p.md': 'p X\n'})
@@ -2428,7 +2407,7 @@ class TestRuleH(SlipStore):
         expected = []
         for path in (q, p):
             _, statements = traced(lambda: claims.standing_objection(
-                self.conn, 'p', str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+                self.conn, PROJECT, str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
             self.assertEqual(len(statements), 3, statements)
             expected.extend(statements)
         self.conn.execute('BEGIN IMMEDIATE')
@@ -2510,8 +2489,8 @@ class TestRuleH(SlipStore):
                         self.submit(draft(to=FOREIGN.address), FOREIGN)
                     highest = {project: handle for project, handle in self.conn.execute(
                         'SELECT project_id, max(handle) FROM relays GROUP BY project_id')}
-                    self.assertGreater(highest['q'], highest['p'])
-                    claims.waive(self.conn, foreign.relay_id, 'plan', 'operator', 'foreign', self.clock)
+                    self.assertGreater(highest[PROJECT_Q], highest[PROJECT])
+                    claims.waive(self.conn, foreign.relay_id, 'plan', 'operator', 'foreign', self.clock, surface='page')
                     self.assertEqual(self.act().outcome, 'held')
                 else:
                     self.verify(foreign, 'must-revise', sender=QREVIEWER)
@@ -2534,24 +2513,24 @@ class TestRuleH(SlipStore):
         _, first, _ = self.build(design=False)
         newer = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         self.verify(newer, 'must-revise')
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'later waiver', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'later waiver', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_newest_waiver_sets_the_frontier(self):
         # H-MIN-FRONTIER: the later of two waivers lifts the intervening objection.
         _, first, _ = self.build(design=False)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'first waiver', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'first waiver', self.clock, surface='page')
         second = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         self.verify(second, 'must-revise')
         third = self.answer(self.requested('P', second, self.plan), 'approve', self.plan)
-        claims.waive(self.conn, third.relay_id, 'plan', 'operator', 'last waiver', self.clock)
+        claims.waive(self.conn, third.relay_id, 'plan', 'operator', 'last waiver', self.clock, surface='page')
         self.assertEqual(self.act().outcome, 'allow')
 
     def test_newest_of_two_standing_objections_is_named(self):
         # H-OLDEST: name the newest standing review across two different seats.
         _, first, _ = self.build(design=False)
         self.verify(first, 'must-revise')
-        claims.assign_reviewer(self.conn, IMPL.team_instance_id, SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, IMPL.team_instance_id, SECOND.seat_id, 'operator', self.clock, surface='page')
         second = self.answer(self.requested('P', first, self.plan), 'approve', self.plan)
         newest = self.verify(second, 'human-decision-required', sender=SECOND)
         answer = self.code('verification-objected')
@@ -2594,7 +2573,7 @@ class TestRuleH(SlipStore):
         # M2: an older waiver cannot dismiss a later objection.
         p = self.file('p.md', b'p X\n')
         first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock, surface='page')
         newer = self.answer(self.requested('P', first, p), 'approve', p)
         self.verify(newer, 'must-revise')
         self.issue(newer)
@@ -2611,7 +2590,7 @@ class TestRuleH(SlipStore):
         objection_time = self.conn.execute('SELECT created_at FROM relays WHERE id = ?',
                                            (objection.relay_id,)).fetchone()[0]
         self.assertLessEqual(self.clock, objection_time)
-        claims.waive(self.conn, newer.relay_id, 'plan', 'operator', 'waive newer', self.clock)
+        claims.waive(self.conn, newer.relay_id, 'plan', 'operator', 'waive newer', self.clock, surface='page')
         self.issue(newer)
         self.assertEqual(self.act().outcome, 'allow')
 
@@ -2648,7 +2627,7 @@ class TestRuleH(SlipStore):
                     self.setUp()
                 p = self.file('p.md', b'p X\n')
                 first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-                claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock)
+                claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive first', self.clock, surface='page')
                 newer = self.answer(self.requested('P', first, p), 'approve', p)
                 objection = self.verify(newer, 'must-revise')
                 self.issue(newer)
@@ -2698,7 +2677,7 @@ class TestRuleH(SlipStore):
         # H-OWN: later verdicts on the waived claim cannot stand.
         p = self.file('p.md', b'p X\n')
         first = self.answer(self.requested('P', self.go(), p), 'approve', p)
-        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive', self.clock)
+        claims.waive(self.conn, first.relay_id, 'plan', 'operator', 'waive', self.clock, surface='page')
         self.verify(first, 'must-revise')
         issued = self.issue(first)
         self.assertEqual(self.act().outcome, 'allow')
@@ -2726,7 +2705,7 @@ class TestRuleH(SlipStore):
                 expected_h = []
                 for path in paths:
                     _, statements = traced(lambda: claims.standing_objection(
-                        self.conn, 'p', str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
+                        self.conn, PROJECT, str(path), hashlib.sha256(path.read_bytes()).hexdigest()))
                     self.assertEqual(len(statements), 3, statements)
                     expected_h.extend(statements)
                 _, expected_state = traced(lambda: claims.verification_state(self.conn, claim.relay_id))
@@ -2799,7 +2778,7 @@ class TestSupersede(SlipStore):
         _, _, other_bundle = self.build(bundle='other', design=False)
         _, claim, _ = self.build(bundle='same', design=False, issue=False)
         other_repo = self.issue(claim, repo='other', git_state=replace(GIT_STATE, repository_id='repo-2'))
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         other_seat = self.submit(with_repo(draft(kind='IMPL', needs='act', bundle='same',
                                        to=SECOND.address)), operator)
         saved = [self.issued(r) for r in (other_bundle, other_repo, other_seat)]
@@ -2887,7 +2866,7 @@ class TestRepositoryRule(SlipStore):
                     rid = self.submit(draft(kind='IMPL', needs='none', parent=claim.relay_id,
                                             to=IMPL.address)).relay_id
                 else:
-                    self.clock = self.conn.execute("SELECT max(created_at) + 1 FROM relays WHERE project_id='p'").fetchone()[0]
+                    self.clock = self.conn.execute(f"SELECT max(created_at) + 1 FROM relays WHERE project_id='{PROJECT}'").fetchone()[0]
                     relay = imports.ImportedRelay(
                         created_at=self.clock, kind=kind, verdict=None, subject='Imported go-ahead',
                         sender=PLANNER.seat_id, sender_role=PLANNER.role,
@@ -2897,7 +2876,7 @@ class TestRepositoryRule(SlipStore):
                         header_sha256=hashlib.sha256(b'').hexdigest())
                     self.conn.execute('BEGIN IMMEDIATE')
                     try:
-                        rid = imports.import_relay_step(self.conn, 'p', relay, marked_at_ms=self.clock)
+                        rid = imports.import_relay_step(self.conn, PROJECT, relay, marked_at_ms=self.clock)
                         self.conn.execute('INSERT INTO imported_relays (relay_id, root_uuid, seq, stamp, zone,'
                                           ' utc_offset_s, rendered_path, origin, headers_json, source_sha256,'
                                           ' delivery_marked_at) VALUES (?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)',
@@ -2933,7 +2912,7 @@ class TestNoBundle(SlipStore):
             header_bytes=0, header_sha256=hashlib.sha256(b'').hexdigest())
         with self.conn:
             self.conn.execute('BEGIN IMMEDIATE')
-            relay_id = imports.import_relay_step(self.conn, 'p', historical,
+            relay_id = imports.import_relay_step(self.conn, PROJECT, historical,
                                                 marked_at_ms=self.clock)
             self.conn.execute(
                 'INSERT INTO imported_relays (relay_id, root_uuid, seq, stamp, zone,'
@@ -2944,71 +2923,6 @@ class TestNoBundle(SlipStore):
         self.assertEqual(self.conn.execute('SELECT bundle_id FROM relays WHERE id = ?',
                                            (relay_id,)).fetchone(), (None,))
         return relay_id
-
-    def test_no_bundle_refused(self):
-        for arm in ('non-claim', 'review', 'impl'):
-            with self.subTest(arm=arm):
-                fixture = TestNoBundle()
-                try:
-                    fixture.setUp()
-                    parent = fixture.imported_parent()
-                    conn = fixture.conn
-                    if arm in ('non-claim', 'review'):
-                        refs = ('file:' + str(fixture.plan),)
-                        request = fixture.submit(draft(kind='PLAN', needs='review',
-                                                       to=IMPL.address, parent=parent, refs=refs))
-                        self.assertEqual(conn.execute('SELECT bundle_id FROM relays WHERE id = ?',
-                                                      (request.relay_id,)).fetchone(), (None,))
-                        if arm == 'non-claim':
-                            continue
-
-                        def slots():
-                            lock = conn.execute(
-                                'SELECT locked_by FROM snapshots WHERE relay_id = ?',
-                                (request.relay_id,)).fetchall()
-                            answer = conn.execute(
-                                "SELECT answered_by FROM recipients WHERE relay_id = ? "
-                                "AND seat_id = ? AND role = 'to'",
-                                (request.relay_id, IMPL.seat_id)).fetchone()
-                            return lock, answer
-
-                        self.assertEqual(slots(), ([(None,)], (None,)))
-                        with self.assertRaises(errors.EngineError) as caught:
-                            fixture.submit(draft(kind='PLAN-REVIEW', verdict='approve',
-                                                 parent=request.relay_id, to=PLANNER.address,
-                                                 refs=refs), IMPL)
-                        error = caught.exception
-                        self.assertEqual(error.code, 'E-AUTHORITY-NO-BUNDLE',
-                                         f'kind={error.params.get("kind")}')
-                        self.assertEqual(slots(), ([(None,)], (None,)))
-                        self.assertIsNone(conn.execute(
-                            "SELECT 1 FROM verification_requests LIMIT 1").fetchone())
-                        self.assertIsNone(conn.execute(
-                            "SELECT 1 FROM relays WHERE kind = 'PLAN-REVIEW' "
-                            "OR (kind = 'REVIEW' AND sender_special = 'system')").fetchone())
-                        self.assertIsNotNone(conn.execute(
-                            "SELECT 1 FROM relays WHERE id = ? AND kind = 'PLAN'",
-                            (request.relay_id,)).fetchone())
-                    else:
-                        tables = ('slips', 'slip_events', 'restore_refusals')
-
-                        def counts():
-                            return tuple(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-                                         for table in tables)
-
-                        before = counts()
-                        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
-                        data = draft(kind='IMPL', needs='act', to=IMPL.address, parent=parent)
-                        with self.assertRaises(errors.EngineError) as caught:
-                            fixture.submit(with_repo(data), operator)
-                        error = caught.exception
-                        self.assertEqual(error.code, 'E-AUTHORITY-NO-BUNDLE',
-                                         f'kind={error.params.get("kind")}')
-                        self.assertIsNone(conn.execute(
-                            "SELECT 1 FROM relays WHERE kind = 'IMPL'").fetchone())
-                        self.assertEqual(counts(), before)
-                finally:
-                    fixture.doCleanups()
 
     def test_no_bundle_catalogue(self):
         from relay_engine import strings
@@ -3041,6 +2955,7 @@ class TestAnswerCodesR22(unittest.TestCase):
             'merge-flag-refused': 'deny', 'hook-bypass': 'deny',
             'hook-disable': 'deny', 'key-file-read': 'deny',
             'operator-endpoint': 'deny', 'operator-only': 'deny',
+            'store-reverted': 'held', 'reservation-unresolved': 'held',
             'checkout-unregistered': 'deny',
         }
         self.assertEqual(slips.ANSWER_CODES,
@@ -3207,3 +3122,102 @@ class TestAnswerReasonInventory(unittest.TestCase):
         for node in returns:
             self.assertTrue(restore_render(node.value),
                             f'slips.py:{node.lineno}: _restore_reason must return an inventory render')
+
+
+class TestAuthoritySetupTrace(unittest.TestCase):
+    def test_no_direct_authority_rows(self):
+        tables = {'slips', 'slip_events', 'branch_bindings', 'reviewer_assignments',
+                  'verification_requests', 'verification_answers', 'waivers', 'relays', 'edges', 'snapshots', 'recipients',
+                  'approval_chains', 'authority_events'}
+        pattern = re.compile(r'^\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', re.I)
+        for name in ('test_claims.py', 'test_slips.py', 'test_authority_v3.py', 'lineage_tier.py',
+                     'test_records_core.py', 'test_records_commit.py', 'test_records_custody.py',
+                     'test_records_slips.py', 'test_records_claims.py', 'test_records_settlement.py'):
+            path = Path(__file__).with_name(name)
+            self.assertTrue(path.is_file(), 'missing Authority fixture module: ' + name)
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    match = pattern.match(node.value)
+                    self.assertFalse(match and match.group(1).lower() in tables, (name, node.lineno))
+        # The shared setup helper, run as a fixture, writes only identity tables.
+        written = set()
+        connect = sqlite3.connect
+        def traced(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            conn.set_trace_callback(lambda sql: written.update(m.group(1).lower() for m in [pattern.match(sql)] if m))
+            return conn
+        fixture = TestQueries('test_commit_without_slip')
+        with mock.patch.object(sqlite3, 'connect', side_effect=traced):
+            fixture.setUp()
+        fixture.doCleanups()
+        self.assertTrue(written)
+        self.assertLessEqual(written, {'schema_version', 'projects', 'team_instances', 'seats',
+                                       'seat_occupants', 'repositories',
+                                       'approval_chains', 'authority_events'})
+
+
+class TestNoBundleAdmission(unittest.TestCase):
+    def test_no_bundle_refused(self):
+        for arm in ('non-claim', 'review', 'impl'):
+            with self.subTest(arm=arm):
+                fixture = TestNoBundle()
+                try:
+                    fixture.setUp()
+                    parent = fixture.imported_parent()
+                    conn = fixture.conn
+                    if arm in ('non-claim', 'review'):
+                        refs = ('file:' + str(fixture.plan),)
+                        request = fixture.submit(draft(kind='PLAN', needs='review',
+                                                       to=IMPL.address, parent=parent, refs=refs))
+                        self.assertEqual(conn.execute('SELECT bundle_id FROM relays WHERE id = ?',
+                                                      (request.relay_id,)).fetchone(), (None,))
+                        if arm == 'non-claim':
+                            continue
+
+                        def slots():
+                            lock = conn.execute(
+                                'SELECT locked_by FROM snapshots WHERE relay_id = ?',
+                                (request.relay_id,)).fetchall()
+                            answer = conn.execute(
+                                "SELECT answered_by FROM recipients WHERE relay_id = ? "
+                                "AND seat_id = ? AND role = 'to'",
+                                (request.relay_id, IMPL.seat_id)).fetchone()
+                            return lock, answer
+
+                        self.assertEqual(slots(), ([(None,)], (None,)))
+                        with self.assertRaises(errors.EngineError) as caught:
+                            fixture.submit(draft(kind='PLAN-REVIEW', verdict='approve',
+                                                 parent=request.relay_id, to=PLANNER.address,
+                                                 refs=refs), IMPL)
+                        error = caught.exception
+                        self.assertEqual(error.code, 'E-AUTHORITY-NO-BUNDLE',
+                                         f'kind={error.params.get("kind")}')
+                        self.assertEqual(slots(), ([(None,)], (None,)))
+                        self.assertIsNone(conn.execute(
+                            "SELECT 1 FROM verification_requests LIMIT 1").fetchone())
+                        self.assertIsNone(conn.execute(
+                            "SELECT 1 FROM relays WHERE kind = 'PLAN-REVIEW' "
+                            "OR (kind = 'REVIEW' AND sender_special = 'system')").fetchone())
+                        self.assertIsNotNone(conn.execute(
+                            "SELECT 1 FROM relays WHERE id = ? AND kind = 'PLAN'",
+                            (request.relay_id,)).fetchone())
+                    else:
+                        tables = ('slips', 'slip_events', 'restore_refusals')
+
+                        def counts():
+                            return tuple(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+                                         for table in tables)
+
+                        before = counts()
+                        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
+                        data = draft(kind='IMPL', needs='act', to=IMPL.address, parent=parent)
+                        with self.assertRaises(errors.EngineError) as caught:
+                            fixture.submit(with_repo(data), operator)
+                        error = caught.exception
+                        self.assertEqual(error.code, 'E-AUTHORITY-NO-BUNDLE',
+                                         f'kind={error.params.get("kind")}')
+                        self.assertIsNone(conn.execute(
+                            "SELECT 1 FROM relays WHERE kind = 'IMPL'").fetchone())
+                        self.assertEqual(counts(), before)
+                finally:
+                    fixture.doCleanups()

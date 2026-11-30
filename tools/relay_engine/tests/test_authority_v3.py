@@ -6,11 +6,12 @@ import sqlite3
 import threading
 from unittest import mock
 
-from relay_engine import authority, slips
+from relay_engine import approvals, authority, slips
 from relay_engine.tests import test_authority as legacy_tests
 from relay_engine.tests.test_slips import SlipStore
 from relay_engine.tests.test_claims import SECOND
 from relay_engine.tests.test_submit import IMPL
+from relay_engine.tests.test_submit import PROJECT
 
 
 class TestAuthorityV3(SlipStore):
@@ -26,14 +27,14 @@ class TestAuthorityV3(SlipStore):
         self.assertEqual((allowed.outcome, allowed.code, allowed.slip_id, allowed.revision),
                          ('allow', None, sid, 1))
         self.assertTrue(self.conn.in_transaction)
-        self.conn.commit()
+        approvals.commit(self.conn)
         self.conn.execute('BEGIN IMMEDIATE')
         missing = self.entry(SECOND, branch='missing')
         self.assertEqual((missing.outcome, missing.code), ('deny', 'authority.slip-missing'))
         self.assertTrue(missing.reason)
         self.assertTrue(missing.unblocker)
         self.conn.commit()
-        slips.revoke(self.conn, sid, 'operator', 'stop', self.clock)
+        slips.revoke(self.conn, sid, 'operator', 'stop', self.clock, surface='page')
         self.conn.execute('BEGIN IMMEDIATE')
         revoked = self.entry()
         self.assertEqual((revoked.outcome, revoked.code, revoked.slip_id),
@@ -173,6 +174,10 @@ class TestAuthorityV3(SlipStore):
             authority.act_entry(closed, IMPL.seat_id, slips.Effect('commit', 'repo-1', 'work'), self.clock)
 
     def test_act_entry_leaves_commit_to_caller(self):
+        from relay_engine.tests.test_records_slips import attach_renderer
+
+        ledger = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
+        attach_renderer(self, PROJECT, ledger)
         self.build()
         self.conn.execute('BEGIN IMMEDIATE')
         self.assertEqual(self.entry().outcome, 'allow')
@@ -183,8 +188,32 @@ class TestAuthorityV3(SlipStore):
         self.conn.execute('BEGIN IMMEDIATE')
         self.assertEqual(self.entry().outcome, 'allow')
         self.assertTrue(self.conn.in_transaction)
-        self.conn.commit()
+        approvals.commit(self.conn)
         self.assertEqual(self.conn.execute('SELECT count(*) FROM branch_bindings').fetchone()[0], 1)
+
+    def test_act_entry_post_release_fault_rolls_back_caller_rows(self):
+        from relay_engine import approvals
+        from relay_engine.tests import records_seal
+
+        self.conn = records_seal.bind_real_seal(self, self.conn)
+        self.build()
+        self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            self.conn.execute('INSERT INTO repositories (id, project_id, name) VALUES (?, ?, ?)',
+                              ('post-release-marker', PROJECT, 'post-release-marker'))
+            def post_release(*args, **kwargs):
+                self.assertEqual(self.conn.execute('SELECT count(*) FROM branch_bindings').fetchone(), (1,))
+                raise approvals.RecordsFault('fixture.post-release-fault')
+            with mock.patch.object(approvals, 'record', side_effect=post_release) as record:
+                answer = self.entry(branch='post-release')
+            record.assert_called_once()
+            self.assertEqual((answer.outcome, answer.code), ('held', 'authority.check-unavailable'))
+            self.assertTrue(self.conn.in_transaction)
+        finally:
+            self.conn.rollback()
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM repositories WHERE id='post-release-marker'").fetchone(), (0,))
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM branch_bindings').fetchone(), (0,))
 
     def test_act_entry_fault_rolls_back_own_writes(self):
         self.build()
@@ -195,7 +224,7 @@ class TestAuthorityV3(SlipStore):
                 try:
                     marker = 'marker-' + mode
                     self.conn.execute('INSERT INTO repositories (id, project_id, name) VALUES (?, ?, ?)',
-                                      (marker, 'p', marker))
+                                      (marker, PROJECT, marker))
                     witnessed = []
                     def after_real(*args, **kwargs):
                         answer = real(*args, **kwargs)
@@ -230,7 +259,7 @@ class TestAuthorityV3(SlipStore):
         with mock.patch.object(slips, 'act', side_effect=guarded):
             self.assertEqual(self.entry().outcome, 'allow')
         self.assertTrue(self.conn.in_transaction)
-        self.conn.commit()
+        approvals.commit(self.conn)
         # The caller's access is restored when the entry's read guard exits.
         self.assertTrue(self.conn.execute('SELECT body FROM bodies LIMIT 1').fetchone())
 

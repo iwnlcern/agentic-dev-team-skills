@@ -33,7 +33,7 @@ _SHAPES = {
                       "console launch page shape under runtime bases"),
     "operator-endpoint": ("relay answer", "relay prompt-record", "adt console open --print",
                           "bridge call address in command text or url input"),
-    "operator-only": ("adt engine stop", "adt engine configure", "relay engine off", "relay team open",
+    "operator-only": ("adt engine stop", "relay engine off", "relay team open",
                       "adt engine start", "adt engine update", "adt engine install",
                       "adt checkout register", "adt checkout unregister", "adt seat unseat"),
     "hook-disable": ("persistent kit hook disabling write",),
@@ -53,7 +53,6 @@ _CONSOLE_VALUE_OPTIONS = frozenset(
 )
 _SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
 _ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_CONFIGURE = re.compile(r"(?<![\w.-])adt['\"]*\s+['\"]*engine['\"]*\s+['\"]*configure(?![\w./-])")
 _MUTATIONS = re.compile(r"\b(?:mergePullRequest|updateRef|updateRefs|mergeBranch|"
                         r"createCommitOnBranch|deleteRef|enqueuePullRequest|enablePullRequestAutoMerge)\s*\(")
 
@@ -96,14 +95,13 @@ def table() -> dict:
     return {
         "design": "DD-v3-authority-20261104-r22",
         "protected_refs": ["refs/heads/main"],
-        "refused_paths": ["frank operator key", "Jev key", "prompt-hook key", "other seat keys"],
+        "refused_paths": ["frank operator key", "prompt-hook key", "other seat keys", "approval-seal folder"],
         "refused_path_shapes": {"console launch page": f"<base>/<16 lowercase hex>/{LAUNCH_PAGE}"},
         "flags": {"values": ["pinned", "auto", "admin", "unparsed", "compound"],
                   "unresolved_target": "refuse-or-resolve"},
         # Platform's final names retain distinct stop and restart-request semantics.
         "operator_commands": {"stop": [["adt", "engine", "stop"]],
                               "restart": [["adt", "engine", "restart"]],
-                              "configure": [["adt", "engine", "configure"]],
                               "start": [["adt", "engine", "start"]],
                               "update": [["adt", "engine", "update"]],
                               "install": [["adt", "engine", "install"]],
@@ -542,9 +540,7 @@ def _unparsed(text: str, paths: Sequence[str]) -> Match | None:
     path = _refused(text, paths)
     if path:
         return Match("key-file-read", path=path, flags=frozenset({"unparsed"}))
-    if _CONFIGURE.search(text):
-        effect = "operator-only"
-    elif re.search(r"\bgh\b.*\bpr\b.*\bmerge\b", text, re.S):
+    if re.search(r"\bgh\b.*\bpr\b.*\bmerge\b", text, re.S):
         effect = "pr-merge"
     elif re.search(r"\bgh\s+(?:repo\s+sync|(?:extension\s+exec\s+)?stack\s+merge)\b", text):
         effect = "api-ref-write"
@@ -737,18 +733,11 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
         if args[:2] in (["engine", "off"], ["team", "open"], ["team", "open-next"]):
             return Match("operator-only")
     if any([program, *args[:len(row) - 1]] == row
-           for name in ("stop", "configure", "start", "update", "install", "checkout_register", "checkout_unregister", "unseat") for row in table()["operator_commands"][name]):
+           for name in ("stop", "start", "update", "install", "checkout_register", "checkout_unregister", "unseat") for row in table()["operator_commands"][name]):
         return Match("operator-only")
     if any([program, *args[:len(row) - 1]] == row for row in table()["operator_commands"]["seat_claim"]):
         return Match("top-seat-init")
-    fallback = " ".join(words)
-    if program in ("rg", "grep"):
-        options, positional = _arguments(args, {"-e": "pattern", "--regexp": "pattern"})
-        if set(options) <= {"-n", "-F", "pattern"} and ("pattern" in options or positional):
-            # Only these known data arguments suppress configure; other named
-            # effects and unknown/command-bearing options retain their fallback.
-            fallback = _CONFIGURE.sub("__adt_pattern_data__", fallback)
-    return _unparsed(fallback, paths) if program not in (
+    return _unparsed(" ".join(words), paths) if program not in (
         "git", "gh", "relay", "relay.py", "echo", "printf", "cat") else None
 
 

@@ -28,6 +28,7 @@ from relay_engine.tests.test_refs import Repo, git
 from unittest import mock
 from relay_engine.tests.test_submit import (FOREIGN, IMPL, ORCH, OTHER, PLANNER, SEATS, Store, GitStore,
                                             draft, vm_steps)
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 OPERATOR = SEATS["operator"]
 
@@ -232,14 +233,14 @@ class TestReads(Store):
                              target.recipient_role, conn.in_transaction))
             row = conn.execute("SELECT project_id FROM relays WHERE id = ?",
                                (target.relay_id,)).fetchone()
-            return row == ("p",)
+            return row == (PROJECT,)
 
         result = queries.read(self.conn, admitted.relay_id, FOREIGN.seat_id, 100,
                               foreign_release=released)
         self.assertEqual(result.body, b"released body\n")
         self.assertEqual(observed, [(admitted.relay_id,
                                     hashlib.sha256(b"released body\n").hexdigest(),
-                                    "p", "q", FOREIGN.seat_id, "to", True)])
+                                    PROJECT, PROJECT_Q, FOREIGN.seat_id, "to", True)])
         self.assertEqual(self.conn.execute("SELECT delivered_at, opened_at, answered_by"
                                            " FROM recipients WHERE relay_id = ?",
                                            (admitted.relay_id,)).fetchone(), (None, 100, None))
@@ -263,17 +264,17 @@ class TestReads(Store):
                 cc=FOREIGN.address if role == "cc" else None, body="bound body\n"))
             expected = {"relay_id": admitted.relay_id,
                         "body_sha256": hashlib.sha256(b"bound body\n").hexdigest(),
-                        "source_project_id": "p", "destination_project_id": "q",
+                        "source_project_id": PROJECT, "destination_project_id": PROJECT_Q,
                         "recipient_seat_id": FOREIGN.seat_id, "recipient_role": role}
             cases = [(status, {}, False) for status in
                      ("held", "denied", "revoked", "unknown", "unavailable", "ineligible")]
             cases += [("wrong-" + field, {field: value}, True) for field, value in (
                 ("relay_id", "another-relay"), ("body_sha256", "0" * 64),
-                ("destination_project_id", "p"), ("source_project_id", "q"),
+                ("destination_project_id", PROJECT), ("source_project_id", PROJECT_Q),
                 ("recipient_seat_id", IMPL.seat_id),
                 ("recipient_role", "cc" if role == "to" else "to"))]
-            cases.append(("wrong-direction", {"source_project_id": "q",
-                                              "destination_project_id": "p"}, True))
+            cases.append(("wrong-direction", {"source_project_id": PROJECT_Q,
+                                              "destination_project_id": PROJECT}, True))
             for meta in (False, True):
                 for status, mismatch, allowed in cases:
                     with self.subTest(role=role, meta=meta, release=status):
@@ -499,13 +500,13 @@ class TestLineage(Store):
         self.assertEqual((mine.handle, theirs.handle), (2, 1))
         with self.assertRaises(ValueError):  # the operator's queue spans projects
             queries.parent_candidates(self.conn, OPERATOR.seat_id)
-        self.assertEqual(queries.parent_candidates(self.conn, OPERATOR.seat_id, project_id="p"),
+        self.assertEqual(queries.parent_candidates(self.conn, OPERATOR.seat_id, project_id=PROJECT),
                          [mine.handle])
-        self.assertEqual(queries.parent_candidates(self.conn, OPERATOR.seat_id, project_id="q"),
+        self.assertEqual(queries.parent_candidates(self.conn, OPERATOR.seat_id, project_id=PROJECT_Q),
                          [theirs.handle])
         self.assertEqual(queries.parent_candidates(self.conn, IMPL.seat_id), [1, 2])
-        self.assertEqual(queries.parent_candidates(self.conn, IMPL.seat_id, project_id="q"), [])
-        self.assertEqual(queries.parent_candidates(self.conn, IMPL.seat_id, project_id="p"), [1, 2])
+        self.assertEqual(queries.parent_candidates(self.conn, IMPL.seat_id, project_id=PROJECT_Q), [])
+        self.assertEqual(queries.parent_candidates(self.conn, IMPL.seat_id, project_id=PROJECT), [1, 2])
 
     def test_unopened_pointers_on_review(self):
         first = self.submit(draft(to="v3-engine.implementer"))
@@ -614,7 +615,7 @@ class TestFlags(Store):
     def test_question_exempts_only_its_project(self):  # PR-3 fold R12
         start = self.clock
         act = self.submit(draft(to="v3-engine.implementer", needs="act"))
-        elsewhere = submit.SeatRef(IMPL.seat_id, IMPL.address, IMPL.role, "t9", "q")
+        elsewhere = submit.SeatRef(IMPL.seat_id, IMPL.address, IMPL.role, "t9", PROJECT_Q)
         self.submit(draft(kind="QUESTION", to="operator", needs="answer"), sender=elsewhere)
         self.assertEqual(self.flags(start + 24 * 60 * self.MIN),
                          [("idle", act.handle, IMPL.seat_id),
@@ -801,7 +802,7 @@ class TestEdges(GitStore):
         renamed = refs.parse_ref("bivpak2@main:a.py#L3")
         self.assertEqual(len(queries.pointed_from(self.conn, renamed, project_id=PLANNER.project_id)),
                          2)
-        self.assertEqual(queries.pointed_from(self.conn, renamed, project_id="q"), [])
+        self.assertEqual(queries.pointed_from(self.conn, renamed, project_id=PROJECT_Q), [])
 
     def test_changed_paths(self):
         repo = Repo({"a.py": "a\n", "d/b.py": "b\n"})
@@ -814,7 +815,7 @@ class TestEdges(GitStore):
 
 
     def test_pointed_from_reads_the_project_name(self):
-        project_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        project_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
         name = "handle-repro"
         self.conn.execute("INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)",
                           (project_id, name))
@@ -890,7 +891,7 @@ class TestRecords(Store):
         self.conn.execute("BEGIN IMMEDIATE")
         caught = None
         try:
-            relay_id = imports.import_relay_step(self.conn, "p", relay,
+            relay_id = imports.import_relay_step(self.conn, PROJECT, relay,
                                                  marked_at_ms=self.clock + 2)
         except Exception as error:
             caught = error
@@ -1162,7 +1163,7 @@ class TestAddressedTo(Store):
             parent if parent else None, b"body\n", 0, "0" * 64)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            rid = imports.import_relay_step(conn, "p", relay, marked_at_ms=created + 1)
+            rid = imports.import_relay_step(conn, PROJECT, relay, marked_at_ms=created + 1)
             conn.commit()
         except BaseException:
             conn.rollback()
@@ -1184,7 +1185,7 @@ class TestAddressedTo(Store):
         own = self.submit(draft(to=IMPL.address, subject="own", needs="act"))
         self.submit(draft(to=OTHER.address, cc=IMPL.address))
         self.submit(draft(to=OTHER.address))
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=10)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual(page, queries.AddressedPage(1, 0, 1, 0, False, (
             queries.AddressedRow(own.relay_id, own.handle, own.created_at_ms,
                                  PLANNER.seat_id, "own", "act", "unanswered"),)))
@@ -1203,7 +1204,7 @@ class TestAddressedTo(Store):
         no = self.submit(draft(to=IMPL.address))
         self.submit(draft(to=PLANNER.address, parent=yes.relay_id), sender=IMPL)
         self.submit(draft(to=PLANNER.address, parent=other.relay_id), sender=OTHER)
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=10)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual({r.relay_id: r.state for r in page.rows},
                          {yes.relay_id: "answered", other.relay_id: "unanswered",
                           no.relay_id: "unanswered"})
@@ -1218,7 +1219,7 @@ class TestAddressedTo(Store):
         yes = self.submit(draft(to=IMPL.address))
         no = self.submit(draft(to=IMPL.address))
         self.submit(draft(to=PLANNER.address, parent=yes.relay_id), sender=IMPL)
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=10)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10)
         marks = dict(self.conn.execute("SELECT relay_id, answered_by FROM recipients"
                                       " WHERE seat_id=? AND role='to'", (IMPL.seat_id,)))
         self.assertEqual({r.relay_id: r.state == "answered" for r in page.rows},
@@ -1230,7 +1231,7 @@ class TestAddressedTo(Store):
                                                     IMPL.seat_id)).fetchone()
         self.assertEqual(mark, (None,))
         states = {r.relay_id: r.state for r in addressed(
-            self.conn, "p", IMPL.seat_id, limit=10).rows}
+            self.conn, PROJECT, IMPL.seat_id, limit=10).rows}
         self.assertEqual(states, {yes.relay_id: "answered", no.relay_id: "unanswered",
                                  imported_reply_parent.relay_id: "answered"})
 
@@ -1244,7 +1245,7 @@ class TestAddressedTo(Store):
         untouched = self._import()
         live = self._import()
         self.submit(draft(to=PLANNER.address, parent=live), sender=IMPL)
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=10)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual({r.relay_id: r.state for r in page.rows},
                          {answered: "answered", untouched: "imported", live: "answered"})
         self.assertEqual((page.total, page.answered, page.unanswered, page.imported),
@@ -1257,12 +1258,12 @@ class TestAddressedTo(Store):
             self.fail(str(error))
         relays = [self.submit(draft(to=IMPL.address)) for _ in range(7)]
         self.submit(draft(to=PLANNER.address, parent=relays[0].relay_id), sender=IMPL)
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=3)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=3)
         self.assertEqual([r.handle for r in page.rows], [r.handle for r in relays[-3:]][::-1])
         self.assertEqual((page.total, page.answered, page.unanswered, page.imported),
                          (7, 1, 6, 0))
         self.assertTrue(page.truncated)
-        full = addressed(self.conn, "p", IMPL.seat_id, limit=7)
+        full = addressed(self.conn, PROJECT, IMPL.seat_id, limit=7)
         self.assertFalse(full.truncated)
         self.assertEqual(len(full.rows), 7)
 
@@ -1275,7 +1276,7 @@ class TestAddressedTo(Store):
         seen = []
         self.conn.set_authorizer(self._writes(seen))
         try:
-            page = addressed(self.conn, "p", IMPL.seat_id, limit=10)
+            page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10)
         finally:
             self.conn.set_authorizer(None)
         self.assertEqual(seen, [])
@@ -1287,7 +1288,7 @@ class TestAddressedTo(Store):
             with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
                                                     isolation_level=None)) as reader:
                 reader.execute("PRAGMA query_only=ON")
-                result = addressed(reader, "p", IMPL.seat_id, limit=10)
+                result = addressed(reader, PROJECT, IMPL.seat_id, limit=10)
                 self.assertEqual(result, page)
                 self.assertFalse(reader.in_transaction)
 
@@ -1297,9 +1298,9 @@ class TestAddressedTo(Store):
         except AttributeError as error:
             self.fail(str(error))
         self.submit(draft(to=IMPL.address))
-        cases = [("missing", IMPL.seat_id, 3), ("p", FOREIGN.seat_id, 3),
-                 ("p", "missing", 3), ("p", OPERATOR.seat_id, 3)]
-        cases += [("p", IMPL.seat_id, bound) for bound in (0, 501, True, "3")]
+        cases = [("missing", IMPL.seat_id, 3), (PROJECT, FOREIGN.seat_id, 3),
+                 (PROJECT, "missing", 3), (PROJECT, OPERATOR.seat_id, 3)]
+        cases += [(PROJECT, IMPL.seat_id, bound) for bound in (0, 501, True, "3")]
         for project, seat, bound in cases:
             seen = []
             self.conn.set_authorizer(self._writes(seen))
@@ -1320,7 +1321,7 @@ class TestAddressedTo(Store):
                           (PLANNER.seat_id,))
         try:
             try:
-                addressed(self.conn, "p", IMPL.seat_id, limit=3)
+                addressed(self.conn, PROJECT, IMPL.seat_id, limit=3)
             except Exception as error:
                 outcome = type(error).__name__
             else:
@@ -1348,7 +1349,7 @@ class TestAddressedTo(Store):
         self.conn.set_authorizer(deny_relays)
         try:
             try:
-                addressed(self.conn, "p", IMPL.seat_id, limit=3)
+                addressed(self.conn, PROJECT, IMPL.seat_id, limit=3)
             except Exception as error:
                 outcome = error
             else:
@@ -1389,7 +1390,7 @@ class TestAddressedTo(Store):
                                 outcomes.append(type(error).__name__)
                     reader.set_trace_callback(trace)
                     try:
-                        page = addressed(reader, "p", IMPL.seat_id, limit=500)
+                        page = addressed(reader, PROJECT, IMPL.seat_id, limit=500)
                     finally:
                         reader.set_trace_callback(None)
                     self.assertTrue(all(type(x) is int for x in outcomes), outcomes)
@@ -1399,7 +1400,7 @@ class TestAddressedTo(Store):
                     self.assertTrue(set(outcomes[1:]).isdisjoint(r.handle for r in page.rows))
                     self.assertEqual(page.total, len(page.rows))
                     self.assertEqual(page.answered + page.unanswered + page.imported, page.total)
-                    later = addressed(reader, "p", IMPL.seat_id, limit=500)
+                    later = addressed(reader, PROJECT, IMPL.seat_id, limit=500)
                     self.assertEqual([r.handle for r in later.rows],
                                      sorted(before + outcomes, reverse=True))
 
@@ -1408,7 +1409,7 @@ class TestAddressedTo(Store):
             addressed = queries.addressed_to
         except AttributeError as error:
             self.fail(str(error))
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=3)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=3)
         self.assertEqual(page, queries.AddressedPage(0, 0, 0, 0, False, ()))
 
     def test_addressed_since(self):
@@ -1420,14 +1421,14 @@ class TestAddressedTo(Store):
         self.clock += 100
         later = self.submit(draft(to=IMPL.address))
         since = old.created_at_ms + 1
-        page = addressed(self.conn, "p", IMPL.seat_id, limit=10, since_ms=since)
+        page = addressed(self.conn, PROJECT, IMPL.seat_id, limit=10, since_ms=since)
         self.assertEqual([r.relay_id for r in page.rows], [later.relay_id])
         self.assertEqual((page.total, page.answered, page.unanswered, page.imported), (1, 0, 1, 0))
-        self.assertEqual(addressed(self.conn, "p", OTHER.seat_id, limit=10, since_ms=since),
+        self.assertEqual(addressed(self.conn, PROJECT, OTHER.seat_id, limit=10, since_ms=since),
                          queries.AddressedPage(0, 0, 0, 0, False, ()))
         for bad in (-1, 2**48, True, 1.5):
             with self.assertRaises(ValueError):
-                addressed(self.conn, "p", IMPL.seat_id, limit=10, since_ms=bad)
+                addressed(self.conn, PROJECT, IMPL.seat_id, limit=10, since_ms=bad)
 
 
     def test_addressed_windows(self):
@@ -1441,7 +1442,7 @@ class TestAddressedTo(Store):
         for expected, total, truncated in (([14, 12, 10], 7, True),
                                             ([8, 6, 4], 4, True), ([2], 1, False)):
             try:
-                page = queries.addressed_to(self.conn, "p", IMPL.seat_id,
+                page = queries.addressed_to(self.conn, PROJECT, IMPL.seat_id,
                                             limit=3, before_handle=before)
             except TypeError as error:
                 self.fail(str(error))
@@ -1463,7 +1464,7 @@ class TestAddressedTo(Store):
             self.conn.set_authorizer(self._writes(seen))
             try:
                 try:
-                    queries.addressed_to(self.conn, "p", IMPL.seat_id,
+                    queries.addressed_to(self.conn, PROJECT, IMPL.seat_id,
                                          limit=3, before_handle=before)
                 except Exception as error:
                     outcome = type(error).__name__
@@ -1482,7 +1483,7 @@ class TestAddressedTo(Store):
         for before, since in ((own.handle, None), (own.handle - 1, None),
                               (own.handle + 1, own.created_at_ms + 1)):
             try:
-                page = queries.addressed_to(self.conn, "p", IMPL.seat_id,
+                page = queries.addressed_to(self.conn, PROJECT, IMPL.seat_id,
                                             limit=3, since_ms=since,
                                             before_handle=before)
             except TypeError as error:
@@ -1502,7 +1503,7 @@ class TestAddressedTo(Store):
         self.submit(draft(to=PLANNER.address, answers=(other.relay_id,)), sender=OTHER)
         self.submit(draft(to=PLANNER.address, parent=parent.relay_id,
                           answers=(first.relay_id, double.relay_id)), sender=IMPL)
-        page = queries.addressed_to(self.conn, "p", IMPL.seat_id, limit=10)
+        page = queries.addressed_to(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual({r.relay_id: r.state for r in page.rows},
                          {first.relay_id: "answered", double.relay_id: "answered",
                           other.relay_id: "unanswered", parent.relay_id: "answered"})
@@ -1512,13 +1513,13 @@ class TestAddressedTo(Store):
         read_at = acts[-1].created_at_ms + 5
         for relay in acts:
             queries.read(self.conn, relay.relay_id, IMPL.seat_id, read_at)
-        before = queries.unopened_flags(self.conn, "p", read_at + queries.IDLE_MS + 1)
+        before = queries.unopened_flags(self.conn, PROJECT, read_at + queries.IDLE_MS + 1)
         self.assertEqual([flag.relay_id for flag in before
                           if flag.rule == "idle" and flag.seat_id == IMPL.seat_id],
                          [acts[1].relay_id])
         self.submit(draft(to=PLANNER.address, parent=parent.relay_id,
                           answers=tuple(r.relay_id for r in acts)), sender=IMPL)
-        after = queries.unopened_flags(self.conn, "p", read_at + queries.IDLE_MS + 1)
+        after = queries.unopened_flags(self.conn, PROJECT, read_at + queries.IDLE_MS + 1)
         self.assertEqual([flag for flag in after if flag.seat_id == IMPL.seat_id], [])
 
     def test_addressed_imported_answers(self):
@@ -1526,7 +1527,7 @@ class TestAddressedTo(Store):
         from relay_engine import imports
         target = self._import()
         created = self.conn.execute("SELECT max(created_at)+1 FROM relays"
-                                    " WHERE project_id='p'").fetchone()[0]
+                                    f" WHERE project_id='{PROJECT}'").fetchone()[0]
         try:
             reply = imports.ImportedRelay(created, "SITREP", None, "reply", IMPL.seat_id,
                 IMPL.role, IMPL.team_instance_id, (PLANNER.seat_id,), (), None, None,
@@ -1534,9 +1535,9 @@ class TestAddressedTo(Store):
         except TypeError as error:
             self.fail(str(error))
         self.conn.execute("BEGIN IMMEDIATE")
-        imports.import_relay_step(self.conn, "p", reply, marked_at_ms=created+1)
+        imports.import_relay_step(self.conn, PROJECT, reply, marked_at_ms=created+1)
         self.conn.commit()
-        page = queries.addressed_to(self.conn, "p", IMPL.seat_id, limit=10)
+        page = queries.addressed_to(self.conn, PROJECT, IMPL.seat_id, limit=10)
         self.assertEqual([(r.relay_id, r.state) for r in page.rows], [(target, "answered")])
         self.assertEqual((page.total, page.answered, page.unanswered, page.imported), (1, 1, 0, 0))
 
@@ -2171,7 +2172,7 @@ class TestStoreSupport(Store):
         outcome = snapshot_outcome(lambda: pointed(
             self.conn, submit_tests.PROJECT, [stored, digest_only, foreign, absent, stored]))
         self.assertEqual(outcome, ("ok", frozenset({stored})))
-        self.assertEqual(snapshot_outcome(lambda: pointed(self.conn, "q", [stored, foreign])),
+        self.assertEqual(snapshot_outcome(lambda: pointed(self.conn, PROJECT_Q, [stored, foreign])),
                          ("ok", frozenset({foreign})))
         self.assertEqual(snapshot_outcome(lambda: pointed(self.conn, submit_tests.PROJECT, [])),
                          ("ok", frozenset()))
@@ -2281,7 +2282,7 @@ class TestQueueReaders(Store):
         handle = conn.execute("SELECT coalesce(max(handle),0)+1 FROM relays WHERE project_id=?",
                               (sender.project_id,)).fetchone()[0]
         rid = "00000000-0000-7000-8000-%012x" % (
-            handle + (0 if sender.project_id == "p" else 1 << 32))
+            handle + (0 if sender.project_id == PROJECT else 1 << 32))
         at = conn.execute("SELECT coalesce(max(created_at),0)+1 FROM relays").fetchone()[0]
         if created is not None:
             at = created
@@ -2341,21 +2342,21 @@ class TestQueueReaders(Store):
         self.assertEqual([r.relay_id for r in page], [q1.relay_id,q2.relay_id])
         self.assertEqual(page[0].body, b"exact\x00body\n")
         self.assertIs(page[0].answered, False)
-        self.assertEqual([r.handle for r in queries.operator_questions(self.conn,'p',q1.handle,1)],
+        self.assertEqual([r.handle for r in queries.operator_questions(self.conn,PROJECT,q1.handle,1)],
                          [q2.handle])
         self.assertEqual([self.conn.execute("SELECT * FROM "+t).fetchall()
                           for t in ('recipients','seat_activity')], before)
         self.assertEqual(self.conn.total_changes, changes)
         for after,limit in ((-1,1),(0,0),(0,501)):
             with self.assertRaises(ValueError):
-                queries.operator_questions(self.conn,'p',after,limit)
+                queries.operator_questions(self.conn,PROJECT,after,limit)
         # Real admission and its derived mark are independently controlled.
         self.conn.commit()
         q = self.submit(draft(kind="QUESTION",to="operator",needs="answer"))
         operator_before = [self.conn.execute("SELECT * FROM "+t).fetchall()
                            for t in ('recipients','seat_activity')]
         operator_changes = self.conn.total_changes
-        queries.operator_questions(self.conn,'p',0,500)
+        queries.operator_questions(self.conn,PROJECT,0,500)
         operator_after = [self.conn.execute("SELECT * FROM "+t).fetchall()
                           for t in ('recipients','seat_activity')]
         operator_changes_after = self.conn.total_changes
@@ -2366,7 +2367,7 @@ class TestQueueReaders(Store):
         self.conn.execute("UPDATE recipients SET answered_by=NULL WHERE relay_id=?",(q.relay_id,))
         self.conn.commit()
         def answered(rid):
-            return next(r.answered for r in queries.operator_questions(self.conn,'p',0,500)
+            return next(r.answered for r in queries.operator_questions(self.conn,PROJECT,0,500)
                         if r.relay_id==rid)
         self.assertIs(answered(q.relay_id), True)
         audit = self.queue_row(sender=OPERATOR,kind="AUDIT",parent=q2.relay_id)
@@ -2376,16 +2377,16 @@ class TestQueueReaders(Store):
         self.assertIs(answered(clean.relay_id), False)
         self.queue_row(kind="SITREP",sender=IMPL,parent=clean.relay_id)
         self.assertIs(answered(clean.relay_id), False)
-        foreign_op = submit.SeatRef('operator','operator','operator',None,'q')
+        foreign_op = submit.SeatRef('operator','operator','operator',None,PROJECT_Q)
         self.queue_row(sender=foreign_op,kind="SITREP",parent=clean.relay_id)
         self.assertIs(answered(clean.relay_id), False)
-        system = submit.SeatRef('system','system','system',PLANNER.team_instance_id,'p')
+        system = submit.SeatRef('system','system','system',PLANNER.team_instance_id,PROJECT)
         self.queue_row(sender=system,kind="SITREP",parent=clean.relay_id)
         self.assertIs(answered(clean.relay_id), False)
         # q1, q2 and the admitted operator question give three ordered questions.
-        self.assertEqual([r.relay_id for r in queries.operator_questions(self.conn,'p',0,1)],
+        self.assertEqual([r.relay_id for r in queries.operator_questions(self.conn,PROJECT,0,1)],
                          [q1.relay_id], "operator question page limit 1")
-        self.assertEqual([r.relay_id for r in queries.operator_questions(self.conn,'p',0,2)],
+        self.assertEqual([r.relay_id for r in queries.operator_questions(self.conn,PROJECT,0,2)],
                          [q1.relay_id,q2.relay_id], "operator question page limit 2")
 
     def test_operator_questions_sender_address(self):
@@ -2393,9 +2394,9 @@ class TestQueueReaders(Store):
         self.directory = submit.TableDirectory(self.conn, PLANNER.project_id)
         self.conn.execute("UPDATE team_instances SET name='team-a' WHERE id=?",
                           (PLANNER.team_instance_id,))
-        asker = submit.SeatRef(PLANNER.seat_id,'team-a.planner','planner',PLANNER.team_instance_id,'p')
+        asker = submit.SeatRef(PLANNER.seat_id,'team-a.planner','planner',PLANNER.team_instance_id,PROJECT)
         q = self.queue_row(sender=asker)
-        page = queries.operator_questions(self.conn,'p',0,500)
+        page = queries.operator_questions(self.conn,PROJECT,0,500)
         self.assertEqual(page[0]._fields[-2:], ('answered','sender_address'))
         self.assertEqual(page[0].sender_address,'team-a.planner')
         self.assertEqual(page[0].sender_address,addresses.render(addresses.Address('team-a','planner')))
@@ -2403,18 +2404,18 @@ class TestQueueReaders(Store):
         null = self.queue_row()
         self.conn.execute("UPDATE relays SET team_instance_id=NULL,sender_role=NULL WHERE id=?",
                           (null.relay_id,))
-        system = submit.SeatRef('system','system','system',asker.team_instance_id,'p')
+        system = submit.SeatRef('system','system','system',asker.team_instance_id,PROJECT)
         sysrow = self.queue_row(sender=system)
-        page = self.observed_queue_call(lambda: queries.operator_questions(self.conn,'p',0,500))
+        page = self.observed_queue_call(lambda: queries.operator_questions(self.conn,PROJECT,0,500))
         self.assertEqual(len(page),4)
         self.assertEqual([r.sender_address for r in page],['team-a.planner',None,None,None])
         self.conn.execute("UPDATE team_instances SET closed_at=100 WHERE id=?",
                           (asker.team_instance_id,));self.conn.commit()
-        self.assertIsNone(queries.operator_questions(self.conn,'p',0,1)[0].sender_address)
+        self.assertIsNone(queries.operator_questions(self.conn,PROJECT,0,1)[0].sender_address)
         self.refused('E-ADDRESS',draft(to='team-a.planner'),sender=OPERATOR)
         new = self.reopen_queue_team(asker);self.conn.commit()
         newq = self.queue_row(sender=new);self.conn.commit()
-        page = queries.operator_questions(self.conn,'p',0,500)
+        page = queries.operator_questions(self.conn,PROJECT,0,500)
         self.assertIsNone(page[0].sender_address)
         self.assertEqual(page[-1].sender_address,'team-a.planner')
         sent = self.submit(draft(to='team-a.planner'),sender=OPERATOR)
@@ -2441,7 +2442,7 @@ class TestQueueReaders(Store):
                           (PLANNER.team_instance_id,))
         self.reopen_queue_team();self.conn.commit()
         self.assertEqual(queries.operator_admission(self.conn,'answer',answer),admitted)
-        foreign_op = submit.SeatRef('operator','operator','operator',None,'q')
+        foreign_op = submit.SeatRef('operator','operator','operator',None,PROJECT_Q)
         self.assertEqual(self.submit(answer,sender=foreign_op,submission_key='answer'),admitted)
         self.assertEqual(queries.operator_admission(self.conn,'answer',answer),admitted)
         for key,body in (('',data),('a\x00b',data),('é'*129,data),('K','text')):
@@ -2455,32 +2456,32 @@ class TestQueueReaders(Store):
         # Breaks: session/role/opened filters, age, oldest row, closed-team display.
         self.conn.execute("UPDATE team_instances SET name='team-a' WHERE id=?",
                           (PLANNER.team_instance_id,))
-        seat=submit.SeatRef(PLANNER.seat_id,'team-a.planner','planner',PLANNER.team_instance_id,'p')
+        seat=submit.SeatRef(PLANNER.seat_id,'team-a.planner','planner',PLANNER.team_instance_id,PROJECT)
         self.queue_session(seat,generation=1,signed=9000,ended=9999)
         self.queue_session(seat,generation=2,signed=9999)
         old=self.queue_row(kind='SITREP',created=100,to=seat)
         young=self.queue_row(kind='SITREP',created=150,to=seat)
-        self.assertEqual(queries.doorbell_off(self.conn,'p',199,100),[])
-        rows=queries.doorbell_off(self.conn,'p',200,100)
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,199,100),[])
+        rows=queries.doorbell_off(self.conn,PROJECT,200,100)
         self.assertEqual([tuple(r[:5]) for r in rows],[(seat.seat_id,2,old.relay_id,old.handle,100)])
         self.assertEqual(rows[0]._fields[-1],'seat_address')
         self.assertEqual(rows[0].seat_address,'team-a.planner')
         self.assertEqual(rows[0].seat_address,addresses.render(addresses.Address('team-a','planner')))
-        with self.assertRaises(ValueError):queries.doorbell_off(self.conn,'p',200,0)
+        with self.assertRaises(ValueError):queries.doorbell_off(self.conn,PROJECT,200,0)
         self.conn.execute('UPDATE recipients SET opened_at=199 WHERE relay_id=?',(old.relay_id,))
-        self.assertEqual(queries.doorbell_off(self.conn,'p',200,100),[])
-        self.assertEqual(queries.doorbell_off(self.conn,'p',250,100)[0].relay_id,young.relay_id)
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,200,100),[])
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,250,100)[0].relay_id,young.relay_id)
         self.conn.execute('UPDATE recipients SET delivered_at=250 WHERE relay_id=?',(young.relay_id,))
-        self.assertEqual(queries.doorbell_off(self.conn,'p',10000,100),[])
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,10000,100),[])
         self.conn.execute('UPDATE recipients SET opened_at=NULL WHERE relay_id=?',(old.relay_id,))
-        self.assertEqual(queries.doorbell_off(self.conn,'p',200,100)[0].relay_id,old.relay_id)
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,200,100)[0].relay_id,old.relay_id)
         self.conn.execute('UPDATE seats SET state=\'stood-down\' WHERE id=?',(seat.seat_id,))
-        self.assertEqual(queries.doorbell_off(self.conn,'p',200,100)[0].seat_address,'team-a.planner')
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,200,100)[0].seat_address,'team-a.planner')
         self.conn.execute('UPDATE team_instances SET closed_at=200 WHERE id=?',(seat.team_instance_id,))
-        self.assertIsNone(queries.doorbell_off(self.conn,'p',200,100)[0].seat_address)
+        self.assertIsNone(queries.doorbell_off(self.conn,PROJECT,200,100)[0].seat_address)
         new=self.reopen_queue_team(seat);self.queue_session(new)
         self.queue_row(kind='SITREP',created=160,to=new)
-        rows={r.seat_id:r for r in queries.doorbell_off(self.conn,'p',300,100)}
+        rows={r.seat_id:r for r in queries.doorbell_off(self.conn,PROJECT,300,100)}
         self.assertIsNone(rows[seat.seat_id].seat_address)
         self.assertEqual(rows[new.seat_id].seat_address,'team-a.planner')
         # Exclusion controls are otherwise old enough and signed in where applicable.
@@ -2488,26 +2489,26 @@ class TestQueueReaders(Store):
         self.queue_row(kind='SITREP',created=170,cc=new)
         self.queue_row(kind='SITREP',created=180,to=OTHER)  # no open session
         self.queue_row(kind='SITREP',created=190,to=new,sender=FOREIGN)  # another project
-        self.assertEqual(queries.doorbell_off(self.conn,'p',10000,100),[])
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,10000,100),[])
         self.conn.execute('UPDATE seat_sessions SET ended_at=10001')
         self.conn.execute('UPDATE recipients SET delivered_at=NULL WHERE relay_id=?',(old.relay_id,))
-        self.assertEqual(queries.doorbell_off(self.conn,'p',10000,100),[])
+        self.assertEqual(queries.doorbell_off(self.conn,PROJECT,10000,100),[])
 
     def test_doorbell_off_bounded(self):
         # Breaks: removing or weakening the partial index makes history cost grow.
         self.queue_session()
         live=self.queue_row(kind='SITREP',created=10,to=IMPL)
-        self.assertEqual(len(queries.doorbell_off(self.conn,'p',100,20)),1)
-        base=vm_steps(self.conn,lambda: queries.doorbell_off(self.conn,'p',100,20))
+        self.assertEqual(len(queries.doorbell_off(self.conn,PROJECT,100,20)),1)
+        base=vm_steps(self.conn,lambda: queries.doorbell_off(self.conn,PROJECT,100,20))
         for n in range(5000):
             row=self.queue_row(kind='SITREP',created=1000+n,to=IMPL)
             column='delivered_at' if n<2500 else 'opened_at'
             self.conn.execute('UPDATE recipients SET '+column+'=1 WHERE relay_id=?',(row.relay_id,))
         # A fresh prepare prevents a stale query plan from masking a removed index.
         self.conn.commit()
-        cost=vm_steps(self.conn,lambda: queries.doorbell_off(self.conn,'p',100,20))
+        cost=vm_steps(self.conn,lambda: queries.doorbell_off(self.conn,PROJECT,100,20))
         self.assertLessEqual(cost,base+200,(base,cost))
-        self.assertEqual([r.relay_id for r in queries.doorbell_off(self.conn,'p',100,20)],
+        self.assertEqual([r.relay_id for r in queries.doorbell_off(self.conn,PROJECT,100,20)],
                          [live.relay_id])
 
     def test_queue_readers_are_pure(self):
@@ -2520,26 +2521,26 @@ class TestQueueReaders(Store):
             w.execute('PRAGMA foreign_keys=ON')
             self.queue_session(conn=w)
             q=self.queue_row(conn=w,to=IMPL,created=10);w.commit()
-            queries.operator_questions(c,'p',0,500)  # missing name remains the C1 error
+            queries.operator_questions(c,PROJECT,0,500)  # missing name remains the C1 error
             c.execute('BEGIN');c.execute('SELECT count(*) FROM relays').fetchone()
             changes=c.total_changes
             fresh=self.queue_row(conn=w,to=OTHER,created=20)
             self.queue_session(OTHER,conn=w);w.commit()
-            page=queries.operator_questions(c,'p',0,500)
-            bell=queries.doorbell_off(c,'p',10000000,1)
-            flags=queries.unopened_flags(c,'p',10000000,unopened_ms=1,idle_ms=1,
+            page=queries.operator_questions(c,PROJECT,0,500)
+            bell=queries.doorbell_off(c,PROJECT,10000000,1)
+            flags=queries.unopened_flags(c,PROJECT,10000000,unopened_ms=1,idle_ms=1,
                                          operator_waiting=frozenset())
             self.assertEqual([r.relay_id for r in page],[q.relay_id])
             self.assertEqual([r.relay_id for r in bell],[q.relay_id])
             self.assertEqual({r.relay_id for r in flags},{q.relay_id})
             self.assertTrue(c.in_transaction);self.assertEqual(c.total_changes,changes)
             c.rollback()
-            self.assertEqual(len(queries.operator_questions(c,'p',0,500)),2)
+            self.assertEqual(len(queries.operator_questions(c,PROJECT,0,500)),2)
             # The newly signed-in recipient is visible only after ending the snapshot.
-            self.assertEqual({r.relay_id for r in queries.doorbell_off(c,'p',10000000,1)},
+            self.assertEqual({r.relay_id for r in queries.doorbell_off(c,PROJECT,10000000,1)},
                              {q.relay_id,fresh.relay_id})
             self.assertIn(fresh.relay_id,{f.relay_id for f in queries.unopened_flags(
-                c,'p',10000000,unopened_ms=1,idle_ms=1,operator_waiting=frozenset())})
+                c,PROJECT,10000000,unopened_ms=1,idle_ms=1,operator_waiting=frozenset())})
             for change in ('answer','asking-team','doorbell-team'):
                 c.execute('BEGIN');c.execute('SELECT count(*) FROM relays').fetchone()
                 before=c.total_changes
@@ -2557,16 +2558,16 @@ class TestQueueReaders(Store):
                     w.execute('UPDATE team_instances SET closed_at=101 WHERE id=?',
                               (IMPL.team_instance_id,))
                 w.commit()
-                page=self.observed_queue_call(lambda: queries.operator_questions(c,'p',0,500))
-                bell=self.observed_queue_call(lambda: queries.doorbell_off(c,'p',10000000,1))
+                page=self.observed_queue_call(lambda: queries.operator_questions(c,PROJECT,0,500))
+                bell=self.observed_queue_call(lambda: queries.doorbell_off(c,PROJECT,10000000,1))
                 if change=='answer':self.assertIs(page[0].answered,False)
                 elif change=='asking-team':self.assertEqual(page[0].sender_address,PLANNER.address)
                 else:self.assertEqual(bell[0].seat_address,IMPL.address)
                 self.assertTrue(c.in_transaction);self.assertEqual(c.total_changes,before)
                 c.rollback()
-                if change=='answer':self.assertIs(queries.operator_questions(c,'p',0,500)[0].answered,True)
-                elif change=='asking-team':self.assertIsNone(queries.operator_questions(c,'p',0,500)[0].sender_address)
-                else:self.assertIsNone(queries.doorbell_off(c,'p',10000000,1)[0].seat_address)
+                if change=='answer':self.assertIs(queries.operator_questions(c,PROJECT,0,500)[0].answered,True)
+                elif change=='asking-team':self.assertIsNone(queries.operator_questions(c,PROJECT,0,500)[0].sender_address)
+                else:self.assertIsNone(queries.doorbell_off(c,PROJECT,10000000,1)[0].seat_address)
             w.close();c.close()
 
     def test_operator_questions_answers(self):
@@ -2579,7 +2580,7 @@ class TestQueueReaders(Store):
                           answers=(second.relay_id,)), sender=OPERATOR)
         queries.read(self.conn, third.relay_id, IMPL.seat_id, self.clock)
         self.submit(draft(to=PLANNER.address, answers=(third.relay_id,)), sender=IMPL)
-        page = queries.operator_questions(self.conn, "p", 0, 500)
+        page = queries.operator_questions(self.conn, PROJECT, 0, 500)
         self.assertEqual({r.relay_id: r.answered for r in page},
                          {first.relay_id: True, second.relay_id: True, third.relay_id: False})
 
@@ -2600,7 +2601,7 @@ class TestProjectSettings(Store):
     def test_delivery_interval_default(self):
         # Breaks M1: a missing or different default, or a reader clamping it.
         outcome = self.setting_outcome(lambda: queries.project_settings(
-            self.conn, 'p').values['delivery_interval_seconds'])
+            self.conn, PROJECT).values['delivery_interval_seconds'])
         self.assertEqual(outcome, ('ok', 300))
         self.assertIs(type(outcome[1]), int)
         self.assertEqual(self.setting_rows(), ([], []))
@@ -2610,12 +2611,12 @@ class TestProjectSettings(Store):
         self.conn.execute('BEGIN')
         for revision, value in enumerate((0, 600, 120), 1):
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', 'delivery_interval_seconds', value,
+                self.conn, PROJECT, 'delivery_interval_seconds', value,
                 principal='operator', now_ms=100 + revision))
             self.assertEqual(outcome, ('ok', revision))
-            self.assertEqual(queries.project_settings(self.conn, 'p').values[
+            self.assertEqual(queries.project_settings(self.conn, PROJECT).values[
                 'delivery_interval_seconds'], value)
-            rows = queries.settings_history(self.conn, 'p', 500)
+            rows = queries.settings_history(self.conn, PROJECT, 500)
             self.assertEqual(len(rows), revision)
             self.assertEqual((rows[0].key, rows[0].new, rows[0].by_principal,
                               rows[0].at_ms),
@@ -2623,11 +2624,11 @@ class TestProjectSettings(Store):
         for value in (601, -1, True, '300'):
             before = self.setting_rows()
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', 'delivery_interval_seconds', value,
+                self.conn, PROJECT, 'delivery_interval_seconds', value,
                 principal='operator', now_ms=200))
             self.assertEqual(outcome[0], 'E-SETTING-VALUE', outcome)
             self.assertEqual(self.setting_rows(), before)
-            self.assertEqual(queries.project_settings(self.conn, 'p').revision, 3)
+            self.assertEqual(queries.project_settings(self.conn, PROJECT).revision, 3)
 
     def test_delivery_interval_margin(self):
         # Breaks M3/M4/M5/M10: either direction, equality, or the minute margin.
@@ -2645,16 +2646,16 @@ class TestProjectSettings(Store):
                  ('doorbell_off_minutes', 1, 'ok')]
         for key, value, expected in cases:
             before = self.setting_rows()
-            revision = queries.project_settings(self.conn, 'p').revision
+            revision = queries.project_settings(self.conn, PROJECT).revision
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', key, value, principal='operator', now_ms=100))
+                self.conn, PROJECT, key, value, principal='operator', now_ms=100))
             self.assertEqual(outcome[0], expected, outcome)
             if expected != 'ok':
                 self.assertEqual(self.setting_rows(), before)
-                self.assertEqual(queries.project_settings(self.conn, 'p').revision, revision)
-        self.assertEqual(queries.project_settings(self.conn, 'p').values[
+                self.assertEqual(queries.project_settings(self.conn, PROJECT).revision, revision)
+        self.assertEqual(queries.project_settings(self.conn, PROJECT).values[
             'delivery_interval_seconds'], 0)
-        self.assertEqual(queries.project_settings(self.conn, 'p').values[
+        self.assertEqual(queries.project_settings(self.conn, PROJECT).values[
             'doorbell_off_minutes'], 1)
 
     def test_delivery_interval_one_transaction(self):
@@ -2668,26 +2669,26 @@ class TestProjectSettings(Store):
         self.conn = conn
         self.conn.execute('BEGIN')
         self.assertEqual(self.setting_outcome(lambda: queries.set_project_setting_step(
-            self.conn, 'p', 'doorbell_off_minutes', 6, principal='operator', now_ms=100))[0], 'ok')
+            self.conn, PROJECT, 'doorbell_off_minutes', 6, principal='operator', now_ms=100))[0], 'ok')
         self.conn.commit()
         before = self.setting_rows()
         self.conn.execute('BEGIN')
         for key, value in (('doorbell_off_minutes', 12), ('delivery_interval_seconds', 600)):
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', key, value, principal='operator', now_ms=101))
+                self.conn, PROJECT, key, value, principal='operator', now_ms=101))
             self.assertEqual(outcome[0], 'ok', outcome)
-        self.assertEqual(queries.project_settings(self.conn, 'p').values[
+        self.assertEqual(queries.project_settings(self.conn, PROJECT).values[
             'delivery_interval_seconds'], 600)
         self.assertTrue(self.conn.in_transaction)
         self.conn.rollback()
         self.assertEqual(self.setting_rows(), before)
         self.conn.execute('BEGIN')
         outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-            self.conn, 'p', 'delivery_interval_seconds', 600, principal='operator', now_ms=102))
+            self.conn, PROJECT, 'delivery_interval_seconds', 600, principal='operator', now_ms=102))
         self.assertEqual(outcome[0], 'E-DELIVERY-INTERVAL-MARGIN', outcome)
         self.conn.rollback()
         self.assertEqual(self.setting_rows(), before)
-        settings = queries.project_settings(self.conn, 'p')
+        settings = queries.project_settings(self.conn, PROJECT)
         self.assertEqual((settings.values['doorbell_off_minutes'], settings.values[
             'delivery_interval_seconds'], settings.revision), (6, 300, 1))
 
@@ -2696,22 +2697,22 @@ class TestProjectSettings(Store):
         self.conn.execute('BEGIN')
         before = self.setting_rows()
         outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-            self.conn, 'p', 'delivery_interval_seconds', 300, principal='operator', now_ms=100))
+            self.conn, PROJECT, 'delivery_interval_seconds', 300, principal='operator', now_ms=100))
         self.assertEqual(outcome, ('ok', 0))
         self.assertEqual(self.setting_rows(), before)
-        self.conn.execute("INSERT INTO project_settings VALUES ('p', 'doorbell_off_minutes', '5')")
+        self.conn.execute(f"INSERT INTO project_settings VALUES ('{PROJECT}', 'doorbell_off_minutes', '5')")
         seeded = self.setting_rows()
         for key, value in (('delivery_interval_seconds', 300), ('doorbell_off_minutes', 5)):
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', key, value, principal='operator', now_ms=101))
+                self.conn, PROJECT, key, value, principal='operator', now_ms=101))
             self.assertEqual(outcome[0], 'E-DELIVERY-INTERVAL-MARGIN', outcome)
             self.assertEqual(self.setting_rows(), seeded)
-            settings = queries.project_settings(self.conn, 'p')
+            settings = queries.project_settings(self.conn, PROJECT)
             self.assertEqual((settings.values['doorbell_off_minutes'], settings.values[
                 'delivery_interval_seconds'], settings.revision), (5, 300, 0))
         self.assertEqual(self.setting_outcome(lambda: queries.set_project_setting_step(
-            self.conn, 'p', 'doorbell_off_minutes', 6, principal='operator', now_ms=102))[0], 'ok')
-        for project, expected in (('p', 'E-DELIVERY-INTERVAL-MARGIN'), ('q', 'ok')):
+            self.conn, PROJECT, 'doorbell_off_minutes', 6, principal='operator', now_ms=102))[0], 'ok')
+        for project, expected in ((PROJECT, 'E-DELIVERY-INTERVAL-MARGIN'), (PROJECT_Q, 'ok')):
             before = self.setting_rows()
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
                 self.conn, project, 'delivery_interval_seconds', 600,
@@ -2719,24 +2720,24 @@ class TestProjectSettings(Store):
             self.assertEqual(outcome[0], expected, outcome)
             if expected != 'ok':
                 self.assertEqual(self.setting_rows(), before)
-        self.assertEqual(queries.project_settings(self.conn, 'p').values[
+        self.assertEqual(queries.project_settings(self.conn, PROJECT).values[
             'delivery_interval_seconds'], 300)
-        self.assertEqual(queries.project_settings(self.conn, 'q').values[
+        self.assertEqual(queries.project_settings(self.conn, PROJECT_Q).values[
             'delivery_interval_seconds'], 600)
 
     def test_delivery_interval_operator_only(self):
         # Preservation/M8: the margin and range may not precede authorization.
         self.conn.execute('BEGIN')
         self.assertEqual(self.setting_outcome(lambda: queries.set_project_setting_step(
-            self.conn, 'p', 'doorbell_off_minutes', 6, principal='operator', now_ms=100))[0], 'ok')
+            self.conn, PROJECT, 'doorbell_off_minutes', 6, principal='operator', now_ms=100))[0], 'ok')
         for value in (301, 601):
             before = self.setting_rows()
             outcome = self.setting_outcome(lambda: queries.set_project_setting_step(
-                self.conn, 'p', 'delivery_interval_seconds', value,
+                self.conn, PROJECT, 'delivery_interval_seconds', value,
                 principal=PLANNER.address, now_ms=101))
             self.assertEqual(outcome[0], 'E-SETTING-OPERATOR-ONLY', outcome)
             self.assertEqual(self.setting_rows(), before)
-            self.assertEqual(queries.project_settings(self.conn, 'p').revision, 1)
+            self.assertEqual(queries.project_settings(self.conn, PROJECT).revision, 1)
 
     def test_delivery_interval_ddl(self):
         # Breaks: keeping the old CHECK/digest or accepting an old ledger.
@@ -2902,15 +2903,15 @@ class TestQueryCost(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.execute("PRAGMA foreign_keys = ON")
         schema.init_v3(conn)
-        conn.executescript("""
-            INSERT INTO projects (id, name, created_at) VALUES ('p', 'p', 1);
+        conn.executescript(f"""
+            INSERT INTO projects (id, name, created_at) VALUES ('{PROJECT}', 'p', 1);
             INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)
-                VALUES ('t', 'p', 't', 'pair', 1, 'operator');
+                VALUES ('t', '{PROJECT}', 't', 'pair', 1, 'operator');
             INSERT INTO seats (id, team_instance_id, role, state) VALUES ('s', 't', 'planner',
                 'occupied');
             INSERT INTO seats (id, team_instance_id, role, state) VALUES ('s2', 't',
                 'implementer', 'occupied');
-            INSERT INTO bundles (id, project_id, name, opened_by_seat_id) VALUES ('b', 'p', 'b',
+            INSERT INTO bundles (id, project_id, name, opened_by_seat_id) VALUES ('b', '{PROJECT}', 'b',
                 's');
         """)
         sha = "a" * 64
@@ -2918,7 +2919,7 @@ class TestQueryCost(unittest.TestCase):
         for n in range(1, count + 1):  # the last 300 relays form one chain and are open work
             chained = n > count - 300 + 1
             recent = n > count - 300
-            rows.append(("r%07d" % n, n, "p", "b" if recent else None,
+            rows.append(("r%07d" % n, n, PROJECT, "b" if recent else None,
                          "act" if recent else "none", "s", n, sha, sha,
                          "r%07d" % (n - 1) if chained else None))
         conn.executemany(
@@ -2932,7 +2933,7 @@ class TestQueryCost(unittest.TestCase):
               None if n > count - 300 else "r%07d" % n) for n in range(1, count + 1)])
         conn.executemany(
             "INSERT INTO findings (id, handle, project_id, bundle_id, raised_in, raiser_seat_id,"
-            " severity, summary, status) VALUES (?, ?, 'p', ?, ?, 's', 'blocking', 's', 'open')",
+            f" severity, summary, status) VALUES (?, ?, '{PROJECT}', ?, ?, 's', 'blocking', 's', 'open')",
             [("f%07d" % n, n, "b" if n > count - 300 else None, "r%07d" % n)
              for n in range(1, count + 1, 10)])
         conn.commit()
@@ -2952,7 +2953,7 @@ class TestQueryCost(unittest.TestCase):
             conn, leaf = self.store(count)
             calls = {"lineage": lambda: queries.lineage(conn, leaf),
                      "blocking": lambda: queries.blocking_findings(conn, "b"),
-                     "flags": lambda: queries.unopened_flags(conn, "p", 10 ** 12)}
+                     "flags": lambda: queries.unopened_flags(conn, PROJECT, 10 ** 12)}
             record[count] = {name: {"steps": vm_steps(conn, call), "ms": self.timed(call),
                                     "rows": len(call())}
                              for name, call in calls.items()}
@@ -2974,7 +2975,7 @@ def snapshot_outcome(action):
 
 
 class TestLockedSnapshots(submit_tests.Snapshots):
-    def locked(self, ref, project="p"):
+    def locked(self, ref, project=PROJECT):
         return queries.locked_snapshot(self.conn, ref[5:], project_id=project)
 
     def test_locked_snapshot(self):
@@ -3010,7 +3011,7 @@ class TestLockedSnapshots(submit_tests.Snapshots):
         reply = submit.submit(self.conn, self.ctx(FOREIGN, git_state=None), draft(kind="PLAN-REVIEW",
             verdict="approve", parent="#" + str(request.handle), to=FOREIGN.address, refs=(ref,)))
         self.assertIsNone(self.locked(ref))
-        self.assertEqual(self.locked(ref, "q").locked_by, reply.relay_id)
+        self.assertEqual(self.locked(ref, PROJECT_Q).locked_by, reply.relay_id)
         p = self.request(ref)
         r = self.approve(p, ref)
         self.assertEqual(self.locked(ref).locked_by, r.relay_id)
@@ -3827,26 +3828,26 @@ class TestSnapshotCopies(submit_tests.Snapshots):
         foreign = self.conn.execute("SELECT handle FROM snapshots WHERE relay_id = ?", (request.relay_id,
             )).fetchone()[0]
         out = self.folder / "scoped-copy"
-        actions = [lambda: queries.write_snapshot(self.conn, foreign, out, self.store, project_id="p")]
+        actions = [lambda: queries.write_snapshot(self.conn, foreign, out, self.store, project_id=PROJECT)]
         for a, b in ((1, foreign), (foreign, 1)):
             actions.append(lambda a=a, b=b: queries.snapshot_diff(self.conn, a, b, self.store,
-                project_id="p"))
+                project_id=PROJECT))
         for action in actions:
             result = snapshot_outcome(action)
             self.assertEqual(result[0], "KeyError", result)
             self.assertFalse(out.exists())
         result = snapshot_outcome(lambda: queries.write_snapshot(self.conn, foreign, out, self.store,
-            project_id="q"))
+            project_id=PROJECT_Q))
         self.assertEqual(result[0], "ok", result)
         self.assertEqual(out.read_bytes(), b"two\n")
         result = snapshot_outcome(lambda: queries.snapshot_diff(self.conn, foreign, foreign, self.store,
-            project_id="q"))
+            project_id=PROJECT_Q))
         self.assertEqual(result, ("ok", ""))
         result = snapshot_outcome(lambda: queries.snapshot_diff(self.conn, 1, 2, self.store,
-            project_id="p"))
+            project_id=PROJECT))
         self.assertEqual(result[0], "ok", result)
-        for action in (lambda: queries.write_snapshot(self.conn, 999, out, self.store, project_id="p"),
-            lambda: queries.snapshot_diff(self.conn, 1, 999, self.store, project_id="p")):
+        for action in (lambda: queries.write_snapshot(self.conn, 999, out, self.store, project_id=PROJECT),
+            lambda: queries.snapshot_diff(self.conn, 1, 999, self.store, project_id=PROJECT)):
             self.assertEqual(snapshot_outcome(action)[0], "KeyError")
 
 
@@ -3930,8 +3931,8 @@ class TestGitSnapshotCopies(submit_tests.GitSnapshots):
             name="GIT_DIR")):
             with mock.patch.object(refs, "read_blob", side_effect=marker):
                 actions = (lambda: queries.write_snapshot(self.conn, 1, out, self.store,
-                    directory=directory, project_id="p"), lambda: queries.snapshot_diff(self.conn, 1, 1,
-                    self.store, directory, project_id="p"))
+                    directory=directory, project_id=PROJECT), lambda: queries.snapshot_diff(self.conn, 1, 1,
+                    self.store, directory, project_id=PROJECT))
                 for action in actions:
                     result = snapshot_outcome(action)
                     self.assertIs(result[1], marker, result)
@@ -3972,7 +3973,7 @@ class TestRepositoryField(Store):
             header_bytes=header_bytes, header_sha256=hashlib.sha256(data[:header_bytes]).hexdigest())
         self.conn.execute("BEGIN")
         try:
-            relay_id = imports.import_relay_step(self.conn, "p", relay, marked_at_ms=200)
+            relay_id = imports.import_relay_step(self.conn, PROJECT, relay, marked_at_ms=200)
         except sqlite3.Error as exc:
             self.fail("import must return its relay id: " + str(exc))
         self.assertIsInstance(relay_id, str)

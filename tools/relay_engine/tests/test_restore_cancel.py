@@ -2,9 +2,10 @@
 import importlib
 import unittest
 
-from relay_engine import slips
+from relay_engine import approvals, slips
 from relay_engine.tests.test_slips import SlipStore, with_repo
 from relay_engine.tests.test_submit import PLANNER, draft
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 
 class RestoreStore(SlipStore):
@@ -16,11 +17,11 @@ class RestoreStore(SlipStore):
                 raise
             self.fail('restore cancellation is not implemented')
 
-    def cancel(self, job='job-a', project='p'):
+    def cancel(self, job='job-a', project=PROJECT):
         return self.rc().cancel_all(self.conn, project, job, self.clock)
 
     def release(self):
-        self.rc().release(self.conn, 'p', 'operator', self.clock)
+        self.rc().release(self.conn, PROJECT, 'operator', self.clock, surface='page')
 
     def saved(self):
         return tuple((table, self.conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid').fetchall())
@@ -48,18 +49,18 @@ class TestCancel(RestoreStore):
         def allow(relay, key, revision, generation):
             body = digest(relay)
             conn.execute('BEGIN IMMEDIATE').close()
-            held_relays.admit(conn, relay.relay_id, 'q', body, (), 'held', facts, self.clock)
-            self.assertEqual(xproject.decide(conn, relay.relay_id, 'q', body), 'held')
-            result = xproject.answer(conn, relay.relay_id, 'q', 'always', 'operator', self.clock,
+            held_relays.admit(conn, relay.relay_id, PROJECT_Q, body, (), 'held', facts, self.clock)
+            self.assertEqual(xproject.decide(conn, relay.relay_id, PROJECT_Q, body), 'held')
+            result = xproject.answer(conn, relay.relay_id, PROJECT_Q, 'always', 'operator', self.clock,
                                      surface='page', apply_key=key, expected_body_sha256=body,
                                      expected_allow_revision=revision, expected_restore_job=generation,
                                      facts=facts)
             self.assertEqual(result.status, 'applied')
-            conn.commit()
+            approvals.commit(conn)
 
         allow(before_relay, 'first-allow', 0, '')
         target = queries.ForeignReadTarget(before_relay.relay_id, digest(before_relay),
-                                           'p', 'q', 'q-seat', 'to')
+                                           PROJECT, PROJECT_Q, 'q-seat', 'to')
         self.assertIs(xproject.release(conn, target), True)
         with mock.patch.object(xproject, 'revoke_all_for_restore', wraps=xproject.revoke_all_for_restore) as step:
             self.assertFalse(self.cancel('job-x').already)
@@ -69,11 +70,11 @@ class TestCancel(RestoreStore):
             self.assertTrue(self.cancel('job-x').already)
             step.assert_not_called()
             self.assertEqual(conn.total_changes, before)
-        self.assertEqual(xproject.allow_revision(conn, 'q'), 2)
+        self.assertEqual(xproject.allow_revision(conn, PROJECT_Q), 2)
         self.assertIs(xproject.release(conn, target), True)
         self.release()
         allow(later_relay, 'new-allow', 2, 'job-x')
-        self.assertEqual(xproject.allow_revision(conn, 'q'), 3)
+        self.assertEqual(xproject.allow_revision(conn, PROJECT_Q), 3)
 
     def test_cancel_rolls_back_on_failure_after_first_write(self):
         # RC-M16: without rollback, the earlier revocations and events remain.
@@ -91,10 +92,10 @@ class TestCancel(RestoreStore):
                               + " ON restore_cancels BEGIN SELECT RAISE(ABORT, 'injected'); END")
             self.addCleanup(self.conn.execute, 'DROP TRIGGER IF EXISTS ' + name)
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'injected'):
-            self.rc().cancel_all(self.conn, 'p', 'job-b', self.clock)
+            self.rc().cancel_all(self.conn, PROJECT, 'job-b', self.clock)
         self.assertEqual(self.saved(), before)
         self.assertFalse(self.conn.in_transaction)
-        self.assertIsNone(self.rc().held(self.conn, 'p'))
+        self.assertIsNone(self.rc().held(self.conn, PROJECT))
         for event in ('insert', 'update'):
             self.conn.execute('DROP TRIGGER fail_cancel_' + event)
         result = self.cancel('job-b')
@@ -111,13 +112,13 @@ class TestCancel(RestoreStore):
                           " BEGIN SELECT RAISE(ABORT, 'injected'); END")
         self.addCleanup(self.conn.execute, 'DROP TRIGGER IF EXISTS fail_release')
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'injected'):
-            self.rc().release(self.conn, 'p', 'operator', self.clock)
+            self.rc().release(self.conn, PROJECT, 'operator', self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         self.assertFalse(self.conn.in_transaction)
-        self.assertEqual(self.rc().held(self.conn, 'p').job_id, 'job-a')
+        self.assertEqual(self.rc().held(self.conn, PROJECT).job_id, 'job-a')
         self.conn.execute('DROP TRIGGER fail_release')
         self.release()
-        self.assertIsNone(self.rc().held(self.conn, 'p'))
+        self.assertIsNone(self.rc().held(self.conn, PROJECT))
 
     def test_cancel_all_revokes_every_live_slip(self):
         # RC-M3: a consumed slip must not be revoked again.
@@ -143,16 +144,16 @@ class TestCancel(RestoreStore):
                                               (sid,)).fetchone(),
                              ('revoke', None, 'operator', 'restore:job-a'))
         self.assertEqual(self.conn.execute('SELECT * FROM slips WHERE id=?', (consumed_id,)).fetchone(), old)
-        empty = self.cancel('empty', 'q')
+        empty = self.cancel('empty', PROJECT_Q)
         self.assertEqual(empty.revoked, ())
-        self.assertEqual(self.rc().held(self.conn, 'q').job_id, 'empty')
+        self.assertEqual(self.rc().held(self.conn, PROJECT_Q).job_id, 'empty')
 
     def test_cancel_all_replay_is_a_no_op(self):
         # RC-M1: a replay cannot add writes, even at a later timestamp.
         self.build()
         first = self.cancel()
         before = self.saved()
-        result = self.rc().cancel_all(self.conn, 'p', 'job-a', self.clock + 100)
+        result = self.rc().cancel_all(self.conn, PROJECT, 'job-a', self.clock + 100)
         self.assertEqual(self.saved(), before)
         self.assertTrue(result.already)
         self.assertEqual(result.revoked, ())
@@ -166,7 +167,7 @@ class TestCancel(RestoreStore):
         self.submit(draft(kind='SITREP'))
         result = self.cancel('job-b')
         self.assertGreater(result.cut_handle, first.cut_handle)
-        self.assertEqual(self.rc().held(self.conn, 'p').job_id, 'job-b')
+        self.assertEqual(self.rc().held(self.conn, PROJECT).job_id, 'job-b')
         self.assertFalse(result.already)
 
     def test_cancel_all_needs_clean_connection(self):
@@ -174,7 +175,7 @@ class TestCancel(RestoreStore):
         before = self.saved()
         self.conn.execute('BEGIN')
         with self.assertRaises(ValueError):
-            rc.cancel_all(self.conn, 'p', 'job-a', self.clock)
+            rc.cancel_all(self.conn, PROJECT, 'job-a', self.clock)
         self.conn.rollback()
         self.assertEqual(self.saved(), before)
         with self.assertRaisesRegex(ValueError, 'unknown project'):
@@ -186,41 +187,41 @@ class TestCancel(RestoreStore):
         self.cancel()
         before = self.saved()
         with self.assertRaisesRegex(ValueError, 'operator only'):
-            self.rc().release(self.conn, 'p', PLANNER.seat_id, self.clock)
+            self.rc().release(self.conn, PROJECT, PLANNER.seat_id, self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         with self.assertRaisesRegex(ValueError, 'no restore hold'):
-            self.rc().release(self.conn, 'q', 'operator', self.clock)
+            self.rc().release(self.conn, PROJECT_Q, 'operator', self.clock, surface='page')
         self.assertEqual(self.saved(), before)
         self.release()
-        self.assertIsNone(self.rc().held(self.conn, 'p'))
+        self.assertIsNone(self.rc().held(self.conn, PROJECT))
         self.assertEqual(self.conn.execute('SELECT released_at,released_by FROM restore_cancels'
-                                          " WHERE project_id='p'").fetchone(), (self.clock, 'operator'))
+                                          f" WHERE project_id='{PROJECT}'").fetchone(), (self.clock, 'operator'))
         after = self.saved()
         with self.assertRaisesRegex(ValueError, 'no restore hold'):
             self.release()
         self.assertEqual(self.saved(), after)
-        self.assertIsNotNone(self.rc().cut_of(self.conn, 'p'))
+        self.assertIsNotNone(self.rc().cut_of(self.conn, PROJECT))
 
     def test_cut_of_absent_and_zero(self):
         rc = self.rc()
-        self.assertIsNone(rc.cut_of(self.conn, 'q'))
-        result = self.cancel('empty', 'q')
+        self.assertIsNone(rc.cut_of(self.conn, PROJECT_Q))
+        result = self.cancel('empty', PROJECT_Q)
         self.assertEqual(result.cut_handle, 0)
-        self.assertEqual(rc.cut_of(self.conn, 'q'), 0)
+        self.assertEqual(rc.cut_of(self.conn, PROJECT_Q), 0)
 
 
 class TestCut(RestoreStore):
     def standing(self):
         import hashlib
         from relay_engine import claims
-        return claims.standing_objection(self.conn, 'p', str(self.plan),
+        return claims.standing_objection(self.conn, PROJECT, str(self.plan),
                                          hashlib.sha256(self.plan.read_bytes()).hexdigest())
 
     def imported_approve(self, claim):
         import hashlib
         from relay_engine import imports
         from relay_engine.tests.test_claims import REVIEWER
-        self.clock = self.conn.execute("SELECT coalesce(max(created_at), 0) + 1 FROM relays WHERE project_id='p'").fetchone()[0]
+        self.clock = self.conn.execute(f"SELECT coalesce(max(created_at), 0) + 1 FROM relays WHERE project_id='{PROJECT}'").fetchone()[0]
         relay = imports.ImportedRelay(
             created_at=self.clock, kind='REVIEW', verdict='approve', subject='Imported approval',
             sender=REVIEWER.seat_id, sender_role=REVIEWER.role,
@@ -229,7 +230,7 @@ class TestCut(RestoreStore):
             body=b'imported approval', header_bytes=0, header_sha256=hashlib.sha256(b'').hexdigest())
         self.conn.execute('BEGIN IMMEDIATE')
         try:
-            rid = imports.import_relay_step(self.conn, 'p', relay, marked_at_ms=self.clock)
+            rid = imports.import_relay_step(self.conn, PROJECT, relay, marked_at_ms=self.clock)
             # Store's provenance row accompanies the real Engine import step.
             self.conn.execute('INSERT INTO imported_relays (relay_id, root_uuid, seq, stamp, zone,'
                               ' utc_offset_s, rendered_path, origin, headers_json, source_sha256,'
@@ -299,8 +300,23 @@ class TestCut(RestoreStore):
         _, old = self.claim()
         self.verify(old, 'must-revise')
         self.imported_approve(old)
-        self.assertEqual(self.state(old), 'approved')
+        self.assertEqual(self.state(old), 'objected')
         self.assertIsNone(self.standing())
+
+    def test_cut_skips_only_recorded_approves(self):
+        _, contested = self.claim()
+        self.verify(contested, 'must-revise')
+        self.verify(contested)
+        _, only_approved = self.claim()
+        self.verify(only_approved)
+        self.cancel()
+        with self.subTest(case='recorded objection survives'):
+            self.assertEqual(self.state(contested), 'objected')
+        with self.subTest(case='cut approval alone is pending'):
+            self.assertEqual(self.state(only_approved), 'pending')
+        _, fresh = self.claim()
+        self.verify(fresh)
+        self.assertEqual(self.state(fresh), 'approved')
 
     def test_zero_cut_is_a_cancellation(self):
         self.assertEqual(self.cancel().cut_handle, 0)
@@ -318,7 +334,7 @@ class TestCut(RestoreStore):
         self.assertEqual(self.state(old), 'objected')
         self.release()
         _, waived = self.claim()
-        claims.waive(self.conn, waived.relay_id, 'plan', 'operator', 'kept waiver', self.clock)
+        claims.waive(self.conn, waived.relay_id, 'plan', 'operator', 'kept waiver', self.clock, surface='page')
         self.cancel('job-b')
         self.assertEqual(self.state(waived), 'waived')
 
@@ -356,7 +372,7 @@ class TestCut(RestoreStore):
         # RC-M9: a cut alone must not replace a waived claim.
         from relay_engine import claims
         _, pc, _ = self.build()
-        claims.waive(self.conn, pc.relay_id, 'plan', 'operator', 'kept waiver', self.clock)
+        claims.waive(self.conn, pc.relay_id, 'plan', 'operator', 'kept waiver', self.clock, surface='page')
         self.cancel()
         fresh = self.approved('plan', parent=pc.relay_id)
         self.release()
@@ -382,7 +398,7 @@ class TestCut(RestoreStore):
         finally:
             self.conn.set_trace_callback(None)
         self.assertEqual(sum('LEFT JOIN restore_cancels' in q for q in traced), 1)
-        plan = self.conn.execute('EXPLAIN QUERY PLAN ' + self.rc().CUT_SQL, ('p',)).fetchall()
+        plan = self.conn.execute('EXPLAIN QUERY PLAN ' + self.rc().CUT_SQL, (PROJECT,)).fetchall()
         self.assertTrue(any('SEARCH restore_cancels' in row[3] and 'INDEX' in row[3] for row in plan), plan)
 
 
@@ -390,7 +406,7 @@ class TestHold(RestoreStore):
     def operator_issue(self, seat=None, bundle='operator'):
         from relay_engine import submit
         from relay_engine.tests.test_submit import IMPL
-        operator = submit.SeatRef('operator', 'operator', 'operator', None, 'p')
+        operator = submit.SeatRef('operator', 'operator', 'operator', None, PROJECT)
         return self.submit(with_repo(draft(kind='IMPL', needs='act', to=(seat or IMPL).address,
                                  bundle=bundle)), operator)
 
@@ -432,40 +448,6 @@ class TestHold(RestoreStore):
             self.assertIn(refused.relay_id, answer.reason)
             self.assertIsNotNone(answer.slip_id)
 
-    def test_hold_answer_survives_refused_job_ids(self):
-        from hashlib import sha256
-
-        from relay_engine import authority, strings
-        from relay_engine.tests.test_submit import IMPL
-
-        for issued in (False, True):
-            for job in ('', '\n', 'a\u2028b'):
-                with self.subTest(site='revoked-slip' if issued else 'no-slip', job=job):
-                    fixture = TestHold()
-                    try:
-                        fixture.setUp()
-                        _, plan, _ = fixture.build(issue=issued, design=False)
-                        fixture.cancel(job)
-                        refused = fixture.issue(plan)
-                        fixture.conn.execute('BEGIN IMMEDIATE')
-                        try:
-                            answer = authority.act_entry(
-                                fixture.conn, IMPL.seat_id, slips.Effect('commit', 'repo-1', 'work'),
-                                fixture.clock)
-                            fixture.conn.commit()
-                        except BaseException:
-                            fixture.conn.rollback()
-                            raise
-                        self.assertEqual((answer.outcome, answer.code, answer.unblocker),
-                                         ('held', 'authority.restore-held', 'operator'))
-                        raw = job.encode('utf-8', 'surrogatepass')
-                        token = strings.rejected_value(sha256(raw).hexdigest()[:12], len(raw))
-                        self.assertEqual(
-                            answer.reason,
-                            f'a restore (job {token}) holds this project, and go-ahead '
-                            f'{refused.relay_id} was refused')
-                    finally:
-                        fixture.doCleanups()
 
     def test_hold_keeps_independent_answers(self):
         # RC-M11: a hold cannot record an IMPL already refused for evidence.
@@ -557,3 +539,40 @@ class TestHold(RestoreStore):
                          'a restore cancels every go-ahead and approval, and only the operator ends its hold')
         self.assertEqual(errors.ERRORS['E-AUTHORITY-RESTORE-HELD'].cls, 'command')
         self.assertIn('E-AUTHORITY-RESTORE-HELD', strings._CODE_VALUES)
+
+
+class TestHoldAnswers(unittest.TestCase):
+    def test_hold_answer_survives_refused_job_ids(self):
+        from hashlib import sha256
+
+        from relay_engine import authority, strings
+        from relay_engine.tests.test_submit import IMPL
+
+        for issued in (False, True):
+            for job in ('', '\n', 'a\u2028b'):
+                with self.subTest(site='revoked-slip' if issued else 'no-slip', job=job):
+                    fixture = TestHold()
+                    try:
+                        fixture.setUp()
+                        _, plan, _ = fixture.build(issue=issued, design=False)
+                        fixture.cancel(job)
+                        refused = fixture.issue(plan)
+                        fixture.conn.execute('BEGIN IMMEDIATE')
+                        try:
+                            answer = authority.act_entry(
+                                fixture.conn, IMPL.seat_id, slips.Effect('commit', 'repo-1', 'work'),
+                                fixture.clock)
+                            fixture.conn.commit()
+                        except BaseException:
+                            fixture.conn.rollback()
+                            raise
+                        self.assertEqual((answer.outcome, answer.code, answer.unblocker),
+                                         ('held', 'authority.restore-held', 'operator'))
+                        raw = job.encode('utf-8', 'surrogatepass')
+                        token = strings.rejected_value(sha256(raw).hexdigest()[:12], len(raw))
+                        self.assertEqual(
+                            answer.reason,
+                            f'a restore (job {token}) holds this project, and go-ahead '
+                            f'{refused.relay_id} was refused')
+                    finally:
+                        fixture.doCleanups()

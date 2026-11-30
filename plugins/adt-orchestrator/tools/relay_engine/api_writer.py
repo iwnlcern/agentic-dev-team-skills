@@ -22,7 +22,11 @@ from contextlib import closing, contextmanager
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 
-from relay_engine import restore_cancel, store_layout, store_steps, strings
+from relay_engine import approvals, restore_cancel, store_layout, store_steps, strings
+
+
+def _commit_sender(conn, transaction=None) -> None:
+    approvals.commit(conn, transaction=transaction)
 
 
 @dataclass(frozen=True)
@@ -31,10 +35,7 @@ class JobOutcome:
     value: object
     indeterminate: bool = False
     fault: str | None = None
-
-
-def _commit_sender(conn: sqlite3.Connection) -> None:
-    conn.execute('COMMIT').close()
+    records: object | None = None
 
 
 def _sender_in_transaction(conn: sqlite3.Connection) -> bool:
@@ -2264,7 +2265,10 @@ class StoreWriter:
                     for conn in conns.values():
                         conn.set_authorizer(None)
                     if self._permit_commit():
-                        _commit_sender(conns[sender])
+                        if outcome.records is None:
+                            _commit_sender(conns[sender])
+                        else:
+                            _commit_sender(conns[sender], transaction=outcome.records)
                         committed = True
                     else:
                         outcome = JobOutcome(False, None, False, 'stop_unwritten')

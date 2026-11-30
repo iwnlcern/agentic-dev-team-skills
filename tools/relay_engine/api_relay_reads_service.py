@@ -7,7 +7,7 @@ from functools import cache
 import sqlite3
 
 from relay_engine import addresses, api_definitions as d, api_registry as r, jcs
-from relay_engine import errors, queries, store_layout
+from relay_engine import errors, queries, store_layout, store_steps, xproject
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_relay_reads import MAX_RELAY_BODY_BYTES
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding
@@ -287,3 +287,72 @@ class RelayReadsService:
             return _NOT_READY
         except ValueError:
             return _HANDLER_FAULT
+
+    def inbox_foreign(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
+        limit = int(args['limit'])
+        since = int(args['since_ms']) if 'since_ms' in args else None
+        before = int(args['before_seq']) if 'before_seq' in args else None
+        if (since is not None and not 0 <= since < 2**48
+                or before is not None and not 1 <= before < 2**63):
+            return _INVALID_ARGS
+
+        port = self.context.port
+        receiver, seat = binding.project_id, binding.seat_id
+
+        def replies(conns):
+            if receiver not in port.served_projects():
+                raise WriterUnavailable('project_not_served')
+            conn = conns[receiver]
+            require_current_binding(conn, binding)
+            return queries.foreign_reply_targets(conn, seat)
+
+        def candidates(conns):
+            return queries.foreign_candidates(conns['catalogue'], receiver, seat, limit=limit,
+                                              since_ms=since, before_seq=before)
+
+        try:
+            answered = port.read_declared(store_steps.Declared(None, {receiver: 'read'}), replies)
+            examined, cursor = port.read_declared(store_steps.Declared('read', {}), candidates)
+        except errors.EngineError as error:
+            return map_refusal(error)
+        except (WriterUnavailable, BindingUnavailable, store_layout.LayoutFault, OSError, sqlite3.Error):
+            return _NOT_READY
+
+        groups = {}
+        for _, project, relay_id, _ in examined:
+            groups.setdefault(project, []).append(relay_id)
+
+        registry = _registry()
+        confirmed = {}
+
+        def group(conns, project, relay_ids):
+            if project not in port.served_projects():
+                return {}
+            conn = conns[project]
+            with closing(conn.execute('SELECT name FROM projects WHERE id=?', (project,))) as query:
+                source = query.fetchone()
+            if source is None:
+                return {}
+            rows = queries.foreign_rows(conn, receiver, seat, relay_ids, release=xproject.release)
+            return {
+                (project, row.relay_id): dict(
+                    project_row(registry, conn, row), source_project=source[0],
+                    state='answered' if (project, row.relay_id) in answered else 'unanswered',
+                )
+                for row in rows
+            }
+
+        for project, relay_ids in sorted(groups.items()):
+            if project == receiver or project not in port.served_projects():
+                continue
+            try:
+                confirmed.update(port.read_declared(store_steps.Declared(None, {project: 'read'}),
+                                                    lambda conns: group(conns, project, relay_ids)))
+            except (WriterUnavailable, store_layout.LayoutFault, OSError, sqlite3.Error, ValueError):
+                continue
+
+        return {
+            'next_before_seq': _decimal(cursor),
+            'rows': [confirmed[project, relay_id] for _, project, relay_id, _ in examined
+                     if (project, relay_id) in confirmed],
+        }

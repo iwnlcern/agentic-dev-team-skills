@@ -32,10 +32,6 @@ class QueueFixture:
         self.ledger = sqlite3.connect(self.path)
         schema.init_v3(self.ledger)
         engine.platform_rows(self.ledger)
-        for table in ('projects', 'team_instances', 'repositories'):
-            column = 'id' if table == 'projects' else 'project_id'
-            for old, new in (('p', P), ('q', Q)):
-                self.ledger.execute('UPDATE '+table+' SET '+column+'=? WHERE '+column+'=?', (new, old)).close()
         self.ledger.commit()
         self.ledger.execute('PRAGMA foreign_keys=ON').close()
         test.addCleanup(lambda: self.ledger.close())

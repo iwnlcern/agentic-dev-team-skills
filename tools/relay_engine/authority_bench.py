@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
 import hashlib
@@ -17,11 +17,17 @@ import sqlite3
 import sys
 import tempfile
 import time
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from . import authority, restore_cancel, schema, slips, strings
+from . import approval_seal, approvals, authority, restore_cancel, schema, seal_renderer, slips, strings
 
 
 _GIB = 1024 ** 3
+_PROJECTS = {
+    'active-a': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    'active-b': 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    'held': 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+}
 _RATIOS = {key: (n, d) for key, n, d in (
     ('implement_slips', 1129, 17596), ('merge_slips', 350, 17596),
     ('claims', 1920, 17596), ('snapshots', 3307, 17596), ('findings', 1920, 175960))}
@@ -154,9 +160,10 @@ class _Seed:
         self.teams[name] = team
         self.bump('seats')
 
-    def project(self, project, count):
-        self.add('projects', id=project, name=project, created_at=1)
-        repos = [f'{project}-repo-{i}' for i in range(count)]
+    def project(self, name, count):
+        project = _PROJECTS[name]
+        self.add('projects', id=project, name=name, created_at=1)
+        repos = [f'{name}-repo-{i}' for i in range(count)]
         self.repos[project] = repos
         for repo in repos:
             self.add('repositories', id=repo, project_id=project, name=repo)
@@ -268,6 +275,27 @@ class _Seed:
                 'artifacts': [file[0] for file in files]}
 
 
+def _seal_service(store):
+    return approval_seal.SealService(
+        store / 'seal', runtime_instance_id=str(uuid4()),
+        clock_ms=approvals._at_ms, report=lambda _report: None,
+    )
+
+
+def _seed_chains(state):
+    # These chain starts belong to the synthetic fixture, like the seeded
+    # slips. Stable IDs and times keep identical seeds' ledgers reproducible.
+    with approval_seal.install(_seal_service(state.store)):
+        with state.conn, (state.store / 'store.sqlite3').open('rb') as ledger:
+            for project in _PROJECTS.values():
+                chain = str(uuid5(NAMESPACE_URL, f'adt:authority-bench:{project}'))
+                state.add('approval_chains', project_id=project, chain_id=chain, minted_at=1)
+                state.add('authority_events', project_id=project, chain_id=chain, number=0,
+                          kind='chain-start', payload='{"predecessor":null,"restore_cancel":null}', at_ms=1)
+                approval_seal.set_current(project, chain, ledger_fd=ledger.fileno(),
+                                          expected=None, bind='first')
+
+
 def seed(store_dir: Path, relays: int = 50_000, seats: int = 32, rng_seed: int = 1) -> SeedStats:
     """Seed only a new store. Authority rows here are synthetic fixture data."""
     store = Path(store_dir).resolve()
@@ -295,19 +323,20 @@ def seed(store_dir: Path, relays: int = 50_000, seats: int = 32, rng_seed: int =
             for project, count in (('active-a', 3), ('active-b', 3), ('held', 1)):
                 state.project(project, count)
             for seat in held:
-                state.seat('held', seat)
+                state.seat(_PROJECTS['held'], seat)
             for i, seat in enumerate(empty):
-                state.seat('active-a' if i == 0 or i % 2 == 0 else 'active-b', seat, 'reviewer')
+                state.seat(_PROJECTS['active-a' if i % 2 == 0 else 'active-b'], seat, 'reviewer')
             for i, seat in enumerate(live):
-                project = 'active-a' if i % 6 < 3 else 'active-b'
+                project = _PROJECTS['active-a' if i % 6 < 3 else 'active-b']
                 state.seat(project, seat)
                 for j, repo in enumerate(state.repos[project]):
                     position = (3 * i + j) % 18
                     targets.append(state.slip(project, repo, seat, target=(position, profiles[position]),
                                               reviewer=empty[0]))
-        restore_cancel.cancel_all(conn, 'held', 'fixture-restore-job', state.tallies['relays'] + 1)
+        restore_cancel.cancel_all(conn, _PROJECTS['held'], 'fixture-restore-job', state.tallies['relays'] + 1)
         _floor(store, 3)
-        active = [(entry['repo'].rsplit('-repo-', 1)[0], entry['repo'], entry['seat']) for entry in targets]
+        active = [(_PROJECTS[entry['repo'].rsplit('-repo-', 1)[0]], entry['repo'], entry['seat'])
+                  for entry in targets]
         with conn:
             for kind in ('implement', 'merge'):
                 label = f'{kind}_slips'
@@ -335,7 +364,8 @@ def seed(store_dir: Path, relays: int = 50_000, seats: int = 32, rng_seed: int =
             stop = min(relays, state.tallies['relays'] + 1000)
             with conn:
                 while state.tallies['relays'] < stop:
-                    state.relay('active-a' if state.tallies['relays'] % 2 else 'active-b')
+                    state.relay(_PROJECTS['active-a' if state.tallies['relays'] % 2 else 'active-b'])
+        _seed_chains(state)
     realized = {key: state.tallies[key] for key in ('relays', *_RATIOS, 'seats')}
     stats = SeedStats(realized, dict(_RATIOS), {'held': len(held), 'no_slip': len(empty), 'with_slips': len(live)},
                       dict(Counter(row[2] for row in state.files.values())),
@@ -439,6 +469,23 @@ def measure(conn, queries: int = 10_000, warmup: int = 1_000) -> BenchResult:
     if not db:
         raise ValueError('measure needs a file-backed seed')
     store = Path(db).parent
+    with ExitStack() as scope:
+        service = scope.enter_context(approval_seal.install(_seal_service(store)))
+        renderer = seal_renderer.SealRenderer(
+            service, store_root=store,
+            open_reader=lambda root, _project: sqlite3.connect(root / 'store.sqlite3', isolation_level=None),
+            events_after=approvals.events_after, clock_ms=approvals._at_ms,
+            tick=lambda _seconds: False, wait=lambda event, seconds: event.wait(seconds), bound_s=5,
+        )
+        service.attach_renderer(renderer)
+        scope.callback(renderer.stop)
+        for project in _PROJECTS.values():
+            renderer.ledger_opened(project)
+            scope.callback(renderer.ledger_closing, project)
+        return _measure(conn, store, queries, warmup)
+
+
+def _measure(conn, store, queries, warmup):
     profile = json.loads((store / 'profile.json').read_bytes())
     pools = {label: _pools(profile['targets'], label) for label in _TARGETS}
     stats = profile['stats']
@@ -465,7 +512,19 @@ def measure(conn, queries: int = 10_000, warmup: int = 1_000) -> BenchResult:
             return None, call(conn)
         finally:
             if kind == 'act' and conn.in_transaction:
+                turn = approvals._current_turn(conn)
                 conn.rollback()
+                if turn is not None and turn.numbers:
+                    # Keep the next measurement's branch unbound, without
+                    # charging repeated failed-turn settlement to its sample.
+                    conn.execute('BEGIN IMMEDIATE').close()
+                    try:
+                        approvals.void_own_open(conn, turn.project_id, occasion='prompt',
+                                                transaction=turn.ordinal)
+                        approvals.commit(conn)
+                    finally:
+                        if conn.in_transaction:
+                            conn.rollback()
 
     clocks, counts, kinds, calibration = {}, {}, {}, []
     load_start = os.getloadavg()

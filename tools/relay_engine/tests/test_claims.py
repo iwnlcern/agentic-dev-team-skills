@@ -6,13 +6,15 @@ import sqlite3
 import tempfile
 from unittest import mock
 
-from relay_engine import claims, errors, header, queries, restore_cancel, submit
+from relay_engine import approvals, claims, errors, header, queries, restore_cancel, slips, submit
+from relay_engine.tests import records_seal
 from relay_engine.tests.test_submit import Store, PLANNER, IMPL, ORCH, OTHER, SEATS, draft
 from relay_engine.tests.test_refs import Repo, clean_git_environment, git
+from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 REVIEWER = submit.SeatRef('seat-reviewer', 'v3.orchestrator-reviewer',
-                          'orchestrator-reviewer', 't3', 'p')
-SECOND = submit.SeatRef('seat-reviewer-2', 'v3-other.implementer', 'implementer', 't2', 'p')
+                          'orchestrator-reviewer', 't3', PROJECT)
+SECOND = submit.SeatRef('seat-reviewer-2', 'v3-other.implementer', 'implementer', 't2', PROJECT)
 
 
 class CommitFault:
@@ -26,6 +28,9 @@ class CommitFault:
 
     def set_authorizer(self, callback):
         self.conn.set_authorizer(callback)
+
+    def set_trace_callback(self, callback):
+        self.conn.set_trace_callback(callback)
 
     def execute(self, sql, parameters=()):
         if sql == 'COMMIT':
@@ -67,6 +72,7 @@ class ClaimStore(Store):
     replacement, provider state or Platform lifecycle API is built here.
     """
     def setUp(self):
+        records_seal.retire(self)
         super().setUp()
         for seat in (REVIEWER, SECOND):
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
@@ -86,10 +92,11 @@ class ClaimStore(Store):
         self.design = self.plan.with_name('design.md')
         self.plan.write_bytes(b'plan X\n')
         self.design.write_bytes(b'design X\n')
+        self.conn = records_seal.bind_real_seal(self, self.conn)
 
     def ctx(self, sender=PLANNER, **kwargs):
         return replace(super().ctx(sender, **kwargs), after_admit=claims.on_admitted_claims,
-                       after_admit_writes=claims.CLAIM_WRITES)
+                       after_admit_writes=claims.CLAIM_WRITES, after_rollback=slips.after_rollback)
 
     def claim(self, kind='plan', paths=None, bundle='b1', parent=None, verdict='approve'):
         paths = (self.plan if kind == 'plan' else self.design,) if paths is None else paths
@@ -117,7 +124,7 @@ class ClaimStore(Store):
 
 class TestClaims(ClaimStore):
     def test_triggers(self):
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         observed = []
         original = claims.on_admitted_claims
         def record(conn, admitted, data, ctx):
@@ -230,12 +237,12 @@ class TestClaims(ClaimStore):
         self.assertEqual(self.state(claim), 'approved')
         self.verify(claim, 'must-revise')
         self.assertEqual(self.state(claim), 'objected')
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip verification', self.clock)
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip verification', self.clock, surface='page')
         self.assertEqual(self.state(claim), 'waived')
 
     def test_reassignment_keeps_pending(self):
         _, claim = self.claim()
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.request(claim)[1], REVIEWER.seat_id)
         self.assertEqual(self.state(claim), 'pending')
         with self.assertRaises(errors.EngineError) as refused:
@@ -251,7 +258,7 @@ class TestClaims(ClaimStore):
             self.assertEqual(claims.reviewer_for(self.conn, 't1'), REVIEWER.seat_id)
 
     def test_reassign_routes_next(self):
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         _, claim = self.claim()
         self.assertEqual(self.request(claim)[1], SECOND.seat_id)
         self.verify(claim, sender=SECOND)
@@ -265,8 +272,8 @@ class TestClaims(ClaimStore):
             with self.assertRaises(ValueError):
                 call()
             self.assertEqual(self.conn.total_changes, before)
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip', self.clock, surface='page')
         self.assertEqual(self.state(claim), 'waived')
 
     def test_claim_filing_is_atomic(self):
@@ -303,25 +310,25 @@ class TestClaims(ClaimStore):
                           " VALUES (?, 't9', 'orchestrator-reviewer', 'occupied')", (foreign,))
         self.conn.commit()
         with self.assertRaises(ValueError):
-            claims.assign_reviewer(self.conn, 't1', foreign, 'operator', self.clock)
+            claims.assign_reviewer(self.conn, 't1', foreign, 'operator', self.clock, surface='page')
         self.assertEqual(self.conn.execute('SELECT count(*) FROM reviewer_assignments').fetchone()[0], 0)
 
     def test_assign_reviewer_refuses_seat_that_cannot_answer(self):
         # T5-M5: refusing at the call must leave the existing assignment intact.
-        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
         before = self.conn.execute('SELECT * FROM reviewer_assignments').fetchall()
         self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (REVIEWER.seat_id,))
         self.conn.commit()
         with self.assertRaises(ValueError):
-            claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+            claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.conn.execute('SELECT * FROM reviewer_assignments').fetchall(), before)
         self.conn.execute("UPDATE seats SET state = 'occupied' WHERE id = ?", (REVIEWER.seat_id,))
         self.conn.execute("UPDATE team_instances SET closed_at = 2 WHERE id = ?", (REVIEWER.team_instance_id,))
         self.conn.commit()
         with self.assertRaises(ValueError):
-            claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+            claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.conn.execute('SELECT * FROM reviewer_assignments').fetchall(), before)
-        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', IMPL.seat_id, 'operator', self.clock, surface='page')
         self.assertEqual(self.conn.execute('SELECT seat_id FROM reviewer_assignments WHERE team_instance_id = ?',
                                            ('t1',)).fetchone()[0], IMPL.seat_id)
 
@@ -329,7 +336,7 @@ class TestClaims(ClaimStore):
         # GC-17: all candidates are off-chain; only the project's open one counts.
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
                           " opened_by, closed_at)"
-                          " VALUES ('closed-p', 'p', 'closed', 'orchestrator', 3, 'operator', 4)")
+                          f" VALUES ('closed-p', '{PROJECT}', 'closed', 'orchestrator', 3, 'operator', 4)")
         for sid, tid in (('closed-reviewer', 'closed-p'), ('foreign-reviewer', 't9')):
             self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                               " VALUES (?, ?, 'orchestrator-reviewer', 'occupied')", (sid, tid))
@@ -339,11 +346,11 @@ class TestClaims(ClaimStore):
 
     def test_request_reaches_recorded_reviewer(self):
         # RR-M2: an assigned closed seat must never route to a reopened namesake.
-        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.conn.execute("UPDATE team_instances SET closed_at = 2 WHERE id = 't3'")
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('reopened', 'p', 'v3', 'orchestrator', 3, 'operator')")
-        new = submit.SeatRef('reopened-reviewer', REVIEWER.address, REVIEWER.role, 'reopened', 'p')
+                          f" VALUES ('reopened', '{PROJECT}', 'v3', 'orchestrator', 3, 'operator')")
+        new = submit.SeatRef('reopened-reviewer', REVIEWER.address, REVIEWER.role, 'reopened', PROJECT)
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES (?, ?, ?, 'occupied')", (new.seat_id, new.team_instance_id, new.role))
         self.conn.commit()
@@ -355,7 +362,7 @@ class TestClaims(ClaimStore):
         self.assertEqual(self.state(claim), 'pending')
         self.assertIsNone(claims.reviewer_for(self.conn, 't1'),
                           'a closed team assignment must select no reviewer')
-        claims.assign_reviewer(self.conn, 't1', new.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', new.seat_id, 'operator', self.clock, surface='page')
         self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (new.seat_id,))
         self.conn.commit()
         self.assertIsNone(claims.reviewer_for(self.conn, 't1'),
@@ -365,7 +372,7 @@ class TestClaims(ClaimStore):
         # RR-M3: newest project reviewer must not override the nearest ancestor.
         self.conn.execute("UPDATE team_instances SET parent_instance_id = 't3' WHERE id = 't1'")
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by)"
-                          " VALUES ('other-orch', 'p', 'other-orch', 'orchestrator', 5, 'operator')")
+                          f" VALUES ('other-orch', '{PROJECT}', 'other-orch', 'orchestrator', 5, 'operator')")
         self.conn.execute("INSERT INTO seats (id, team_instance_id, role, state)"
                           " VALUES ('other-orch-reviewer', 'other-orch', 'orchestrator-reviewer', 'occupied')")
         self.conn.commit()
@@ -378,7 +385,7 @@ class TestClaims(ClaimStore):
         self.assertEqual(claims.reviewer_for(self.conn, 't1'), 'other-orch-reviewer')
         self.conn.execute("UPDATE seats SET state = 'occupied' WHERE id = ?", (REVIEWER.seat_id,))
         self.conn.commit()
-        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock)
+        claims.assign_reviewer(self.conn, 't1', REVIEWER.seat_id, 'operator', self.clock, surface='page')
         self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (REVIEWER.seat_id,))
         self.conn.commit()
         self.assertIsNone(claims.reviewer_for(self.conn, 't1'), 'a stood-down assignment is no reviewer')
@@ -449,9 +456,11 @@ class TestClaims(ClaimStore):
         self.assertIsNotNone(self.submit(data, IMPL))
 
     def test_writers_own_their_transaction(self):
+        from relay_engine.tests.test_records_slips import attach_renderer
+        attach_renderer(self, PROJECT, Path(self.conn.execute('PRAGMA database_list').fetchone()[2]))
         _, claim = self.claim()
-        calls = (lambda: claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip', self.clock),
-                 lambda: claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock))
+        calls = (lambda: claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'skip', self.clock, surface='page'),
+                 lambda: claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator', self.clock, surface='page'))
         for call, table in zip(calls, ('waivers', 'reviewer_assignments')):
             self.conn.execute('BEGIN IMMEDIATE')
             before = self.conn.total_changes
@@ -461,11 +470,11 @@ class TestClaims(ClaimStore):
             self.assertEqual(self.conn.total_changes, before)
             self.conn.rollback()
             # The proxy keeps the actual transaction and first write intact.
-            with self.assertRaises(sqlite3.DatabaseError):
+            with self.assertRaises(approvals.OutcomeUnknown):
                 if table == 'waivers':
-                    claims.waive(CommitFault(self.conn), claim.relay_id, 'plan', 'operator', 'skip', self.clock)
+                    claims.waive(CommitFault(self.conn), claim.relay_id, 'plan', 'operator', 'skip', self.clock, surface='page')
                 else:
-                    claims.assign_reviewer(CommitFault(self.conn), 't1', SECOND.seat_id, 'operator', self.clock)
+                    claims.assign_reviewer(CommitFault(self.conn), 't1', SECOND.seat_id, 'operator', self.clock, surface='page')
             self.assertFalse(self.conn.in_transaction)
             self.assertEqual(self.conn.execute('SELECT count(*) FROM ' + table).fetchone()[0], 0)
             call()
@@ -484,20 +493,20 @@ class TestRuleHClaims(ClaimStore):
             self.submit(draft(to=FOREIGN.address), FOREIGN)
         highest = {project: value for project, value in self.conn.execute(
             'SELECT project_id, max(handle) FROM relays GROUP BY project_id')}
-        self.assertGreater(highest['q'], highest['p'])
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'own frontier', self.clock)
+        self.assertGreater(highest[PROJECT_Q], highest[PROJECT])
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'own frontier', self.clock, surface='page')
         recorded = self.conn.execute('SELECT after_handle FROM waivers WHERE claim_relay_id = ?',
                                      (claim.relay_id,)).fetchone()[0]
-        self.assertEqual(recorded, highest['p'])
+        self.assertEqual(recorded, highest[PROJECT])
 
     def test_standing_objection_statement_count_many_claims(self):
         # H-PER-CLAIM: one lookup pair, even with several matching claims.
         admitted = [self.claim()[1] for _ in range(3)]
-        claims.waive(self.conn, admitted[0].relay_id, 'plan', 'operator', 'waive one', self.clock)
+        claims.waive(self.conn, admitted[0].relay_id, 'plan', 'operator', 'waive one', self.clock, surface='page')
         statements = []
         self.conn.set_trace_callback(statements.append)
         try:
-            claims.standing_objection(self.conn, 'p', str(self.plan),
+            claims.standing_objection(self.conn, PROJECT, str(self.plan),
                                       hashlib.sha256(self.plan.read_bytes()).hexdigest())
         finally:
             self.conn.set_trace_callback(None)
@@ -517,7 +526,7 @@ class TestRuleHClaims(ClaimStore):
             def execute(self, sql, parameters=()):
                 statements.append(sql)
                 return self.conn.execute(sql, parameters)
-        claims.standing_objection(RecordingConnection(self.conn), 'p', str(self.plan),
+        claims.standing_objection(RecordingConnection(self.conn), PROJECT, str(self.plan),
                                   hashlib.sha256(self.plan.read_bytes()).hexdigest())
         self.assertEqual(statements, [claims.STANDING_VERDICTS_SQL, claims.STANDING_WAIVERS_SQL, restore_cancel.CUT_SQL])
 
@@ -526,7 +535,7 @@ class TestRuleHClaims(ClaimStore):
         for statement in (claims.STANDING_VERDICTS_SQL, claims.STANDING_WAIVERS_SQL):
             with self.subTest(statement=statement):
                 plan = self.conn.execute('EXPLAIN QUERY PLAN ' + statement,
-                                         ('p', 'a', 's')).fetchall()
+                                         (PROJECT, 'a', 's')).fetchall()
                 import re
                 self.assertEqual(len(plan), 3, plan)
                 rows = []
@@ -545,8 +554,8 @@ class TestRuleHClaims(ClaimStore):
         _, claim = self.claim()
         self.submit(draft(kind='SITREP', to=IMPL.address))
         highest = self.conn.execute('SELECT max(handle) FROM relays WHERE project_id = ?',
-                                    ('p',)).fetchone()[0]
-        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive', self.clock)
+                                    (PROJECT,)).fetchone()[0]
+        claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive', self.clock, surface='page')
         recorded = self.conn.execute('SELECT after_handle FROM waivers WHERE claim_relay_id = ?',
                                      (claim.relay_id,)).fetchone()[0]
         self.assertEqual(recorded, highest)
@@ -557,7 +566,7 @@ class TestRuleHClaims(ClaimStore):
         trace = []
         self.conn.set_trace_callback(trace.append)
         try:
-            claims.standing_objection(self.conn, 'p', str(self.plan),
+            claims.standing_objection(self.conn, PROJECT, str(self.plan),
                                       hashlib.sha256(self.plan.read_bytes()).hexdigest())
         finally:
             self.conn.set_trace_callback(None)
@@ -565,11 +574,25 @@ class TestRuleHClaims(ClaimStore):
         self.assertIn('verification_requests', trace[0])
         self.assertIn('waivers', trace[1])
         trace = []
-        self.conn.set_trace_callback(trace.append)
+        conn = self.conn
+
+        class TracedWriter:
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+            def set_trace_callback(self, observer):
+                def both(statement):
+                    trace.append(statement)
+                    if observer is not None:
+                        observer(statement)
+                conn.set_trace_callback(both)
+
+        writer = TracedWriter()
+        writer.set_trace_callback(None)
         try:
-            claims.waive(self.conn, claim.relay_id, 'plan', 'operator', 'waive', self.clock)
+            claims.waive(writer, claim.relay_id, 'plan', 'operator', 'waive', self.clock, surface='page')
         finally:
-            self.conn.set_trace_callback(None)
+            conn.set_trace_callback(None)
         begin = trace.index('BEGIN IMMEDIATE')
         end = trace.index('COMMIT')
         reads = [i for i, statement in enumerate(trace) if 'max(handle)' in statement.lower()]

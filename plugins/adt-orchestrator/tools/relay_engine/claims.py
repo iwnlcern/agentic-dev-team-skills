@@ -1,7 +1,7 @@
 """Approval claims and reviewer verification, using admission metadata only."""
 from dataclasses import dataclass, replace
 
-from . import errors, header, queries, refs, restore_cancel, strings, submit
+from . import approvals, errors, header, queries, refs, restore_cancel, strings, submit
 
 CLAIM_KINDS = ('design', 'plan')
 CLAIM_CHECKS = {
@@ -10,7 +10,7 @@ CLAIM_CHECKS = {
     'plan': ('approval names this exact plan digest and lineage',
              'independent completeness search with a known-positive control'),
 }
-CLAIM_WRITES = frozenset({'verification_requests'})
+CLAIM_WRITES = frozenset({'verification_requests', 'verification_answers', 'authority_events'})
 STANDING_VERDICTS_SQL = (
     'SELECT v.claim_relay_id, v.reviewer_seat_id, r.id, r.verdict, r.handle'
     ' FROM verification_requests v CROSS JOIN relays c ON c.id = v.claim_relay_id'
@@ -70,6 +70,12 @@ def relay_bundle(conn, relay_id: str) -> tuple[str, str]:
     return row
 
 
+def _body_digest(conn, relay_id):
+    if relay_id is None:
+        return None
+    return conn.execute('SELECT body_sha256 FROM relays WHERE id = ?', (relay_id,)).fetchone()[0]
+
+
 def file_verification_request(conn, ctx, claim_relay_id, kind, locks, now_ms):
     if kind not in CLAIM_KINDS or not locks:
         raise ValueError('a verification needs a supported claim and its locks')
@@ -120,6 +126,18 @@ def file_verification_request(conn, ctx, claim_relay_id, kind, locks, now_ms):
                      ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
                      (claim_relay_id, lock.artifact, kind, lock.snapshot_handle,
                       lock.request_relay_id, lock.content_sha256, request_id, reviewer, now_ms))
+    approvals.record(conn, ctx.sender.project_id, 'claim-recorded', {
+        'claim_relay_id': claim_relay_id, 'body_sha256': _body_digest(conn, claim_relay_id),
+        'kind': kind, 'locks': [
+            {'artifact': lock.artifact, 'snapshot_handle': lock.snapshot_handle,
+             'request_relay_id': lock.request_relay_id,
+             'request_body_sha256': _body_digest(conn, lock.request_relay_id),
+             'content_sha256': lock.content_sha256}
+            for lock in locks
+        ],
+        'request_relay_id': request_id, 'request_body_sha256': _body_digest(conn, request_id),
+        'reviewer_seat_id': reviewer, 'created_at': now_ms,
+    }, custody=ctx.hook_state)
     return request_id
 
 
@@ -131,34 +149,53 @@ def claim_locks(conn, claim_relay_id):
             (claim_relay_id,)))
 
 
+# The reachable chains must contain every chain, with one chain per depth.
+# A missing predecessor or disconnected cycle leaves rows unreachable;
+# multiple roots or a fork put more than one row at a depth.
+_VERIFICATION_ORDER_SQL = """
+WITH RECURSIVE
+    project_chains AS (
+        SELECT c.chain_id, c.predecessor_chain_id, c.rowid AS insertion
+        FROM approval_chains AS c JOIN relays AS r ON r.project_id = c.project_id
+        WHERE r.id = ?1
+    ),
+    lineage(chain_id, depth) AS (
+        SELECT chain_id, 0 FROM project_chains WHERE predecessor_chain_id IS NULL
+        UNION ALL
+        SELECT c.chain_id, l.depth + 1
+        FROM project_chains AS c JOIN lineage AS l ON c.predecessor_chain_id = l.chain_id
+    )
+SELECT
+    count(*) > 0 AND count(*) = count(DISTINCT depth)
+    AND count(*) = (SELECT count(*) FROM project_chains)
+    AND (SELECT chain_id FROM lineage ORDER BY depth DESC LIMIT 1)
+        = (SELECT chain_id FROM project_chains ORDER BY insertion DESC LIMIT 1),
+    (SELECT a.verdict
+     FROM verification_answers AS a JOIN lineage AS l ON l.chain_id = a.chain_id
+     WHERE a.claim_relay_id = ?1
+       AND a.project_id = (SELECT project_id FROM relays WHERE id = ?1)
+       AND (NOT ?2 OR a.verdict != 'approve')
+     ORDER BY l.depth DESC, a.event_number DESC LIMIT 1)
+FROM lineage
+"""
+
+
 def verification_state(conn, claim_relay_id):
     with submit.read_guard(conn):
-        rows = conn.execute('SELECT DISTINCT request_relay_id, reviewer_seat_id, kind'
-                            ' FROM verification_requests WHERE claim_relay_id = ?',
-                            (claim_relay_id,)).fetchall()
-        if not rows:
-            return 'pending'
-        request, reviewer, kind = rows[0]
-        if conn.execute('SELECT 1 FROM waivers WHERE claim_relay_id = ? AND kind = ?',
-                        (claim_relay_id, kind)).fetchone():
+        if conn.execute('SELECT 1 FROM waivers WHERE claim_relay_id = ?',
+                        (claim_relay_id,)).fetchone():
             return 'waived'
-        if request is None or reviewer is None:
+        position = conn.execute(restore_cancel.CLAIM_CUT_SQL, (claim_relay_id,)).fetchone()
+        if position is None:
             return 'pending'
-        claim_handle, cut = conn.execute(restore_cancel.CLAIM_CUT_SQL, (claim_relay_id,)).fetchone()
-        if cut is not None:
-            verdicts = conn.execute(restore_cancel.CUT_VERDICTS_SQL, (request, reviewer)).fetchall()
-            for verdict, handle, imported in verdicts:
-                if verdict == 'approve' and not restore_cancel.approve_counts(cut, claim_handle, handle, imported):
-                    continue
-                return 'approved' if verdict == 'approve' else 'objected'
-            return 'pending'
-        verdict = conn.execute("SELECT verdict FROM relays WHERE parent_id = ?"
-                               " AND sender_seat_id = ? AND kind = 'REVIEW'"
-                               " AND verdict IS NOT NULL ORDER BY created_at DESC LIMIT 1",
-                               (request, reviewer)).fetchone()
+        claim_handle, cut = position
+        cut_claim = restore_cancel.claim_is_cut(cut, claim_handle)
+        valid, verdict = conn.execute(_VERIFICATION_ORDER_SQL, (claim_relay_id, cut_claim)).fetchone()
+        if not valid:
+            raise approvals.RecordsFault('authority.verification-chain-lineage')
         if verdict is None:
             return 'pending'
-        return 'approved' if verdict[0] == 'approve' else 'objected'
+        return 'approved' if verdict == 'approve' else 'objected'
 
 
 @dataclass(frozen=True)
@@ -237,11 +274,42 @@ def reviewer_for(conn, team_instance_id):
         return next(iter(candidates.values())) if len(candidates) == 1 else None
 
 
-def assign_reviewer(conn, team_instance_id, seat_id, by_principal, now_ms):
+def _record_writer(conn, project_id, kind, payload, write):
+    """Record and commit a callee-owned change, including its prompt void on fault."""
+    ordinal = None
+    try:
+        try:
+            approvals.record(conn, project_id, kind, payload)
+        finally:
+            turn = approvals._current_turn(conn)
+            if turn is not None and turn.numbers:
+                ordinal = turn.ordinal
+        result = write()
+        approvals.commit(conn)
+        return result
+    except Exception as fault:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
+        if ordinal is None or isinstance(fault, approvals.CommitRefused):
+            raise
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            settled = approvals.void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
+            approvals.commit(conn)
+        except Exception as unresolved:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise approvals.OutcomeUnknown('authority.outcome-unknown') from unresolved
+        cause = 'authority.change-undone' if settled == 'already-voided' else 'authority.change-failed'
+        raise approvals.RecordsFault(cause) from fault
+
+
+def assign_reviewer(conn, team_instance_id, seat_id, by_principal, now_ms, *, surface: str | None = None):
     if conn.in_transaction:
         raise ValueError('assignment needs a clean connection')
     if by_principal != 'operator':
         raise ValueError('only the operator assigns reviewers')
+    principal = approvals._principal_fields(by_principal, surface=surface)
     conn.execute('BEGIN IMMEDIATE')
     try:
         with submit.read_guard(conn):
@@ -253,27 +321,48 @@ def assign_reviewer(conn, team_instance_id, seat_id, by_principal, now_ms):
                 raise ValueError('reviewer must belong to the same project')
             if not reviewer_can_answer(conn, seat_id):
                 raise ValueError('reviewer must be a seat that can answer')
-            conn.execute('INSERT INTO reviewer_assignments (project_id, team_instance_id,'
-                         ' seat_id, assigned_at) VALUES (?, ?, ?, ?) ON CONFLICT(team_instance_id)'
-                         ' DO UPDATE SET seat_id = excluded.seat_id, assigned_at = excluded.assigned_at',
-                         (row[0], team_instance_id, seat_id, now_ms))
-            conn.execute('COMMIT')
+
+            def write():
+                conn.execute('INSERT INTO reviewer_assignments (project_id, team_instance_id,'
+                             ' seat_id, assigned_at) VALUES (?, ?, ?, ?) ON CONFLICT(team_instance_id)'
+                             ' DO UPDATE SET seat_id = excluded.seat_id, assigned_at = excluded.assigned_at',
+                             (row[0], team_instance_id, seat_id, now_ms)).close()
+
+            _record_writer(conn, row[0], 'reviewer-assigned', {
+                'team_instance_id': team_instance_id, 'seat_id': seat_id,
+                'assigned_at': now_ms, **principal,
+            }, write)
     except BaseException:
         if conn.in_transaction:
             conn.execute('ROLLBACK')
         raise
 
 
-def waive(conn, claim_relay_id, kind, by_principal, words, now_ms):
+@dataclass(frozen=True)
+class Waiver:
+    claim_relay_id: str
+    kind: str
+    words: str
+    created_at: int
+    after_handle: int
+
+
+def waive(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: str | None = None):
     if conn.in_transaction:
         raise ValueError('waiver needs a clean connection')
     if by_principal != 'operator' or kind not in CLAIM_KINDS or not words:
         raise ValueError('only the operator waives a supported claim with recorded words')
+    principal = approvals._principal_fields(by_principal, surface=surface)
     conn.execute('BEGIN IMMEDIATE')
     try:
         with submit.read_guard(conn):
+            existing = conn.execute('SELECT words, created_at, after_handle FROM waivers'
+                                    ' WHERE claim_relay_id = ? AND kind = ?', (claim_relay_id, kind)).fetchone()
+            if existing is not None:
+                conn.execute('ROLLBACK').close()
+                return Waiver(claim_relay_id, kind, *existing)
             claim = conn.execute(
-                'SELECT r.project_id FROM verification_requests v JOIN relays r'
+                'SELECT r.project_id, r.body_sha256 FROM verification_requests v JOIN relays r'
                 ' ON r.id = v.claim_relay_id WHERE v.claim_relay_id = ? AND v.kind = ?',
                 (claim_relay_id, kind)).fetchone()
             if claim is None:
@@ -281,11 +370,18 @@ def waive(conn, claim_relay_id, kind, by_principal, words, now_ms):
             after_handle = conn.execute(
                 'SELECT coalesce(max(handle), 0) FROM relays WHERE project_id = ?',
                 (claim[0],)).fetchone()[0]
-            conn.execute('INSERT INTO waivers (claim_relay_id, kind, by_special, words,'
-                         ' created_at, after_handle)'
-                         " VALUES (?, ?, 'operator', ?, ?, ?)",
-                         (claim_relay_id, kind, words, now_ms, after_handle))
-            conn.execute('COMMIT')
+
+            def write():
+                conn.execute('INSERT INTO waivers (claim_relay_id, kind, by_special, words,'
+                             ' created_at, after_handle)'
+                             " VALUES (?, ?, 'operator', ?, ?, ?)",
+                             (claim_relay_id, kind, words, now_ms, after_handle)).close()
+                return Waiver(claim_relay_id, kind, words, now_ms, after_handle)
+
+            return _record_writer(conn, claim[0], 'waiver', {
+                'claim_relay_id': claim_relay_id, 'body_sha256': claim[1], 'kind': kind,
+                'words': words, 'created_at': now_ms, 'after_handle': after_handle, **principal,
+            }, write)
     except BaseException:
         if conn.in_transaction:
             conn.execute('ROLLBACK')
@@ -296,3 +392,27 @@ def on_admitted_claims(conn, admitted, draft, ctx):
     claim = claim_of(conn, admitted, draft, ctx.sender.project_id)
     if claim is not None:
         file_verification_request(conn, ctx, admitted.relay_id, *claim, ctx.now_ms())
+    if draft.kind != 'REVIEW' or draft.verdict is None:
+        return
+    answer = conn.execute(
+        'SELECT DISTINCT v.claim_relay_id, v.request_relay_id, r.body_sha256'
+        ' FROM relays r JOIN verification_requests v ON v.request_relay_id = r.parent_id'
+        ' AND v.reviewer_seat_id = r.sender_seat_id WHERE r.id = ?', (admitted.relay_id,),
+    ).fetchone()
+    if answer is None:
+        return
+    claim_id, request_id, digest = answer
+    kind = 'verification-approved' if draft.verdict == 'approve' else 'verification-objected'
+    project_id = ctx.sender.project_id
+    chain_id = approvals._current_chain(conn, project_id)
+    number = approvals.record(conn, project_id, kind, {
+        'claim_relay_id': claim_id, 'claim_body_sha256': _body_digest(conn, claim_id),
+        'request_relay_id': request_id, 'request_body_sha256': _body_digest(conn, request_id),
+        'reply_relay_id': admitted.relay_id, 'body_sha256': digest,
+        'sender_seat_id': ctx.sender.seat_id, 'verdict': draft.verdict,
+    }, custody=ctx.hook_state)
+    conn.execute('INSERT INTO verification_answers (claim_relay_id, request_relay_id, reply_relay_id,'
+                 ' body_sha256, sender_seat_id, verdict, project_id, chain_id, event_number)'
+                 ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                 (claim_id, request_id, admitted.relay_id, digest, ctx.sender.seat_id, draft.verdict,
+                  project_id, chain_id, number))

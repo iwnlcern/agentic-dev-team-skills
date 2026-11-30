@@ -10,6 +10,7 @@ from unittest import mock
 from uuid import uuid4
 
 from relay_engine import api_writer, restore_cancel, store_items, store_layout
+from relay_engine.tests import records_seal
 from relay_engine.tests.test_api_writer import P, ProjectWriterFixture
 from relay_engine.tests.test_store_lifecycle import (
     _INCUMBENT_STORE_ID, _incumbent_birth, _incumbent_boot, _materialize_incumbent_store,
@@ -55,7 +56,8 @@ class TestStoreJoin(unittest.TestCase):
         restore_cancel.cancel_all(self.ledger, P, 'job', 1)
         self.hold('restore_held')
         self.port.read_catalogue.assert_not_called()
-        restore_cancel.release(self.ledger, P, 'operator', 2)
+        records_seal.bind_existing_ledger(self, self.ledger)
+        restore_cancel.release(self.ledger, P, 'operator', 2, surface='terminal')
         mod = self.module()
         with mock.patch.object(mod, 'row_11') as tail:
             mod.project_join(self.port, P)
@@ -159,7 +161,8 @@ class TestGuardedStoreJoin(ProjectWriterFixture):
         self.assertEqual(self.outcome(writer), api_writer.JoinOutcome('held', 'other', 'restore_held'))
         join.assert_not_called()
         with closing(store_layout.open_ledger(self.root, P)) as ledger:
-            restore_cancel.release(ledger, P, 'operator', 2)
+            records_seal.bind_existing_ledger(self, ledger)
+            restore_cancel.release(ledger, P, 'operator', 2, surface='terminal')
         writer.end_hold(P, rejoin=True)
         self.assertTrue(self.join_entered.wait(3), "release did not start a join")
         join.assert_called_once()
