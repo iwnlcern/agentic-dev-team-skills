@@ -127,6 +127,8 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
             (({}, refusal("session_not_current")), "deleted"),
             ((refusal("key_replaced"),), "credential-failed"),
             (({}, refusal("key_rejected")), "credential-failed"),
+            ((refusal("seat_stood_down"),), "deleted"),
+            (({}, refusal("seat_stood_down")), "deleted"),
             ((refusal("runtime_not_ready"),), "kept"),
             ((ApiErrorValue("E_API_AUTH", "auth", {"reason": "session_not_current"}, ""),), "kept"),
             ((EndpointUnavailable("not_performed"),), "kept"),

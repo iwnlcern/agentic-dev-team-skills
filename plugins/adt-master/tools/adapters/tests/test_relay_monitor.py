@@ -9411,6 +9411,8 @@ class DropTests(TmpEnv):
             ("session.end", "session_not_current", "deleted"),
             ("session.resume", "key_rejected", "credential-failed"),
             ("session.end", "key_replaced", "credential-failed"),
+            ("session.resume", "seat_stood_down", "deleted"),
+            ("session.end", "seat_stood_down", "deleted"),
             ("session.end", "runtime_not_ready", "kept"),
             ("session.resume", None, "kept"),
         ):

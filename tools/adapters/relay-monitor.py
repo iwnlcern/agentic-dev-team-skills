@@ -2813,7 +2813,7 @@ def _send_window_end(record, pending, *, end):
                 result = client.call(op, args, deadline=bound)
                 if isinstance(result, api.ApiErrorValue):
                     kind = result.cause.get("kind")
-                    if kind == "session_not_current":
+                    if kind in ("session_not_current", "seat_stood_down"):
                         return "deleted"
                     return "credential-failed" if kind in ("key_rejected", "key_replaced") else "kept"
     except (api.LocalRefusal, api.EndpointUnavailable):

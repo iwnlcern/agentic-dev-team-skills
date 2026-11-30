@@ -223,7 +223,7 @@ def _send(pe: PendingEnd, *, client, deadline_for) -> _SendOutcome:
             return "kept"
         if isinstance(result, ApiErrorValue):
             kind = result.cause.get("kind")
-            if kind == "session_not_current":
+            if kind in ("session_not_current", "seat_stood_down"):
                 return "deleted"
             if kind in ("key_rejected", "key_replaced"):
                 return "credential-failed"
