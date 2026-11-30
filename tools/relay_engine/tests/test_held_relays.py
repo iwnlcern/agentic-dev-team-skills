@@ -517,7 +517,7 @@ class TestProjection(test_schema.Store):
                         'INSERT INTO xproject_inbox '
                         '(source_project_id, relay_id, receiver_project_id, seat_id, role, delivered_at) '
                         'VALUES (?, ?, ?, ?, ?, ?)',
-                        ('p', relay_id, 'q', 'q-a', 'to', 1),
+                        (PROJECT, relay_id, PROJECT_Q, 'q-a', 'to', 1),
                     ).close()
 
                 def sequence(relay_id):
@@ -548,7 +548,7 @@ class TestProjection(test_schema.Store):
         self.addCleanup(cat.close)
         catalogue.init_catalogue(cat)
         columns = ('source_project_id', 'relay_id', 'receiver_project_id', 'seat_id', 'role', 'delivered_at')
-        original = ('p', 'relay', 'q', 'q-a', 'to', 1)
+        original = (PROJECT, 'relay', PROJECT_Q, 'q-a', 'to', 1)
         cat.execute(
             'INSERT INTO xproject_inbox (' + ', '.join(columns) + ') VALUES (?, ?, ?, ?, ?, ?)',
             original,
