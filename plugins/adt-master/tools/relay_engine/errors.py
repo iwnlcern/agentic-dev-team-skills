@@ -477,6 +477,7 @@ def _is_hook_kind(value):
 
 _HOOK_TEXT = {
     'error-admission-reservation-undone': 'what the admission hook {hook} reserved was undone by another writer, and the operator was told',
+    'error-stamp-reservation-undone': 'the reservation made by stamp hook {hook} was undone by another writer, and the operator was told',
     'error-admission-commit-cause': "the store did not complete this admission's commit; nothing from this draft was stored",
     'error-admission-commit-remedy': 'submit this draft again',
     'error-admission-commit-explain': 'a commit the store did not complete is rolled back, and the refusal written after it makes that rollback permanent, so the draft is refused as a whole',
@@ -1070,6 +1071,7 @@ class EngineError(Exception):
         self.cls = cls
         self.params = dict(params)
         self._reservation = None
+        self._reservation_note_key = "error-admission-reservation-undone"
         self.cause = _render_for(cause_key, self.params)
         self.remedy = _render_for(remedy_key, self.params)
         super().__init__(code)
@@ -1089,8 +1091,7 @@ class EngineError(Exception):
                  "remedy": self.remedy, "cls": self.cls}
         if self.reservation is not None:
             value["reservation"] = self.reservation
-            value["reservation_note"] = _render_for(
-                "error-admission-reservation-undone", self.params)
+            value["reservation_note"] = _render_for(self._reservation_note_key, self.params)
         return value
 
 

@@ -271,6 +271,7 @@ def _recover(conn, ctx, plan, note, refusal, *, stamp=None, variant=None):
         raise
     if answer == "already-voided":
         refusal.params.setdefault("hook", submit._hook_name(ctx.after_stamp))
+        refusal._reservation_note_key = "error-stamp-reservation-undone"
         refusal.reservation = "undone-with-notice"
     raise refusal from None
 

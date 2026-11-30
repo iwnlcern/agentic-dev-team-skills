@@ -289,6 +289,8 @@ class _CommitRaised(Exception):
 
 def submit(conn, ctx, data):
     """Admit one draft, or record one refusal and raise it."""
+    if ctx.after_stamp is not None:
+        raise ValueError("after_stamp is only valid for stamp operations")
     if conn in _READ_GUARDS:
         raise sqlite3.DatabaseError("admission is not allowed during a read guard")
     if getattr(conn, "autocommit", None) is False:
@@ -804,6 +806,8 @@ def admit_in_turn(sender: GuardedConnection, ctx, data,
     """Admit or record one refusal. The transfer writer alone commits the turn."""
     from relay_engine import store_layout
 
+    if ctx.after_stamp is not None:
+        raise ValueError("after_stamp is only valid for stamp operations")
     now = ctx.now_ms()
     ctx = replace(ctx, directory=TransferDirectory(sender, ctx.sender.project_id, checks))
     sender.execute("SAVEPOINT engine_transfer_admission").close()
