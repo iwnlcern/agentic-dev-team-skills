@@ -135,23 +135,40 @@ class TestQueueKinds(unittest.TestCase):
             kinds.PIN_TOKENS['worker_stalled']=('x','y')
 
     def test_answer_surface_table(self):
-        self.assertEqual(kinds.SURFACES,{'page','frank_panel'})
         cells=[('question',None),('cross_project_permission','allow_always'),
                ('cross_project_permission','allow_once'),('cross_project_permission','deny'),
                ('merge_go_ahead','go_ahead'),('merge_go_ahead','go_ahead_without_review'),
                ('verification_held','waive'),('notice','open'),('notice','dismiss'),('notice','dismiss_all')]
-        for terminal in (False,True):
-            surfaces=frozenset({'page','frank_panel'}|({'terminal'} if terminal else set()))
-            with mock.patch.object(kinds,'SURFACES',surfaces):
-                for conformed in (False,True):
-                    for kind,choice in cells:
-                        expected=set(surfaces)
-                        if kind=='merge_go_ahead' and not conformed:expected.discard('frank_panel')
-                        self.assertEqual(kinds.answer_surfaces(kind,choice,frank_conformed=conformed),expected)
+        def check(surfaces):
+            self.assertEqual(kinds.SURFACES, surfaces)
+            for conformed in (False, True):
+                for kind, choice in cells:
+                    expected = surfaces
+                    if kind == 'merge_go_ahead' and not conformed:
+                        expected = surfaces - {'frank_panel'}
+                    with self.subTest(kind=kind, choice=choice, conformed=conformed, surfaces=surfaces):
+                        self.assertEqual(kinds.answer_surfaces(kind, choice, frank_conformed=conformed),
+                                         expected)
+
+        check(frozenset({'page', 'frank_panel', 'terminal'}))
+        with mock.patch.object(kinds, 'SURFACES', frozenset({'page', 'frank_panel'})):
+            check(frozenset({'page', 'frank_panel'}))
         self.assertEqual(kinds.fixed_choices('cross_project_permission'),('allow_always','allow_once','deny'))
         self.assertEqual(kinds.fixed_choices('merge_go_ahead'),('go_ahead','go_ahead_without_review'))
         self.assertEqual(kinds.fixed_choices('verification_held'),('waive',))
         self.assertEqual(kinds.fixed_choices('question'),())
+
+    def test_terminal_surface_cells(self):
+        cells = (('question', None), ('merge_go_ahead', 'go_ahead'),
+                 ('merge_go_ahead', 'go_ahead_without_review'), ('verification_held', 'waive'))
+        cells += tuple(('cross_project_permission', choice)
+                       for choice in ('allow_always', 'allow_once', 'deny'))
+        cells += tuple(('notice', choice) for choice in ('open', 'dismiss', 'dismiss_all'))
+        for kind, choice in cells:
+            with self.subTest(kind=kind, choice=choice):
+                self.assertIn('terminal', kinds.answer_surfaces(kind, choice, frank_conformed=False))
+        self.assertNotIn('frank_panel', kinds.answer_surfaces(
+            'merge_go_ahead', 'go_ahead_without_review', frank_conformed=False))
 
     def test_choices_block_valid(self):
         self.assertEqual(kinds.parse_choices(b'Which?\nChoices:\n- on my way\n- not now\n'),

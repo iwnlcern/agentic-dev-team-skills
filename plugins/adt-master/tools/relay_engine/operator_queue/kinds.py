@@ -40,7 +40,7 @@ NO_CLEAR_SUBKINDS = frozenset({'bridge_refused', 'panel_key_enrolled', 'instruct
                              'seat_record_missing', 'seat_ambiguous', 'merge_target_changed'})
 OPERATOR_CLOSED_SUBKINDS = frozenset({'instruction_carried'})
 STALL_WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
-SURFACES = frozenset({'page', 'frank_panel'})
+SURFACES = frozenset({'page', 'frank_panel', 'terminal'})
 ENABLED_TAGS = frozenset({'pr1', 'pr3', 'pr3e'})
 
 

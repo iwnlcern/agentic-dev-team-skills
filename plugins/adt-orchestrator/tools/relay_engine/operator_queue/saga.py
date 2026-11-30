@@ -100,7 +100,7 @@ def record_answer(conn, principal: OperatorPrincipal, item_id, expected_revision
     result = dict(item_id=item_id, revision=revision, state='applying', answer_id=answer_id)
     completed = operations._complete(conn, principal, 'queue.answer', operation_key, args, result, now_ms)
     records.append_event(conn, item_id, revision, 'applying', 'answered', principal, now_ms,
-                         receipt_id=completed['receipt'])
+                         receipt_id=completed['receipt'], detail={'surface': principal.surface})
     return completed
 
 

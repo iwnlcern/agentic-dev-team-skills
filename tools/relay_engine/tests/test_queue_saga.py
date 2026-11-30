@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import sqlite3
 import unittest
+from unittest import mock
 
 from relay_engine import header
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
@@ -139,6 +140,54 @@ class TestQueueRecordAnswer(unittest.TestCase):
         result = self.answer(item, value={'choice': 'go_ahead'})
         self.assertEqual(result['state'], 'applying')
         self.assertEqual(records._one(self.c, 'SELECT draft,call_args,phase FROM queue_answers'), (None, None, 'recorded'))
+
+    def test_terminal_answers(self):
+        item = self.question()
+        terminal = OperatorPrincipal('terminal')
+        with mock.patch.object(kinds, 'SURFACES', kinds.SURFACES - {'terminal'}):
+            refusal = self.refused(item, 'surface_not_allowed', principal=terminal)
+        self.assertEqual(refusal.code, 'E_QUEUE_INVALID')
+        result = self.answer(item, principal=terminal)
+        self.assertNotIsInstance(result, records.QueueRefusal)
+        self.assertEqual((result['item_id'], result['revision'], result['state']),
+                         (item.item_id, item.revision + 1, 'applying'))
+        readback = operations.get_item(self.c, item.item_id, 10, None)
+        self.assertEqual(json.loads(readback['item']['answer']['answer']),
+                         {'choice': 'Go exactly', 'text': 'Exact text\nsecond line'})
+
+    def test_answer_event_stores_surface(self):
+        for surface in ('page', 'frank_panel', 'terminal'):
+            with self.subTest(surface=surface):
+                item = self.question()
+                result = self.answer(item, principal=OperatorPrincipal(surface), key=surface)
+                self.assertNotIsInstance(result, records.QueueRefusal)
+                events = operations.get_item(self.c, item.item_id, 10, None)['events']
+                raised, answered = events
+                self.assertEqual(raised['event_kind'], 'raised')
+                self.assertIsNone(raised['detail'])
+                self.assertEqual(answered['event_kind'], 'answered')
+                self.assertEqual((answered['principal_kind'], answered['principal_id']),
+                                 ('operator', 'operator'))
+                self.assertEqual(answered['receipt_id'], result['receipt'])
+                self.assertIsNotNone(answered['detail'])
+                self.assertEqual(json.loads(answered['detail']), {'surface': surface})
+
+    def test_unknown_stored_surface(self):
+        item = self.question()
+        result = self.answer(item)
+        self.assertNotIsInstance(result, records.QueueRefusal)
+        # A historical writer may know a name that this reader does not.
+        details = json.dumps({'surface': 'future_surface'})
+        self.c.execute("UPDATE queue_events SET detail=? WHERE item_id=? AND event_kind='answered'",
+                       (details, item.item_id)).close()
+        readback = operations.get_item(self.c, item.item_id, 10, None)
+        self.assertEqual(readback['events'][-1]['detail'], details)
+        self.assertNotIn('future_surface', kinds.SURFACES)
+        replay = self.answer(item, principal=self.panel)
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['receipt'], result['receipt'])
+        self.assertEqual(operations.get_item(self.c, item.item_id, 10, None)['events'],
+                         readback['events'])
 
     def test_stale_revision_on_answer(self):
         item = self.question()
