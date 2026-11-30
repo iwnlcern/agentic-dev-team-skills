@@ -213,6 +213,26 @@ class TestQueueTerminalActs(unittest.TestCase):
         with self.assertRaises(ValueError):
             first_port._acts.register('queue.open', registered, max_result_bytes=bound)
 
+    def test_platform_terminal_registration_uses_the_routed_port(self):
+        received = []
+
+        def registrations(port):
+            def act(principal, args):
+                received.append((port, principal, args))
+                return {'has_open_at': callable(port.open_at)}
+
+            return (('engine_start', act, 256),)
+
+        with patch.object(api_platform.PlatformPort, 'terminal_registrations',
+                          registrations, create=True):
+            service = self.start()
+        args = {'root': '/isolated'}
+        self.assertEqual(self.act(service, 'engine_start', args), {'has_open_at': True})
+        [(port, principal, submitted)] = received
+        self.assertIs(port, service.operation_ports['console.open-at'])
+        self.assertIs(principal, self.terminal_principal)
+        self.assertEqual(submitted, args)
+
     def test_terminal_registration_refusals_stop_start(self):
         def registering_port(purpose, limit=256):
             def factory(_context):

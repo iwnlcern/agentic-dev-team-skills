@@ -898,13 +898,13 @@ class ApiService:
                                                   self.project_id, self._dispatch)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
+            platform_port = owner_ports.get('platform')
+            if isinstance(platform_port, api_platform.PlatformPort):
+                owner_ports['platform'] = replace(platform_port, open_at=self._open_console_at)
             try:
                 register_port_acts(owner_ports)
             except (TypeError, ValueError):
                 raise ServiceStartRefused('start_fault') from None
-            platform_port = owner_ports.get('platform')
-            if isinstance(platform_port, api_platform.PlatformPort):
-                owner_ports['platform'] = replace(platform_port, open_at=self._open_console_at)
             self._queue = (owner_ports.get('console')
                            if serving and self.bridge_port is not None else None)
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
