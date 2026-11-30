@@ -20,7 +20,7 @@ import pwd
 import re
 import secrets
 import sqlite3
-from typing import Callable, ContextManager, Protocol
+from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
 from relay_engine import addresses, approvals
 from relay_engine.api_principals import OperatorPrincipal
@@ -29,6 +29,9 @@ from relay_engine import header
 from relay_engine import jcs
 from relay_engine import refs
 from relay_engine import schema
+
+if TYPE_CHECKING:
+    from relay_engine.api_submit import AdmissionAttempt
 
 SNAPSHOT_KINDS = frozenset({"DESIGN", "PLAN"})
 SNAPSHOT_BYTES_MAX = 1 << 20
@@ -792,7 +795,8 @@ def check_project(conn_x: GuardedConnection, project_id: str, reader_project_id:
 
 
 def admit_in_turn(sender: GuardedConnection, ctx, data,
-                  checks: Mapping[str, ProjectChecks]) -> Admitted | TurnRefusal:
+                  checks: Mapping[str, ProjectChecks],
+                  attempt: "AdmissionAttempt | None" = None) -> Admitted | TurnRefusal | None:
     """Admit or record one refusal. The transfer writer alone commits the turn."""
     from relay_engine import store_layout
 
@@ -807,21 +811,20 @@ def admit_in_turn(sender: GuardedConnection, ctx, data,
                     lines = _Lines(data, draft.header_bytes)
                     raise errors.error_for("E-ADDRESS", line=lines.of(field), field=field,
                                            value=header._display(address), reason=proof.reason)
-        admitted = _admit(sender, ctx, data, now, _turn=True)
+        admitted = _admit(sender, ctx, data, now, _turn=True, _attempt=attempt)
     except errors.EngineError as error:
         sender.execute("ROLLBACK TO engine_transfer_admission").close()
         sender.execute("RELEASE engine_transfer_admission").close()
-        answer = None
-        if ctx.after_rollback is not None and getattr(error, "_admission_hook_failed", False):
-            answer = _run_after_rollback(sender, ctx)
+        if attempt is not None and getattr(error, "_admission_hook_failed", False):
+            attempt.refusal = error
+            return None
         _refusal_row(sender, ctx, data, now, error)
-        _reservation_detail(error, answer, ctx)
-        return TurnRefusal(error, answer)
+        return TurnRefusal(error, None)
     sender.execute("RELEASE engine_transfer_admission").close()
     return admitted
 
 
-def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
+def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
            _notice_parent: tuple[str, str | None] | None = None):
     if _notice_parent is not None and (not _system or _turn):
         raise RuntimeError("notice parent requires system filing in the P writer job")
@@ -936,7 +939,11 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False,
             _admit_transfers(conn, ctx.directory.checks, sender, resolved, relay_id, draft, created)
         if not _system:
             admitted = Admitted(relay_id, handle, created)
+            if _attempt is not None:
+                _attempt.hook_reached = True
             _run_hook(conn, ctx, admitted, draft)
+            if _attempt is not None:
+                _attempt.receipt = admitted
         if not _system and not _turn:
             try:
                 token = ctx.hook_state.token if ctx.hook_state is not None else None

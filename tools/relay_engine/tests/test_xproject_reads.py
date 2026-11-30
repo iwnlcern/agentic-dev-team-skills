@@ -16,9 +16,11 @@ from relay_engine.tests.test_api_writer import Job
 P, Q = admission.P, admission.Q
 
 
-class ForeignReadTests(unittest.TestCase):
-    setUp = admission.CrossProjectAdmission.setUp
-    call = admission.CrossProjectAdmission.call
+class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.without_transfer_recovery()
+
     seed = admission.CrossProjectAdmission.seed
     send = admission.CrossProjectAdmission.send
     durable = admission.CrossProjectAdmission.durable
@@ -163,9 +165,11 @@ class ForeignReadTests(unittest.TestCase):
         return check
 
 
-class ForeignInboxTests(unittest.TestCase):
-    setUp = admission.CrossProjectAdmission.setUp
-    call = admission.CrossProjectAdmission.call
+class ForeignInboxTests(admission._SubmitServiceFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.without_transfer_recovery()
+
     seed = admission.CrossProjectAdmission.seed
     send = admission.CrossProjectAdmission.send
     durable = admission.CrossProjectAdmission.durable
