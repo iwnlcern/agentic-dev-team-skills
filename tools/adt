@@ -299,33 +299,44 @@ class _NotifierCustodian:
         expected = {'epoch': self._epoch, 'kind': 'ready', 'gate': self._read_identity}
         frame = bytearray()
         sock = self._channel.socket
+        first = True
         try:
-            while not stopping() and (left := deadline - time.monotonic()) > 0:
-                try:
-                    readable, _, _ = select.select([sock], [], [], min(0.05, left))
-                except InterruptedError:
-                    continue
-                if stopping() or time.monotonic() >= deadline:
-                    break
-                if not readable:
-                    continue
+            while not stopping():
+                left = deadline - time.monotonic()
+                # A late caller gets one nonblocking read, not another wait.
+                # A waiter whose deadline has already elapsed gets no extra read.
+                buffered_only = first and left <= 0
+                first = False
+                if not buffered_only:
+                    if left <= 0:
+                        break
+                    try:
+                        readable, _, _ = select.select([sock], [], [], min(0.05, left))
+                    except InterruptedError:
+                        continue
+                    if stopping() or time.monotonic() >= deadline:
+                        break
+                    if not readable:
+                        continue
                 try:
                     data = sock.recv(65537 - len(frame), socket.MSG_DONTWAIT)
                 except (BlockingIOError, InterruptedError):
+                    if buffered_only:
+                        break
                     continue
                 if not data:
                     break
                 frame.extend(data)
                 newline = frame.find(b'\n')
                 if newline < 0:
-                    if len(frame) == 65537:
+                    if buffered_only or len(frame) == 65537:
                         break
                     continue
                 if newline >= 65536 or newline != len(frame) - 1:
                     break
                 if json.loads(frame) != expected:
                     break
-                if not stopping() and time.monotonic() < deadline:
+                if not stopping() and (buffered_only or time.monotonic() < deadline):
                     self._disabled = False
                     return True
                 break

@@ -448,6 +448,48 @@ class ApiServiceTests(unittest.TestCase):
     def test_valid_ready_after_the_deadline_stays_disabled(self):
         self._check_ready_after_boundary('deadline')
 
+    def test_custodian_ready_buffered_before_deadline_is_read_after_deadline(self):
+        from contextlib import redirect_stderr
+        import io
+        import runpy
+        from types import SimpleNamespace
+
+        adt = Path(__file__).resolve().parents[2] / 'adt'
+        cls = runpy.run_path(str(adt))['_NotifierCustodian']
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        custody = None
+        try:
+            os.set_blocking(reader, False)
+            command = [sys.executable, str(adt), '--private-notifier-custodian', '']
+            custody = cls(command, 'fixture', gate, reader, lambda: False, 'real-custodian')
+            deadline = custody.spawned_at + 2
+            sock = custody._channel.socket
+            self.assertEqual(select.select([sock], [], [], max(0, deadline - time.monotonic()))[0], [sock],
+                             'custodian did not send the ready frame by the deadline')
+            ready = sock.recv(65537, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            self.assertTrue(ready.endswith(b'\n'), ready)
+            self.assertEqual(json.loads(ready), {
+                'epoch': 'real-custodian', 'kind': 'ready', 'gate': custody._read_identity,
+            })
+            self.assertLess(time.monotonic(), deadline)
+
+            diagnostics = io.StringIO()
+            with (patch.dict(custody.acknowledge.__globals__,
+                             time=SimpleNamespace(monotonic=lambda: deadline + 1)),
+                  redirect_stderr(diagnostics)):
+                acknowledged = custody.acknowledge(deadline, lambda: False)
+            self.assertTrue(acknowledged, diagnostics.getvalue())
+            self.assertFalse(custody._disabled)
+            self.assertEqual(diagnostics.getvalue(), '')
+        finally:
+            os.close(reader)
+            gate.retire()
+            if custody is not None and not custody.retire(time.monotonic() + 2):
+                custody._process.kill()
+                custody._process.wait()
+                self.fail('custodian did not retire cleanly')
+
     def test_failed_acknowledgement_stays_disabled(self):
         from contextlib import redirect_stderr
         import io
@@ -479,6 +521,7 @@ class ApiServiceTests(unittest.TestCase):
                     with (redirect_stderr(diagnostics),
                           patch.dict(custody.acknowledge.__globals__, json=SimpleNamespace(loads=decode)),
                           patch.object(self.m.notifier, 'notify_pass') as notify):
+                        custody.spawned_at = time.monotonic() - 3
                         path = service.start()
                         self.assertIsNotNone(path)
                         self._join_ack(service._notify_thread)
