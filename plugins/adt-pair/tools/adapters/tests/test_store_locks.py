@@ -107,7 +107,7 @@ class StoreLocksTests(unittest.TestCase):
         return p
 
     def sender(self, *, share=2):
-        return self.pending.drain_share(client=self.service, ready_path="fixture.ready",
+        return self.pending.drain_share(open_record=lambda *, deadline: self.service, ready_path="fixture.ready",
                                         home=self.home, share_s=share, clock=time)
 
     def attempt(self, pe, *, client_for=None):

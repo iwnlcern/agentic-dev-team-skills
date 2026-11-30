@@ -261,7 +261,7 @@ class AdtTests(unittest.TestCase):
         os.environ.pop('ADT_SESSION_ID')
         status, out, err = self.run_command(['submit', str(self.draft)])
         self.assertEqual((status, out), (1, '')); self.assertEqual(json.loads(err)['local'], 'no_session')
-        self.assertIn('adt sign-in', err)
+        self.assertEqual(json.loads(err)['remedy'], 'run adt connect')
         record = self.cli.WindowSession(str(self.base / 'key'), self.signed['session_id'], str(self.ready))
         self.assertEqual(self.run_command(['submit', str(self.draft)], resolver=lambda: record)[0], 0)
         os.environ.update(ADT_KEY_FILE=record.key_path, ADT_SESSION_ID=record.session_id, ADT_READY_FILE=record.ready_path)

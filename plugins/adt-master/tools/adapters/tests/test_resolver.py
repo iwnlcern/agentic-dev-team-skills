@@ -5,6 +5,7 @@ from dataclasses import replace
 import importlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -139,10 +140,11 @@ class ResolverTests(unittest.TestCase):
             self.assertIn("mixed_credentials", err)
             self.assertEqual(trace, [])
             resolver.assert_not_called()
-        rc, _out, err, trace = self.submit(resolver=lambda: None)
-        self.assertEqual(rc, 1)
+    def test_no_session_names_connect(self):
+        rc, out, err, trace = self.submit(resolver=lambda: None)
+        self.assertEqual((rc, out), (1, ""))
         self.assertIn("no_session", err)
-        self.assertIn("run adt sign-in", err)
+        self.assertEqual(json.loads(err)["remedy"], "run adt connect")
         self.assertEqual(trace, [])
 
     def test_explicit_pair_without_ready_unchanged_with_no_record(self):

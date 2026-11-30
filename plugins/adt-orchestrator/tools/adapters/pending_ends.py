@@ -285,17 +285,38 @@ def _attempt(record, *, home, clock, deadline_for, client_for):
     return outcome
 
 
-def drain_share(*, client, ready_path: str, home, share_s, clock) -> SendReport:
-    """Send only records for the caller's endpoint without closing its connection."""
+def drain_share(*, ready_path: str, home, share_s, clock, open_record) -> SendReport:
+    """Replay only this endpoint, owning a separate connection for each record."""
+    from relay_engine.api_client import EndpointUnavailable, LocalRefusal
+
     end = clock.monotonic() + share_s
     report = SendReport()
+
+    def deadline_for():
+        return _deadline(clock, end)
+
+    def client_for(_):
+        nonlocal owned
+        bound = deadline_for()
+        if bound is not None:
+            try:
+                owned = open_record(deadline=bound)
+            except (EndpointUnavailable, LocalRefusal):
+                pass
+        return owned
+
     for record in _records(home, clock, end):
-        if _deadline(clock, end) is None:
+        if deadline_for() is None:
             break
         if record.ready_path != ready_path:
             continue
-        outcome = _attempt(record, home=home, clock=clock, deadline_for=lambda: _deadline(clock, end),
-                           client_for=lambda _: client)
+        owned = None
+        try:
+            outcome = _attempt(record, home=home, clock=clock, deadline_for=deadline_for,
+                               client_for=client_for)
+        finally:
+            if owned is not None:
+                owned.close()
         if outcome is not None:
             report.add(outcome)
     return report

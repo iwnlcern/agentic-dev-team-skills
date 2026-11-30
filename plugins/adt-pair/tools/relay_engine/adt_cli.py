@@ -386,7 +386,7 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
     except api_client.LocalRefusal as error:
         result = {'local': error.kind}
         if error.kind == 'no_session':
-            result['remedy'] = 'run adt sign-in'
+            result['remedy'] = 'run adt connect'
         strings.emit('stderr', 'adt-local-refusal', result=strings.machine_result(result))
         return 1
     except api_client.EndpointUnavailable as error:

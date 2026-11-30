@@ -9461,9 +9461,12 @@ class DropTests(TmpEnv):
             def call(self, operation, args, *, deadline):
                 attempts.append((operation, args.copy()))
                 return {"session_id": args["session_id"]}
+            def close(self):
+                pass
+
         # Later service availability is consumed by Task 3's sender; do not run the hook again.
         with mock.patch.object(sys, "path", [str(HERE.parent.parent), *sys.path]):
-            report = self.pending_ends.drain_share(client=Retry(), ready_path=pending.ready_path,
+            report = self.pending_ends.drain_share(open_record=lambda *, deadline: Retry(), ready_path=pending.ready_path,
                                                     home=self.home, share_s=2, clock=time)
         self.assertEqual(report.deleted, 1)
         self.assertEqual([a[0] for a in attempts], ["session.resume", "session.end"])
