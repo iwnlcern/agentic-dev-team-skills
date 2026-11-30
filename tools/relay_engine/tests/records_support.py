@@ -210,41 +210,41 @@ class ActJobStandIn:
         self.store = store
 
     def act(self, seat_id, effect, now_ms):
-        from relay_engine import authority, slips
+        from relay_engine import authority, slips, strings
 
         conn = self.store.conn
-        turn = None
+        attempt = None
         conn.execute("BEGIN IMMEDIATE").close()
         try:
             answer = authority.act_entry(conn, seat_id, effect, now_ms)
+            attempt = approvals.reserved_attempt(conn)
             if answer.outcome == "held" and answer.code == "authority.check-unavailable":
-                turn = approvals._current_turn(conn)
-                if turn is None or not turn.numbers:
+                if attempt is None:
                     conn.rollback()
                     return answer
                 raise approvals.RecordsFault("fixture.act-refused")
-            turn = approvals._current_turn(conn)
             approvals.commit(conn)
             return answer
         except Exception:
-            turn = turn if turn is not None else approvals._current_turn(conn)
+            if attempt is None:
+                attempt = approvals.reserved_attempt(conn)
             if conn.in_transaction:
                 conn.rollback()
-            if turn is None or not turn.numbers:
+            if attempt is None:
                 raise
-            conn.execute("BEGIN IMMEDIATE").close()
             try:
-                result = approvals.void_own_open(conn, turn.project_id, occasion="prompt",
-                                                 transaction=turn.ordinal)
+                conn.execute("BEGIN IMMEDIATE").close()
+                result = approvals.void_own_open(conn, attempt.project_id, occasion="prompt",
+                                                 transaction=attempt.ordinal)
                 approvals.commit(conn)
             except Exception:
                 if conn.in_transaction:
                     conn.rollback()
                 return slips.Answer("held", "authority.check-unavailable",
-                                    "the outcome is not yet known", "ask the operator",
+                                    strings.render("authority-act-outcome-unknown"), "ask the operator",
                                     None, None)
-            reason = ("the branch was not bound and a notice was raised"
-                      if result == "already-voided" else "the branch was not bound")
+            reason = (strings.render("authority-act-not-bound-notice") if result == "already-voided"
+                      else strings.render("authority-act-not-bound"))
             return slips.Answer("held", "authority.check-unavailable", reason,
                                 "retry the act", None, None)
 

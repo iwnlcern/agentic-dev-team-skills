@@ -222,6 +222,14 @@ def _current_turn(conn, custody=None):
     return None if turn is None or turn.rolled_back else turn
 
 
+def reserved_attempt(conn) -> AttemptToken | None:
+    """Return the open connection turn's token only after it reserved a number."""
+    if not conn.in_transaction:
+        return None
+    turn = _current_turn(conn)
+    return turn.token if turn is not None and turn.numbers else None
+
+
 def _new_turn(conn, project_id, chain_id, kinds=(), *, custody=None):
     turn = _Transaction(project_id, chain_id, kinds)
     if custody is None:

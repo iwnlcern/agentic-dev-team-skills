@@ -120,6 +120,9 @@ INVENTORY.update({
     "authority-guardrail": "the guardrail rules are the decider for this effect; this check cannot answer it",
     "authority-fault": "the permission check could not answer; report the fault to the operator",
     "authority-revoke-undone-notice": "failed; the system undid it and a notice was raised",
+    "authority-act-not-bound": "the branch was not bound",
+    "authority-act-not-bound-notice": "the branch was not bound and a notice was raised",
+    "authority-act-outcome-unknown": "the outcome is not yet known",
     "authority-not-issuer": "only the issuer, the project's orchestrator or the operator can revoke this slip",
 })
 
