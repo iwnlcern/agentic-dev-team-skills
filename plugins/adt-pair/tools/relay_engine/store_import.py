@@ -682,7 +682,7 @@ class Report:
             f'answer {position}: {spelling}: {reason}'
             for position, spelling, reason in self.answers_listed()]
 
-    def render(self) -> str:
+    def lines(self) -> tuple[str, ...]:
         lines = [f"{self.counts['imported']} imported; {self.counts['deduplicated']} deduplicated; "
                  f"{self.counts['refused']} refused; {self.counts['display_only']} display-only",
                  f'store_id={self.store_id}; project_id={self.project_id}',
@@ -699,4 +699,7 @@ class Report:
         for item in self.relays.listed + (() if self.identities is None else self.identities.listed):
             lines.append(item.reason + ': ' + item.item)
         lines.extend(f'answer {position}: {spelling}: {reason}' for position, spelling, reason in self.answers_listed())
-        return '\n'.join(lines) + '\n'
+        return tuple(lines)
+
+    def render(self) -> str:
+        return '\n'.join(self.lines()) + '\n'

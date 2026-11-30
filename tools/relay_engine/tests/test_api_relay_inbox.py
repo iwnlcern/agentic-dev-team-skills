@@ -16,7 +16,7 @@ from uuid import uuid4
 from relay_engine import api_platform, api_protocol as p, api_service, api_wire as w
 from relay_engine import api_writer, imports, jcs, queries, store_layout
 from relay_engine.tests import relay_reads_fixtures as fixtures
-from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store
+from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store, wait_for_served
 from relay_engine.tests.test_submit import draft
 
 PROJECT = fixtures.PROJECT
@@ -53,6 +53,7 @@ class InboxTests(unittest.TestCase):
                                               clock=lambda: next(self.tick), admission=receipt)
         self.addCleanup(self.service.stop)
         self.service.start()
+        wait_for_served(self.service)
 
     def dispatch(self, operation, args, *, binding=None, request_id=MAX_ID):
         registry, runtime = self.service.registry, self.service.runtime

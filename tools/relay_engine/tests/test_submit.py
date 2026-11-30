@@ -2764,6 +2764,94 @@ class Snapshots(Store):
             "has_bytes, locked_by FROM snapshots ORDER BY handle").fetchall()
 
 
+class TestApprovalStamps(Snapshots):
+    def add_approval(self, approval_id, request, approver, note, at, notice):
+        self.conn.execute(
+            "INSERT INTO approvals (id, project_id, request_relay_id, approver_seat_id,"
+            " note, at, notice_relay_id, request_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (approval_id, PROJECT, request.relay_id, approver.seat_id, note, at,
+             notice.relay_id, "key-" + approval_id))
+
+    def test_approval_for_notice(self):
+        from relay_engine import queries
+
+        ref = self.artifact("design.md", b"locked content")
+        request = self.request(ref)
+        approve = self.approve(request, ref)
+        plain = self.submit(draft(kind="SITREP"))
+        notice = self.submit(draft(kind="SITREP"))
+        self.add_approval("a1", request, IMPL, "noté", 10, notice)
+        actual = queries.approval_for_notice(self.conn, notice.relay_id, project_id=PROJECT)
+        self.assertEqual(actual, queries.ApprovalRow(
+            "a1", request.relay_id, IMPL.seat_id, "noté", 10, notice.relay_id))
+        for not_notice in (approve, plain):
+            with self.subTest(relay=not_notice.relay_id):
+                self.assertIsNone(queries.approval_for_notice(
+                    self.conn, not_notice.relay_id, project_id=PROJECT))
+        self.assertIsNone(queries.approval_for_notice(self.conn, notice.relay_id, project_id="q"))
+        self.conn.execute("UPDATE snapshots SET locked_by=?, locked_at=10, approval_id='a1'"
+                          " WHERE relay_id=?", (notice.relay_id, request.relay_id))
+        locked = queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT)
+        self.assertEqual((locked.locked_by, locked.locked_at, locked.approval_id),
+                         (notice.relay_id, 10, "a1"))
+
+    def test_note_read_back(self):
+        from relay_engine import queries
+
+        request = self.request(self.artifact("design.md", b"design"))
+        second = self.submit(draft(kind="SITREP"))
+        first = self.submit(draft(kind="SITREP"))
+        self.add_approval("a2", request, OTHER, "validé", 20, second)
+        self.add_approval("a1", request, IMPL, "überprüft", 10, first)
+        self.assertEqual(queries.approvals(self.conn, request.relay_id, project_id=PROJECT), [
+            queries.ApprovalRow("a1", request.relay_id, IMPL.seat_id, "überprüft", 10,
+                                first.relay_id),
+            queries.ApprovalRow("a2", request.relay_id, OTHER.seat_id, "validé", 20,
+                                second.relay_id),
+        ])
+        self.assertEqual(queries.approvals(self.conn, request.relay_id, project_id="q"), [])
+
+    def test_relay_approve_unchanged(self):
+        from relay_engine import queries
+
+        ref = self.artifact("design.md", b"design")
+        request = self.request(ref)
+        approval = self.approve(request, ref)
+        locked = queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT)
+        self.assertEqual((locked.relay_id, locked.locked_by, locked.locked_at),
+                         (request.relay_id, approval.relay_id, approval.created_at_ms))
+        self.assertIsNone(locked.approval_id)
+
+    def test_relay_approve_locks_for_every_approving_kind(self):
+        from relay_engine import queries
+
+        kinds = sorted(kind for kind, verdicts in header.VERDICTS.items() if "approve" in verdicts)
+        self.assertEqual(kinds, ["DESIGN-REVIEW", "PLAN-REVIEW", "REVIEW"])
+        for request_kind in ("DESIGN", "PLAN"):
+            for review_kind in kinds:
+                with self.subTest(request=request_kind, reply=review_kind):
+                    ref = self.artifact(f"{request_kind}-{review_kind}.md", b"design")
+                    request = self.request(ref, kind=request_kind)
+                    approval = self.submit(draft(
+                        kind=review_kind, verdict="approve", parent=f"#{request.handle}",
+                        to=PLANNER.address, refs=(ref,)), sender=IMPL)
+                    locked = queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT)
+                    self.assertEqual((locked.relay_id, locked.locked_by, locked.locked_at),
+                                     (request.relay_id, approval.relay_id, approval.created_at_ms))
+        controls = {kind: verdicts for kind, verdicts in header.VERDICTS.items()
+                    if "approve" not in verdicts}
+        self.assertEqual(set(controls), {"MERGE-GATE", "LIVE-VERIFY"})
+        for kind, verdicts in controls.items():
+            with self.subTest(kind=kind):
+                self.assertNotIn("approve", verdicts)
+                ref = self.artifact(f"{kind}.md", b"design")
+                request = self.request(ref)
+                self.submit(draft(kind=kind, verdict=sorted(verdicts)[0],
+                                  parent=f"#{request.handle}", to=PLANNER.address,
+                                  refs=(ref,)), sender=IMPL)
+                self.assertIsNone(queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT))
+
+
 class TestSnapshots(Snapshots):
     def test_snapshot_on_review_request(self):
         ref = self.artifact("design.md", b"# design\nline\n")

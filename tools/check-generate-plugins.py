@@ -75,6 +75,7 @@ REVIEW_SKILLS = {"pair-planner", "orchestrator-planner"}
 MASTER_SKILLS = {"domain-planner", "domain-reviewer", "master-planner", "master-reviewer"}
 LOCKED_SHARED_ASSETS = {
     "protocol.md": frozenset(ROLE_SKILLS),
+    "reference.md": frozenset(ROLE_SKILLS),
     "harness-codex.md": frozenset(ROLE_SKILLS),
     "review-panels.md": frozenset({"pair-planner", "orchestrator-planner", "orchestrator-reviewer", "master-reviewer"}),
     "reviewer-spawn-prompts.md": frozenset({"pair-planner", "orchestrator-planner", "orchestrator-reviewer", "master-reviewer"}),
@@ -148,6 +149,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/api_terminal.py",
     "relay_engine/api_wire.py",
     "relay_engine/api_writer.py",
+    "relay_engine/api_xproject.py",
     "relay_engine/approval_seal.py",
     "relay_engine/authority.py",
     "relay_engine/authority_bench.py",
@@ -215,6 +217,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/seats.py",
     "relay_engine/slips.py",
     "relay_engine/store_backup.py",
+    "relay_engine/store_cli.py",
     "relay_engine/store_create.py",
     "relay_engine/store_evidence.py",
     "relay_engine/store_import.py",
@@ -855,8 +858,12 @@ def check_provenance_manifest_preflight() -> None:
 
 
 def check_verbatim_copies() -> None:
-    for plugin in PLUGINS:
+    reference = (ROOT / "shared" / "reference.md").read_bytes()
+    for plugin, skills in PLUGINS.items():
         plugin_root = PLUGINS_ROOT / plugin
+        for skill in skills & LOCKED_SHARED_ASSETS["reference.md"]:
+            installed = plugin_root / "skills" / skill / "reference.md"
+            expect(installed.read_bytes() == reference, f"{plugin}/{skill} reference differs byte-for-byte")
         for tool in LOCKED_TOOLS_SET:
             canonical = ROOT / "tools" / tool
             installed = plugin_root / "tools" / tool

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 from relay_engine import operator_check_words as words
-from relay_engine.operator_terminal import OperatorCheckRefused
+from relay_engine.operator_terminal import OperatorCheckRefused, build_message
 
 ADT = runpy.run_path(str(Path(__file__).parents[2] / 'adt'))
 HELPER_LINE = b'#!/usr/bin/python3 -IS\n'
@@ -89,6 +89,21 @@ class OperatorCheckProveTests(unittest.TestCase):
         with self.assertRaisesRegex(OperatorCheckRefused, 'install-check'):
             ADT['prove'](b'input', 'Start selected', run=run, clock=lambda: 0,
                          lstat=safe_metadata, read_helper=lambda: HELPER_LINE)
+
+    def test_older_helper_refuses_migration_purposes_with_install_advice(self):
+        def old_helper(command, **kwargs):
+            if command[-1] == 'probe':
+                return CompletedProcess(command, 1, b'', b'')
+            self.assertEqual(bytes.fromhex(command[-1]).split(b'\0')[1], purpose.encode())
+            return CompletedProcess(command, 2, b'', b'unknown purpose\n')
+
+        for purpose in ('migrate_start', 'migrate_continue', 'migrate_undo', 'unmark'):
+            with self.subTest(purpose=purpose):
+                message = build_message(purpose, {}, store_id='store', value=bytes(32))
+                with self.assertRaisesRegex(OperatorCheckRefused,
+                                            'Run adt operator install-check again'):
+                    ADT['prove'](message, 'Move project', run=old_helper, clock=lambda: 0,
+                                 lstat=safe_metadata, read_helper=lambda: HELPER_LINE)
 
     def test_refusal_rows_name_their_host(self):
         self.assertEqual({host for _, host, _ in words.SUDO_REFUSALS}, {'linux', 'none'})

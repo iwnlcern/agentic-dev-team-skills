@@ -331,6 +331,110 @@ class AdtTests(unittest.TestCase):
         status, out, err = self.submit()
         self.assertEqual((status, out), (75, '')); self.assertEqual(json.loads(err)['outcome'], 'not_performed')
 
+    def _start_with_retirement_channel(self, root, admission, script):
+        from relay_engine import lifecycle_paths, store_layout
+
+        tools = Path(__file__).resolve().parents[2]
+        reader, writer = os.pipe()
+        try:
+            with fixture.private_idle(admission) as (idle, env), subprocess.Popen(
+                [sys.executable, '-c', script, str(root), fixture.P],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=dict(env, PYTHONPATH=str(tools), ADT_PRIVATE_RETIREMENT_FD=str(writer)),
+                pass_fds=(idle, writer),
+            ) as child:
+                os.close(writer)
+                writer = None
+                try:
+                    out, err = child.communicate(timeout=8)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate(timeout=5)
+            self.assertFalse((root / lifecycle_paths._LIVE_LOCATOR).exists())
+            with store_layout.IncumbentGuard.acquire(root, expected_lock=admission.idle.lock) as guard:
+                phase = guard.read().phase
+            return child.returncode, out, err, os.read(reader, 65536), phase
+        finally:
+            os.close(reader)
+            if writer is not None:
+                os.close(writer)
+
+    def test_stopped_store_retires_with_receipt(self):
+        from contextlib import closing
+        from relay_engine import store_layout
+
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            store_layout.record_stop(conn, 'store', None, by='operator')
+            conn.commit()
+        script = """
+import sys
+from relay_engine import adt_cli, api_service, api_writer
+
+def unexpected(*_, **_kwargs):
+    raise AssertionError('stopped store should not join or publish')
+
+api_writer.StoreWriter.join_project = unexpected
+api_service.StoreWriter = unexpected
+api_service.ApiService._publish_locator = unexpected
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+"""
+        status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
+        self.assertEqual((status, out, err, phase), (0, '', '', 'idle'))
+        idle, proof = store_layout._decode_idle_receipt(receipt)
+        self.assertEqual((idle.store, idle.project, idle.phase, proof.kind),
+                         (self.admitted.idle.store, fixture.P, 'idle', 'retirement'))
+
+    def test_held_store_retires_with_receipt(self):
+        from contextlib import closing
+        from relay_engine import store_layout
+
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            store_layout.take_holds(conn, '019a7850-0000-7000-8000-000000000001',
+                                    'cutover', [store_layout.project_scope(fixture.P)], 1)
+            conn.commit()
+        script = """
+import sys
+from relay_engine import adt_cli, api_service, api_writer
+
+def unexpected(*_, **_kwargs):
+    raise AssertionError('held store should not join or publish')
+
+api_writer.StoreWriter.join_project = unexpected
+api_service.StoreWriter = unexpected
+api_service.ApiService._publish_locator = unexpected
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+"""
+        status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
+        self.assertEqual((status, out, phase), (75, '', 'idle'), err)
+        self.assertIn('store_held', err)
+        idle, proof = store_layout._decode_idle_receipt(receipt)
+        self.assertEqual((idle.store, idle.project, idle.phase, proof.kind),
+                         (self.admitted.idle.store, fixture.P, 'idle', 'retirement'))
+
+    def test_faulted_start_foreground_result(self):
+        script = """
+import sys
+from relay_engine import adt_cli, api_service, api_writer
+
+def unexpected(*_):
+    raise AssertionError('faulted store should not publish')
+
+api_service.ApiService._publish_locator = unexpected
+cause = {cause}
+api_writer.StoreWriter.wait_started = lambda _: api_writer.StartResult(
+    'held', (cause,), api_writer._FaultedPort(cause, RuntimeError('fixture open fault')))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+"""
+        for cause in ('start_fault', 'catalogue_unopenable'):
+            with self.subTest(cause=cause):
+                root = self.base / cause
+                admission = fixture.admitted_store_fixture(root, fixture.P, project_name='faulted')
+                status, out, err, receipt, phase = self._start_with_retirement_channel(
+                    root, admission, script.format(cause=repr(cause)))
+                self.assertEqual((status, out, receipt, phase), (75, '', b'', 'armed'), err)
+                self.assertIn(f'adt engine serve: the store at {root} cannot be opened ({cause})', err)
+
     def test_serve_command_prints_ready_path(self):
         tools = Path(__file__).resolve().parents[2]
         with fixture.private_idle(self.admitted) as (idle_fd, environment):

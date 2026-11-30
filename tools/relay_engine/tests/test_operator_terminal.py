@@ -282,7 +282,8 @@ class OperatorTerminalClientTests(unittest.TestCase):
         acts.register('engine_start', handle, max_result_bytes=256)
         service = api_service.ApiService(str(fixture.root), P, clock=lambda: 10000,
                                          admission=fixture.admitted.receipt, components=(
-                                             api_platform.platform_component(), queue_component(),
+                                             api_platform.platform_component(include_open_at=True),
+                                             queue_component(),
                                              api_terminal.terminal_component(acts)))
         self.addCleanup(service.stop)
         ready, _ = fixture.start(service)

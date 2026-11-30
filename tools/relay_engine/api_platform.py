@@ -17,6 +17,7 @@ class PlatformPort:
     submit: api_protocol.SubmitPort
     reads: api_relay_reads.RelayReadsPort
     settings: SettingsPort
+    open_at: Callable[[str], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,17 @@ class PlatformBuild:
     composition: api_compose.Composition
 
 
-def platform_handlers() -> Mapping[str, Callable]:
-    handlers = {}
+def _console_open_at(args, _principal, port: PlatformPort):
+    if port.open_at is not None:
+        try:
+            return {'path': port.open_at(args['item_id'])}
+        except (OSError, ValueError):
+            pass
+    return api_protocol.ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+
+
+def platform_handlers(*, include_open_at: bool = False) -> Mapping[str, Callable]:
+    handlers = {'console.open-at': _console_open_at} if include_open_at else {}
     for additions in (api_protocol.discovery_handlers(), api_protocol.session_handlers(),
                       api_protocol.submit_handlers(), api_relay_reads.reads_handlers(),
                       api_settings.settings_handlers()):
@@ -43,20 +53,21 @@ def _platform_port(context):
         api_relay_reads_service.RelayReadsService(context), api_settings_service.SettingsService(context))
 
 
-def platform_component() -> api_compose.ApiComponent:
-    base = api_definitions.platform_definitions()
+def platform_component(*, include_open_at: bool = False) -> api_compose.ApiComponent:
+    base = api_definitions.platform_definitions(include_open_at=include_open_at)
     reads = api_relay_reads.reads_definitions()
     settings = api_settings.settings_definitions()
     definitions = replace(base, types=base.types + reads.types + settings.types,
                           operations=base.operations + reads.operations + settings.operations)
-    return api_compose.ApiComponent('platform', definitions, platform_handlers(), _platform_port)
+    return api_compose.ApiComponent('platform', definitions,
+                                    platform_handlers(include_open_at=include_open_at), _platform_port)
 
 
 def platform_components() -> tuple[api_compose.ApiComponent, ...]:
     from relay_engine.api_terminal import TerminalActs, terminal_component
     from relay_engine.operator_queue.component import queue_component
 
-    return (platform_component(), queue_component(), terminal_component(TerminalActs()))
+    return (platform_component(include_open_at=True), queue_component(), terminal_component(TerminalActs()))
 
 
 def build_platform() -> PlatformBuild:

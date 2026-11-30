@@ -143,7 +143,7 @@ _CODE_VALUES = {
     'E-AUTHORITY-OPERATOR-ONLY',
     'E-AUTHORITY-CHECKOUT-UNREGISTERED',
 
-    "E-SETTING-OPERATOR-ONLY", "E-JEV-ACT-NEEDS-RECORD",
+    "E-SETTING-OPERATOR-ONLY",
     "E-DELIVERY-INTERVAL-MARGIN",
     "E-SETTING-UNKNOWN", "E-SETTING-VALUE",
     "E-ADMISSION-HOOK", "E-SUBMISSION-KEY-REUSED", "E-SENDER-NOT-CURRENT",
@@ -423,15 +423,75 @@ def register_inventory(entries, validators):
         _VALIDATORS[pair] = validator
 
 
+INVENTORY.update({
+    'store-job-invalid': 'Invalid job ID {job}.',
+    'store-engine-running': 'Stop the engine first: adt engine stop',
+    'store-holder-running': '{holder} is using the store.',
+    'store-other-process': 'Another process is using the store. Try again.',
+    'store-confirm-unavailable': 'Cannot confirm the report in store {root}.',
+    'store-report-unfinished': 'Job {job} has not finished; there is no report to confirm.',
+    'store-report-confirmed-already': 'The report for job {job} was already confirmed; nothing changed.',
+    'store-report-changed': 'The report for job {job} changed since it was shown; nothing changed.',
+    'store-report-unreadable': 'The report for job {job} cannot be read; nothing changed.',
+    'store-confirm-report-path': 'Report for job {job}: {path}',
+    'store-report-confirmed': 'The report for job {job} is confirmed; its projects join at the next engine start.',
+    'store-report-sha256': 'Its SHA-256: {digest}',
+    'store-path': 'Store: {root}',
+    'store-project': 'Project: {project}',
+    'store-legacy-folder': '2.9.7 folder: {path}',
+    'store-migration-duplicates': 'More than one job already started moving this project from these folders:',
+    'store-migration-id': '{job}',
+    'store-started-already': ('Job {job} already started moving {project} from these folders; '
+                              'continue it with adt store migrate continue {job}.'),
+    'store-started': 'Job {job} started moving {project}.',
+    'store-start-notice': ('{path}: the governing seat must file the final 2.9.7 notice. '
+                           'Tell affected seats to stop and restart on 3.0.0. Do not restart the 2.9.7 daemon.'),
+    'store-migration-phase': 'Last checkpoint: {phase}',
+    'store-migration-report-path': 'Report: {path}',
+    'store-migration-report-line': '{line}',
+    'store-migration-team-prompt': 'Team {team}: finished or still running? [f/r]',
+    'store-migration-yes-prompt': 'Type yes to move {project} into v3:',
+    'store-prompt': '{prompt}',
+    'store-checked-act': '{line}',
+    'store-operator-refusal': '{line}',
+    'store-remedy': '{line}',
+    'store-migration-refusal': '{line}',
+    'store-migration-served': 'Project {project} will be served once the engine starts.',
+    'store-migration-undo-advice': 'You can undo this move with adt store migrate undo {job} until its first v3 write.',
+    'store-jobs-busy': 'Another job is starting; try again.',
+    'store-job-lock-error': "The store's job lock could not be taken ({error}). Nothing changed.",
+    'store-restore-open': ('Job {job}: this job is not finished: restart the engine to finish it, '
+                           'or abandon it if it has stopped for you.'),
+    'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
+    'store-command-error': 'Cannot {command} migration in store {root}.',
+    'store-undo-blocker': 'Item {item} ({kind}, {state}) names this project as {names_as}.',
+    'store-undo-first-write': 'This project has its first v3 write ({kind}); the move cannot be undone.',
+    'store-undo-root-back': 'The 2.9.7 folder is back: {path}',
+    'store-unmark-offer': '{line}',
+    'store-unmark-no-offer': 'No completed restore offers to put back the 2.9.7 folders for job {job}.',
+    'store-unmark-owner': 'Owner state: {state}; owner job: {owner}',
+    'store-unmark-identity': 'Store ID: {store_id}',
+    'store-unmark-lapsed': 'The folders were not put back under this confirmation.',
+
+})
+
+
+def terminal_field(value):
+    """Keep every printable character and show terminal controls literally."""
+    return ''.join(char if _is_show_text(char) else f'\\u{ord(char):04x}' for char in str(value))
+
+
 def _placeholders(template):
     return tuple(field for _, field, _, _ in _string.Formatter().parse(template)
                  if field is not None)
 
 
 for _key in tuple(INVENTORY):
-    if _key.startswith('authority-'):
+    if _key.startswith(('authority-', 'store-')):
         for _field in _placeholders(INVENTORY[_key]):
             _VALIDATORS[(_key, _field)] = _is_show_text
+for _pair in (('store-migration-report-line', 'line'), ('store-prompt', 'prompt')):
+    _VALIDATORS[_pair] = lambda value: value == '' or _is_show_text(value)
 
 
 def render(key, /, **params):
@@ -497,13 +557,15 @@ def _make_emitter():
     _FACTORY_CALLED = True
     diagnostic_sink = None
 
-    def emit(stream_name, key, /, **params):
+    def emit(stream_name, key, /, *, output=None, **params):
         if stream_name == "stdout":
             stream = sys.stdout
         elif stream_name == "stderr":
             stream = sys.stderr
         else:
             raise ValueError("unknown stream")
+        if output is not None:
+            stream = output
         stream.write(render(key, **params) + "\n")
         stream.flush()
 

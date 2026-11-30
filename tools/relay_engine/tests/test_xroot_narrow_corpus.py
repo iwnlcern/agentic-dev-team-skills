@@ -43,7 +43,7 @@ class TestInjectedReference(unittest.TestCase):
                     for use_reference in (False, True):
                         fault = (mock.patch.object(rules, 'XrootBatchReader', ExpiredReview)
                                  if label=='T1b-timeout-population-blob' and not use_reference
-                                 else cases.deadline_fault(case, rules))
+                                 else cases.deadline_fault(case, rules, reference_walk=use_reference))
                         with rules.xroot_fact_cache(rules.XrootFactCache()), corpus.budget(rules), fault:
                             with reference.xroot_reference_walk() if use_reference else nullcontext():
                                 answer = dict(verify=corpus.verify(rules, case.repository, case.declaration),
@@ -53,6 +53,48 @@ class TestInjectedReference(unittest.TestCase):
                     self.assertEqual('capacity', answers[0]['verify']['axis'])
                     for path in ('pair', 'direct'):
                         self.assertFalse(answers[0]['authority'][path]['allowed'])
+
+                    if label == 'T1-timeout-blob':
+                        self.check_timeout_on_repeated_blob(case)
+
+    def check_timeout_on_repeated_blob(self, case):
+        # The corpus T1 fails its pinned artifact read before the population
+        # walk. Also force the second read of one blob *inside* that walk.
+        repo = case.repository
+        oid = xf._git(repo, 'rev-parse', case.commit+':'+cases.O)
+        tree = xf._literal_object(repo, 'tree',
+            xf._tree_entry(b'100644', b'DESIGN-a.md', oid) +
+            xf._tree_entry(b'100644', b'DESIGN-b.md', oid))
+        events = []
+
+        def select(kind, object_id, axis):
+            if kind == 'blob':
+                events.append((kind, object_id, axis))
+                if len(events) == 2:
+                    return time.monotonic() - 1
+
+        children = []
+        original = rules._xroot_start_git
+
+        def start(argv, **kwargs):
+            children.append(argv[-2:])
+            return original(argv, **kwargs)
+
+        with (reference.xroot_read_deadline(select),
+              mock.patch.object(rules, '_xroot_start_git', side_effect=start),
+              self.assertRaises(rules.XrootAxisError) as raised):
+            reference.xroot_reference_relays(repo, tree)
+        read = ('blob', oid, 'authority-population')
+        self.assertEqual([read, read], events)
+        self.assertEqual([['tree', tree], ['blob', oid]], children)
+        error = raised.exception
+        self.assertEqual('capacity', error.axis)
+        self.assertEqual('blob DESIGN-b.md', error.progress['stopped_at'])
+        self.assertEqual(1, error.progress['relays_read'])
+        print('repeated-blob-deadline', json.dumps(dict(
+            case=case.row, occurrence=len(events), kind=read[0], oid=oid,
+            read_axis=read[2], outcome=dict(axis=error.axis, detail=error.detail),
+            progress=error.progress), sort_keys=True), flush=True)
 
 
 class TestXrootNarrowCorpus(unittest.TestCase):
@@ -88,6 +130,24 @@ class TestXrootNarrowCorpus(unittest.TestCase):
             with self.subTest(case=label):
                 self.assertEqual(self.observed(label, root, declaration, True),
                                  self.observed(label, root, declaration), label)
+
+    def test_reference_starts_bounded(self):
+        heavy = {'M1-over-trees-20001', 'F-invalid-before-metadata'}
+        self.assertEqual(heavy, {label for label, _, _ in self.rows if label in heavy})
+        for label, root, declaration in self.rows:
+            if label not in heavy:
+                continue
+            with self.subTest(case=label):
+                counts = []
+                for use_reference in (True, False):
+                    with mock.patch.object(rules, '_xroot_start_git',
+                                           wraps=rules._xroot_start_git) as start:
+                        self.observed(label, root, declaration, use_reference)
+                        counts.append(start.call_count)
+                serial, current = counts
+                self.assertGreater(current, 0, label)
+                self.assertLessEqual(serial, min(74, 2 * current),
+                                     f'{label}: {serial} reference starts vs {current} new starts')
 
     def test_reference_comparison_has_teeth(self):
         label, root, declaration = next(row for row in self.rows if row[0]=='control-allow')

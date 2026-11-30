@@ -578,6 +578,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 self.assertEqual(discovery[0], 200)
                 self.assertEqual(json.loads(discovery[2])['result']['schema_digest'], data['schema_digest'])
                 peer = self.connect(data)
+
                 self.sign_in(peer, keys=keys)
                 raw = draft(kind='QUESTION', to='operator', needs='answer', subject='Local decision',
                             body='Can we proceed?\n')
@@ -887,6 +888,15 @@ if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         os.read = final_read
         subprocess.Popen = native
 elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
+    sys.path.insert(0, {str(launcher.parent)!r})
+    from relay_engine.api_service import ApiService
+    serve_forever = ApiService.serve_forever
+    def serve_after_fixture_join(self):
+        outcome = self._join_ticket.wait(time.monotonic() + 5)
+        if outcome.state != 'served':
+            raise AssertionError(f'notifier fixture join: {{outcome.state}} ({{outcome.cause}})')
+        return serve_forever(self)
+    ApiService.serve_forever = serve_after_fixture_join
     if phase == 'pre_ready':
         from relay_engine.api_service import _ForegroundEpoch
         marker_lock = threading.Lock()
@@ -1848,11 +1858,11 @@ def connect(path, *args, **kwargs):
         raise AssertionError('unexpected ordinary SQLite setup')
     return original_connect(path, *args, **kwargs)
 
-def protected_read(guard, *args):
+def protected_read(guard, *args, **kwargs):
     global park_on_catalogue_open
     park_on_catalogue_open = {cut!r} == 'during_identity'
     try:
-        return original_protected_read(guard, *args)
+        return original_protected_read(guard, *args, **kwargs)
     except store_layout.LayoutFault as error:
         pathlib.Path({str(protected)!r}).write_text(json.dumps([error.cause, immutable_reads]))
         raise
@@ -1961,6 +1971,9 @@ os.set_inheritable(out, False)
 def witnessed(self):
     project = self.project_id
     port = self.writer
+    outcome = self._join_ticket.wait(time.monotonic() + 5)
+    if outcome.state != 'served':
+        raise AssertionError(f'checkpoint fixture join: {{outcome.state}} ({{outcome.cause}})')
     ctx = ServiceContext(port, self.clock, self.store_root, project)
     class Operation:
         files = frozenset({{port.ledger_file(project)}})

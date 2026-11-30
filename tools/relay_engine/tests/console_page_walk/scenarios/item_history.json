@@ -1,0 +1,125 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "1",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"History question\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999"
+        }
+      }
+    }
+  ],
+  "queue.get": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000001",
+            "kind": "question",
+            "state": "pending",
+            "revision": "7",
+            "project_id": "payments",
+            "answer_to": "payments.planner",
+            "actor_address": "payments.planner",
+            "raised_position": "1",
+            "raised_at_ms": "1793787120000",
+            "texts": "{\"subject\": \"History question\", \"body\": \"Body\"}",
+            "pins": "{}",
+            "choices": "[\"yes\",\"no\"]",
+            "popup_text": null,
+            "fields": null,
+            "condition_key": "{}"
+          },
+          "events": [
+            {
+              "position": "1",
+              "event_kind": "raised",
+              "at_ms": "1793787120000",
+              "detail": "{}"
+            }
+          ],
+          "continuation": "opaque-history-2",
+          "store_id": "test-store",
+          "observed_revision": "30",
+          "queue_event_position": "30"
+        }
+      }
+    },
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "history_page_size": "100",
+        "history_continuation": "opaque-history-2"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000001",
+            "kind": "question",
+            "state": "pending",
+            "revision": "7",
+            "project_id": "payments",
+            "answer_to": "payments.planner",
+            "actor_address": "payments.planner",
+            "raised_position": "1",
+            "raised_at_ms": "1793787120000",
+            "texts": "{\"subject\": \"History question\", \"body\": \"Body\"}",
+            "pins": "{}",
+            "choices": "[\"yes\",\"no\"]",
+            "popup_text": null,
+            "fields": null,
+            "condition_key": "{}"
+          },
+          "events": [
+            {
+              "position": "2",
+              "event_kind": "answered",
+              "at_ms": "1793787120000",
+              "detail": "{}"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "30",
+          "queue_event_position": "30"
+        }
+      }
+    }
+  ]
+}

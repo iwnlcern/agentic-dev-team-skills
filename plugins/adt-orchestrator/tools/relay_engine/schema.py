@@ -169,6 +169,7 @@ TABLE_OWNERS: dict[str, str] = {
     "token_counts": "engine",
     "schema_version": "engine",
     "snapshots": "engine",
+    "approvals": "engine",
     "lifecycle_outbox": "console",
     "lifecycle_outbox_events": "console",
     "evidence_objects": "store",
@@ -390,7 +391,7 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
 ) STRICT""",
     """CREATE TABLE IF NOT EXISTS project_settings (
     project_id TEXT NOT NULL REFERENCES projects (id),
-    key TEXT NOT NULL CHECK (key IN ('jev_record', 'jev_act', 'doorbell_off_minutes', 'delivery_interval_seconds')),
+    key TEXT NOT NULL CHECK (key IN ('doorbell_off_minutes', 'delivery_interval_seconds')),
     value TEXT NOT NULL,
     PRIMARY KEY (project_id, key)
 ) STRICT""",
@@ -558,6 +559,18 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
     cache_write INTEGER NOT NULL CHECK (cache_write >= 0),
     copied_at INTEGER NOT NULL
 ) STRICT""",
+    """CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    request_relay_id TEXT NOT NULL REFERENCES relays (id),
+    approver_seat_id TEXT NOT NULL REFERENCES seats (id),
+    note TEXT NOT NULL CHECK (length(note) BETWEEN 1 AND 200),
+    at INTEGER NOT NULL,
+    notice_relay_id TEXT NOT NULL UNIQUE REFERENCES relays (id),
+    request_key TEXT NOT NULL,
+    UNIQUE (request_relay_id, approver_seat_id),
+    UNIQUE (approver_seat_id, request_key)
+) STRICT""",
     """CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
     handle INTEGER NOT NULL UNIQUE CHECK (handle >= 1),
@@ -569,7 +582,9 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
     has_bytes INTEGER NOT NULL CHECK (has_bytes IN (0, 1)),
     locked_by TEXT REFERENCES relays (id),
     locked_at INTEGER,
+    approval_id TEXT REFERENCES approvals (id),
     CHECK ((locked_by IS NULL) = (locked_at IS NULL)),
+    CHECK (approval_id IS NULL OR locked_by IS NOT NULL),
     CHECK (has_bytes = 0 OR bytes_len <= 1048576)
 ) STRICT""" % _sha("content_sha256"),
     """CREATE TABLE IF NOT EXISTS schema_version (

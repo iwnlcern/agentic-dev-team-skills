@@ -174,9 +174,15 @@ class ClientTests(unittest.TestCase):
         path.write_text(json.dumps({**data, 'store_state': 'serving', 'held_causes': [],
                                     'future_metadata': {'value': None}}))
         self.assertEqual(self.c.read_ready_file(str(path)), expected)
-        for required in data:
-            path.write_text(json.dumps({k: v for k, v in data.items() if k != required}))
-            with self.assertRaises(self.c.LocalRefusal): self.c.read_ready_file(str(path))
+        required_keys = ('format', 'socket', 'store_id', 'build_id', 'schema_digest', 'pid')
+        path.write_text(json.dumps({key: data[key] for key in required_keys}))
+        self.assertEqual(self.c.read_ready_file(str(path)), expected)
+        for required in required_keys:
+            with self.subTest(missing=required):
+                self.assertIn(required, data)
+                path.write_text(json.dumps({k: v for k, v in data.items() if k != required}))
+                with self.assertRaises(self.c.LocalRefusal):
+                    self.c.read_ready_file(str(path))
 
     def test_schema_pin_mismatch(self):
         from dataclasses import replace as dc_replace

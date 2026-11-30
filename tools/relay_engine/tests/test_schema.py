@@ -19,7 +19,7 @@ from relay_engine.tests.test_claims import ClaimStore
 from relay_engine import claims
 
 
-TABLES = {"restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
+TABLES = {"approvals", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
           "finding_events", "bundles", "refusals", "seat_activity",
           "seat_sessions", "token_counts", "snapshots", "schema_version", "projects", "repositories",
           "repository_checkouts", "team_instances", "seats", "seat_occupants", "project_settings", "settings_history", "mutation_receipts",
@@ -525,7 +525,7 @@ class TestChecks(Store):
     def test_snapshots_table_shape(self):
         conn = self.connect()
         self.assertIn("snapshots", {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")})
-        self.assertEqual({r[1] for r in conn.execute("PRAGMA table_info(snapshots)")}, {"id", "handle", "relay_id", "edge_id", "artifact", "content_sha256", "bytes_len", "has_bytes", "locked_by", "locked_at"})
+        self.assertEqual({r[1] for r in conn.execute("PRAGMA table_info(snapshots)")}, {"id", "handle", "relay_id", "edge_id", "artifact", "content_sha256", "bytes_len", "has_bytes", "locked_by", "locked_at", "approval_id"})
         self.assertEqual(conn.execute("SELECT strict FROM pragma_table_list WHERE name='snapshots'").fetchone(), (1,))
         self.relay(conn, "r1", 1)
         self.relay(conn, "r2", 2)
@@ -1157,7 +1157,7 @@ class TestTableOwners(Store):
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 52)
+        self.assertEqual(len(actual), 53)
         authority = {"reviewer_assignments", "verification_requests", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
                      "cross_project_allows", "cross_project_decisions", "cross_project_outcomes"}
@@ -1181,6 +1181,48 @@ class TestTableOwners(Store):
 
 
 class TestSnapshotSchema(Store):
+    def test_approvals_schema(self):
+        conn = self.connect()
+        self.assertIn("approvals", {name for _, name, _ in self.objects(conn)})
+        self.assertEqual(schema.TABLE_OWNERS["approvals"], "engine")
+        self.assertEqual(conn.execute(
+            "SELECT strict FROM pragma_table_list WHERE name='approvals'").fetchone(), (1,))
+        for n in range(1, 5):
+            self.relay(conn, f"r{n}", n)
+        insert = ("INSERT INTO approvals"
+                  " (id, project_id, request_relay_id, approver_seat_id, note, at,"
+                  " notice_relay_id, request_key) VALUES (?, 'p', ?, ?, ?, 20, ?, ?)")
+        conn.execute(insert, ("a1", "r1", "s-a", "é" * 200, "r3", "key"))
+        for label, args, column in (
+            ("empty note", ("a2", "r2", "s-a", "", "r4", "new"), "note"),
+            ("overlong note", ("a2", "r2", "s-a", "é" * 201, "r4", "new"), "note"),
+            ("duplicate request and seat", ("a2", "r1", "s-a", "ok", "r4", "new"),
+             r"approvals.request_relay_id, approvals.approver_seat_id"),
+            ("duplicate notice", ("a2", "r2", "s-a", "ok", "r3", "new"),
+             r"approvals.notice_relay_id"),
+            ("duplicate seat and key", ("a2", "r2", "s-a", "ok", "r4", "key"),
+             r"approvals.approver_seat_id, approvals.request_key"),
+            ("null key", ("a2", "r2", "s-a", "ok", "r4", None), r"approvals.request_key"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(sqlite3.IntegrityError, column):
+                conn.execute(insert, args)
+        # Same request and request key are legal for a different approver.
+        conn.execute(insert, ("a2", "r1", "s-b", "ok", "r4", "key"))
+        self.assertEqual(conn.execute("SELECT id FROM approvals ORDER BY id").fetchall(),
+                         [("a1",), ("a2",)])
+        conn.execute(
+            "INSERT INTO edges (id, from_relay_id, ordinal, kind, target_type, spelling,"
+            " target_path, digest_at_submit) VALUES ('e1','r1',1,'ref','path','s','/p',?)", (SHA,))
+        conn.execute(
+            "INSERT INTO snapshots (id,handle,relay_id,edge_id,artifact,content_sha256,"
+            " bytes_len,has_bytes) VALUES ('s1',1,'r1','e1','/p',?,3,0)", (SHA,))
+        self.refused(conn, "UPDATE snapshots SET approval_id='a1' WHERE id='s1'")
+        self.refused(conn, "UPDATE snapshots SET locked_by='r3', locked_at=20,"
+                     " approval_id='missing' WHERE id='s1'")
+        conn.execute("UPDATE snapshots SET locked_by='r3', locked_at=20,"
+                     " approval_id='a1' WHERE id='s1'")
+        self.assertEqual(conn.execute("SELECT approval_id FROM snapshots").fetchone(), ("a1",))
+
     def test_snapshots_ddl_refuses_bf2deda_store(self):
         self.assertIn("snapshots", schema.TABLE_OWNERS)
         tables = tuple((t for t in schema._TABLES if "CREATE TABLE IF NOT EXISTS snapshots " not in t))

@@ -713,7 +713,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertEqual({legacy: source_snapshot(legacy) for legacy in (legacy_a, legacy_b)}, source_before)
 
     def _copied_import_fixture(self, label, rows, *, cutover=False, takeover_project=None,
-                               paired=False):
+                               paired=False, marker_folders=('seats', 'drafts')):
         import json
 
         from relay_engine.tests.test_store_import import LEGACY_DDL
@@ -751,8 +751,13 @@ class StoreMigrationCopyTests(unittest.TestCase):
         (legacy / '.engine' / 'ledger.db').write_bytes(seed.read_bytes())
 
         if cutover:
-            (legacy / '.engine' / 'seats').mkdir(mode=0o700)
-            (legacy / '.engine' / 'drafts').mkdir(mode=0o700)
+            for folder in marker_folders:
+                directory = legacy / '.engine' / folder
+                directory.mkdir(mode=0o700)
+                if len(marker_folders) == 1:
+                    seat = directory / 'fixture.implementer'
+                    seat.mkdir(mode=0o700)
+                    (seat / 'fixture.txt').write_bytes(b'retained marker payload')
         roots = (legacy,)
         if paired:
             second = legacy.with_name('second-root')
@@ -1618,11 +1623,13 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertEqual(len(files), 3)
         return normalize(data), files
 
-    def _cutover_fixture(self, label, *, takeover_project=None, paired=False):
+    def _cutover_fixture(self, label, *, takeover_project=None, paired=False,
+                         marker_folders=('seats', 'drafts')):
         migrate, root, turns, legacy, job_id = self._copied_import_fixture(label, (
             ('first', 'fixture.planner', 'fixture.implementer', ('operator',), ()),
             ('second', 'fixture.implementer', 'fixture.planner', ('operator',), ('first',)),
-        ), cutover=True, takeover_project=takeover_project, paired=paired)
+        ), cutover=True, takeover_project=takeover_project, paired=paired,
+            marker_folders=marker_folders)
         self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'running'}).unresolved())
         return migrate, root, turns, legacy, job_id
 
@@ -1955,6 +1962,66 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 with self.assertRaises(store_steps.StepStateUnknown):
                     self._unmark_run(f)
                 self.assertEqual([self._unmark_inventory(path) for path in paths], before)
+
+    def _cutover_round_trip_without_marker_folder(self, missing, kept, mode):
+        migrate, root, turns, legacy, job_id = self._cutover_fixture(
+            f'cutover-no-{missing}', marker_folders=(kept,))
+        engine = legacy / '.engine'
+        parked = legacy / '.engine.migrated-to-v3'
+        before = self._undo_files(legacy)
+        original = engine.stat()
+        self.assertFalse((engine / missing).exists())
+
+        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+        self.assertTrue((engine / missing).is_dir())
+        self.assertEqual((engine / missing).stat().st_mode & 0o777, mode)
+        self.assertEqual(list((engine / missing).iterdir()), [])
+        self.assertEqual((engine / kept / 'fixture.implementer' / 'fixture.txt').read_bytes(),
+                         b'retained marker payload')
+        self.assertFalse((parked / missing).exists())
+        preimage, _ = store_steps._marker_preimage(self.job_path(root, job_id) / 'originals' / '0')
+        self.assertNotIn(missing, {row['path'] for row in preimage})
+        self.assertEqual(parked.stat().st_ino, original.st_ino)
+
+        restored = self._undo_call(migrate, root, turns, job_id)
+        self.assertEqual(tuple(restored.restored_roots), (legacy,))
+        self.assertEqual(self._undo_files(legacy), before)
+        self.assertEqual((engine.stat().st_dev, engine.stat().st_ino),
+                         (original.st_dev, original.st_ino))
+
+    def test_cutover_root_without_drafts(self):
+        self._cutover_round_trip_without_marker_folder('drafts', 'seats', 0o700)
+
+    def test_cutover_root_without_seats(self):
+        self._cutover_round_trip_without_marker_folder('seats', 'drafts', 0o500)
+
+    def test_marker_source_not_a_directory_refuses(self):
+        for name in ('drafts', 'seats'):
+            with self.subTest(name=name):
+                migrate, root, turns, legacy, job_id = self._cutover_fixture(
+                    f'cutover-malformed-{name}', paired=True)
+                second = legacy.with_name('second-root')
+                malformed = second / '.engine' / name
+                malformed.rmdir()
+                malformed.write_bytes(b'not a directory')
+                job = self.job_path(root, job_id)
+                staging = job / 'staging' / 'ledger.sqlite3'
+                staging_before = staging.read_bytes(), staging.stat().st_ino
+                project = self.checkpoint(root, job_id)[1]['project_id']
+                before_journal = self._migration_journal_rows(root, job_id)
+                before = {path: (self._undo_files(path), (path / '.engine').stat().st_ino)
+                          for path in (legacy, second)}
+
+                with self.assertRaises(migrate.NotQuiet) as refused:
+                    migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                self.assertTrue(staging.is_file(), 'staging ledger moved on refusal')
+                self.assertEqual((staging.read_bytes(), staging.stat().st_ino), staging_before)
+                self.assertFalse(store_layout.ledger_path(root, project).exists())
+                self.assertIn(f'marker source entry is not a directory: {malformed}', str(refused.exception))
+                self.assertEqual(self._migration_journal_rows(root, job_id), before_journal)
+                self.assertFalse(self._cutover_holds(turns, job_id))
+                self.assertEqual({path: (self._undo_files(path), (path / '.engine').stat().st_ino)
+                                  for path in (legacy, second)}, before)
 
     def test_undo_restores_roots(self):
         migrate, root, turns, legacy, job_id, project, preimage = self._undo_fixture(

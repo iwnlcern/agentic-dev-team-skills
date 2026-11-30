@@ -2740,7 +2740,7 @@ class TestProjectSettings(Store):
 
     def test_delivery_interval_ddl(self):
         # Breaks: keeping the old CHECK/digest or accepting an old ledger.
-        old_keys = "'jev_record', 'jev_act', 'doorbell_off_minutes'"
+        old_keys = "'doorbell_off_minutes'"
         new_keys = old_keys + ", 'delivery_interval_seconds'"
         earlier = tuple(statement.replace(new_keys, old_keys) for statement in schema._TABLES)
         digest = hashlib.sha256('\n'.join(earlier + schema._INDEXES + schema._TRIGGERS).encode()).hexdigest()
@@ -2755,9 +2755,9 @@ class TestProjectSettings(Store):
 
     def test_settings_defaults(self):
         settings = queries.project_settings(self.conn, PLANNER.project_id)
-        self.assertEqual(settings.values, {"jev_record": False, "jev_act": False,
-                                           "doorbell_off_minutes": 15, "delivery_interval_seconds": 300})
-        self.assertIs(type(settings.values["jev_record"]), bool)
+        self.assertEqual(settings.values, {"doorbell_off_minutes": 15,
+                                           "delivery_interval_seconds": 300})
+        self.assertIs(type(settings.values["delivery_interval_seconds"]), int)
         self.assertIs(type(settings.values["doorbell_off_minutes"]), int)
         self.assertEqual(settings.revision, 0)
         self.assertEqual(queries.settings_history(self.conn, PLANNER.project_id, 500), [])
@@ -2780,21 +2780,19 @@ class TestProjectSettings(Store):
         self.assertEqual(rows, ([(PLANNER.project_id, "doorbell_off_minutes", "30")],
             [(PLANNER.project_id, 1, "doorbell_off_minutes", None, "30", "operator", 100)]))
         self.assertEqual(change("doorbell_off_minutes", 30, 101), ("ok", 1))
-        self.assertEqual(change("jev_record", False, 102), ("ok", 1))
+        self.assertEqual(change("delivery_interval_seconds", 300, 102), ("ok", 1))
         self.assertEqual(self.setting_rows(), rows)
-        self.assertEqual(change("jev_record", True, 103), ("ok", 2))
-        self.assertEqual(change("jev_act", True, 104), ("ok", 3))
+        self.assertEqual(change("delivery_interval_seconds", 360, 103), ("ok", 2))
+        self.assertEqual(change("doorbell_off_minutes", 31, 104), ("ok", 3))
         settings = queries.project_settings(self.conn, PLANNER.project_id)
         self.assertEqual((settings.values, settings.revision),
-                         ({"jev_record": True, "jev_act": True, "doorbell_off_minutes": 30,
-                           "delivery_interval_seconds": 300}, 3))
+                         ({"doorbell_off_minutes": 31, "delivery_interval_seconds": 360}, 3))
         history = queries.settings_history(self.conn, PLANNER.project_id, 500)
         self.assertEqual([(h.revision, h.key, h.old, h.new, h.by_principal, h.at_ms) for h in history],
-                         [(3, "jev_act", None, True, "operator", 104),
-                          (2, "jev_record", None, True, "operator", 103),
+                         [(3, "doorbell_off_minutes", 30, 31, "operator", 104),
+                          (2, "delivery_interval_seconds", None, 360, "operator", 103),
                           (1, "doorbell_off_minutes", None, 30, "operator", 100)])
-        self.assertIs(type(history[0].new), bool)
-        self.assertIs(type(history[2].new), int)
+        self.assertIs(type(history[0].new), int)
         self.assertEqual(queries.settings_history(self.conn, PLANNER.project_id, 1), history[:1])
         self.assertEqual(queries.project_settings(self.conn, FOREIGN.project_id).revision, 0)
         self.assertEqual(queries.settings_history(self.conn, FOREIGN.project_id, 1), [])
@@ -2802,12 +2800,10 @@ class TestProjectSettings(Store):
     def test_setting_refusals(self):
         step = queries.set_project_setting_step
         self.conn.execute("BEGIN")
-        cases = [("jev_record", True, PLANNER.address, "E-SETTING-OPERATOR-ONLY"),
+        cases = [("doorbell_off_minutes", 16, PLANNER.address, "E-SETTING-OPERATOR-ONLY"),
                  ("unknown", True, "operator", "E-SETTING-UNKNOWN"),
                  *[("doorbell_off_minutes", v, "operator", "E-SETTING-VALUE")
-                   for v in (0, 1441, "15", True)],
-                 ("jev_record", 1, "operator", "E-SETTING-VALUE"),
-                 ("jev_act", True, "operator", "E-JEV-ACT-NEEDS-RECORD")]
+                   for v in (0, 1441, "15", True)]]
         for key, value, principal, code in cases:
             with self.subTest(key=key, value=value, principal=principal):
                 before = self.setting_rows()
@@ -2818,18 +2814,25 @@ class TestProjectSettings(Store):
                 self.assertEqual(self.setting_rows(), before)
                 self.assertEqual(queries.project_settings(self.conn, PLANNER.project_id).revision,
                                  revision)
-        for key in ("jev_record", "jev_act"):
-            self.assertEqual(self.setting_outcome(lambda: step(self.conn, PLANNER.project_id,
-                key, True, principal="operator", now_ms=101))[0], "ok")
         before = self.setting_rows()
-        outcome = self.setting_outcome(lambda: step(self.conn, PLANNER.project_id,
-            "jev_record", False, principal="operator", now_ms=102))
-        self.assertEqual(outcome[0], "E-JEV-ACT-NEEDS-RECORD", outcome)
+        self.assertEqual(self.setting_outcome(lambda: step(self.conn, "absent", "doorbell_off_minutes",
+            16, principal="operator", now_ms=102))[0], "ValueError")
         self.assertEqual(self.setting_rows(), before)
-        self.assertEqual(queries.project_settings(self.conn, PLANNER.project_id).revision, 2)
-        self.assertEqual(self.setting_outcome(lambda: step(self.conn, "absent", "jev_record",
-            True, principal="operator", now_ms=102))[0], "ValueError")
-        self.assertEqual(self.setting_rows(), before)
+
+    def test_retired_settings_refused_without_writes(self):
+        self.conn.execute("BEGIN")
+        before = self.setting_rows()
+        for suffix in ("record", "act"):
+            key = "_".join(("jev", suffix))
+            with self.subTest(key=key):
+                refused = self.setting_outcome(lambda: queries.set_project_setting_step(
+                    self.conn, PLANNER.project_id, key, True, principal="operator", now_ms=100))
+                self.assertEqual(refused[0], "E-SETTING-UNKNOWN", refused)
+                self.assertEqual(self.setting_rows(), before)
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.conn.execute("INSERT INTO project_settings VALUES (?, ?, 'true')",
+                                      (PLANNER.project_id, key))
+                self.assertEqual(self.setting_rows(), before)
 
     def test_setting_step_needs_transaction(self):
         step = queries.set_project_setting_step
@@ -2855,12 +2858,12 @@ class TestProjectSettings(Store):
             self.conn.execute("INSERT INTO project_settings VALUES (?, 'unknown', 'true')",
                               (PLANNER.project_id,))
         with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute("INSERT INTO settings_history VALUES (?,1,'jev_record',NULL,'true',?,1)",
+            self.conn.execute("INSERT INTO settings_history VALUES (?,1,'doorbell_off_minutes',NULL,'16',?,1)",
                               (PLANNER.project_id, PLANNER.address))
-        self.conn.execute("INSERT INTO settings_history VALUES (?,1,'jev_record',NULL,'true','operator',1)",
+        self.conn.execute("INSERT INTO settings_history VALUES (?,1,'doorbell_off_minutes',NULL,'16','operator',1)",
                           (PLANNER.project_id,))
         with self.assertRaises(sqlite3.IntegrityError):
-            self.conn.execute("INSERT INTO settings_history VALUES (?,1,'jev_act',NULL,'true','operator',2)",
+            self.conn.execute("INSERT INTO settings_history VALUES (?,1,'delivery_interval_seconds',NULL,'301','operator',2)",
                               (PLANNER.project_id,))
         for table in ("project_settings", "settings_history"):
             self.assertEqual(schema.TABLE_OWNERS[table], "engine")

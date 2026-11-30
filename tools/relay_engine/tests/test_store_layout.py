@@ -1180,7 +1180,7 @@ class StandInConnection:
 
 
 def route_state_calls(source):
-    """Calls of store_layout.route_state in one module's source, by any alias."""
+    """Line and enclosing scopes for each route_state call, by any alias."""
     import ast
 
     tree = ast.parse(source)
@@ -1196,20 +1196,62 @@ def route_state_calls(source):
                     modules.add(alias.asname or alias.name)
                 elif alias.name == 'route_state' and (node.module or '').endswith('store_layout'):
                     functions.add(alias.asname or alias.name)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def site(call):
+        scopes = []
+        parent = parents.get(call)
+        while parent is not None:
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scopes.append(parent.name)
+            elif isinstance(parent, ast.Lambda):
+                scopes.append('<lambda>')
+            parent = parents.get(parent)
+        return call.lineno, tuple(reversed(scopes))
+
     calls = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         if isinstance(func, ast.Name) and func.id in functions:
-            calls.append(node.lineno)
+            calls.append(site(node))
         elif isinstance(func, ast.Attribute) and func.attr == 'route_state':
             value = func.value
             if isinstance(value, ast.Name) and value.id in modules:
-                calls.append(node.lineno)
+                calls.append(site(node))
             elif isinstance(value, ast.Attribute) and value.attr == 'store_layout':
-                calls.append(node.lineno)
-    return calls
+                calls.append(site(node))
+    return sorted(calls)
+
+
+def route_state_census_violations(sources):
+    """Check the exact serving call plus any test calls at this donor."""
+    page_module = 'api_xproject.py'
+    page_scopes = {('_step_page',), ('_step_page', 'run')}
+    # The seal worker currently uses an injected reader. Its owning task
+    # must name the exact site if it adds a direct store_layout.route_state call.
+    page_calls = []
+    violations = []
+
+    def describe(path, line, scopes):
+        return f"{path}:{line} ({'.'.join(scopes) or '<module>'})"
+
+    for path, source in sorted(sources.items()):
+        for line, scopes in route_state_calls(source):
+            if path.startswith('tests/'):
+                continue
+            location = describe(path, line, scopes)
+            if path == page_module and scopes in page_scopes:
+                page_calls.append(location)
+            else:
+                violations.append(f'unauthorized route_state call at {location}')
+
+    if not page_calls:
+        violations.append(f'missing route_state call in {page_module} (_step_page)')
+    for location in page_calls[1:]:
+        violations.append(f'extra route_state call at {location}')
+    return violations
 
 
 class TestReadonlyOpeners(unittest.TestCase):
@@ -1425,14 +1467,11 @@ class TestReadonlyOpeners(unittest.TestCase):
 
     def test_route_state_one_caller(self):
         package = Path(store_layout.__file__).resolve().parent
-        callers = {}
-        for path in sorted(package.rglob('*.py')):
-            calls = route_state_calls(path.read_text(encoding='utf-8'))
-            if calls:
-                callers[path.relative_to(package).as_posix()] = calls
-        self.assertTrue(callers, 'the scan found no call at all, not even this module')
-        for relative in callers:
-            self.assertTrue(relative.startswith('tests/'), relative)
+        sources = {
+            path.relative_to(package).as_posix(): path.read_text(encoding='utf-8')
+            for path in package.rglob('*.py')
+        }
+        self.assert_route_state_census(sources)
         # Control: the scanner sees aliases and ignores a field of the same name.
         samples = {
             'from relay_engine import store_layout\nstore_layout.route_state(c, p)\n': 1,
@@ -1446,6 +1485,43 @@ class TestReadonlyOpeners(unittest.TestCase):
         for source, count in samples.items():
             with self.subTest(source=source):
                 self.assertEqual(len(route_state_calls(source)), count)
+
+    def assert_route_state_census(self, sources):
+        violations = route_state_census_violations(sources)
+        self.assertFalse(violations, '\n'.join(violations))
+
+    def test_route_state_census_rejects_another_module(self):
+        source = (
+            'from relay_engine import store_layout\n'
+            'def _step_page(catalogue, receiver):\n'
+            '    store_layout.route_state(catalogue, receiver)\n'
+        )
+        sources = {'api_xproject.py': source}
+        self.assert_route_state_census(sources)
+        with self.assertRaises(AssertionError) as caught:
+            self.assert_route_state_census({**sources, 'other.py': source})
+        self.assertIn('unauthorized route_state call at other.py:3 (_step_page)',
+                      str(caught.exception))
+
+    def test_route_state_census_rejects_a_second_call_in_api_xproject(self):
+        source = (
+            'from relay_engine.store_layout import route_state as route\n'
+            'def _step_page(catalogue, receiver):\n'
+            '    def run():\n'
+            '        route(catalogue, receiver)\n'
+        )
+        self.assert_route_state_census({'api_xproject.py': source})
+        mutants = (
+            ('        route(catalogue, receiver)\n',
+             'extra route_state call at api_xproject.py:5 (_step_page.run)'),
+            ('def other(catalogue, receiver):\n    route(catalogue, receiver)\n',
+             'unauthorized route_state call at api_xproject.py:6 (other)'),
+        )
+        for suffix, diagnostic in mutants:
+            with self.subTest(diagnostic=diagnostic):
+                with self.assertRaises(AssertionError) as caught:
+                    self.assert_route_state_census({'api_xproject.py': source + suffix})
+                self.assertIn(diagnostic, str(caught.exception))
 
     def test_served_path_one_spelling(self):
         real = Path(self.tmp.name) / 'real'
@@ -1828,6 +1904,55 @@ class TestRuntimeAdmission(unittest.TestCase):
     def _stop(self, scope, project):
         store_layout.record_stop(self.catalogue, scope, project, 'test')
         self.catalogue.commit()
+
+    def _start_state(self, state):
+        self.catalogue.close()
+        result = self.guard.admit_start(self.armed)
+        self.assertEqual((result.state, result.members),
+                         (state, self.guard._member_identities(P)))
+        self.assertEqual(self.guard.read(), self.armed)
+
+    def _retire_start(self):
+        proof = self.guard._retirement_proof(self.armed, b'all startup I/O settled')
+        self.assertEqual(self.guard.retire(self.armed, proof).phase, 'idle')
+
+    def test_start_admission_clear_ignores_other_project_stop(self):
+        self._stop('project', Q)
+        self._start_state('clear')
+
+    def test_start_admission_store_stop_allows_retirement(self):
+        self._stop('store', None)
+        self._start_state('store_stopped')
+        self._retire_start()
+
+    def test_start_admission_project_stop_stays_clear(self):
+        self._stop('project', P)
+        self._start_state('clear')
+        self._retire_start()
+
+    def test_start_admission_maintenance_hold_allows_retirement(self):
+        store_layout.take_holds(self.catalogue, TestMaintenanceHolds.A, 'cutover',
+                                [store_layout.project_scope(Q)], 1)
+        self.catalogue.commit()
+        self._start_state('store_held')
+        self._retire_start()
+
+    def test_start_admission_restore_hold_stays_clear(self):
+        from relay_engine import restore_cancel
+
+        with closing(store_layout.open_ledger(self.root, P)) as ledger:
+            restore_cancel.cancel_all(ledger, P, str(uuid.uuid4()), 1)
+            ledger.commit()
+        self._start_state('clear')
+        self._retire_start()
+
+    def test_start_admission_checks_identity_even_for_store_stop(self):
+        self._stop('store', None)
+        self.catalogue.close()
+        with closing(store_layout.open_ledger(self.root, P)) as ledger:
+            ledger.execute('UPDATE projects SET id=? WHERE id=?', (Q, P)).close()
+            ledger.commit()
+        self._fault('member-unproved', self.guard.admit_start, self.armed)
 
     def test_runtime_admission_joins_new_active_route(self):
         self.assertIsNone(self._admission(Q, 'join'))

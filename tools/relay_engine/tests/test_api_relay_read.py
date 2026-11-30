@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from relay_engine import api_client, api_platform, api_registry, api_service, api_wire
 from relay_engine import jcs, queries, store_layout
 from relay_engine.tests import relay_reads_fixtures as f
-from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store
+from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store, wait_for_served
 from relay_engine.tests.test_api_sessions import replace_on_connection
 from relay_engine.tests.test_submit import draft
 
@@ -47,6 +47,7 @@ class RelayReadTests(unittest.TestCase):
                                               clock=lambda: next(self.clock), admission=receipt)
         self.addCleanup(self.service.stop)
         self.ready = api_client.read_ready_file(self.service.start())
+        wait_for_served(self.service)
         acceptor = threading.Thread(target=self.service.serve_forever, name='relay-read-fixture')
         acceptor.start()
 

@@ -12,8 +12,11 @@ import stat
 import struct
 import sys
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from relay_engine.api_client import ApiClient
 
 _CAUSES = ('store_job_open', 'catalogue_unopenable', 'catalogue_faulted',
            'start_fault', 'ingest_fault')
@@ -41,6 +44,7 @@ class ReadyFields:
 @dataclass(frozen=True, slots=True)
 class ConsoleTarget:
     ready_path: str
+    client: 'ApiClient | None' = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,7 +432,7 @@ def _peer_pid(peer):
     raise ValueError('native peer identity unavailable')
 
 
-def _read_live_locator(root):
+def _read_live_locator(root, *, keep_client=False):
     from relay_engine import api_client, store_layout
 
     def inode(info):
@@ -463,24 +467,30 @@ def _read_live_locator(root):
                 (arm.store, owner.pid, path, data['build'], data['schema'])):
             raise ValueError('wrong live endpoint')
         registry, digest = api_client._registry_and_digest()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        with ExitStack() as connection:
+            peer = connection.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
             deadline = time.monotonic() + 0.5
             peer.settimeout(0.5)
             peer.connect(path)
             if _peer_pid(peer) != owner.pid or _native_identity(owner.pid) != (owner.birth, owner.boot):
                 raise ValueError('wrong live endpoint')
-            api_client.ApiClient(peer, registry, digest)._discover(ready, instance=data['instance'], deadline=deadline)
-        if (_read_metadata(directory, _LIVE_LOCATOR, 8192) != data
-                or _read_metadata(directory, store_layout._INCUMBENT, store_layout._INCUMBENT_LIMIT) != record
-                or inode(os.stat(root, follow_symlinks=False)) != list(arm.root)
-                or inode(os.stat(owner.runtime, follow_symlinks=False)) != data['runtime']
-                or inode(os.stat('ready.json', dir_fd=runtime, follow_symlinks=False)) != data['ready']
-                or inode(os.stat('api.sock', dir_fd=runtime, follow_symlinks=False)) != data['socket']):
-            raise ValueError('changed live endpoint')
-        return ready.path
+            client = api_client.ApiClient(peer, registry, digest)
+            client._discover(ready, instance=data['instance'], deadline=deadline)
+            if not keep_client:
+                connection.close()
+            if (_read_metadata(directory, _LIVE_LOCATOR, 8192) != data
+                    or _read_metadata(directory, store_layout._INCUMBENT, store_layout._INCUMBENT_LIMIT) != record
+                    or inode(os.stat(root, follow_symlinks=False)) != list(arm.root)
+                    or inode(os.stat(owner.runtime, follow_symlinks=False)) != data['runtime']
+                    or inode(os.stat('ready.json', dir_fd=runtime, follow_symlinks=False)) != data['ready']
+                    or inode(os.stat('api.sock', dir_fd=runtime, follow_symlinks=False)) != data['socket']):
+                raise ValueError('changed live endpoint')
+            if keep_client:
+                connection.pop_all()
+            return ConsoleTarget(ready.path, client if keep_client else None)
 
 
-def console_target(root: str) -> ConsoleTarget | ConsoleTargetUnavailable:
+def console_target(root: str, *, keep_client: bool = False) -> ConsoleTarget | ConsoleTargetUnavailable:
     """Resolve the selected Store through its checked live epoch."""
     from relay_engine import api_client, store_layout
     from relay_engine.lifecycle_state import probe_held_diagnostic
@@ -491,13 +501,13 @@ def console_target(root: str) -> ConsoleTarget | ConsoleTargetUnavailable:
     if observed.kind not in ('absent', 'stale_safe'):
         return ConsoleTargetUnavailable('diagnostic_unavailable')
     try:
-        return ConsoleTarget(_read_live_locator(str(Path(root).absolute())))
+        return _read_live_locator(str(Path(root).absolute()), keep_client=keep_client)
     except (HeldMetadataUnavailable, store_layout.LayoutFault, api_client.LocalRefusal, api_client.EndpointUnavailable,
             OSError, ValueError, TypeError, IndexError) as fault:
         return ConsoleTargetUnavailable('identity_unavailable', fault)
 
 
-def ready_target(ready_path: str) -> ConsoleTarget | ConsoleTargetUnavailable | ReadyFileInvalid:
+def ready_target(ready_path: str, *, keep_client: bool = False) -> ConsoleTarget | ConsoleTargetUnavailable | ReadyFileInvalid:
     """Resolve an explicit ready file by checking its peer PID and discovery identity."""
     from relay_engine import api_client, store_layout
 
@@ -509,14 +519,18 @@ def ready_target(ready_path: str) -> ConsoleTarget | ConsoleTargetUnavailable | 
         registry, digest = api_client._registry_and_digest()
         if ready.schema_digest != digest:
             return ReadyFileInvalid(api_client.LocalRefusal('ready_file_mismatch'))
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        with ExitStack() as connection:
+            peer = connection.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
             deadline = time.monotonic() + 0.5
             peer.settimeout(0.5)
             peer.connect(ready.socket)
             if _peer_pid(peer) != ready.pid:
                 raise ValueError('wrong ready endpoint')
-            api_client.ApiClient(peer, registry, digest)._discover(ready, deadline=deadline)
+            client = api_client.ApiClient(peer, registry, digest)
+            client._discover(ready, deadline=deadline)
+            if keep_client:
+                connection.pop_all()
+            return ConsoleTarget(ready.path, client if keep_client else None)
     except (HeldMetadataUnavailable, store_layout.LayoutFault, api_client.LocalRefusal, api_client.EndpointUnavailable,
             OSError, ValueError, TypeError, IndexError) as fault:
         return ConsoleTargetUnavailable('identity_unavailable', fault)
-    return ConsoleTarget(ready.path)

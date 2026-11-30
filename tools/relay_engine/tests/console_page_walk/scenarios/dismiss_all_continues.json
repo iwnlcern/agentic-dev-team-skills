@@ -1,0 +1,126 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "notice",
+              "state": "pending",
+              "revision": "7",
+              "project_id": null,
+              "answer_to": null,
+              "actor_address": null,
+              "raised_position": "1",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"sentence\": \"Old notice.\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}",
+              "subkind": "engine_stopped"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999999999999998",
+          "queue_event_position": "999999999999998"
+        }
+      }
+    }
+  ],
+  "queue.dismiss-all": [
+    {
+      "args": {
+        "scope": "machine",
+        "up_to_event_position": "999999999999998",
+        "operation_key": "00000000000040008000000000000001"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "count": "1",
+          "item_ids": [
+            "22222222-2222-7222-8222-000000000001"
+          ],
+          "more_remaining": "true",
+          "receipt": "one",
+          "replayed": "false"
+        }
+      },
+      "after": {
+        "queue.dismiss-all": [
+          {
+            "args": {
+              "scope": "machine",
+              "up_to_event_position": "999999999999998",
+              "operation_key": "00000000000040008000000000000002"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "count": "0",
+                "item_ids": [],
+                "more_remaining": "false",
+                "receipt": "one",
+                "replayed": "false"
+              }
+            },
+            "after": {
+              "queue.list": [
+                {
+                  "args": {
+                    "scope": "machine",
+                    "state": "pending",
+                    "page_size": "100"
+                  },
+                  "status": 200,
+                  "body": {
+                    "request_id": "1",
+                    "result": {
+                      "items": [
+                        {
+                          "item_id": "22222222-2222-7222-8222-000000000002",
+                          "kind": "notice",
+                          "state": "pending",
+                          "revision": "7",
+                          "project_id": null,
+                          "answer_to": null,
+                          "actor_address": null,
+                          "raised_position": "999999999999999",
+                          "raised_at_ms": "1793787120000",
+                          "texts": "{\"sentence\": \"New notice after read.\"}",
+                          "pins": "{}",
+                          "choices": "[\"yes\",\"no\"]",
+                          "popup_text": null,
+                          "fields": null,
+                          "condition_key": "{}",
+                          "subkind": "engine_started"
+                        }
+                      ],
+                      "continuation": null,
+                      "store_id": "test-store",
+                      "observed_revision": "999999999999999",
+                      "queue_event_position": "999999999999999"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

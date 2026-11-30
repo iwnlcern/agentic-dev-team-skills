@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from http.client import HTTPConnection
 import io
 import json
@@ -23,7 +24,7 @@ import unittest
 from unittest.mock import ANY, Mock, patch
 
 from relay_engine import (
-    adt_cli, api_client, api_operator_bridge, lifecycle_paths, lifecycle_state, store_layout, submit,
+    adt_cli, api_client, api_operator_bridge, jcs, lifecycle_paths, lifecycle_state, store_layout, submit,
 )
 
 from relay_engine.tests import test_api_service as service_fixture
@@ -363,7 +364,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         bridge.stop()
         self.assertFalse(self.page.exists())
 
-    def test_console_open_argv_holds_no_secret(self):
+    def test_console_open_without_item_argv_holds_no_secret(self):
         launcher = load_launcher()
         self.assertIn('console_open', launcher, 'missing Task 2 console_open')
         self.fixture()
@@ -453,6 +454,43 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         self.assertTrue(new == publications[0] == _PREFIX + url.encode('ascii') + _SUFFIX)
         self.assertTrue(new != old)
 
+    def test_console_open_argv_holds_no_secret(self):
+        _, selected = self.selected_store_fixture()
+        ready = self.ready_paths[selected]
+        page = ready.with_name('open.html')
+        item = '01900000-0000-7000-8000-000000000001'
+        invocation = self.opener
+
+        for platform, expected in (('darwin', ['/usr/bin/open', '--', str(page)]),
+                                   ('linux', ['xdg-open', str(page)])):
+            with self.subTest(platform=platform):
+                invocation.reset_mock()
+                # Change the launcher's platform view only, not native peer checks.
+                console_open = load_launcher()['console_open']
+                system = SimpleNamespace(platform=platform, stderr=io.StringIO())
+                with patch.dict(console_open.__globals__, {'sys': system}), redirect_stdout(io.StringIO()):
+                    client = lifecycle_paths.ready_target(str(ready), keep_client=True).client
+                    self.assertEqual(console_open(str(ready), print_only=False, run=invocation,
+                                                  item_id=item, client=client), 0)
+                invocation.assert_called_once_with(expected)
+                fragment = api_operator_bridge._read_launch_url(page.read_bytes()).split('#launch=', 1)[1]
+                secret, _ = fragment.split('&item=', 1)
+                self.assertTrue(all(secret not in arg and item not in arg for arg in expected))
+
+    def test_open_at_writes_item_fragment(self):
+        bridge = self.fixture()
+        old = self.page.read_bytes()
+        item = '01900000-0000-7000-8000-000000000001'
+        with self.assertRaisesRegex(ValueError, 'invalid_item_id'):
+            bridge.open_at(item.replace('-7000-', '-4000-'))
+        self.assertEqual(self.page.read_bytes(), old)
+        self.assertEqual(bridge.open_at(item), str(self.page.absolute()))
+        content = self.page.read_bytes()
+        self.assertTrue(content != old)
+        self.assertTrue(content.endswith(b'&item=' + item.encode('ascii') + _SUFFIX))
+        self.assertEqual(stat.S_IMODE(self.page.stat().st_mode), 0o600)
+        self.assertFalse(any(self.page.parent.glob('.open-*')))
+
     def test_console_group_extends(self):
         launcher = load_launcher()
         self.assertIn('console_group', launcher, 'missing Task 2 console_group')
@@ -484,7 +522,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         with self.assertRaises((argparse.ArgumentError, ValueError)):
             adt_cli._parser((group((lambda sp: sp.add_parser('open'),)),))
 
-    def selected_store_fixture(self):
+    def selected_store_fixture(self, *, bridge_port=0):
         temporary = tempfile.TemporaryDirectory(prefix='co-', dir='/tmp')
         self.addCleanup(temporary.cleanup)
         workspace = Path(temporary.name).resolve()
@@ -501,6 +539,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
 
         self.ready_paths = {}
         self.urls = {}
+        self.serving_threads = []
         identities = set()
         from relay_engine.api_service import ApiService
 
@@ -509,19 +548,21 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
             with patch.object(submit, '_home', return_value=str(workspace)):
                 admission = service_fixture.admitted_store_fixture(root, service_fixture.P, project_name='console')
                 identities.add(admission.idle.store)
-                service = ApiService(str(root), service_fixture.P, clock=lambda: 0, bridge_port=0,
+                service = ApiService(str(root), service_fixture.P, clock=lambda: 0, bridge_port=bridge_port,
                                      notifier_mode='off', admission=admission.receipt)
                 ready = Path(service.start())
             loop = Thread(target=service.serve_forever)
             loop.start()
+            self.serving_threads.append(loop)
             self.addCleanup(loop.join, 5)
             self.addCleanup(service.stop)
-            origin = json.loads(ready.read_bytes())['bridge_origin']
-            page = ready.with_name('open.html').read_bytes()
-            self.assertTrue(page.startswith(_PREFIX + origin.encode() + b'/#launch='))
-            self.assertTrue(page.endswith(_SUFFIX))
             self.ready_paths[root] = ready
-            self.urls[root] = page[len(_PREFIX):-len(_SUFFIX)].decode('ascii')
+            if bridge_port is not None:
+                origin = json.loads(ready.read_bytes())['bridge_origin']
+                page = ready.with_name('open.html').read_bytes()
+                self.assertTrue(page.startswith(_PREFIX + origin.encode() + b'/#launch='))
+                self.assertTrue(page.endswith(_SUFFIX))
+                self.urls[root] = page[len(_PREFIX):-len(_SUFFIX)].decode('ascii')
         self.assertEqual(len(identities), 2)
         self.opener = Mock(return_value=SimpleNamespace(returncode=0))
         with patch.object(subprocess, 'run', self.opener):
@@ -618,8 +659,8 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
             stack.enter_context(patch.object(socket, 'socket', RecordingSocket))
             resolve = getattr(lifecycle_paths, 'ready_target', None)
             if resolve is not None:
-                def record(ready_path):
-                    result = resolve(ready_path)
+                def record(ready_path, **options):
+                    result = resolve(ready_path, **options)
                     results.append(result)
                     return result
 
@@ -787,7 +828,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
                         self.assertIsInstance(result, lifecycle_paths.ReadyFileInvalid)
                         self.assertIsInstance(result.fault, api_client.LocalRefusal)
 
-    def test_console_open_selects_store(self):
+    def test_console_open_without_item_unchanged(self):
         production, selected = self.selected_store_fixture()
         with patch.object(lifecycle_paths, 'console_target', wraps=lifecycle_paths.console_target) as resolve:
             status, output, error = self.invoke_console('--store-root', str(selected))
@@ -816,6 +857,305 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
             self.assertTrue(not output and 'not allowed with argument' in error)
             resolve.assert_not_called()
             self.opener.assert_not_called()
+
+    def test_console_open_selects_store(self):
+        production, selected = self.selected_store_fixture()
+        item = '01900000-0000-7000-8000-000000000001'
+        original = api_client.ApiClient._discover
+        observed = []
+
+        def discovery(client, ready, **options):
+            observed.append((client, ready.path, ready.store_id))
+            return original(client, ready, **options)
+
+        call = api_client.ApiClient.call
+        handed = []
+
+        def request(client, op, args):
+            handed.append((client, op, args))
+            return call(client, op, args)
+
+        for expected, selector in (
+            (selected, ('--store-root', str(selected))),
+            (selected, ('--ready', str(self.ready_paths[selected]))),
+            (production, ()),
+        ):
+            with self.subTest(selector=selector), patch.object(api_client.ApiClient, '_discover', discovery), \
+                    patch.object(api_client.ApiClient, 'call', request):
+                observed.clear()
+                handed.clear()
+                status, output, error = self.invoke_console(*selector, '--item', item, '--print')
+                self.assertEqual(status, 0, error)
+                self.assertTrue(output.endswith('&item=' + item + '\n'))
+                client, path, store = observed[0]
+                self.assertEqual(observed, [(client, str(self.ready_paths[expected]),
+                                             store_layout.read_store_id(str(expected)))])
+                self.assertEqual(handed, [(client, 'console.open-at', {'item_id': item})])
+                self.opener.assert_not_called()
+
+    def test_open_at_outcomes_mapped(self):
+        self.fixture()
+        item = '01900000-0000-7000-8000-000000000001'
+        open_console = load_launcher()['console_open']
+        cases = (
+            (api_client.ApiErrorValue('E_API_UNAVAILABLE', '', {}, ''),
+             f'The engine refused item {item} (E_API_UNAVAILABLE). Nothing was opened.\n'),
+            (api_client.EndpointUnavailable('endpoint_mismatch'),
+             'The engine for this store could not be reached (endpoint_mismatch). Nothing was opened.\n'),
+            (api_client.LocalRefusal('ready_file_invalid'),
+             'The engine for this store could not be reached (ready_file_invalid). Nothing was opened.\n'),
+            ({'path': str(self.page.parent.parent / 'open.html')},
+             'The engine answered with an unexpected file. Nothing was opened.\n'),
+        )
+        for answer, expected in cases:
+            with self.subTest(answer=answer):
+                client, opener = Mock(), Mock()
+                if isinstance(answer, Exception):
+                    client.call.side_effect = answer
+                else:
+                    client.call.return_value = answer
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    status = open_console(str(self.ready), print_only=False, run=opener,
+                                          item_id=item, client=client)
+                self.assertEqual((status, out.getvalue(), err.getvalue()), (1, '', expected))
+                client.call.assert_called_once_with('console.open-at', {'item_id': item})
+                opener.assert_not_called()
+
+    def test_selector_client_closed(self):
+        self.fixture()
+        item = '01900000-0000-7000-8000-000000000001'
+        open_console = load_launcher()['console_open']
+        for answer in ({'path': str(self.page)}, api_client.ApiErrorValue('E_API_UNAVAILABLE', '', {}, ''),
+                       api_client.EndpointUnavailable('unknown'), RuntimeError('witness')):
+            with self.subTest(answer=answer):
+                client = Mock()
+                if isinstance(answer, Exception):
+                    client.call.side_effect = answer
+                else:
+                    client.call.return_value = answer
+                with ExitStack() as stack:
+                    stack.enter_context(redirect_stderr(io.StringIO()))
+                    stack.enter_context(redirect_stdout(io.StringIO()))
+                    if isinstance(answer, RuntimeError):
+                        stack.enter_context(self.assertRaisesRegex(RuntimeError, 'witness'))
+                    open_console(str(self.ready), print_only=True, item_id=item, client=client)
+                client.close.assert_called_once_with()
+
+    def test_open_at_single_connection(self):
+        from relay_engine.api_service import ApiService
+
+        _, selected = self.selected_store_fixture()
+        ready = self.ready_paths[selected]
+        item = '01900000-0000-7000-8000-000000000001'
+        read_request = ApiService._read_request
+        exchanges = {}
+
+        def observe(service, peer, state):
+            request = read_request(service, peer, state)
+            operation = getattr(request, 'op', None)
+            if Path(service.socket_path) == ready.with_name('api.sock') and operation:
+                exchanges.setdefault(peer, []).append(operation)
+            return request
+
+        for selector in (('--store-root', str(selected)), ('--ready', str(ready))):
+            with self.subTest(selector=selector):
+                exchanges.clear()
+                with patch.object(ApiService, '_read_request', observe):
+                    status, output, error = self.invoke_console(*selector, '--item', item, '--print')
+                self.assertEqual(status, 0, error)
+                self.assertEqual(list(exchanges.values()), [['protocol.connect', 'console.open-at']])
+                self.assertTrue(output.endswith('&item=' + item + '\n'))
+                self.opener.assert_not_called()
+
+    def test_open_at_invalid_item_refused_before_bridge(self):
+        _, selected = self.selected_store_fixture()
+        path = self.ready_paths[selected]
+        page = path.with_name('open.html')
+        before = page.read_bytes()
+        item = '01900000-0000-4000-8000-000000000001'
+        with patch.object(api_operator_bridge.OperatorBridge, 'open_at') as publish:
+            status, output, error = self.invoke_console('--ready', str(path), '--item', item)
+        self.assertEqual((status, output), (1, ''))
+        self.assertRegex(error, rf'^The engine refused item {item} \(E_API_[A-Z_]+\)\. Nothing was opened\.\n$')
+        publish.assert_not_called()
+        self.opener.assert_not_called()
+        self.assertEqual(page.read_bytes(), before)
+
+    def test_open_at_without_bridge_refused(self):
+        _, selected = self.selected_store_fixture(bridge_port=None)
+        item = '01900000-0000-7000-8000-000000000001'
+        path = self.ready_paths[selected]
+        status, output, error = self.invoke_console('--ready', str(path), '--item', item)
+        self.assertEqual(status, 1)
+        self.assertFalse(output)
+        self.assertEqual(error, f'The engine refused item {item} (E_API_UNAVAILABLE). Nothing was opened.\n')
+        self.assertFalse(path.with_name('open.html').exists())
+        self.opener.assert_not_called()
+
+    def test_open_at_selection_refusals(self):
+        production, selected = self.selected_store_fixture()
+        ready = self.ready_paths[selected]
+        item = '01900000-0000-7000-8000-000000000001'
+        from relay_engine.api_service import ApiService
+
+        live = json.loads(ready.read_bytes())
+        socket_path = live['socket']
+        explicit = ('--ready', str(ready))
+        store = ('--store-root', str(selected))
+        store_refusal = (
+            'The selected Store is unavailable for Console. Check the operator launch terminal '
+            f'for the refusal. When the Store is eligible, run adt engine run --store-root '
+            f'{shlex.quote(str(selected))} --project-id PROJECT with its selected project ID.\n'
+        )
+        original_connection = ApiService._connection
+        original_read = ApiService._read_request
+
+        def check(selector, status_expected, text_expected, dial_path, dials, accepted, requests):
+            peers, ops = [], []
+            appeared = Event()
+
+            def connection(service, peer, state=None):
+                if Path(service.socket_path) == ready.with_name('api.sock'):
+                    peers.append(peer)
+                    appeared.set()
+                return original_connection(service, peer, state)
+
+            def read(service, peer, state):
+                request = original_read(service, peer, state)
+                if peer in peers and getattr(request, 'op', None):
+                    ops.append(request.op)
+                return request
+
+            with patch.object(ApiService, '_connection', connection), patch.object(
+                    ApiService, '_read_request', read), self.ready_probe_witness(dial_path) as (records, _):
+                status, output, error = self.invoke_console(*selector, '--item', item)
+                if accepted:
+                    self.assertTrue(appeared.wait(2), 'no accepted connection')
+            self.assertEqual((status, output), (status_expected, ''))
+            if status_expected == 2:
+                self.assertIn(text_expected, error)
+            else:
+                self.assertEqual(error, text_expected)
+            self.assertEqual([v for events in records for k, v in events if k == 'connect'], dials)
+            self.assertEqual(len(peers), accepted)
+            self.assertEqual(ops, requests)
+            self.opener.assert_not_called()
+            self.assertTrue(all(loop.is_alive() for loop in self.serving_threads))
+
+        check(('--store-root', str(production), *explicit), 2,
+              'not allowed with argument', socket_path, [], 0, [])
+        check(('--ready', str(ready.with_name('missing.json'))), 1, _READY_PAGE_FAULT, socket_path, [], 0, [])
+        with self.ready_variant(ready.with_name('other-schema.json'), dict(live, schema_digest='d' * 64)) as path:
+            check(('--ready', str(path)), 1, _READY_PAGE_FAULT, socket_path, [], 0, [])
+        with self.ready_variant(ready.with_name('foreign.json'), dict(live, store_id=store_layout.read_store_id(
+                str(production)))) as path:
+            check(('--ready', str(path)), 1, _READY_UNAVAILABLE, socket_path, ['ok'], 1, ['protocol.connect'])
+        with patch.object(lifecycle_paths, '_peer_pid', return_value=os.getpid() + 1):
+            check(explicit, 1, _READY_UNAVAILABLE, socket_path, ['ok'], 1, [])
+        with tempfile.TemporaryDirectory(prefix='bd-', dir='/tmp') as directory:
+            stale_socket = str(Path(directory).resolve() / 'api.sock')
+            with self.ready_variant(Path(directory).resolve() / 'ready.json', dict(live, socket=stale_socket)) as path:
+                check(('--ready', str(path)), 1, _READY_UNAVAILABLE, stale_socket, ['error'], 0, [])
+
+        for diagnostic in (lifecycle_state.HeldProbeOutcome('verified', lifecycle_state.HeldDiagnosticObservation(
+                'a' * 32, 'b' * 64, 'c' * 64, ('catalogue_unopenable',))),
+                           lifecycle_state.HeldProbeOutcome('invalid_unavailable')):
+            with patch.object(lifecycle_state, 'probe_held_diagnostic', return_value=diagnostic):
+                check(store, 75, store_refusal, socket_path, [], 0, [])
+
+        read_metadata = lifecycle_paths._read_metadata
+        for change in ('arm', 'lock', 'runtime', 'socket', 'ready', 'schema', 'aligned_schema', 'recheck'):
+            reads = 0
+
+            def metadata(directory, name, limit):
+                nonlocal reads
+                data = read_metadata(directory, name, limit)
+                if name != lifecycle_paths._LIVE_LOCATOR:
+                    return data
+                reads += 1
+                if change == 'arm':
+                    return dict(data, arm=dict(data['arm'], phase='idle'))
+                if change == 'lock':
+                    return data
+                if change in ('runtime', 'socket', 'ready'):
+                    return dict(data, **{change: [0, 0]})
+                if change in ('schema', 'aligned_schema') or (change == 'recheck' and reads == 2):
+                    return dict(data, schema='d' * 64)
+                return data
+
+            expected = {'aligned_schema': (['ok'], 1, []), 'recheck': (['ok'], 1, ['protocol.connect'])}
+            with self.subTest(change=change), ExitStack() as guards:
+                guards.enter_context(patch.object(lifecycle_paths, '_read_metadata', metadata))
+                if change == 'aligned_schema':
+                    read_ready = api_client.read_ready_file
+                    guards.enter_context(patch.object(api_client, 'read_ready_file',
+                        side_effect=lambda path: replace(read_ready(path), schema_digest='d' * 64)))
+                if change == 'lock':
+                    selector_thread = get_ident()
+                    owned_inode = store_layout._owned_inode
+                    lock_identity = owned_inode((selected / store_layout._INCUMBENT_LOCK).lstat())
+
+                    def selector_lock(info, *, directory=False):
+                        identity = owned_inode(info, directory=directory)
+                        # The service threads and Store writer must see the real identity.
+                        if get_ident() == selector_thread and not directory and identity == lock_identity:
+                            return (0, 0)
+                        return identity
+
+                    guards.enter_context(patch.object(store_layout, '_owned_inode', selector_lock))
+                check(store, 1, store_refusal, socket_path, *expected.get(change, ([], 0, [])))
+
+    def test_read_allowlist_closed(self):
+        _, selected = self.selected_store_fixture()
+        ready = self.ready_paths[selected]
+        page = ready.with_name('open.html')
+        item = '01900000-0000-7000-8000-000000000001'
+        launch_url = self.urls[selected]
+        origin, launch = launch_url.split('/#launch=')
+        headers = {'Host': urlsplit(origin).netloc, 'Origin': origin, 'Sec-Fetch-Site': 'same-origin'}
+
+        def request(path, payload=None):
+            with ExitStack() as stack:
+                connection = HTTPConnection(headers['Host'], timeout=4)
+                stack.callback(connection.close)
+                connection.request('GET' if payload is None else 'POST', path,
+                                   None if payload is None else jcs.jcs_encode(payload), headers)
+                response = connection.getresponse()
+                return response.status, dict(response.getheaders()), response.read()
+
+        headers['Content-Type'] = 'application/json'
+        status, result, _ = request('/api/session', {'launch': launch})
+        self.assertEqual(status, 200)
+        headers['Cookie'] = result['Set-Cookie'].split(';', 1)[0]
+        status, _, _ = request('/api/session')
+        self.assertEqual(status, 200)
+        page.unlink()
+        rotations, refusals = [], []
+        original_rotate = api_operator_bridge._LaunchPage._rotate
+        original_refuse = api_operator_bridge._RequestHandler._refuse
+
+        def record(launch_page, *args, **kwargs):
+            rotations.append(True)
+            return original_rotate(launch_page, *args, **kwargs)
+
+        def refuse(handler, reason):
+            refusals.append(reason)
+            return original_refuse(handler, reason)
+
+        route = '/api/read/console.open-at?item_id=' + item
+        with patch.object(api_operator_bridge._LaunchPage, '_rotate', record), patch.object(
+                api_operator_bridge._RequestHandler, '_refuse', refuse):
+            status, _, _ = request(route)
+        self.assertEqual(status, 403)
+        self.assertEqual(refusals, ['route'])
+        self.assertEqual(rotations, [])
+        self.assertFalse(page.exists())
+
+        # Admit just this name to prove the rest of the real request reaches open-at.
+        with patch.object(api_operator_bridge, '_PAGE_READS', api_operator_bridge._PAGE_READS | {'console.open-at'}):
+            status, _, _ = request(route)
+        self.assertEqual(status, 200)
+        self.assertTrue(page.read_bytes().endswith(b'&item=' + item.encode('ascii') + _SUFFIX))
 
     def test_console_open_selected_store_refusals(self):
         _, selected = self.selected_store_fixture()

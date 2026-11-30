@@ -1,0 +1,111 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "1",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"Payments project\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "ledger",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "2",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"Ledger project\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000003",
+              "kind": "notice",
+              "state": "pending",
+              "revision": "7",
+              "project_id": null,
+              "answer_to": null,
+              "actor_address": null,
+              "raised_position": "3",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"sentence\": \"Global notice.\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}",
+              "subkind": "engine_stopped"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999"
+        }
+      }
+    },
+    {
+      "args": {
+        "scope": "payments",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "1",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"Payments project\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999"
+        }
+      }
+    }
+  ]
+}

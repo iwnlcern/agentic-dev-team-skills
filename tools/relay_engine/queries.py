@@ -184,6 +184,16 @@ class BundleMetrics:
 
 
 @dataclass(frozen=True)
+class ApprovalRow:
+    approval_id: str
+    request_relay_id: str
+    approver_seat_id: str
+    note: str
+    at_ms: int
+    notice_relay_id: str
+
+
+@dataclass(frozen=True)
 class SnapshotRow:
     handle: int
     relay_id: str
@@ -194,6 +204,7 @@ class SnapshotRow:
     has_bytes: bool
     locked_by: str | None
     locked_at: int | None
+    approval_id: str | None
 
 
 @dataclass(frozen=True)
@@ -834,8 +845,29 @@ def bundle_closed_at(conn, project_id: str, bundle_ids: Sequence[str]) -> dict[s
     return answers
 
 
+_APPROVAL_COLUMNS = "id, request_relay_id, approver_seat_id, note, at, notice_relay_id"
+
+
+def approvals(conn, request_relay_id: str, *, project_id: str) -> list[ApprovalRow]:
+    """Read a project's approvals for a request, oldest approval first."""
+    rows = conn.execute(
+        "SELECT " + _APPROVAL_COLUMNS + " FROM approvals"
+        " WHERE project_id = ? AND request_relay_id = ? ORDER BY at, id",
+        (project_id, request_relay_id))
+    return [ApprovalRow(*row) for row in rows]
+
+
+def approval_for_notice(conn, notice_relay_id: str, *, project_id: str) -> ApprovalRow | None:
+    """Read the approval behind a notice in this project, if any."""
+    row = conn.execute(
+        "SELECT " + _APPROVAL_COLUMNS + " FROM approvals"
+        " WHERE project_id = ? AND notice_relay_id = ?",
+        (project_id, notice_relay_id)).fetchone()
+    return None if row is None else ApprovalRow(*row)
+
+
 _SNAPSHOT_COLUMNS = ("handle, relay_id, edge_id, artifact, content_sha256, bytes_len, has_bytes,"
-                     " locked_by, locked_at")
+                     " locked_by, locked_at, approval_id")
 _SNAPSHOT_JOIN_COLUMNS = ", ".join("s." + name.strip() for name in _SNAPSHOT_COLUMNS.split(","))
 
 
@@ -1140,8 +1172,6 @@ class SettingSpec:
 
 
 SETTINGS: Mapping[str, SettingSpec] = MappingProxyType({
-    "jev_record": SettingSpec(bool, False),
-    "jev_act": SettingSpec(bool, False),
     "doorbell_off_minutes": SettingSpec(int, 15, 1, 1440),
     "delivery_interval_seconds": SettingSpec(int, 300, 0, 600),
 })
@@ -1204,9 +1234,6 @@ def set_project_setting_step(conn, project_id: str, key: str, value: bool | int,
             (spec.minimum is not None and not spec.minimum <= value <= spec.maximum)):
         raise errors.error_for("E-SETTING-VALUE")
     current = project_settings(conn, project_id)
-    if ((key == "jev_act" and value is True and not current.values["jev_record"]) or
-            (key == "jev_record" and value is False and current.values["jev_act"])):
-        raise errors.error_for("E-JEV-ACT-NEEDS-RECORD")
     if ((key == "delivery_interval_seconds" and
             value > current.values["doorbell_off_minutes"] * 60 - 60) or
             (key == "doorbell_off_minutes" and

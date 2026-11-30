@@ -53,17 +53,18 @@ p { margin: 0; }
 }
 .toolbar { margin-bottom: 12px; }
 .toolbar h1 { margin-right: auto; }
-.toolbar label { display: flex; align-items: center; gap: 6px; }
 .meta, .hint { color: var(--muted); font-size: 13px; }
 .meta { margin-bottom: 4px; }
 .kind, .back { color: var(--accent); }
 .kind { font-weight: 600; }
-.question {
+.queue-item {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 8px;
 }
+.queue-item h2, .detail h1 { white-space: pre-wrap; }
+.queue-item .actions { gap: 6px; }
 .message {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
