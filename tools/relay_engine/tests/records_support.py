@@ -158,7 +158,7 @@ class StoreSteps:
                         else:
                             predecessor = None
                         successor = approvals.mint_chain(conn, project, predecessor=predecessor, job_id=job)
-                        conn.commit()
+                        approvals.commit(conn)
                     else:
                         successor = minted[0]
                     journal["mint_receipt"] = successor
