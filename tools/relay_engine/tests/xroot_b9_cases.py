@@ -6,7 +6,7 @@ also let the differential exercise paths deeper than the filesystem supports.
 from dataclasses import dataclass
 from pathlib import Path
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest import mock
 import time
 import xrootfixgen as xf
@@ -159,7 +159,7 @@ def materialize(dest: Path, *, only=None) -> dict[str, XrootCase]:
 
 
 @contextmanager
-def deadline_fault(case, rules):
+def deadline_fault(case, rules, *, reference_walk=False):
     """Force the selected real query past its deadline without a child sleeper.
 
     The real xroot_git still executes and decides the timeout; only the deadline
@@ -169,11 +169,21 @@ def deadline_fault(case, rules):
     selected = case.slow
     if selected == '@review-oid':
         selected = xf._git(case.repository, 'rev-parse', case.commit + ':' + R)
+    def deadline(args):
+        return time.monotonic() - 1 if selected and selected in ' '.join(args) else None
+
     def query(repo, *args, **kwargs):
-        if selected and selected in ' '.join(args):
-            kwargs['deadline'] = time.monotonic() - 1
+        expired = deadline(args)
+        if expired is not None:
+            kwargs['deadline'] = expired
         return original(repo, *args, **kwargs)
-    with mock.patch.object(rules, 'xroot_git', side_effect=query):
+
+    fault = nullcontext()
+    if reference_walk:
+        from relay_engine.tests import xroot_reference
+        fault = xroot_reference.xroot_read_deadline(
+            lambda kind, oid, axis: deadline(('cat-file', kind, oid)))
+    with mock.patch.object(rules, 'xroot_git', side_effect=query), fault:
         yield
 
 

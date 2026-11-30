@@ -3,10 +3,55 @@
 Traversal derives from b8d87eb xroot_relays; no production batch/cache calls.
 """
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+import time
 from typing import NamedTuple
 from unittest import mock
 from relay_engine import rules
+
+
+_READ_DEADLINE = ContextVar('reference_object_read_deadline', default=None)
+_MEMO_BYTES = 8 * 1024 * 1024
+
+
+@contextmanager
+def xroot_read_deadline(select):
+    """Select a deadline for each logical read, including a memo hit."""
+    token = _READ_DEADLINE.set(select)
+    try:
+        yield
+    finally:
+        _READ_DEADLINE.reset(token)
+
+
+class _Objects:
+    """Per-walk successful typed bytes only; failures and parsing are never memoized."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.memo = {}
+        self.remaining = _MEMO_BYTES
+
+    def read(self, kind, oid, axis):
+        select = _READ_DEADLINE.get()
+        deadline = select(kind, oid, axis) if select is not None else None
+        budget = rules._XROOT_BUDGET.get()
+        if budget is not None:
+            deadline = budget[0] if deadline is None else min(deadline, budget[0])
+        key = (kind, oid)
+        # An expired hit follows the original error and budget-accounting path
+        # in xroot_git, which checks the deadline before starting a child.
+        if key in self.memo and (deadline is None or deadline > time.monotonic()):
+            return self.memo[key]
+        raw = rules.xroot_git(self.repo, 'cat-file', kind, oid, axis=axis,
+                              binary=True, deadline=deadline)
+        # Charge fixed overhead even for empty objects, including in old-domain.
+        cost = len(raw) + 128
+        if cost <= self.remaining:
+            self.memo[key] = raw
+            self.remaining -= cost
+        return raw
 
 
 def candidate(name: bytes) -> bool:
@@ -14,13 +59,14 @@ def candidate(name: bytes) -> bool:
 
 
 def xroot_reference_relays(repo: Path, root_tree: str) -> list[rules.XrootRelay]:
+    objects = _Objects(repo)
     relays = []
     stack = [('tree', root_tree, b'', b'', 0)]
     progress = dict(stopped_at='tree .', relays_read=0, trees_read=0,
                     bytes_read=0, entries_read=0)
     def read(kind, oid, axis):
         try:
-            return rules.xroot_git(repo, 'cat-file', kind, oid, axis=axis, binary=True)
+            return objects.read(kind, oid, axis)
         except rules.XrootAxisError as exc:
             if exc.axis == 'capacity' and exc.progress is None:
                 raise rules._xroot_capacity(root_tree, progress) from exc
@@ -89,6 +135,7 @@ class XrootDomainVerdict(NamedTuple):
 
 
 def xroot_old_domain(repo: Path, root_tree: str) -> XrootDomainVerdict:
+    objects = _Objects(repo)
     stack = [('tree', root_tree, b'', b'', 0)]
     while stack:
         kind, oid, path, name, depth = stack.pop()
@@ -96,7 +143,7 @@ def xroot_old_domain(repo: Path, root_tree: str) -> XrootDomainVerdict:
             try:
                 if depth > rules.XROOT_MAX_TREE_DEPTH:
                     raise rules.XrootAxisError('repository', f'DESIGN_SOURCE_ROOT exceeds maximum tree depth {rules.XROOT_MAX_TREE_DEPTH}')
-                entries = rules.xroot_tree_entries(repo, oid)
+                entries = rules._xroot_parse_tree(objects.read('tree', oid, 'repository'))
             except rules.XrootAxisError as exc:
                 return XrootDomainVerdict('structural', axis=exc.axis, detail=exc.detail)
             for child, (child_kind, child_oid) in sorted(entries.items(), reverse=True):
