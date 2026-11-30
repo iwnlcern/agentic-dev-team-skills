@@ -1,5 +1,6 @@
 """Real-ledger sessions, occupant receipts and writer ordering through dispatch_api."""
 import base64
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 from dataclasses import replace
@@ -39,16 +40,23 @@ def replace_on_connection(conn, seat_id, at_ms):
     return keys.issue_occupant_key(conn, seat_id, at_ms)
 
 
-def replace_occupant_for_test(root, project_id, seat_id, at_ms):
+def route_fixture_key(root, project_id, key_id, at_ms):
+    with closing(store_layout.open_catalogue(root)) as catalogue, catalogue:
+        store_layout.add_key_route(catalogue, key_id, project_id, at_ms)
+
+
+def replace_occupant_for_test(root, project_id, seat_id, at_ms, *, routed=False):
     conn = store_layout.open_ledger(root, project_id)
     conn.isolation_level = None
     try:
         conn.execute('BEGIN IMMEDIATE').close()
         value = replace_on_connection(conn, seat_id, at_ms)
         conn.commit()
-        return value
     finally:
         conn.close()
+    if routed:
+        route_fixture_key(root, project_id, value[0], at_ms)
+    return value
 
 
 class SessionValueTests(unittest.TestCase):
@@ -57,7 +65,7 @@ class SessionValueTests(unittest.TestCase):
         binding = p.SeatBinding('project', 'team', 'seat', 'occupant', 'key', 'session', 1)
         return (binding, p.SessionRefusal('key_rejected', 'auth'),
                 p.SessionOutcome({}, 'keep', None),
-                sessions._SessionJob(None, 'session.resume', {}, binding))
+                sessions._SessionJob(None, binding.project_id, 'session.resume', {}, binding))
 
     def test_session_types_are_frozen(self):
         # Principals erratum 1 E3 names the exact supported-interpreter errors.
@@ -106,8 +114,9 @@ class SessionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name) / 'store'
-        catalogue_conn = store_layout.open_catalogue(self.root, kind='isolated')
-        catalogue_conn.close()
+        with closing(store_layout.open_catalogue(self.root, kind='isolated')) as catalogue, catalogue:
+            store_layout.reserve_project(catalogue, P, 'test', 1)
+            store_layout.activate_project(catalogue, P)
         conn = store_layout.open_ledger(self.root, P, create=True)
         try:
             conn.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)', (P, 'test')).close()
@@ -135,6 +144,8 @@ class SessionTests(unittest.TestCase):
                 return owner.writer.ledger_file(project_id)
             def read(self, project_id, fn):
                 return owner.writer.read(project_id, fn)
+            def read_catalogue(self, fn):
+                return owner.writer.read_catalogue(fn)
             def submit(self, project_id, job):
                 owner.submitted.append((project_id, job.files))
                 def run(conn):
@@ -147,7 +158,7 @@ class SessionTests(unittest.TestCase):
                     raise
                 owner.returned.append(answer)
                 return answer
-        self.service = sessions.SessionService(Probe(), lambda: next(self.n), project_id=P,
+        self.service = sessions.SessionService(Probe(), lambda: next(self.n),
             step_hook=lambda phase: self.step(phase) if self.step else None)
         self.registry = platform.build_platform().registry
         artifact = api_schema.export_schema(self.registry, '3.0')
@@ -182,6 +193,7 @@ class SessionTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+        route_fixture_key(self.root, P, key_id, next(self.n))
         return {'seat': seat, 'key_id': key_id, 'key_secret': secret}
 
     def args(self, key=None, operation_key='operation', **changes):
@@ -541,6 +553,7 @@ print(json.dumps(sorted(sys.modules)))
                     release.set(); self.phase = None
             if before: self.refusal(b, 'key_replaced'); new_key = a
             else: self.success(a); new_key = b
+            route_fixture_key(self.root, P, new_key[0], next(self.n))
             self.success(self.call(args=self.args(dict(key, key_id=new_key[0], key_secret=new_key[1]))))
         for operation in ('session.sign-in', 'session.resume', 'session.end'):
             key = self.add_seat(); original = self.call(args=self.args(key)); signed = self.success(original)
@@ -555,7 +568,7 @@ print(json.dumps(sorted(sys.modules)))
                     future = pool.submit(self.call, operation, args,
                                          original.state if operation == 'session.end' else None)
                     self.assertTrue(entered.wait(5))
-                    new_id, new_secret = replace_occupant_for_test(self.root, P, key['seat'], next(self.n))
+                    new_id, new_secret = replace_occupant_for_test(self.root, P, key['seat'], next(self.n), routed=True)
                     release.set(); denied = future.result(5)
                 finally:
                     release.set(); self.phase = None
@@ -745,7 +758,7 @@ print(json.dumps(sorted(sys.modules)))
             self.assertEqual(self.success(replay), dict(value, receipt='replayed'))
             self.assertIsNone(replay.state.binding)
         self.refusal(self.call('session.end', dict(args, session_id='changed')), 'operation_key_reused')
-        key_id, secret = replace_occupant_for_test(self.root, P, self.key['seat'], next(self.n))
+        key_id, secret = replace_occupant_for_test(self.root, P, self.key['seat'], next(self.n), routed=True)
         self.refusal(self.call('session.end', args), 'key_replaced')
         fresh = dict(self.key, key_id=key_id, key_secret=secret)
         self.refusal(self.call('session.end', self.end_args(signed, fresh)), 'not_signed_in')

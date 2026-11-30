@@ -377,7 +377,7 @@ def unexpected(*_, **_kwargs):
 api_writer.StoreWriter.join_project = unexpected
 api_service.StoreWriter = unexpected
 api_service.ApiService._publish_locator = unexpected
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
 """
         status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
         self.assertEqual((status, out, err, phase), (0, '', '', 'idle'))
@@ -403,7 +403,7 @@ def unexpected(*_, **_kwargs):
 api_writer.StoreWriter.join_project = unexpected
 api_service.StoreWriter = unexpected
 api_service.ApiService._publish_locator = unexpected
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
 """
         status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
         self.assertEqual((status, out, phase), (75, '', 'idle'), err)
@@ -424,7 +424,7 @@ api_service.ApiService._publish_locator = unexpected
 cause = {cause}
 api_writer.StoreWriter.wait_started = lambda _: api_writer.StartResult(
     'held', (cause,), api_writer._FaultedPort(cause, RuntimeError('fixture open fault')))
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
 """
         for cause in ('start_fault', 'catalogue_unopenable'):
             with self.subTest(cause=cause):
@@ -439,7 +439,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
         tools = Path(__file__).resolve().parents[2]
         with fixture.private_idle(self.admitted) as (idle_fd, environment):
             proc = subprocess.Popen([sys.executable, str(tools / 'adt'), 'engine', 'serve',
-                '--store-root', str(self.root), '--project-id', fixture.P], stdin=subprocess.DEVNULL,
+                '--store-root', str(self.root)], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 env=environment, pass_fds=(idle_fd,))
         def finish():
@@ -460,7 +460,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
 
         record = self.root / store_layout._INCUMBENT
         original = record.read_bytes()
-        argv = ['engine', 'serve', '--store-root', str(spelling), '--project-id', fixture.P]
+        argv = ['engine', 'serve', '--store-root', str(spelling)]
         with fixture.private_idle(self.admitted) as (fd, environment):
             environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
             with patch.dict(os.environ, environment), patch.object(
@@ -553,7 +553,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
       patch.object(owner_start, 'witness_child_epoch', at_witness),
       patch.object(store_layout.IncumbentGuard, 'arm',
                    side_effect=store_layout.LayoutFault('checked-startup-gate'))):
-    raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', root, '--project-id', project]))
+    raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', root]))
 """
         with (patch.object(store_layout, 'production_root', return_value=root),
               patch.object(operator_terminal, '_installed_key', return_value=raw_key),
@@ -607,7 +607,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
             ('serve-no-catalogue', empty, None, {}),
             ('serve-store-unreadable', self.root, store_layout.LayoutFault('bad-kind'), {'cause': 'bad-kind'}),
             ('serve-store-locked', self.root, api_service.ServiceStartRefused('store_locked'), {}),
-            ('serve-project-unavailable', self.root, api_service.ServiceStartRefused('ledger_unavailable'), {'project': fixture.P}),
+            ('serve-project-unavailable', self.root, api_service.ServiceStartRefused('ledger_unavailable', project=fixture.P), {'project': fixture.P}),
             ('serve-runtime-unsafe', self.root, api_service.ServiceStartRefused('runtime_dir_unsafe'), {'tmp': os.path.abspath(tempfile.gettempdir())}),
             ('serve-install-incomplete', self.root, api_service.ServiceStartRefused('port_missing'), {'reason': 'port_missing'}),
             ('serve-install-incomplete', self.root, api_service.ServiceStartRefused('port_unrouted'), {'reason': 'port_unrouted'}),
@@ -627,6 +627,6 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 control = (patch.object(api_service.ApiService, 'start', side_effect=error)
                            if error is not None else nullcontext())
                 with control:
-                    status, out, err = self.run_command(['engine', 'serve', '--store-root', str(root), '--project-id', fixture.P])
+                    status, out, err = self.run_command(['engine', 'serve', '--store-root', str(root)])
                 self.assertEqual((status, out), (1, ''))
                 self.assertEqual(err, expected)

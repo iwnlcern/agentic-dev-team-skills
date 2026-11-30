@@ -548,7 +548,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
             with patch.object(submit, '_home', return_value=str(workspace)):
                 admission = service_fixture.admitted_store_fixture(root, service_fixture.P, project_name='console')
                 identities.add(admission.idle.store)
-                service = ApiService(str(root), service_fixture.P, clock=lambda: 0, bridge_port=bridge_port,
+                service = ApiService(str(root), clock=lambda: 0, bridge_port=bridge_port,
                                      notifier_mode='off', admission=admission.receipt)
                 ready = Path(service.start())
             loop = Thread(target=service.serve_forever)
@@ -598,7 +598,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
                                        lambda service: not hold.is_set() and admits(service))
         admission_patch.start()
         self.addCleanup(admission_patch.stop)
-        service = ApiService(str(root), service_fixture.P, clock=lambda: 0, bridge_port=0,
+        service = ApiService(str(root), clock=lambda: 0, bridge_port=0,
                              notifier_mode='off', admission=admission.receipt)
         self.addCleanup(service.stop)
         ready = Path(service.start())

@@ -168,6 +168,32 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
         child.send_signal.assert_called_once_with(signal.SIGTERM)
         child.kill.assert_not_called()
 
+    def test_owner_start_child_takes_frame_project(self):
+        from relay_engine import owner_start
+
+        attempt = SimpleNamespace(selection=SimpleNamespace(
+            root=Path('/test-store'), project=PROJECT, bridge_port=None),
+            spawn=lambda launch: launch())
+        expected = b'private idle frame'
+        child = Mock()
+        child.poll.return_value = 1
+        inherited = []
+
+        def launch(command, *, pass_fds, **_options):
+            self.assertEqual(command, ['engine', 'serve', '--store-root', '/test-store'])
+            inherited.append(os.dup(pass_fds[0]))
+            self.addCleanup(os.close, inherited[0])
+            return child
+
+        def observe(*_args, **_options):
+            self.assertEqual(os.read(inherited[0], len(expected)), expected)
+            raise OSError('stop after observing inherited frame')
+
+        with patch.object(owner_start, 'offer_child_start', side_effect=observe) as offer:
+            with self.assertRaisesRegex(owner_start.StartupRefused, 'retirement-incomplete'):
+                owner_start._run_child(attempt, expected, None, launch, owner_start._OwnerStop())
+        offer.assert_called_once()
+
     def test_spawn_oserror_propagates_without_reaping(self):
         from relay_engine import owner_start
 

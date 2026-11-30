@@ -268,7 +268,7 @@ class OperatorTerminalClientTests(unittest.TestCase):
         from relay_engine import api_platform, api_service, api_terminal, jcs
         from relay_engine.api_client import ApiClient, read_ready_file
         from relay_engine.operator_queue.component import queue_component
-        from relay_engine.tests.test_api_service import ApiServiceTests, P
+        from relay_engine.tests.test_api_service import ApiServiceTests
 
         confirm = ADT['confirm_with_service']
         fixture = ApiServiceTests()
@@ -286,7 +286,7 @@ class OperatorTerminalClientTests(unittest.TestCase):
             port = queue.port_factory(context)
             port.terminal_registrations = lambda: (('engine_start', handle, 256),)
             return port
-        service = api_service.ApiService(str(fixture.root), P, clock=lambda: 10000,
+        service = api_service.ApiService(str(fixture.root), clock=lambda: 10000,
                                          admission=fixture.admitted.receipt, components=(
                                              api_platform.platform_component(include_open_at=True),
                                              replace(queue, port_factory=factory),

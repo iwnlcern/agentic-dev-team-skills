@@ -5,9 +5,10 @@ import hashlib
 import json
 import sqlite3
 
+from relay_engine import store_layout
 from relay_engine.api_keys import verifier_matches
 from relay_engine.api_protocol import SeatBinding, SessionOutcome, SessionRefusal
-from relay_engine.api_writer import JobOutcome, StoreWriter, WriterUnavailable
+from relay_engine.api_writer import JobOutcome, StorePort, UndeclaredFile, WriterUnavailable
 from relay_engine.errors import error_for
 from relay_engine.jcs import jcs_encode
 from relay_engine.queries import end_session_step, record_session_step
@@ -123,32 +124,38 @@ def _identity(row):
 @dataclass(frozen=True, slots=True)
 class _SessionJob:
     service: 'SessionService'
+    project_id: str
     operation: str
     args: Mapping
     binding: SeatBinding | None
 
     @property
     def files(self) -> frozenset[str]:
-        return frozenset({self.service.writer.ledger_file(self.service.project_id)})
+        return frozenset({self.service.writer.ledger_file(self.project_id)})
 
     def run(self, conn):
         return self.service._run_job(conn, self.operation, self.args, self.binding)
 
 
 class SessionService:
-    def __init__(self, writer: StoreWriter, clock: Callable[[], int], *, project_id: str,
+    def __init__(self, writer: StorePort, clock: Callable[[], int], *,
                  step_hook: Callable[[str], None] | None = None):
         self.writer = writer
-        self.project_id = project_id
         self.clock = clock
         self.step_hook = step_hook
 
     def run(self, operation: str, args: Mapping,
             binding: SeatBinding | None) -> SessionOutcome | SessionRefusal | Mapping:
         try:
+            project = self.writer.read_catalogue(lambda conn: store_layout.route_key(conn, args['key_id']))
+        except (WriterUnavailable, UndeclaredFile, sqlite3.Error, OSError, store_layout.LayoutFault):
+            return _refuse('runtime_not_ready')
+        if project is None:
+            return _refuse('key_rejected')
+        try:
             if operation == 'seat.identify':
-                return self.writer.read(self.project_id, lambda conn: self._identify(conn, args))
-            outcome = self.writer.submit(self.project_id, _SessionJob(self, operation, dict(args), binding))
+                return self.writer.read(project, lambda conn: self._identify(conn, args, project))
+            outcome = self.writer.submit(project, _SessionJob(self, project, operation, dict(args), binding))
             if outcome.indeterminate:
                 return _refuse('handler_fault')
             return outcome.value
@@ -157,13 +164,13 @@ class SessionService:
         except Exception:
             return _refuse('handler_fault')
 
-    def _identify(self, conn, args):
+    def _identify(self, conn, args, project):
         identity = _key_identity(conn, args)
         if isinstance(identity, SessionRefusal):
             return identity
         _, seat_id = identity
         return {'seat_id': seat_id, 'seat_address': seat_address(conn, seat_id),
-                'project_id': self.project_id}
+                'project_id': project}
 
     def _phase(self, name):
         if self.step_hook is not None:

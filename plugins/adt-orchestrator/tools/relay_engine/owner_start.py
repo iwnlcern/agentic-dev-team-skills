@@ -870,7 +870,7 @@ def _run_child(attempt, frame, idle, launch, stop):
     from relay_engine.api_service import _write_private_frame
 
     selection = attempt.selection
-    command = ['engine', 'serve', '--store-root', str(selection.root), '--project-id', selection.project]
+    command = ['engine', 'serve', '--store-root', str(selection.root)]
     if selection.bridge_port is not None:
         command += ['--bridge-port', str(selection.bridge_port)]
     with startup_listener() as (listener, path), ExitStack() as pipes:

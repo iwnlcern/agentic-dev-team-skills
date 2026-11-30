@@ -480,7 +480,7 @@ class WriterPortTests(unittest.TestCase):
         self.writer.start()
         self.addCleanup(self.writer.close)
         serve_for_test(self.writer, self.project)
-        self.context = api_submit.ServiceContext(self.writer, lambda: 1000, str(root), self.project)
+        self.context = api_submit.ServiceContext(self.writer, lambda: 1000, str(root))
         self.port = component.PlatformJobPort(self.context)
 
     def test_declared_job_vote_and_value(self):
@@ -644,7 +644,7 @@ class RegisteredWriterTests(unittest.TestCase):
 
         self.writer.submit(P, SimpleNamespace(run=publish_wal,
             files=frozenset({str(self.ledger_path)})))
-        self.context = api_submit.ServiceContext(self.writer, lambda: self.f.clock, str(root), Q)
+        self.context = api_submit.ServiceContext(self.writer, lambda: self.f.clock, str(root))
         self.contexts = []
         build = api_platform.build_platform()
         self.registry = build.registry
@@ -833,7 +833,7 @@ class RegisteredWriterTests(unittest.TestCase):
             call.assert_called_once()
             self.assertEqual(call.call_args.args[0].declared,
                              store_steps.Declared('written', {P: 'read'}))
-        self.assertNotEqual(self.context.project_id, P)
+        self.assertFalse(hasattr(self.context, 'project_id'))
         job = self.stored_answer()
         self.assert_answer_draft(job, self.f.other.address)
         self.assert_admitted_answer(job, self.other.seat_id)

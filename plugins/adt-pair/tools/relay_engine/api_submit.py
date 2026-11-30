@@ -20,7 +20,6 @@ class ServiceContext:
     port: StorePort
     clock: Callable[[], int]
     store_root: str
-    project_id: str
 
     def submit_context(self, conn: sqlite3.Connection, project_id: str,
                        sender: SeatRef, submission_key: str, *,
@@ -74,7 +73,7 @@ class _SubmitJob:
 
     @property
     def files(self) -> frozenset[str]:
-        return frozenset({self.context.port.ledger_file(self.context.project_id)})
+        return frozenset({self.context.port.ledger_file(self.binding.project_id)})
 
     def run(self, conn):
         data = base64.b64decode(self.args['draft_base64'], validate=True)
@@ -88,7 +87,7 @@ class _SubmitJob:
                 raise
             require_current_binding(conn, self.binding)
             raise
-        return self.context.submit_context(conn, self.context.project_id, sender,
+        return self.context.submit_context(conn, self.binding.project_id, sender,
             self.args['submission_key'], sender_check=lambda current: require_current_binding(current, self.binding),
             in_transfer=in_transfer, hook_state=hook_state)
 
@@ -172,7 +171,7 @@ def _run_transfer(turn, job, data, foreign, *, attempt):
 
     from relay_engine import xproject
 
-    sender = job.context.project_id
+    sender = job.binding.project_id
     for project, (name, _, _) in foreign.items():
         if _route(turn.catalogue, name) != project:
             raise submit.RouteChanged()
@@ -327,7 +326,7 @@ class SubmitService:
     def run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
         try:
             job = _SubmitJob(self.context, dict(args), binding)
-            port, sender = self.context.port, self.context.project_id
+            port, sender = self.context.port, binding.project_id
             data = base64.b64decode(args['draft_base64'], validate=True)
             foreign = _classify(port, sender, data)
             if not foreign:

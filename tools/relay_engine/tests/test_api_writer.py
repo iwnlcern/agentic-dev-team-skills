@@ -2831,6 +2831,50 @@ class JoinTests(ProjectWriterFixture):
         self.assertNotIn(P, writer.served_projects())
         self.assertNotIn(P, writer._join_slot)
 
+    def test_prepare_startup_join_rejects_bare_project(self):
+        writer = self.join_writer()
+        with self.assertRaises(TypeError):
+            writer.prepare_startup_join('p1')
+        self.assertEqual(writer._startup_join_waits, {})
+
+    def test_start_published_join_refuses_unprepared_project_without_posting(self):
+        writer = self.join_writer()
+        writer.prepare_startup_join((P,))
+        with mock.patch.object(writer, 'join_project', wraps=writer.join_project) as post:
+            with self.assertRaises(KeyError):
+                writer.start_published_join(Q)
+            post.assert_not_called()
+        self.assertEqual(writer._join_slot, {})
+        self.assertIsNone(writer._join_thread)
+
+    def test_cancel_startup_join_releases_every_waiter(self):
+        writer = self.join_writer()
+        writer.prepare_startup_join((P, Q))
+        entered = {project: threading.Event() for project in (P, Q)}
+
+        def wait(project):
+            wake = writer._startup_join_waits[project]
+            original = wake.wait
+
+            def observe(timeout):
+                entered[project].set()
+                return original(timeout)
+
+            with mock.patch.object(wake, 'wait', side_effect=observe):
+                with self.assertRaises(api_writer.WriterUnavailable) as refusal:
+                    writer._await_startup_join(project)
+                return refusal.exception.reason
+
+        with (mock.patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS', 5),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            pending = [pool.submit(wait, project) for project in (P, Q)]
+            try:
+                for event in entered.values():
+                    self.assertTrue(event.wait(2))
+            finally:
+                writer.cancel_startup_join_wait()
+            self.assertEqual([future.result(2) for future in pending], ['stopped', 'stopped'])
+
     def test_join_ticket_outcomes(self):
         entered, release, pause = self.block()
         writer = self.join_writer(join=pause)

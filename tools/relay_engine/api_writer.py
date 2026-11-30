@@ -609,8 +609,7 @@ class StoreWriter:
         self._project_join = None
         self._joining = {}
         self._join_slot = {}
-        self._startup_join_project = None
-        self._startup_join_wake = threading.Event()
+        self._startup_join_waits: dict[str, threading.Event] = {}
         self._startup_join_cancelled = False
         self._held = {}
         self._seal_clear_seq = {}
@@ -703,27 +702,34 @@ class StoreWriter:
         if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
             raise UndeclaredFile()
 
-    def prepare_startup_join(self, project_id: str) -> None:
-        # Arm admission before publication, but leave the join itself after it.
-        self._startup_join_project = project_id
+    def prepare_startup_join(self, projects: tuple[str, ...]) -> None:
+        if not isinstance(projects, tuple) or any(not isinstance(project, str) for project in projects):
+            raise TypeError('startup projects must be a tuple of project ids')
+        # Publish the wait set at once, before the endpoint becomes visible.
+        self._startup_join_waits = {project: threading.Event() for project in projects}
+        if self._startup_join_cancelled:
+            for wake in self._startup_join_waits.values():
+                wake.set()
 
     def start_published_join(self, project_id: str) -> JoinTicket:
         with self._lock:
+            wake = self._startup_join_waits[project_id]
             ticket = self.join_project(project_id)
-            ticket._wake_startup_waiter(self._startup_join_wake)
+            ticket._wake_startup_waiter(wake)
             return ticket
 
     def cancel_startup_join_wait(self) -> None:
         self._startup_join_cancelled = True
-        self._startup_join_wake.set()
+        for wake in self._startup_join_waits.values():
+            wake.set()
 
     def _await_startup_join(self, project_id):
-        if (project_id is None or project_id != self._startup_join_project
-                or threading.current_thread() in (self._worker, self._join_thread, self._start_hook)):
+        wake = self._startup_join_waits.get(project_id)
+        if wake is None or threading.current_thread() in (self._worker, self._join_thread, self._start_hook):
             return
         # Never hold the writer lock or enqueue a project request while waiting.
-        if not self._startup_join_wake.is_set():
-            self._startup_join_wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)
+        if not wake.is_set():
+            wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)
         # Even at the cap, normal admission owns the current served-state decision.
         if self._startup_join_cancelled:
             raise WriterUnavailable('stopped')
