@@ -198,6 +198,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/operator_queue/operations.py",
     "relay_engine/operator_queue/records.py",
     "relay_engine/operator_queue/saga.py",
+    "relay_engine/operator_queue/terminal_acts.py",
     "relay_engine/operator_terminal.py",
     "relay_engine/owner_start.py",
     "relay_engine/paths.py",

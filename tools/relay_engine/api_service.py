@@ -21,7 +21,7 @@ from relay_engine import api_compose, api_platform, api_protocol, api_registry, 
 from relay_engine import api_wire, catalogue, errors, lifecycle_paths, owner_start
 from relay_engine import store_layout, store_steps, version
 from relay_engine.api_compose import ApiComponent
-from relay_engine.api_submit import ServiceContext
+from relay_engine.api_terminal import TerminalRegistrationContext, register_port_acts
 from relay_engine.api_writer import JoinPort, StoreWriter, WriterHooks, WriterUnavailable
 from relay_engine.operator_queue import ingest, notifier, records, saga
 
@@ -894,9 +894,14 @@ class ApiService:
                 build = api_platform.PlatformBuild(api_registry.compile_registry(
                     composition.definitions, composition.handlers, (errors.api_error_catalog(),)), composition)
             self.registry = build.registry
-            context = ServiceContext(result.port, self.clock, self.store_root, self.project_id)
+            context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
+                                                  self.project_id, self._dispatch)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
+            try:
+                register_port_acts(owner_ports)
+            except (TypeError, ValueError):
+                raise ServiceStartRefused('start_fault') from None
             platform_port = owner_ports.get('platform')
             if isinstance(platform_port, api_platform.PlatformPort):
                 owner_ports['platform'] = replace(platform_port, open_at=self._open_console_at)

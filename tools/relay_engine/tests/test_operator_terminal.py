@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 import runpy
 import unittest
@@ -273,19 +274,23 @@ class OperatorTerminalClientTests(unittest.TestCase):
         fixture = ApiServiceTests()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        acts = api_terminal.TerminalActs()
         received, verified = [], []
 
         def handle(principal, args):
             received.append((principal, args))
             return {'done': True}
 
-        acts.register('engine_start', handle, max_result_bytes=256)
+        queue = queue_component()
+
+        def factory(context):
+            port = queue.port_factory(context)
+            port.terminal_registrations = lambda: (('engine_start', handle, 256),)
+            return port
         service = api_service.ApiService(str(fixture.root), P, clock=lambda: 10000,
                                          admission=fixture.admitted.receipt, components=(
                                              api_platform.platform_component(include_open_at=True),
-                                             queue_component(),
-                                             api_terminal.terminal_component(acts)))
+                                             replace(queue, port_factory=factory),
+                                             api_terminal.terminal_component()))
         self.addCleanup(service.stop)
         ready, _ = fixture.start(service)
         info = read_ready_file(str(ready))

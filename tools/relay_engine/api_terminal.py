@@ -9,14 +9,11 @@ import json
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING
 
-from relay_engine import api_compose, api_definitions as d, jcs, operator_terminal
+from relay_engine import api_compose, api_definitions as d, api_protocol, api_wire, jcs, operator_terminal
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
-
-if TYPE_CHECKING:
-    from relay_engine.api_submit import ServiceContext
+from relay_engine.api_submit import ServiceContext
 
 
 _CHALLENGE = 'operator.terminal-challenge'
@@ -25,6 +22,27 @@ _LIFETIME_NS = 120_000_000_000
 _MAX_OUTSTANDING = 16
 _TYPES = (('TerminalArgsBase64', 10240), ('TerminalSignatureBase64', 1024),
           ('TerminalResultBase64', 65536))
+
+
+@dataclass(frozen=True)
+class TerminalRegistrationContext(ServiceContext):
+    """Supply the running service's dispatcher to its trusted port factories."""
+    dispatch: Callable
+
+    def dispatch_terminal(self, operation: str, principal: OperatorPrincipal,
+                          args: Mapping) -> Mapping | ComponentRefusal:
+        connected = self.dispatch(api_protocol.initial_connection_state(), api_wire.ApiRequest(
+            '1', 'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}))
+        if connected.state.phase != 'connected':
+            return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+        response = self.dispatch(connected.state, api_wire.ApiRequest('2', operation, args),
+                                 principal=principal).response
+        if 'error' in response:
+            error = response['error']
+            cause = dict(error['cause'])
+            kind = cause.pop('kind')
+            return ComponentRefusal(error['code'], kind, cause or None)
+        return response['result']
 
 
 class TerminalActs:
@@ -37,6 +55,18 @@ class TerminalActs:
                 or type(max_result_bytes) is not int or not 1 <= max_result_bytes <= 65536):
             raise ValueError('invalid terminal registration')
         self._handlers[purpose] = (handler, max_result_bytes)
+
+    def register_ports(self, ports) -> None:
+        previous = self._handlers.copy()
+        try:
+            for port in ports:
+                registrations = getattr(port, 'terminal_registrations', None)
+                if registrations is not None:
+                    for purpose, handler, limit in registrations():
+                        self.register(purpose, handler, max_result_bytes=limit)
+        except BaseException:
+            self._handlers = previous
+            raise
 
     def handler(self, purpose: str) -> tuple[Callable, int] | None:
         return self._handlers.get(purpose)
@@ -161,6 +191,12 @@ def terminal_handlers() -> Mapping[str, Callable]:
     return {_CHALLENGE: _challenge, _ACT: _act}
 
 
-def terminal_component(acts: TerminalActs) -> api_compose.ApiComponent:
+def register_port_acts(ports: Mapping[str, object]) -> None:
+    terminal = ports.get('terminal')
+    if isinstance(terminal, TerminalService):
+        terminal._acts.register_ports(ports.values())
+
+
+def terminal_component() -> api_compose.ApiComponent:
     return api_compose.ApiComponent('terminal', terminal_definitions(), terminal_handlers(),
-                                    lambda context: TerminalService(context, acts))
+                                    lambda context: TerminalService(context, TerminalActs()))
