@@ -394,9 +394,15 @@ class RestoreReport:
     being_created: tuple[str, ...]
     mode: str = 'readable'
     stops_not_kept: tuple[str, ...] = ()
+    approval_losses: tuple[str, ...] = ()
+    backup_now_ms: int | None = None
 
     def lines(self) -> tuple[str, ...]:
         lines = []
+        if self.backup_now_ms is not None:
+            at = datetime.fromtimestamp(self.backup_now_ms / 1000, timezone.utc)
+            when = at.isoformat(timespec='milliseconds').replace('+00:00', 'Z')
+            lines.append(f"Restored from the backup of {when}; every project's go-aheads and approvals are withdrawn.")
         offers = set()
         for loss in self.losses:
             lines.append(loss.line())
@@ -415,6 +421,7 @@ class RestoreReport:
         lines.extend(STOP_NOT_KEPT_LINE.format(name=name) for name in self.stops_not_kept)
         if self.mode == 'readable':
             lines.append(NOTICES_LINE)
+        lines.extend(self.approval_losses)
         return tuple(lines) + RESTORE_LIMITS
 
 
@@ -1076,6 +1083,65 @@ def _cancel_staged(journal, staged, classes, job_id, now_ms):
         journal.receipt(ident, {'cut_handle': result.cut_handle, 'already': result.already})
 
 
+def _mint_staged(journal, staged, classes, start):
+    from relay_engine import approvals, restore_cancel
+
+    job_id = start['job_id']
+    with closing(_offline_read(store_layout.catalogue_path(staged))) as cat:
+        states = _route_states(cat)
+    for project, kind in classes:
+        if kind != 'cancel':
+            continue
+        matches = lambda target: target == project
+        _, cut = _journal_record(journal, 'restore-cancel', matches)
+        if cut is None:
+            raise RestoreRefused('restore-cut-not-receipted', project)
+        intent, receipt = _journal_record(journal, 'restore-mint', matches)
+        if intent is not None and (
+                not isinstance(intent.after, dict) or intent.after.get('job_id') != job_id):
+            raise RestoreRefused('restore-mint-disagrees-with-journal', project)
+        with closing(store_layout.open_ledger(staged, project)) as conn:
+            committed = _rows(conn, 'SELECT chain_id FROM approval_chains'
+                              ' WHERE project_id=? AND settle_job_id=?', (project, job_id))
+            if len(committed) > 1 or (committed and intent is None):
+                raise RestoreRefused('restore-mint-disagrees-with-journal', project)
+            if receipt is not None:
+                if not isinstance(receipt, dict) or committed != [(receipt.get('chain'),)]:
+                    raise RestoreRefused('restore-mint-disagrees-with-journal', project)
+                continue
+            if committed:
+                chain, = committed[0]
+            else:
+                if intent is None:
+                    predecessor = None
+                    if states[project][0] == 'active':
+                        newest = _rows(conn, 'SELECT chain_id FROM approval_chains'
+                                       ' WHERE project_id=? ORDER BY rowid DESC LIMIT 1', (project,))
+                        if newest:
+                            prior, = newest[0]
+                            number = approvals._highest(conn, project, prior)
+                            if number is None:
+                                raise RestoreRefused('restore-predecessor-without-chain-start', project)
+                            predecessor = (prior, number)
+                    intent_id = journal.intent('restore-mint', project, None, {
+                        'job_id': job_id, 'predecessor': predecessor})
+                else:
+                    predecessor = intent.after['predecessor']
+                    intent_id = intent.id
+                conn.execute('BEGIN IMMEDIATE').close()
+                try:
+                    hold = restore_cancel.row_of(conn, project)
+                    if hold is None or hold.job_id != job_id or hold.released_at is not None:
+                        raise RestoreRefused('restore-cut-not-held', project)
+                    chain = approvals.mint_chain(conn, project, predecessor=predecessor, job_id=job_id)
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+        journal.receipt(intent.id if intent is not None else intent_id, {'chain': chain})
+
+
 _DAMAGED_POINTER = 'pointer-damaged'
 
 
@@ -1280,6 +1346,71 @@ def _moved_job(path, old_id, restored):
         return MovedJob(job_id, data['project_name'], tuple(dict.fromkeys(marked)), 'journal') if marked else None
 
 
+def _approval_losses(staged, project):
+    from relay_engine import approval_seal, approvals
+    from relay_engine.seal_types import RecordInvalid, RecordUnreadable, ReservationEntry, SealUnusable
+
+    try:
+        chains = approval_seal.chains(project)
+    except SealUnusable as error:
+        if error.chain_id is not None:
+            return [f'unreadable: approvals on chain {error.chain_id} may have been lost without being listed']
+        return [f'unreadable: approvals for project {project} may have been lost without being listed']
+    if not chains:
+        return []
+
+    path = store_layout.ledger_path(staged, project)
+    highest = {}
+    if path.exists():
+        with closing(_offline_read(path)) as conn:
+            highest = dict(_rows(conn, 'SELECT chain_id,max(number) FROM authority_events'
+                                 ' WHERE project_id=? GROUP BY chain_id', (project,)))
+
+    lines = []
+    for chain in sorted(chains):
+        unreadable = False
+        after = highest.get(chain, -1)
+        try:
+            rendered = approval_seal.rendered_through(project, chain)
+        except SealUnusable:
+            lines.append(f'unreadable: approvals on chain {chain} may have been lost without being listed')
+            continue
+        for number in range(after + 1, rendered + 1):
+            try:
+                record = approval_seal.read_record(project, chain, number)
+                if record is None:
+                    unreadable = True
+                    continue
+                kind = record.event['kind']
+                payload = record.event['payload']
+                subject = payload.get(approvals._SUBJECT_FIELDS.get(kind), project)
+                if not isinstance(kind, str) or not kind or not isinstance(subject, str):
+                    unreadable = True
+                    continue
+            except (RecordInvalid, RecordUnreadable, SealUnusable, OSError,
+                    AttributeError, KeyError, TypeError):
+                unreadable = True
+                continue
+            lines.append(f'lost to the restore, or rolled back: {kind} of {subject}, not in this store (chain {chain})')
+        try:
+            entries = approval_seal.reservations_above(project, chain, max(after, rendered, 0))
+        except SealUnusable:
+            entries = ()
+            unreadable = True
+        open_transactions = {}
+        for entry in entries:
+            if not isinstance(entry, ReservationEntry) or not entry.sealed:
+                unreadable = True
+                continue
+            transaction = (entry.runtime_instance_id, entry.transaction)
+            open_transactions.setdefault(transaction, []).append(f'{entry.kind} of {entry.subject}')
+        for events in open_transactions.values():
+            lines.append(f'Open transaction on chain {chain}: {", ".join(events)}; the change is not in effect.')
+        if unreadable:
+            lines.append(f'unreadable: approvals on chain {chain} may have been lost without being listed')
+    return lines
+
+
 def _restore_report(root, staged, manifest, store_id, classes, start):
     with closing(_offline_read(store_layout.catalogue_path(staged))) as cat:
         routes = store_layout.project_routes(cat)
@@ -1315,9 +1446,14 @@ def _restore_report(root, staged, manifest, store_id, classes, start):
     if not moved and manifest['reason'] == 'before-move' and not live:
         moved.append(MovedJob(None, None, (), 'unavailable'))
     held = [project for project, kind in classes if kind == 'cancel']
-    return dict(new_store_id=store_id, losses=[vars(loss) for loss in losses],
-                moved_jobs=[vars(item) for item in moved], held=held,
-                being_created=[project for project in pending if project not in held])
+    report = dict(new_store_id=store_id, losses=[vars(loss) for loss in losses],
+                  moved_jobs=[vars(item) for item in moved], held=held,
+                  being_created=[project for project in pending if project not in held])
+    if start.get('minting') is True:
+        report['backup_now_ms'] = manifest['now_ms']
+        report['approval_losses'] = [
+            line for project in sorted(by_project) for line in _approval_losses(staged, project)]
+    return report
 
 
 def _restore_current_files(root, *, include_catalogue=True):
@@ -1426,12 +1562,15 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
             expected_mode: Literal['readable', 'lost'] | None = None,
             expected_store_id: str | None = None, new_store_id: str | None = None,
             close_open: bool = False, start_fields: Mapping[str, str] | None = None,
-            await_confirmation: bool = False) -> RestoreReport:
+            await_confirmation: bool = False,
+            minting: bool | None = None) -> RestoreReport:
     """Restore through the journaled swap; reconciliation and serving stay outside."""
     from relay_engine import submit
 
     if serving_stopped is not True:
         raise ValueError('restore requires serving to be stopped')
+    if minting is not None and type(minting) is not bool:
+        raise ValueError('minting restore mode must be a boolean')
     if type(now_ms) is not int or now_ms < 0:
         raise ValueError('restore requires Unix epoch milliseconds')
     root = store_layout.resolve_root(root)
@@ -1476,6 +1615,8 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
                     claim = dict(backup=str(directory), sha256=digest, now_ms=now_ms, job_id=job_id)
                     if await_confirmation:
                         claim['await_confirmation'] = True
+                    if minting is not None:
+                        claim['minting'] = minting
                     if start_fields is not None:
                         claim['start_fields'] = dict(start_fields)
                     live_row_written = start_fields is not None and probe.mode == 'readable'
@@ -1510,6 +1651,8 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
 
     pending, last = _probe_restore(root, job_path)
     start = pending['restore-start']
+    if minting is not None and minting != start.get('minting', False):
+        raise RestoreRefused('restore-minting-mode-changed', job_id)
     if start.get('job_id') != job_id or 'restore-close' in pending or _abandoned(job_id, pending, last):
         raise RestoreRefused('job-open', job_id)
     if (start['backup'], start['sha256']) != (str(directory), digest):
@@ -1532,6 +1675,8 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
         classes = checkpoints['restore-classes']
         if 'restore-report' not in checkpoints:
             _cancel_staged(journal, staged, classes, job_id, start['now_ms'])
+            if start.get('minting') is True:
+                _mint_staged(journal, staged, classes, start)
             if readable:
                 _restore_carry(journal, staged, start['payload'], start=start)
                 if 'restore-excluded' not in checkpoints:
@@ -1543,13 +1688,15 @@ def restore(root, backup_dir, recovery_job_id: str, *, serving_stopped: bool,
         result = RestoreReport(report['new_store_id'], tuple(RestoreLoss(**row) for row in report['losses']),
                                [MovedJob(row['job_id'], row['project_name'], tuple(row['marked_roots']), row['state'])
                                 for row in report['moved_jobs']], tuple(report['held']), tuple(report['being_created']),
-                               start['mode'], tuple(checkpoints.get('restore-excluded', ())))
+                               start['mode'], tuple(checkpoints.get('restore-excluded', ())),
+                               tuple(report.get('approval_losses', ())), report.get('backup_now_ms'))
         if confirm and 'restore-done' not in checkpoints:
             if 'restore-swapped' not in checkpoints:
                 if 'restore-swap' not in checkpoints:
-                    # Legacy restores have no staged mint producer. The
-                    # minting restore arms step 4a with its durable records.
-                    if _rows(journal._conn, "SELECT 1 FROM intents WHERE step='restore-mint' LIMIT 1"):
+                    # New minting jobs arm step 4a even with no mint targets.
+                    # Honor step 4a records seeded by the prior pointer-only path.
+                    if start.get('minting') is True or ('minting' not in start and _rows(
+                            journal._conn, "SELECT 1 FROM intents WHERE step='restore-mint' LIMIT 1")):
                         _pointer_step(journal, root, staged, classes, start)
                     checkpoint('restore-swap', _restore_current_files(root, include_catalogue=readable))
                 if not readable:
