@@ -3,6 +3,7 @@ import ast
 import base64
 import copy
 import contextlib
+import dataclasses
 import errno
 import importlib.util
 import io
@@ -9398,6 +9399,53 @@ class DropTests(TmpEnv):
         self.start("resume")
         self.assert_end(record)
         self.assert_no_carried_record()
+
+    def test_drop_uses_the_registry_cause_kind(self):
+        with mock.patch.object(sys, "path", [str(HERE.parent.parent), *sys.path]):
+            from relay_engine.api_client import ApiErrorValue, _registry_and_digest
+            from relay_engine.api_protocol import api_error
+
+        registry, _ = _registry_and_digest()
+        for operation, kind, state in (
+            ("session.resume", "session_not_current", "deleted"),
+            ("session.end", "session_not_current", "deleted"),
+            ("session.resume", "key_rejected", "credential-failed"),
+            ("session.end", "key_replaced", "credential-failed"),
+            ("session.resume", "seat_stood_down", "deleted"),
+            ("session.end", "seat_stood_down", "deleted"),
+            ("session.end", "runtime_not_ready", "kept"),
+            ("session.resume", None, "kept"),
+        ):
+            with self.subTest(operation=operation, kind=kind):
+                self.calls.clear()
+                record = self.record()
+                if kind is None:
+                    result = ApiErrorValue("E_API_AUTH", "auth", {"reason": "session_not_current"}, "")
+                else:
+                    wire = api_error(registry, kind)
+                    result = ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
+                call = self.api.ApiClient.call
+
+                def refuse(client, op, payload, *, deadline):
+                    answer = call(client, op, payload, deadline=deadline)
+                    return result if op == operation else answer
+
+                with (mock.patch.object(self.api, "ApiErrorValue", ApiErrorValue),
+                      mock.patch.object(self.api.ApiClient, "call", refuse)):
+                    self.start("clear")
+                self.assertFalse(self.record_read().connected)
+                self.assertEqual(self.calls[-1][0], operation)
+                stamped = self.calls[-1][3]
+                expected = [] if state == "deleted" else [dataclasses.replace(
+                    stamped, credential_failed=(state == "credential-failed"),
+                    next_eligible_ms=stamped.last_attempt_ms + 3600000
+                    if state == "credential-failed" else 0)]
+                remaining = self.pending()
+                # Isolate the next case even if the current state is wrong.
+                for pending in remaining:
+                    self.assertTrue(self.pending_ends.replace_if(pending, None, home=self.home))
+                self.assertEqual(stamped.session_id, record.session_id)
+                self.assertEqual(remaining, expected)
 
     def test_drop_with_engine_down_ends_later(self):
         record = self.record()

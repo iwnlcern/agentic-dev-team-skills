@@ -222,10 +222,10 @@ def _send(pe: PendingEnd, *, client, deadline_for) -> _SendOutcome:
         except (EndpointUnavailable, LocalRefusal):
             return "kept"
         if isinstance(result, ApiErrorValue):
-            reason = result.cause.get("reason")
-            if reason == "session_not_current":
+            kind = result.cause.get("kind")
+            if kind in ("session_not_current", "seat_stood_down"):
                 return "deleted"
-            if reason in ("key_rejected", "key_replaced"):
+            if kind in ("key_rejected", "key_replaced"):
                 return "credential-failed"
             return "kept"
     # ApiClient validates the operation's result before returning it.
@@ -302,7 +302,7 @@ def drain_share(*, client, ready_path: str, home, share_s, clock) -> SendReport:
 
 
 class ReplayWorker:
-    """One independent replay thread, with a deadline-aware factory per endpoint."""
+    """One independent replay thread, with a deadline-aware connection per record."""
 
     def __init__(self, *, client_factory, home, clock):
         self._factory = client_factory
@@ -331,36 +331,34 @@ class ReplayWorker:
 
         clock, home = self._clock, self._home
         end = clock.monotonic() + 10
-        clients = {}
         report = SendReport()
 
         def deadline_for():
             return None if self._stop.is_set() else _deadline(clock, end)
 
         def client_for(path):
-            if path not in clients:
-                clients[path] = None
-                try:
-                    ready = read_ready_file(path)
-                    deadline = deadline_for()
-                    if deadline is not None:
-                        clients[path] = self._factory(ready, deadline=deadline)
-                except (EndpointUnavailable, LocalRefusal):
-                    pass
-            return clients[path]
+            nonlocal client
+            try:
+                ready = read_ready_file(path)
+                deadline = deadline_for()
+                if deadline is not None:
+                    client = self._factory(ready, deadline=deadline)
+            except (EndpointUnavailable, LocalRefusal):
+                pass
+            return client
 
-        try:
-            for record in _records(home, clock, end):
-                if deadline_for() is None:
-                    break
-                outcome = _attempt(record, home=home, clock=clock,
-                                   deadline_for=deadline_for, client_for=client_for)
-                if outcome is not None:
-                    report.add(outcome)
-        finally:
-            for client in clients.values():
+        for record in _records(home, clock, end):
+            if deadline_for() is None:
+                break
+            client = None
+            try:
+                outcome = _attempt(record, home=home, clock=clock, deadline_for=deadline_for,
+                                   client_for=client_for)
+            finally:
                 if client is not None:
                     client.close()
+            if outcome is not None:
+                report.add(outcome)
         return report
 
     def _run(self) -> None:

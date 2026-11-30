@@ -422,7 +422,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/pending_ends.py",
-    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
+    "sha256": "c7c0f05f3dc3caf8d56084d339b04076e47497349bb3e52166ae042f6fa75f44",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -440,7 +440,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/relay-monitor.py",
-    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
+    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -584,7 +584,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "f81208f2cccbde912f9923c019ed44b9f96ba092636b964da39776a369e597dc",
+    "sha256": "3228465d785591710f3e0ce50a65330ef9421e0e1b0e0ae585e1e55d7965a066",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -596,7 +596,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
+    "sha256": "12ba4435208646709963599c45415b3038487ae4948b6f7fb8d592fdc923f180",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -632,7 +632,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_store_locks.py",
-    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
+    "sha256": "76af90abd41d1aff274f2826f39df96b20eeb8889a05783e795554c27509ade6",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -11174,7 +11174,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/operator_queue/kinds.py",
-    "sha256": "b74b5e5352bd0a857b0de4d9bc8880dc9f477d7809e2d01287aecc7043d6761a",
+    "sha256": "bec83ff7ef33f76bad3370724423f242784dec3ab43978de8559b8266a69f558",
     "source": "tools/relay_engine/operator_queue/kinds.py"
   },
   {
@@ -11210,7 +11210,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "d3005c77654e448b2b5eee433a2c0723315727a387ccb06306b3dfaf97403ca1",
+    "sha256": "647398b077df82c5e7f874281b8da35272e05c34a10c8e808b6971cd2111f21f",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -11726,7 +11726,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/pending_ends.py",
-    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
+    "sha256": "c7c0f05f3dc3caf8d56084d339b04076e47497349bb3e52166ae042f6fa75f44",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -11744,7 +11744,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/relay-monitor.py",
-    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
+    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -11888,7 +11888,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "f81208f2cccbde912f9923c019ed44b9f96ba092636b964da39776a369e597dc",
+    "sha256": "3228465d785591710f3e0ce50a65330ef9421e0e1b0e0ae585e1e55d7965a066",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -11900,7 +11900,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
+    "sha256": "12ba4435208646709963599c45415b3038487ae4948b6f7fb8d592fdc923f180",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -11936,7 +11936,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_store_locks.py",
-    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
+    "sha256": "76af90abd41d1aff274f2826f39df96b20eeb8889a05783e795554c27509ade6",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -22478,7 +22478,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/kinds.py",
-    "sha256": "b74b5e5352bd0a857b0de4d9bc8880dc9f477d7809e2d01287aecc7043d6761a",
+    "sha256": "bec83ff7ef33f76bad3370724423f242784dec3ab43978de8559b8266a69f558",
     "source": "tools/relay_engine/operator_queue/kinds.py"
   },
   {
@@ -22514,7 +22514,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "d3005c77654e448b2b5eee433a2c0723315727a387ccb06306b3dfaf97403ca1",
+    "sha256": "647398b077df82c5e7f874281b8da35272e05c34a10c8e808b6971cd2111f21f",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -22934,7 +22934,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/pending_ends.py",
-    "sha256": "c8cf92de02ad5d6a4fa7393869e37a26d5f62f06d888ccc83c2d2046410e98b6",
+    "sha256": "c7c0f05f3dc3caf8d56084d339b04076e47497349bb3e52166ae042f6fa75f44",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -22952,7 +22952,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/relay-monitor.py",
-    "sha256": "c4a544d81d756951b1e86c83874123f6f6327c7b7dbeb035a66a09b47b86e9f0",
+    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -23096,7 +23096,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "f81208f2cccbde912f9923c019ed44b9f96ba092636b964da39776a369e597dc",
+    "sha256": "3228465d785591710f3e0ce50a65330ef9421e0e1b0e0ae585e1e55d7965a066",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -23108,7 +23108,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "b354059809a6d40c6be24cb69b7afca4e9b3b9dc41816ee075f1f493961d6cbf",
+    "sha256": "12ba4435208646709963599c45415b3038487ae4948b6f7fb8d592fdc923f180",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -23144,7 +23144,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_store_locks.py",
-    "sha256": "b724091a432cc1aa5eb73c8c0f696a15ca47da93026cab68da6ebc3c84054a4c",
+    "sha256": "76af90abd41d1aff274f2826f39df96b20eeb8889a05783e795554c27509ade6",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -33686,7 +33686,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/operator_queue/kinds.py",
-    "sha256": "b74b5e5352bd0a857b0de4d9bc8880dc9f477d7809e2d01287aecc7043d6761a",
+    "sha256": "bec83ff7ef33f76bad3370724423f242784dec3ab43978de8559b8266a69f558",
     "source": "tools/relay_engine/operator_queue/kinds.py"
   },
   {
@@ -33722,7 +33722,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "d3005c77654e448b2b5eee433a2c0723315727a387ccb06306b3dfaf97403ca1",
+    "sha256": "647398b077df82c5e7f874281b8da35272e05c34a10c8e808b6971cd2111f21f",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {

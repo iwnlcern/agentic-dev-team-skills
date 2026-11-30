@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from adapters import pending_ends as pe
+from relay_engine.api_protocol import api_error
 from relay_engine.api_client import (
     ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal, ReadyFile,
     _registry_and_digest,
@@ -46,8 +47,10 @@ class Client:
         self.closed.set()
 
 
-def refusal(reason):
-    return ApiErrorValue("E_API_AUTH", "auth", {"reason": reason}, "")
+def refusal(kind):
+    registry, _ = _registry_and_digest()
+    wire = api_error(registry, kind)
+    return ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
 
 
 class PendingEndSendersTests(unittest.TestCase):
@@ -124,7 +127,10 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
             (({}, refusal("session_not_current")), "deleted"),
             ((refusal("key_replaced"),), "credential-failed"),
             (({}, refusal("key_rejected")), "credential-failed"),
+            ((refusal("seat_stood_down"),), "deleted"),
+            (({}, refusal("seat_stood_down")), "deleted"),
             ((refusal("runtime_not_ready"),), "kept"),
+            ((ApiErrorValue("E_API_AUTH", "auth", {"reason": "session_not_current"}, ""),), "kept"),
             ((EndpointUnavailable("not_performed"),), "kept"),
             ((EndpointUnavailable("unknown"),), "kept"),
             (({}, EndpointUnavailable("unknown")), "kept"),
@@ -194,29 +200,74 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
         self.addCleanup(worker.cancel)
         return worker
 
+    def test_each_pending_end_gets_a_fresh_connection(self):
+        first, second = self.record("first"), self.record("second", created_ms=2)
+        for record in (first, second):
+            pe.write(record, home=self.home)
+        clients = []
+
+        class BindingClient(Client):
+            bound = None
+
+            def call(self, op, args, *, deadline):
+                self.calls.append((op, args, deadline))
+                session = args["session_id"]
+                if op == "session.resume":
+                    if self.bound is not None:
+                        return refusal("already_bound")
+                    self.bound = session
+                elif self.bound != session:
+                    raise AssertionError("end must use its own resume's connection")
+                elif session == first.session_id:
+                    return refusal("runtime_not_ready")  # Refusal does not clear binding.
+                else:
+                    self.bound = None
+                return {"session_id": session}
+
+        def factory(ready, *, deadline):
+            self.assertEqual((ready.path, deadline), ("a", 105))
+            self.assertTrue(all(client.closed.is_set() for client in clients))
+            client = BindingClient()
+            clients.append(client)
+            return client
+
+        with mock.patch("relay_engine.api_client.read_ready_file", side_effect=self.ready):
+            report = self.worker(factory)._pass()
+
+        self.assertEqual(self.stored(first), dataclasses.replace(first, last_attempt_ms=self.now))
+        self.assertIsNone(self.stored(second))
+        self.assertEqual((report.kept, report.deleted), (1, 1))
+        self.assertEqual(
+            [[(op, args["session_id"]) for op, args, _ in client.calls] for client in clients],
+            [[("session.resume", record.session_id), ("session.end", record.session_id)]
+             for record in (first, second)],
+        )
+        self.assertEqual(clients[0].bound, first.session_id)
+        self.assertTrue(all(client.closed.is_set() for client in clients))
+
     def test_replay_open_carries_the_share_deadline(self):
-        for name, path in (("a1", "a"), ("a2", "a"), ("b1", "b")):
-            pe.write(self.record(name, ready=path), home=self.home)
+        for order, (name, path) in enumerate((("a1", "a"), ("a2", "a"), ("b1", "b")), 1):
+            pe.write(self.record(name, ready=path, created_ms=order), home=self.home)
         calls = []
-        a, b = Client(), Client()
+        clients = []
         def factory(ready, *, deadline=None):
             start = self.clock.tick
             calls.append((ready.path, start, deadline))
-            self.clock.tick += 7 if ready.path == "a" else 0
-            return a if ready.path == "a" else b
+            if ready.path == "a":
+                self.clock.tick += 4
+            client = Client()
+            clients.append(client)
+            return client
         with mock.patch("relay_engine.api_client.read_ready_file", side_effect=self.ready):
-            worker = self.worker(factory)
-            worker.start()
-            self.assertTrue(b.closed.wait(2))
-            worker.cancel()
+            self.worker(factory)._pass()
         def witness(observed):
-            self.assertEqual(observed, [("a", 100, 105), ("b", 107, 110)])
+            self.assertEqual(observed, [("a", 100, 105), ("a", 104, 109), ("b", 108, 110)])
         witness(calls)
         for incorrect in (None, 112, 105):
             with self.assertRaises(AssertionError):
-                witness([calls[0], ("b", 107, incorrect)])
-        self.assertEqual(len(a.calls), 4)
-        self.assertEqual(len(b.calls), 2)
+                witness([*calls[:2], ("b", 108, incorrect)])
+        self.assertEqual([len(client.calls) for client in clients], [2, 2, 2])
+        self.assertTrue(all(client.closed.is_set() for client in clients))
 
     def test_pending_end_sent_by_bounded_senders(self):
         for name in ("connect", "list", "stop"):

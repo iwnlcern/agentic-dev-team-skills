@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest import mock
 
-from relay_engine import api_client
+from relay_engine import api_client, api_protocol
 from tools.adapters.tests.test_relay_monitor import load_script
 
 
@@ -58,8 +58,9 @@ class Service:
     def call(self, name, payload, *, deadline):
         self.calls.append((name, payload.get("operation_key")))
         if name == "session.resume" and self.applied:
-            return api_client.ApiErrorValue("refused", "conflict",
-                                            {"reason": "session_not_current"}, "")
+            registry, _ = api_client._registry_and_digest()
+            wire = api_protocol.api_error(registry, "session_not_current")
+            return api_client.ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
         if name == "session.end":
             self.applied.append(payload["operation_key"])
             if self.on_end:
