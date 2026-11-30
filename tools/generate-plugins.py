@@ -118,6 +118,7 @@ assert ENGINE_SET == (
     "relay_engine/seal_worker.py",
     "relay_engine/seats.py",
     "relay_engine/slips.py",
+    "relay_engine/stamps.py",
     "relay_engine/store_backup.py",
     "relay_engine/store_cli.py",
     "relay_engine/store_create.py",

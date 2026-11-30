@@ -490,14 +490,58 @@ E-SNAPSHOT-NOT-TO [integrity]
   cause: line {line}: only a TO addressee of review request #{handle} may approve it
   remedy: ask a TO addressee of the request to approve it, or reply with another verdict
   explanation: an approve that locks a snapshot comes from a seat the request asked for review
+E-SNAPSHOT-NOT-TO, variant stamp [integrity]
+  cause: only a TO addressee of review request #{handle} may stamp it
+  remedy: ask a TO addressee of the request to approve it, or reply with another verdict
 E-SNAPSHOT-STALE [integrity]
   cause: line {line}: {value} changed after review request #{handle} snapshotted it
   remedy: request review of the current copy, then approve that request
   explanation: an approve locks the copy the review request saw, so the artifact must be unchanged when the approve is submitted
+E-SNAPSHOT-STALE, variant stamp [integrity]
+  cause: {value} changed after review request #{handle} snapshotted it
+  remedy: request review of the current copy, then approve that request
 E-SQL-VERSION [client]
   cause: the embedded SQL library is version {found}; the engine needs {minimum} or newer
   remedy: run the engine with a Python whose embedded SQL library is at least the minimum named in the cause
   explanation: the engine's tables are strict tables, which need SQL library 3.37.0 or newer
+E-STAMP-COMMIT [integrity]
+  cause: the store did not complete this stamp's commit, and nothing from it was stored
+  remedy: try again with the same request key, request and note
+  explanation: the failed stamp was rolled back before its refusal was recorded
+E-STAMP-HOOK [integrity]
+  cause: the stamp hook {hook} failed with {kind}; nothing from this stamp was stored
+  remedy: report the hook fault to the orchestrator before trying again
+  explanation: the stamp and the hook's records commit together
+E-STAMP-HOOK, variant ended-transaction [integrity]
+  cause: the stamp hook {hook} ended the transaction; nothing from this stamp was stored
+  remedy: report the hook fault to the orchestrator before trying again
+E-STAMP-KEY-REUSED [client]
+  cause: this request key was used for another stamp
+  remedy: retry the original request and note with this key or use a new key for a different stamp
+  explanation: a key identifies one approval from the same seat, including the request and note
+E-STAMP-NO-SNAPSHOT [command]
+  cause: the review request has no snapshot to stamp
+  remedy: approve the request with a review relay instead
+  explanation: a stamp approves the artifact copies recorded with a review request
+E-STAMP-NOT-REQUEST [command]
+  cause: the relay is not a design or plan review request in this project
+  remedy: name a design or plan review request by its handle or relay id
+  explanation: a stamp records approval of a design or plan that asks for review
+E-STAMP-NOTE [command]
+  cause: the stamp needs a note of 1 to 200 visible characters on one line
+  remedy: give a short note with ordinary spaces and no hidden characters
+  explanation: the note is stored with the approval and shown in the notice
+E-STAMP-REPEATED [policy]
+  cause: this seat already stamped the review request
+  remedy: read the existing approval notice
+  explanation: each approver may record one stamp for a given request
+E-STAMP-UNKNOWN [integrity]
+  cause: the stamp was not stored, and whether its hook's reservation was released is not yet known
+  remedy: it is safe to stamp again with the same request key, request and note
+  explanation: the retry returns the stored stamp if it exists or tries once to record it
+E-STAMP-UNKNOWN, variant commit-unconfirmed [integrity]
+  cause: whether the stamp was stored is not yet known
+  remedy: it is safe to stamp again with the same request key, request and note
 E-STORAGE [integrity]
   cause: the run record could not complete the operation
   remedy: ask the operator to inspect diagnostics and retry after repair

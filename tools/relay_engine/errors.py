@@ -501,6 +501,41 @@ strings.register_inventory(_HOOK_TEXT, {
 })
 
 
+_STAMP_TEXT = {
+    "error-stamp-not-request-cause": "the relay is not a design or plan review request in this project",
+    "error-stamp-not-request-remedy": "name a design or plan review request by its handle or relay id",
+    "error-stamp-not-request-explain": "a stamp records approval of a design or plan that asks for review",
+    "error-stamp-no-snapshot-cause": "the review request has no snapshot to stamp",
+    "error-stamp-no-snapshot-remedy": "approve the request with a review relay instead",
+    "error-stamp-no-snapshot-explain": "a stamp approves the artifact copies recorded with a review request",
+    "error-stamp-note-cause": "the stamp needs a note of 1 to 200 visible characters on one line",
+    "error-stamp-note-remedy": "give a short note with ordinary spaces and no hidden characters",
+    "error-stamp-note-explain": "the note is stored with the approval and shown in the notice",
+    "error-stamp-repeated-cause": "this seat already stamped the review request",
+    "error-stamp-repeated-remedy": "read the existing approval notice",
+    "error-stamp-repeated-explain": "each approver may record one stamp for a given request",
+    "error-stamp-hook-cause": "the stamp hook {hook} failed with {kind}; nothing from this stamp was stored",
+    "error-stamp-hook-ended-transaction-cause": "the stamp hook {hook} ended the transaction; nothing from this stamp was stored",
+    "error-stamp-hook-remedy": "report the hook fault to the orchestrator before trying again",
+    "error-stamp-hook-explain": "the stamp and the hook's records commit together",
+    "error-stamp-key-reused-cause": "this request key was used for another stamp",
+    "error-stamp-key-reused-remedy": "retry the original request and note with this key or use a new key for a different stamp",
+    "error-stamp-key-reused-explain": "a key identifies one approval from the same seat, including the request and note",
+    "error-stamp-commit-cause": "the store did not complete this stamp's commit, and nothing from it was stored",
+    "error-stamp-commit-remedy": "try again with the same request key, request and note",
+    "error-stamp-commit-explain": "the failed stamp was rolled back before its refusal was recorded",
+    "error-stamp-unknown-cause": "the stamp was not stored, and whether its hook's reservation was released is not yet known",
+    "error-stamp-unknown-commit-unconfirmed-cause": "whether the stamp was stored is not yet known",
+    "error-stamp-unknown-remedy": "it is safe to stamp again with the same request key, request and note",
+    "error-stamp-unknown-explain": "the retry returns the stored stamp if it exists or tries once to record it",
+}
+strings.register_inventory(_STAMP_TEXT, {
+    (key, field): {"hook": _is_hook_name, "kind": _is_hook_kind}[field]
+    for key, template in _STAMP_TEXT.items()
+    for field in strings._placeholders(template)
+})
+
+
 # A served sender's binding (slice 2a D5): raised by Platform's binding check, never by Engine.
 _SENDER_REASONS = {"key_replaced", "seat_stood_down", "session_not_current"}
 _SENDER_TEXT = {
@@ -517,6 +552,8 @@ strings.register_inventory(_SENDER_TEXT, {
 
 # v3 review snapshots (DD-v3-engine § 17): one code per rule.
 _SNAPSHOT_TEXT = {
+    "error-snapshot-stale-stamp-cause": "{value} changed after review request #{handle} snapshotted it",
+    "error-snapshot-not-to-stamp-cause": "only a TO addressee of review request #{handle} may stamp it",
     "error-snapshot-stale-cause": "line {line}: {value} changed after review request #{handle} snapshotted it",
     "error-snapshot-stale-remedy": "request review of the current copy, then approve that request",
     "error-snapshot-stale-explain": "an approve locks the copy the review request saw, so the artifact must be unchanged when the approve is submitted",
@@ -806,6 +843,14 @@ ERRORS = {
     "E-OUTPUT-EXISTS": _spec("output-exists", "command"),
     "E-OUTPUT-OWNERSHIP": _spec("output-ownership", "command"),
     "E-ADMISSION-HOOK": _spec("admission-hook", "integrity"),
+    "E-STAMP-NOT-REQUEST": _spec("stamp-not-request", "command"),
+    "E-STAMP-NO-SNAPSHOT": _spec("stamp-no-snapshot", "command"),
+    "E-STAMP-NOTE": _spec("stamp-note", "command"),
+    "E-STAMP-REPEATED": _spec("stamp-repeated", "policy"),
+    "E-STAMP-HOOK": _spec("stamp-hook", "integrity"),
+    "E-STAMP-KEY-REUSED": _spec("stamp-key-reused", "client"),
+    "E-STAMP-COMMIT": _spec("stamp-commit", "integrity"),
+    "E-STAMP-UNKNOWN": _spec("stamp-unknown", "integrity"),
     "E-ADMISSION-COMMIT": _spec("admission-commit", "integrity"),
     "E-ADMISSION-UNKNOWN": _spec("admission-unknown", "integrity"),
     "E-STORE-BUSY": _spec("store-busy", "integrity"),
@@ -891,6 +936,18 @@ ERROR_VARIANTS = {
     ("E-ANSWERS-UNKNOWN", "foreign"): ErrorSpec(
         "error-answers-unknown-foreign-cause", "error-answers-unknown-remedy",
         "error-answers-unknown-foreign-explain", "integrity"),
+    ("E-STAMP-HOOK", "ended-transaction"): ErrorSpec(
+        "error-stamp-hook-ended-transaction-cause", "error-stamp-hook-remedy",
+        "error-stamp-hook-explain", "integrity"),
+    ("E-STAMP-UNKNOWN", "commit-unconfirmed"): ErrorSpec(
+        "error-stamp-unknown-commit-unconfirmed-cause", "error-stamp-unknown-remedy",
+        "error-stamp-unknown-explain", "integrity"),
+    ("E-SNAPSHOT-NOT-TO", "stamp"): ErrorSpec(
+        "error-snapshot-not-to-stamp-cause", "error-snapshot-not-to-remedy",
+        "error-snapshot-not-to-explain", "integrity"),
+    ("E-SNAPSHOT-STALE", "stamp"): ErrorSpec(
+        "error-snapshot-stale-stamp-cause", "error-snapshot-stale-remedy",
+        "error-snapshot-stale-explain", "integrity"),
     ("E-ADMISSION-UNKNOWN", "commit-unconfirmed"): ErrorSpec(
         "error-admission-unknown-commit-unconfirmed-cause", "error-admission-unknown-remedy",
         "error-admission-unknown-explain", "integrity"),

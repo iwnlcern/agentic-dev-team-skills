@@ -32,6 +32,7 @@ from relay_engine import schema
 
 if TYPE_CHECKING:
     from relay_engine.api_submit import AdmissionAttempt
+    from relay_engine.stamps import Stamp
 
 SNAPSHOT_KINDS = frozenset({"DESIGN", "PLAN"})
 SNAPSHOT_BYTES_MAX = 1 << 20
@@ -177,6 +178,7 @@ class SubmitContext:
 
     operator: OperatorPrincipal | None = None
     hook_state: HookState | None = None
+    after_stamp: Callable[[sqlite3.Connection, "Stamp", "SubmitContext"], None] | None = None
 
     def __post_init__(self):
         _check_git_state(self.git_state)
@@ -194,9 +196,11 @@ class SubmitContext:
             raise ValueError("submission_key is at most 256 UTF-8 bytes")
         if self.after_admit is not None and not callable(self.after_admit):
             raise ValueError("after_admit is callable or None")
+        if self.after_stamp is not None and not callable(self.after_stamp):
+            raise ValueError("after_stamp is callable or None")
         if self.after_rollback is not None:
-            if not callable(self.after_rollback) or self.after_admit is None:
-                raise ValueError("after_rollback is callable and requires after_admit")
+            if not callable(self.after_rollback) or (self.after_admit is None and self.after_stamp is None):
+                raise ValueError("after_rollback is callable and requires after_admit or after_stamp")
         if not isinstance(self.after_admit_writes, frozenset):
             raise ValueError("after_admit_writes is a frozenset of owned table names")
         for table in self.after_admit_writes:

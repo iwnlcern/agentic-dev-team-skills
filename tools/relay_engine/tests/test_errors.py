@@ -12,6 +12,7 @@ from relay_engine.jcs import jcs_encode
 
 
 POLICY_CODES = {
+    "E-STAMP-REPEATED",
     "E-SETTING-OPERATOR-ONLY",
     "E-DELIVERY-INTERVAL-MARGIN",
     "E-KEY-MISMATCH",
@@ -23,6 +24,13 @@ POLICY_CODES = {
 }
 
 ALL_CODES = POLICY_CODES | {
+    "E-STAMP-NOT-REQUEST",
+    "E-STAMP-NO-SNAPSHOT",
+    "E-STAMP-NOTE",
+    "E-STAMP-HOOK",
+    "E-STAMP-KEY-REUSED",
+    "E-STAMP-COMMIT",
+    "E-STAMP-UNKNOWN",
     'E-AUTHORITY-STORE-REVERTED',
     'E-AUTHORITY-RESERVATION-UNRESOLVED',
     'E-AUTHORITY-PROJECT-STOPPED',
@@ -210,6 +218,45 @@ class TestErrorRegistry(unittest.TestCase):
                 self.assertEqual(spec.cls, kind)
                 self.assertTrue(strings.INVENTORY[spec.cause_key])
                 self.assertTrue(strings.INVENTORY[spec.remedy_key])
+
+    def test_stamp_codes(self):
+        hook = "relay_engine.stamps.after_stamp"
+        base = {
+            "E-STAMP-NOT-REQUEST": ("command", {}),
+            "E-STAMP-NO-SNAPSHOT": ("command", {}),
+            "E-STAMP-NOTE": ("command", {}),
+            "E-STAMP-REPEATED": ("policy", {}),
+            "E-STAMP-HOOK": ("integrity", {"hook": hook, "kind": "RuntimeError"}),
+            "E-STAMP-KEY-REUSED": ("client", {}),
+            "E-STAMP-COMMIT": ("integrity", {}),
+            "E-STAMP-UNKNOWN": ("integrity", {}),
+        }
+        variants = {
+            ("E-SNAPSHOT-NOT-TO", "stamp"): {"handle": 1},
+            ("E-SNAPSHOT-STALE", "stamp"): {"handle": 1, "value": "d.md"},
+            ("E-STAMP-HOOK", "ended-transaction"): {"hook": hook},
+            ("E-STAMP-UNKNOWN", "commit-unconfirmed"): {},
+        }
+        self.assertEqual((set(base) - set(errors.ERRORS),
+                          set(variants) - set(errors.ERROR_VARIANTS)), (set(), set()))
+        for code, (cls, params) in base.items():
+            with self.subTest(code=code):
+                err = errors.error_for(code, **params)
+                self.assertEqual((err.code, err.cls), (code, cls))
+                self.assertTrue(err.cause)
+                self.assertNotIn("{", err.cause)
+        for (code, variant), params in variants.items():
+            with self.subTest(code=code, variant=variant):
+                err = errors.error_for(code, variant=variant, **params)
+                self.assertEqual((err.code, err.cls), (code, "integrity"))
+                self.assertEqual(err.cause_key, errors.ERROR_VARIANTS[code, variant].cause_key)
+                self.assertNotIn("line", err.cause)
+                self.assertNotIn("{", err.cause)
+        for variant in (None, "commit-unconfirmed"):
+            err = errors.error_for("E-STAMP-UNKNOWN", variant=variant)
+            self.assertIn("same", err.remedy.lower())
+            for word in ("key", "request", "note"):
+                self.assertIn(word, err.remedy.lower())
 
     def test_complete_registry_and_exact_policy_partition(self):
         self.assertEqual(set(errors.ERRORS), ALL_CODES)

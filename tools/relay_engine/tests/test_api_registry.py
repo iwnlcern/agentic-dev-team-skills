@@ -538,7 +538,7 @@ class TestErrorCatalog(unittest.TestCase):
         }
         def digest(data):
             return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        self.assertEqual(digest(value), '0a01773d9feca3bc42ec2598a94528d09bc59acdb1cd4f9e7663f506dcb6e80e')
+        self.assertEqual(digest(value), 'daa51c6c69fa9686e4ac8dc3c717023f82a4992fa4f808b37ac84b831d231231')
         self.assertFalse(any(k.startswith('E_API_') for k in errors.ERRORS))
         changed = dict(value, errors=dict(value['errors'], E_API_INTERNAL={}))
         self.assertNotEqual(digest(changed), digest(value))
