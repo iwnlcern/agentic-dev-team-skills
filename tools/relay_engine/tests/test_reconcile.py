@@ -93,6 +93,49 @@ class TestReconcile(unittest.TestCase):
             self.assertIn(target, {entry["target"]
                                    for entry in verified["dispositions"]})
 
+    def test_pending_count_uses_projection_index(self):
+        statements = []
+        self.ledger.set_trace_callback(statements.append)
+        try:
+            reconcile.status(self.ledger, {"state": "ready"})
+        finally:
+            self.ledger.set_trace_callback(None)
+        pending = [sql for sql in statements if
+                   sql.startswith("SELECT COUNT(*) FROM relays r WHERE NOT EXISTS")]
+        self.assertEqual(len(pending), 1)
+        details = [row[3] for row in self.ledger.execute(
+            "EXPLAIN QUERY PLAN " + pending[0])]
+        self.assertTrue(any("SEARCH" in detail and
+                            "ix_projection_events_relay_seq_event" in detail
+                            for detail in details), details)
+
+    def test_status_answer_unchanged(self):
+        def add(suffix):
+            text = DRAFT.replace("reconcile-plan", f"reconcile-{suffix}")
+            return admit(self.ledger, self.root, parse_draft(text), text.encode(), suffix)
+
+        repaired, conflicted = add("repaired"), add("conflicted")
+        add("unrendered")
+        self.ledger.executemany(
+            "INSERT INTO projection_events(relay_seq,target,event,digest,detail) "
+            "VALUES(?, 'relay', ?, ?, ?)", [
+                (repaired.seq, "repaired", "a" * 64, repaired.rendered_path),
+                (conflicted.seq, "conflict", "b" * 64, conflicted.rendered_path),
+            ])
+        state = {"state": "ready"}
+        self.assertEqual(reconcile.status(self.ledger, state), {
+            "daemon": state, "epoch": "active", "unadmitted": 0,
+            "pending_renders": 2, "conflicts": 1,
+            "projection_events": [
+                {"target": "relay", "event": "rendered", "path": self.row.rendered_path,
+                 "digest": hashlib.sha256(DRAFT.encode()).hexdigest()},
+                {"target": "relay", "event": "repaired", "path": repaired.rendered_path,
+                 "digest": "a" * 64},
+                {"target": "relay", "event": "conflict", "path": conflicted.rendered_path,
+                 "digest": "b" * 64},
+            ],
+        })
+
     def test_active_reconcile_admits_no_hand_file(self):
         from relay_engine.tests.test_e2e_chain import RelayProcess, SOURCE_ROOT, _relay_body
 

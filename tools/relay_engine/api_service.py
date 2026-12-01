@@ -25,7 +25,7 @@ from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.api_submit import ServiceContext
 from relay_engine.api_terminal import register_port_acts
-from relay_engine.api_writer import JoinPort, StoreWriter, WriterHooks, WriterUnavailable
+from relay_engine.api_writer import JoinPort, StoreWriter, UndeclaredFile, WriterHooks, WriterUnavailable
 from relay_engine.operator_queue import ingest, notifier, records, saga
 
 REQUEST_BUDGET_UNBOUND = 16384
@@ -373,12 +373,13 @@ class _ForegroundEpoch:
 
 
 class ServiceStartRefused(Exception):
-    def __init__(self, reason):
+    def __init__(self, reason, *, project=None):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
                           'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
                           'store_held', 'start_fault', 'catalogue_unopenable'}:
             raise ValueError('unknown service start refusal')
         self.reason = reason
+        self.project = project
         super().__init__(reason)
 
 
@@ -505,7 +506,7 @@ def _verify_recovery_publications(guard, arm, snapshot):
 
 
 class ApiService:
-    def __init__(self, store_root: str, project_id: str, *, clock: Callable[[], int],
+    def __init__(self, store_root: str, *, clock: Callable[[], int],
                  components: Sequence[ApiComponent] | None = None,
                  bridge_port: int | None = None,
                  queue_notifier: QueueNotifier | None = None,
@@ -516,7 +517,6 @@ class ApiService:
                  stop_report: Callable[[str | None, float, tuple[int, int] | None, str], None] | None = None):
         self._requested_store_root = Path(store_root)
         self.store_root = str(self._requested_store_root.resolve())
-        self.project_id = project_id
         self.clock = clock
         self.components = None if components is None else tuple(components)
         self.bridge_port = bridge_port
@@ -527,7 +527,7 @@ class ApiService:
         self._start_identity_proved = False
         self._writer_hooks = writer_hooks
         self._project_join = project_join
-        self._join_ticket = None
+        self._join_tickets = {}
         self._early_admission_members = None
         self._idle_fd = idle_fd
         self._retirement_fd = retirement_fd
@@ -812,8 +812,6 @@ class ApiService:
             idle, proof = self._admission
             self._admission = None
             self._guard.verify_idle(idle, proof)
-            if idle.project != self.project_id:
-                raise store_layout.LayoutFault('wrong-project')
             expected_kind, startup = self._check_startup(idle)
             if startup is not None:
                 verified_startup, startup_channel, startup_deadline = startup
@@ -919,7 +917,7 @@ class ApiService:
                     composition.definitions, composition.handlers, (errors.api_error_catalog(),)), composition)
             self.registry = build.registry
             context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
-                                                  self.project_id, self._dispatch)
+                                                  self._dispatch)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
             platform_port = owner_ports.get('platform')
@@ -971,8 +969,20 @@ class ApiService:
                 return None
             if self._foreground is not None and not self._foreground.claim_ready_publication():
                 return None
+            projects = ()
             if serving:
-                writer.prepare_startup_join(self.project_id)
+                try:
+                    projects = result.port.read_catalogue(lambda conn: tuple(
+                        route.project_id for route in store_layout.project_routes(conn)
+                        if route.state == 'active'))
+                except (WriterUnavailable, UndeclaredFile, sqlite3.Error, OSError,
+                        store_layout.LayoutFault) as error:
+                    if self.is_stopping():
+                        return None
+                    raise ServiceStartRefused('catalogue_unopenable') from error
+                if self.is_stopping():
+                    return None
+                writer.prepare_startup_join(projects)
             if self.bridge_port is None:
                 os.replace(pending, self.ready_path)
             else:
@@ -990,8 +1000,8 @@ class ApiService:
             if self._foreground is not None and not self._foreground.acknowledge_ready():
                 return None
             self._install_signals()
-            if serving:
-                self._join_ticket = writer.start_published_join(self.project_id)
+            for project in projects:
+                self._join_tickets[project] = writer.start_published_join(project)
             if (self._notifier_mode == 'configured' and self._queue is not None
                     and (self.queue_notifier is not None or self._notifier_custodian is not None)):
                 with self._notify_lock:
@@ -1075,10 +1085,10 @@ class ApiService:
             drain_seconds=BRIDGE_STOP_DRAIN, admission=self._admits)
         return self._bridge.start()
 
-    def _queue_pass(self):
+    def _queue_pass(self, projects):
         queue = self._queue
         try:
-            ingest.question_ingest_pass(queue.port, (self.project_id,), self.clock())
+            ingest.question_ingest_pass(queue.port, sorted(projects), self.clock())
             saga.reconcile_pass(queue.port, queue.runtime, self.clock, stopping=self.is_stopping)
         except records.JobUnavailable:
             queue.runtime.ready = False
@@ -1150,10 +1160,10 @@ class ApiService:
                     self._queue.runtime.ready = False
                 raise self._notify_error
             writer = self.writer
-            if (self._queue is not None and time.monotonic() >= next_queue_pass
-                    and writer is not None and self.project_id in writer.served_projects()):
-                self._queue_pass()
-                next_queue_pass = time.monotonic() + QUEUE_INTERVAL
+            if self._queue is not None and time.monotonic() >= next_queue_pass and writer is not None:
+                if projects := writer.served_projects():
+                    self._queue_pass(projects)
+                    next_queue_pass = time.monotonic() + QUEUE_INTERVAL
             try:
                 client, _ = self._listener.accept()
             except socket.timeout:

@@ -61,7 +61,6 @@ def _parser(groups):
     engine = commands.add_parser('engine').add_subparsers(dest='engine_command', required=True)
     serve = engine.add_parser('serve')
     serve.add_argument('--store-root', required=True)
-    serve.add_argument('--project-id', required=True)
     serve.add_argument('--bridge-port', type=_bridge_port)
     serve.add_argument('--terminal-notifier', metavar='PATH')
     submit = commands.add_parser('submit')
@@ -252,7 +251,7 @@ def _show_path(path):
     return strings.rejected_value(hashlib.sha256(raw).hexdigest()[:12], len(raw))
 
 
-def _serve_refusal(error, root, project):
+def _serve_refusal(error, root):
     path = _show_path(root)
     if isinstance(error, store_layout.LayoutFault):
         if error.cause == 'missing':
@@ -270,8 +269,10 @@ def _serve_refusal(error, root, project):
         strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
         if error.reason == 'store_held':
             return 75
+    elif error.reason == 'ledger_unavailable' and error.project is not None:
+        strings.emit('stderr', 'serve-project-unavailable', path=path, project=error.project)
     elif error.reason == 'ledger_unavailable':
-        strings.emit('stderr', 'serve-project-unavailable', path=path, project=project)
+        strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
     elif error.reason == 'runtime_dir_unsafe':
         strings.emit('stderr', 'serve-runtime-unsafe', path=path,
                      tmp=_show_path(tempfile.gettempdir()))
@@ -316,13 +317,13 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
             try:
                 idle_fd, retire_fd = _private_store_channels()
             except store_layout.LayoutFault as error:
-                return _serve_refusal(error, args.store_root, args.project_id)
+                return _serve_refusal(error, args.store_root)
             startup_socket = os.environ.pop('ADT_PRIVATE_START_SOCKET', None)
             use_notifier = args.bridge_port is not None
             setup = None
             if use_notifier and queue_notifier is not None:
                 setup = lambda service: queue_notifier(args.terminal_notifier, service)
-            service = api_service.ApiService(args.store_root, args.project_id,
+            service = api_service.ApiService(args.store_root,
                                              clock=lambda: time.time_ns() // 1000000,
                                              bridge_port=args.bridge_port, stop_report=stop_report,
                                              idle_fd=idle_fd, retirement_fd=retire_fd,
@@ -334,7 +335,7 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
                 try:
                     path = service.start()
                 except (api_service.ServiceStartRefused, store_layout.LayoutFault, version.FingerprintError) as error:
-                    return _serve_refusal(error, args.store_root, args.project_id)
+                    return _serve_refusal(error, args.store_root)
                 if path is not None and not service.is_stopping():
                     strings.emit('stdout', 'adt-ready', path=path)
                     service.serve_forever()

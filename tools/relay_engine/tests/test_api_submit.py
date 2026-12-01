@@ -2,7 +2,7 @@
 import dataclasses
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hashlib
 import itertools
 import json
@@ -47,7 +47,7 @@ class SubmitContextTests(unittest.TestCase):
 
     def service(self, port=None, clock=lambda: 7890):
         from relay_engine.api_submit import ServiceContext
-        return ServiceContext(port, clock, str(self.root), P)
+        return ServiceContext(port, clock, str(self.root))
 
     def test_submit_context_installs_authority_hook(self):
         service = self.service()
@@ -127,7 +127,7 @@ class SubmitContextTests(unittest.TestCase):
         port = RecordingPort()
         service = self.service(port=port)
         self.assertEqual([field.name for field in dataclasses.fields(service)],
-                         ['port', 'clock', 'store_root', 'project_id'])
+                         ['port', 'clock', 'store_root'])
         with self.assertRaises(dataclasses.FrozenInstanceError):
             service.port = None
         observed = []
@@ -172,6 +172,11 @@ class SubmitServiceTests(unittest.TestCase):
                     claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
         finally:
             conn.close()
+        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
+            store_layout.reserve_project(catalogue, P, 'project', 1)
+            store_layout.activate_project(catalogue, P)
+            for key_id, _secret in self.keys.values():
+                store_layout.add_key_route(catalogue, key_id, P, next(self.tick))
         self.build = api_platform.build_platform()
         self.registry = self.build.registry
         self.phase = None
@@ -181,7 +186,7 @@ class SubmitServiceTests(unittest.TestCase):
         self.addCleanup(self.writer.close)
         serve_for_test(self.writer, P)
         from relay_engine.api_submit import ServiceContext
-        self.context = ServiceContext(self.writer, lambda: next(self.tick), str(self.root), P)
+        self.context = ServiceContext(self.writer, lambda: next(self.tick), str(self.root))
         owner_ports = {owner: factory(self.context)
                        for owner, factory in self.build.composition.port_factories.items()}
         self.ports = {op: owner_ports[owner] for op, owner in self.build.composition.owners.items()}
@@ -494,7 +499,7 @@ class SubmitServiceTests(unittest.TestCase):
                         from relay_engine import claims
                         claims.assign_reviewer(conn, 'team', 'reviewer', 'operator', next(self.tick), surface='page')
                     from relay_engine.api_submit import ServiceContext
-                    service = ServiceContext(None, lambda: next(self.tick), str(root), P)
+                    service = ServiceContext(None, lambda: next(self.tick), str(root))
                     def context(role, key):
                         sender = submit.SeatRef(role, 'platform.' + role, role, 'team', P)
                         ctx = service.submit_context(conn, P, sender, key)

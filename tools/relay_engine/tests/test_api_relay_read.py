@@ -43,11 +43,11 @@ class RelayReadTests(unittest.TestCase):
         if receipt is None:
             receipt = admitted_store_fixture(self.root, PROJECT, project_name=project,
                                               seed=prepare).receipt
-        self.service = api_service.ApiService(str(self.root), PROJECT,
+        self.service = api_service.ApiService(str(self.root),
                                               clock=lambda: next(self.clock), admission=receipt)
         self.addCleanup(self.service.stop)
         self.ready = api_client.read_ready_file(self.service.start())
-        wait_for_served(self.service)
+        wait_for_served(self.service, PROJECT)
         acceptor = threading.Thread(target=self.service.serve_forever, name='relay-read-fixture')
         acceptor.start()
 

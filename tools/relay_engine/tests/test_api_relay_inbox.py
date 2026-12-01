@@ -49,11 +49,11 @@ class InboxTests(unittest.TestCase):
         if receipt is None:
             receipt = admitted_store_fixture(
                 self.root, PROJECT, project_name='project', seed=seed).receipt
-        self.service = api_service.ApiService(str(self.root), PROJECT,
+        self.service = api_service.ApiService(str(self.root),
                                               clock=lambda: next(self.tick), admission=receipt)
         self.addCleanup(self.service.stop)
         self.service.start()
-        wait_for_served(self.service)
+        wait_for_served(self.service, PROJECT)
 
     def dispatch(self, operation, args, *, binding=None, request_id=MAX_ID):
         registry, runtime = self.service.registry, self.service.runtime

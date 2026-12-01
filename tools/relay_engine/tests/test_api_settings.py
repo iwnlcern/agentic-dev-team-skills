@@ -41,11 +41,11 @@ class SettingsTests(unittest.TestCase):
                 store_layout.activate_project(conn, Q)
 
         receipt = admitted_store_fixture(self.root, P, project_name='project', seed=seed).receipt
-        self.service = api_service.ApiService(str(self.root), P,
+        self.service = api_service.ApiService(str(self.root),
                                               clock=lambda: next(self.tick), admission=receipt)
         self.addCleanup(self.service.stop)
         self.service.start()
-        wait_for_served(self.service)
+        wait_for_served(self.service, P)
         self.writer = self.service.writer
         self.page = OperatorPrincipal('page')
 

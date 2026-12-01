@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS roster(
 CREATE TABLE IF NOT EXISTS routed_notices(
   relay_seq INTEGER PRIMARY KEY REFERENCES relays(seq),
   notice_seq INTEGER NOT NULL UNIQUE REFERENCES relays(seq));
+CREATE INDEX IF NOT EXISTS ix_projection_events_relay_seq_event
+  ON projection_events (relay_seq, event);
 """
 
 

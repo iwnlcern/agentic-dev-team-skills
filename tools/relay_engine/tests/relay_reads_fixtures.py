@@ -78,6 +78,7 @@ def _serve(root, *, teams=1, seed_history=None):
     tick = itertools.count(1_700_000_000_000)
 
     def seed(path):
+        key_ids = []
         with closing(store_layout.open_ledger(path, PROJECT)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE').close()
             conn.executemany(
@@ -95,16 +96,20 @@ def _serve(root, *, teams=1, seed_history=None):
                 imported_ids.extend(seed_history(conn, tick))
             for role in ('planner', 'implementer'):
                 key_id, secret = api_keys.issue_occupant_key(conn, _seat(0, role), next(tick))
-                path = location.with_name(location.name + '.' + role + '.key')
-                _private_file(path, f'adt-seat-key-v1 {key_id} {secret}\n'.encode('ascii'))
-                key_paths[role] = path
+                key_ids.append(key_id)
+                key_path = location.with_name(location.name + '.' + role + '.key')
+                _private_file(key_path, f'adt-seat-key-v1 {key_id} {secret}\n'.encode('ascii'))
+                key_paths[role] = key_path
+        with closing(store_layout.open_catalogue(path)) as catalogue, catalogue:
+            for key_id in key_ids:
+                store_layout.add_key_route(catalogue, key_id, PROJECT, next(tick))
 
     admission = admitted_store_fixture(location, PROJECT, project_name=PROJECT_NAME, seed=seed)
-    service = api_service.ApiService(str(location), PROJECT, clock=lambda: next(tick),
+    service = api_service.ApiService(str(location), clock=lambda: next(tick),
                                      admission=admission.receipt)
     try:
         ready = api_client.read_ready_file(service.start())
-        wait_for_served(service)
+        wait_for_served(service, PROJECT)
         acceptor = threading.Thread(target=service.serve_forever, name='m0-fixture-acceptor')
         acceptor.start()
         try:

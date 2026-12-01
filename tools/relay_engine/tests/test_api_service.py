@@ -57,13 +57,13 @@ def admitted_store_fixture(root, project_id, *, project_name, seed=None):
     return AdmissionFixture(idle, proof)
 
 
-def wait_for_served(service):
-    ticket = service._join_ticket
+def wait_for_served(service, project):
+    ticket = service._join_tickets.get(project)
     if ticket is None:
         raise AssertionError('fixture startup did not issue a project join ticket')
     outcome = ticket.wait(time.monotonic() + 5)
     if outcome.state != 'served':
-        raise AssertionError(f'fixture join for {service.project_id}: {outcome.state} ({outcome.cause})')
+        raise AssertionError(f'fixture join for {project}: {outcome.state} ({outcome.cause})')
 
 
 @contextmanager
@@ -96,6 +96,9 @@ def seed_service_store(root, keys, tick):
         conn.commit()
     finally:
         conn.close()
+    with closing(store_layout.open_catalogue(root)) as catalogue, catalogue:
+        for key in keys.values():
+            store_layout.add_key_route(catalogue, key['key_id'], P, next(tick))
 
 
 def frame(op, args, number, size=None):
@@ -180,9 +183,397 @@ class ApiServiceTests(unittest.TestCase):
         self.admitted = admitted_store_fixture(
             self.root, P, project_name='service',
             seed=lambda root: seed_service_store(root, self.keys, self.tick))
-        self.service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        self.service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                          admission=self.admitted.receipt)
         self.addCleanup(self.service.stop)
+
+    def _second_routed_project(self):
+        project = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+        with closing(store_layout.open_ledger(self.root, project, create=True)) as conn, conn:
+            conn.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)',
+                         (project, 'z-second')).close()
+            conn.execute(
+                "INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                " VALUES ('team',?,'second','pair',1,'operator')", (project,)).close()
+            conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                         " VALUES ('second-seat','team','planner','vacant')").close()
+            key_id, key_secret = api_keys.issue_occupant_key(conn, 'second-seat', next(self.tick))
+        store_layout.ledger_path(self.root, project).chmod(0o600)
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, project, 'z-second', next(self.tick))
+            store_layout.activate_project(conn, project)
+            store_layout.add_key_route(conn, key_id, project, next(self.tick))
+        return project, {'key_id': key_id, 'key_secret': key_secret}
+
+    def test_sign_in_routes_by_key_locator(self):
+        other, other_key = self._second_routed_project()
+        _, ready = self.start()
+
+        def raw_reply(op, args):
+            conn = self.connect(ready)
+            conn.sock.sendall(frame(op, args, 2))
+            header = exact(conn.sock, 4)
+            return header + exact(conn.sock, int.from_bytes(header, 'big'))
+
+        for project, key in ((P, self.keys['planner']), (other, other_key)):
+            with self.subTest(project=project):
+                conn = self.connect(ready)
+                identified = conn.call('seat.identify', key)
+                self.assertIn('result', identified, identified)
+                self.assertEqual(identified['result']['project_id'], project)
+                signed = conn.call('session.sign-in', dict(
+                    key, host='codex', host_session_id='routed', operation_key='routed'))
+                self.assertIn('result', signed, signed)
+                self.assertEqual(signed['result']['project_id'], project)
+                session = dict(key, session_id=signed['result']['session_id'])
+                if project == P:
+                    cross = conn.call('seat.identify', other_key)
+                    self.assertIn('result', cross, cross)
+                    self.assertEqual(cross['result']['project_id'], other)
+                    with patch.object(store_layout, 'route_key', wraps=store_layout.route_key) as route:
+                        submitted = conn.call('relay.submit', self.submit_args())
+                    self.assertIn('result', submitted, submitted)
+                    route.assert_not_called()
+                resumed = self.connect(ready)
+                answer = resumed.call('session.resume', session)
+                self.assertIn('result', answer, answer)
+                self.assertEqual(answer['result']['project_id'], project)
+                answer = resumed.call('session.end', dict(session, operation_key='end-routed'))
+                self.assertIn('result', answer, answer)
+                self.assertEqual(answer['result']['session_id'], session['session_id'])
+
+        wrong = dict(self.keys['planner'], key_secret='A' * 43)
+        missing = dict(wrong, key_id=str(uuid4()))
+        attempts = {
+            'seat.identify': {},
+            'session.sign-in': {'host': 'codex', 'host_session_id': 'bad', 'operation_key': 'bad'},
+            'session.resume': {'session_id': str(uuid4())},
+            'session.end': {'session_id': str(uuid4()), 'operation_key': 'bad'},
+        }
+        for op, extra in attempts.items():
+            with self.subTest(op=op):
+                absent = raw_reply(op, dict(missing, **extra))
+                rejected = raw_reply(op, dict(wrong, **extra))
+                self.assertEqual(absent, rejected)
+                self.assertEqual(json.loads(absent[4:])['error'],
+                                 p.api_error(self.service.registry, 'key_rejected'))
+
+    def test_every_eligible_project_joins_and_serves(self):
+        other, other_key = self._second_routed_project()
+        stopped = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, stopped, 'stopped', next(self.tick))
+            store_layout.activate_project(conn, stopped)
+            store_layout.record_stop(conn, 'project', stopped, 'operator')
+
+        class Hooks:
+            def __init__(self):
+                self.opened = []
+
+            def catalogue_opened(self):
+                pass
+
+            def ledger_opened(self, project):
+                self.opened.append(project)
+
+            def ledger_serving(self, project):
+                pass
+
+            def ledger_closing(self, project, *, deadline=None):
+                return True
+
+            def catalogue_closing(self, *, deadline=None):
+                return True
+
+        receipt = self.admitted.receipt
+        for failed in (False, True):
+            with self.subTest(first_project_held=failed):
+                hooks = Hooks()
+                ingested = threading.Event()
+                expected = {other} if failed else {P, other}
+
+                def join(_port, project):
+                    if failed and project == P:
+                        raise api_writer.ProjectHeld(P, 'other', 'fixture_hold')
+
+                def ingest(_port, projects, _now):
+                    if set(projects) == expected:
+                        ingested.set()
+
+                service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
+                    admission=receipt, project_join=join, writer_hooks=hooks, bridge_port=0)
+                thread = None
+                try:
+                    with patch.object(self.m.ingest, 'question_ingest_pass', side_effect=ingest):
+                        ready = json.loads(Path(service.start()).read_bytes())
+                        thread = threading.Thread(target=service.serve_forever)
+                        thread.start()
+                        self.assertTrue(ingested.wait(3), service.writer.served_projects())
+                        for project, key in ((P, self.keys['planner']), (other, other_key)):
+                            if project in expected:
+                                conn = self.connect(ready)
+                                answer = conn.call('seat.identify', key)
+                                self.assertEqual(answer.get('result', {}).get('project_id'), project, answer)
+                        with self.assertRaises(api_writer.WriterUnavailable) as denied:
+                            service.writer.read(stopped, lambda _conn: self.fail('opened stopped project'))
+                        self.assertEqual(denied.exception.reason, 'project_not_served')
+                        self.assertNotIn(stopped, hooks.opened)
+                finally:
+                    service.stop()
+                    if thread is not None:
+                        thread.join(5)
+                    receipt = service._retired_admission
+
+    def test_startup_wait_is_per_project(self):
+        other, other_key = self._second_routed_project()
+        for end in ('served', 'held', 'stop'):
+            with self.subTest(other_outcome=end):
+                self._check_per_project_wait(other, other_key, end)
+
+    def _check_per_project_wait(self, other, other_key, end):
+        release_first, release_other = threading.Event(), threading.Event()
+        arrived = {project: threading.Event() for project in (P, other)}
+        reached_other = threading.Event()
+        armed_at_arrival = {}
+        boundary = {}
+        stopped = {project: threading.Event() for project in arrived}
+        wait_entered = {project: threading.Event() for project in arrived}
+        wait_outcome = {}
+
+        def join(_port, project):
+            if project == other:
+                reached_other.set()
+            gate = release_first if project == P else release_other
+            if not gate.wait(5):
+                raise RuntimeError('fixture failed to release join')
+            if project == other and end == 'held':
+                raise api_writer.ProjectHeld(other, 'other', 'fixture_hold')
+
+        admission = getattr(self, '_task7_last_idle', self.admitted.receipt)
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
+                                    admission=admission, project_join=join)
+        acceptor = threading.Thread(target=service.serve_forever)
+        real_replace = os.replace
+        real_wait = api_writer.StoreWriter._await_startup_join
+
+        def observe_wait(writer, project):
+            if project in arrived:
+                armed_at_arrival.setdefault(project, project in writer._startup_join_waits)
+                arrived[project].set()
+            try:
+                wake = writer._startup_join_waits.get(project)
+                if end != 'stop' or project not in wait_entered or wake is None:
+                    return real_wait(writer, project)
+                event_wait = wake.wait
+
+                def observed_event_wait(timeout=None):
+                    wait_entered[project].set()
+                    signalled = event_wait(timeout)
+                    wait_outcome[project] = 'signalled' if signalled else 'timeout'
+                    return signalled
+
+                with patch.object(wake, 'wait', observed_event_wait):
+                    return real_wait(writer, project)
+            except api_writer.WriterUnavailable as error:
+                if project in stopped and error.reason == 'stopped':
+                    stopped[project].set()
+                raise
+
+        def request(key):
+            with closing(Connection(service.socket_path)) as client:
+                return client.call('session.sign-in', dict(
+                    key, host='codex', host_session_id='boundary-' + end,
+                    operation_key='boundary-' + end))
+
+        with ThreadPoolExecutor(max_workers=3) as clients:
+            pending = {}
+
+            def publish(source, target, **kw):
+                result = real_replace(source, target, **kw)
+                if target == service.ready_path:
+                    acceptor.start()
+                    for project, key in ((P, self.keys['planner']), (other, other_key)):
+                        pending[project] = clients.submit(request, key)
+                    boundary['arrived'] = all(event.wait(2) for event in arrived.values())
+                    boundary['armed'] = dict(armed_at_arrival)
+                    boundary['completed'] = tuple(project for project, future in pending.items() if future.done())
+                return result
+
+            try:
+                with (patch.object(os, 'replace', side_effect=publish),
+                      patch.object(api_writer.StoreWriter, '_await_startup_join', observe_wait),
+                      patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS',
+                                   60 if end == 'stop' else 4)):
+                    self.assertIsNotNone(service.start())
+                    # Let publication finish so a failed witness does not strand its ready file.
+                    self.assertTrue(boundary['arrived'], 'request did not reach publication boundary')
+                    self.assertEqual(boundary['armed'], {P: True, other: True},
+                                     'request found no armed wait at publication')
+                    self.assertEqual(boundary['completed'], (), 'request completed before its join')
+                    if end == 'stop':
+                        for project, entered in wait_entered.items():
+                            self.assertTrue(entered.wait(2), f'{project}: startup wait was not entered')
+                        self.assertEqual(wait_outcome, {}, 'startup wait returned before stop')
+                        stopping = clients.submit(service.stop)
+                        try:
+                            for project, future in pending.items():
+                                with self.assertRaises(EOFError):
+                                    future.result(2)
+                                observed_stop = stopped[project].wait(2)
+                                outcome = wait_outcome.get(project, 'did not return')
+                                self.assertTrue(observed_stop, f'{project}: startup wait {outcome}')
+                        finally:
+                            release_first.set()
+                            release_other.set()
+                        stopping.result(5)
+                        return
+                    release_first.set()
+                    self.assertEqual(pending[P].result(2).get('result', {}).get('project_id'), P)
+                    self.assertTrue(reached_other.wait(2))
+                    self.assertFalse(pending[other].done())
+                    release_other.set()
+                    answer = pending[other].result(2)
+                    if end == 'served':
+                        self.assertEqual(answer.get('result', {}).get('project_id'), other, answer)
+                    else:
+                        self.assertEqual(answer.get('error'),
+                                         p.api_error(service.registry, 'runtime_not_ready'), answer)
+            finally:
+                release_first.set()
+                release_other.set()
+                service.stop()
+                if acceptor.ident is not None:
+                    acceptor.join(5)
+                self._task7_last_idle = service._retired_admission
+
+    def test_start_project_read_fault_refuses(self):
+        self._assert_project_read_start_failure(
+            self.service, self.root, api_writer.WriterUnavailable('catalogue-fault'),
+            self.m.ServiceStartRefused)
+
+        root = self.base / 'broken-project-read'
+        admitted = admitted_store_fixture(root, P, project_name='broken project read')
+        service = self.m.ApiService(str(root), clock=lambda: next(self.tick),
+                                    admission=admitted.receipt)
+        self.addCleanup(service.stop)
+        self._assert_project_read_start_failure(
+            service, root, AttributeError('project read programming fault'), AttributeError)
+
+    def _assert_project_read_start_failure(self, service, root, fault, expected):
+        ready_paths = []
+
+        def failing_project_read(_conn):
+            ready_paths.append(Path(service.ready_path))
+            raise fault
+
+        with (patch.object(store_layout, 'project_routes', side_effect=failing_project_read) as read,
+              patch.object(api_writer.StoreWriter, 'start_published_join') as post_join):
+            with self.assertRaises(expected) as raised:
+                service.start()
+        if expected is self.m.ServiceStartRefused:
+            self.assertEqual(raised.exception.reason, 'catalogue_unopenable')
+            self.assertIs(raised.exception.__cause__, fault)
+        else:
+            self.assertIs(raised.exception, fault)
+        read.assert_called_once()
+        post_join.assert_not_called()
+        self.assertEqual(len(ready_paths), 1)
+        self.assertFalse(ready_paths[0].exists())
+        self.assertIsNone(service.writer)
+        self.assertIsNone(service._listener)
+        self.assertFalse((root / lifecycle_paths._LIVE_LOCATOR).exists())
+
+    def test_routed_operations_unavailable_frame(self):
+        self._second_routed_project()
+        _, ready = self.start()
+        bound = self.connect(ready)
+        self.sign_in(bound)
+        operations = {
+            'seat.identify': {},
+            'session.sign-in': {'host': 'codex', 'host_session_id': 'unavailable', 'operation_key': 'bad'},
+            'session.resume': {'session_id': str(uuid4())},
+            'session.end': {'session_id': str(uuid4()), 'operation_key': 'bad'},
+        }
+        for cause in ('store_held', 'catalogue_faulted'):
+            with self.subTest(cause=cause):
+                with patch.object(self.service.writer, 'read_catalogue', side_effect=api_writer.WriterUnavailable(cause)):
+                    for op, extra in operations.items():
+                        with self.subTest(op=op):
+                            conn = self.connect(ready)
+                            answer = conn.call(op, dict(self.keys['implementer'], **extra))
+                            self.assertEqual(answer.get('error'),
+                                p.api_error(self.service.registry, 'runtime_not_ready'), answer)
+                    if cause == 'catalogue_faulted':
+                        self.assertIn('result', bound.call('relay.submit', dict(
+                            self.submit_args(), submission_key='bound-during-fault')))
+
+    def test_held_start_has_no_startup_waits_and_refuses_routed_operations(self):
+        service, _ready, data = self._held_start()
+        self.assertEqual(data['store_state'], 'held')
+        self.assertEqual(service._join_tickets, {})
+        self.assertEqual(service.writer._startup_join_waits, {})
+        artifact = service.runtime.schemas['3.0']
+        state = p.ConnectionState('connected', 1, artifact.protocol, artifact.digest)
+        operations = {
+            'seat.identify': {},
+            'session.sign-in': {'host': 'codex', 'host_session_id': 'held', 'operation_key': 'held'},
+            'session.resume': {'session_id': str(uuid4())},
+            'session.end': {'session_id': str(uuid4()), 'operation_key': 'held'},
+        }
+        for op, extra in operations.items():
+            with self.subTest(op=op):
+                args = dict(self.keys['planner'], **extra)
+                request = self.m.api_wire.ApiRequest('2', op, args)
+                outcome = service._dispatch(state, request)
+                self.assertEqual(outcome.response['error'],
+                                 p.api_error(service.registry, 'runtime_not_ready'))
+                self.assertTrue(outcome.close)
+
+    def test_context_has_no_project(self):
+        import ast
+        import dataclasses
+        from relay_engine.api_submit import ServiceContext
+
+        self.assertEqual([field.name for field in dataclasses.fields(ServiceContext)],
+                         ['port', 'clock', 'store_root'])
+        module_dir = Path(self.m.__file__).parent
+        offenders = []
+        for path in sorted(module_dir.glob('api_*.py')):
+            for node in ast.walk(ast.parse(path.read_bytes())):
+                if (isinstance(node, ast.Attribute) and node.attr == 'project_id'
+                        and (isinstance(node.value, ast.Name) and node.value.id in {'context', 'ctx'}
+                             or isinstance(node.value, ast.Attribute) and node.value.attr == 'context')):
+                    offenders.append((path.name, node.lineno))
+        self.assertEqual(offenders, [])
+
+    def test_serve_has_no_project_argument(self):
+        from relay_engine import adt_cli
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+
+        argv = ['engine', 'serve', '--store-root', str(self.root)]
+        with redirect_stderr(StringIO()) as error:
+            with self.assertRaises(SystemExit) as outcome:
+                adt_cli._parser(()).parse_args(argv + ['--project-id', P])
+        self.assertEqual(outcome.exception.code, 2)
+        self.assertIn('unrecognized arguments: --project-id', error.getvalue())
+        args = adt_cli._parser(()).parse_args(argv)
+        self.assertFalse(hasattr(args, 'project_id'))
+        other, _key = self._second_routed_project()
+        serving = []
+
+        def observed(service):
+            for project in (P, other):
+                wait_for_served(service, project)
+            serving.append(service.writer.served_projects())
+
+        with (private_idle(self.admitted) as (reader, _env),
+              patch.object(adt_cli, '_private_store_channels', return_value=(os.dup(reader), None)),
+              patch.object(self.m.ApiService, 'serve_forever', observed),
+              redirect_stdout(StringIO()) as output):
+            self.assertEqual(adt_cli.main(argv), 0)
+        self.assertIn('ready', output.getvalue())
+        self.assertEqual(serving, [{P, other}])
 
     def test_acknowledgement_runs_on_the_notify_thread_after_acknowledge_ready(self):
         import runpy
@@ -215,7 +606,7 @@ class ApiServiceTests(unittest.TestCase):
             def retire(self, deadline):
                 return True
 
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick), bridge_port=0,
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick), bridge_port=0,
                                     admission=self.admitted.receipt,
                                     notifier_setup=lambda owner: setup(None, owner))
         service.arm_foreground()
@@ -499,7 +890,7 @@ class ApiServiceTests(unittest.TestCase):
             with self.subTest(failure=failure), self._custodian_socket() as (custody, peer, ready):
                 root = self.base / failure
                 admitted = admitted_store_fixture(root, P, project_name='failed acknowledgement')
-                service = self.m.ApiService(str(root), P, clock=lambda: 1, bridge_port=0,
+                service = self.m.ApiService(str(root), clock=lambda: 1, bridge_port=0,
                                             admission=admitted.receipt)
                 service.arm_foreground()
                 service._notifier_custodian = custody
@@ -554,7 +945,7 @@ class ApiServiceTests(unittest.TestCase):
         from types import SimpleNamespace
 
         admitted = admitted_store_fixture(root, P, project_name='admission')
-        service = self.m.ApiService(str(root), P, clock=lambda: 1, bridge_port=0, admission=admitted.receipt)
+        service = self.m.ApiService(str(root), clock=lambda: 1, bridge_port=0, admission=admitted.receipt)
         parked, release, stop_started, stop_done, retired = (threading.Event() for _ in range(5))
         events, start_errors, stop_errors = [], [], []
         fail_start = RuntimeError('fixture start failed')
@@ -670,7 +1061,7 @@ class ApiServiceTests(unittest.TestCase):
                 service.stop()
 
     def test_start_without_verified_idle_opens_no_store(self):
-        service = self.m.ApiService(str(self.root), P, clock=lambda: 1)
+        service = self.m.ApiService(str(self.root), clock=lambda: 1)
         with patch.object(store_layout.sqlite3, 'connect') as opens:
             with self.assertRaises(store_layout.LayoutFault):
                 service.start()
@@ -731,7 +1122,7 @@ class ApiServiceTests(unittest.TestCase):
                 def stat_canonical(path):
                     return visible(root if path == canonical else path)
 
-                service = self.m.ApiService(str(root), P, clock=lambda: 1,
+                service = self.m.ApiService(str(root), clock=lambda: 1,
                                             admission=self.admitted.receipt, startup_socket=startup_socket)
                 self.addCleanup(service.stop)
                 with (patch.object(Path, 'lstat', stat_canonical),
@@ -751,7 +1142,7 @@ class ApiServiceTests(unittest.TestCase):
         idle = record.read_bytes()
         from relay_engine import owner_start
 
-        service = self.m.ApiService(str(alias), P, clock=lambda: 1, admission=self.admitted.receipt,
+        service = self.m.ApiService(str(alias), clock=lambda: 1, admission=self.admitted.receipt,
                                     startup_socket=str(self.base / 'synthetic-startup-socket'))
         self.addCleanup(service.stop)
         with (patch.object(store_layout, 'production_root', return_value=root),
@@ -794,7 +1185,7 @@ class ApiServiceTests(unittest.TestCase):
                         catalog.execute('DELETE FROM project_routes WHERE project_id=?', (P,)).close()
                 else:
                     os.replace(store_layout.ledger_path(other_root, other_project), ledger_path)
-                service = self.m.ApiService(str(root), P, clock=lambda: 1, admission=admission.receipt)
+                service = self.m.ApiService(str(root), clock=lambda: 1, admission=admission.receipt)
                 self.addCleanup(service.stop)
                 with self._sqlite_trace(lambda: 'armed' if service._owned_arm else 'preflight') as trace:
                     with self.assertRaises(store_layout.LayoutFault):
@@ -861,7 +1252,7 @@ class ApiServiceTests(unittest.TestCase):
             with self.subTest(bridge=port):
                 root = self.base / f'early-{port}'
                 admission = admitted_store_fixture(root, P, project_name='service')
-                service = self.m.ApiService(str(root), P, clock=lambda: 1, bridge_port=port,
+                service = self.m.ApiService(str(root), clock=lambda: 1, bridge_port=port,
                                              admission=admission.receipt, notifier_mode='off')
                 service.arm_foreground()
                 self.addCleanup(service.stop)
@@ -989,7 +1380,7 @@ if phase == 'unresolved':
     store_layout.IncumbentGuard.admit_start = park
 if phase == 'preflight':
     store_layout._immutable_incumbent_read = park_preflight
-service = api_service.ApiService(str(root), {P!r}, clock=lambda: 1, bridge_port={port!r},
+service = api_service.ApiService(str(root), clock=lambda: 1, bridge_port={port!r},
                                  idle_fd=int(os.environ.pop('ADT_PRIVATE_IDLE_FD')),
                                  retirement_fd={writer}, notifier_mode='off')
 service.arm_foreground()
@@ -1040,7 +1431,7 @@ raise SystemExit(service.stop())
                             pipe.write(b'{' * size)
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     producer = pool.submit(supply)
-                    service = self.m.ApiService(str(self.root), P, clock=lambda: 1, idle_fd=reader)
+                    service = self.m.ApiService(str(self.root), clock=lambda: 1, idle_fd=reader)
                     with patch.object(store_layout.sqlite3, 'connect') as opens:
                         reason = 'idle-receipt-expired' if case == 'expired' else 'idle-receipt-invalid'
                         with self.assertRaisesRegex(store_layout.LayoutFault, reason):
@@ -1064,7 +1455,7 @@ def opening(*args, **kwargs):
     print('unexpected SQLite', flush=True)
 api_service._read_idle_receipt = park
 store_layout.sqlite3.connect = opening
-service = api_service.ApiService({str(self.root)!r}, {P!r}, clock=lambda: 1, idle_fd={reader})
+service = api_service.ApiService({str(self.root)!r}, clock=lambda: 1, idle_fd={reader})
 service.arm_foreground()
 service.start()
 """
@@ -1089,7 +1480,7 @@ service.start()
             with self.subTest(bridge=port):
                 root = self.base / f'late-{port}'
                 admission = admitted_store_fixture(root, P, project_name='service')
-                service = self.m.ApiService(str(root), P, clock=lambda: 1, bridge_port=port,
+                service = self.m.ApiService(str(root), clock=lambda: 1, bridge_port=port,
                                              admission=admission.receipt, notifier_mode='off')
                 service.arm_foreground()
                 self.addCleanup(service.stop)
@@ -1176,8 +1567,8 @@ service.start()
         service = service or self.service
         ready = Path(service.start())
         data = json.loads(ready.read_bytes())
-        if service._join_ticket is not None:
-            self.assertNotEqual(service._join_ticket.wait(time.monotonic() + 5).state, 'pending')
+        if P in service._join_tickets:
+            self.assertNotEqual(service._join_tickets[P].wait(time.monotonic() + 5).state, 'pending')
         thread = threading.Thread(target=service.serve_forever)
         thread.start()
         self.addCleanup(thread.join, 5)
@@ -1284,7 +1675,7 @@ assert results == [loser] and epoch.attempt is loser
 import os, signal, threading, time
 from relay_engine import api_service as m
 def service():
-    return m.ApiService('/unused', 'test', clock=lambda: 1)
+    return m.ApiService('/unused', clock=lambda: 1)
 def wakeup_fd():
     current = signal.set_wakeup_fd(-1)
     signal.set_wakeup_fd(current, warn_on_full_buffer=False)
@@ -1873,7 +2264,7 @@ idle, retired = os.pipe()
 with patch.object(adt_cli, '_private_store_channels', return_value=(idle, retired)):
     errors = []
     with patch.object(adt_cli.strings, 'report_diagnostic', side_effect=errors.append):
-        rc = adt_cli.main(['engine', 'serve', '--store-root', '/unused', '--project-id', 'test'])
+        rc = adt_cli.main(['engine', 'serve', '--store-root', '/unused'])
     assert rc == 1 and len(errors) == 1
     assert str(errors[0]) == 'foreground arm conflict: live_epoch'
 assert not fd_open(idle) and not fd_open(retired)
@@ -1904,7 +2295,7 @@ def park(*_args):
     marker.write_text("parked")
     threading.Event().wait()
 
-service = ApiService({str(root)!r}, {P!r}, clock=lambda: 1, stop_report=park,
+service = ApiService({str(root)!r}, clock=lambda: 1, stop_report=park,
                      idle_fd=int(os.environ.pop('ADT_PRIVATE_IDLE_FD')))
 service.arm_foreground(process_owner=True)
 service.start()
@@ -2089,7 +2480,7 @@ class ParkedGate(_NotifierGate):
     def retire(self):
         Path({str(marker)!r}).touch()
         threading.Event().wait()
-service = ApiService({str(self.root)!r}, {P!r}, clock=lambda: 1,
+service = ApiService({str(self.root)!r}, clock=lambda: 1,
                      idle_fd=int(__import__('os').environ.pop('ADT_PRIVATE_IDLE_FD')))
 service.arm_foreground()
 service._foreground.install_notifier_gate(ParkedGate({writer}))
@@ -2227,7 +2618,7 @@ service.serve_forever()
                 return queue, health.fetchall()
 
         admission = admitted_store_fixture(root, P, project_name='late-permit', seed=seed)
-        service = self.m.ApiService(str(root), P, clock=lambda: 20, admission=admission.receipt)
+        service = self.m.ApiService(str(root), clock=lambda: 20, admission=admission.receipt)
         service.arm_foreground()
         self.addCleanup(service.stop)
         service.start()
@@ -2291,7 +2682,7 @@ service.serve_forever()
         for parked_phase, expected_fault in (('finishing', 'stop_unwritten'),
                                               ('commit_permitted', 'stop_commit_unknown')):
             with self.subTest(phase=parked_phase):
-                service = self.m.ApiService(str(self.root), P, clock=lambda: 1, admission=admission)
+                service = self.m.ApiService(str(self.root), clock=lambda: 1, admission=admission)
                 service.arm_foreground()
                 service.start()
                 parked, release = threading.Event(), threading.Event()
@@ -2334,7 +2725,7 @@ service.serve_forever()
     def test_stop_retains_a_reader_parked_before_open(self):
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
-        self.assertEqual(self.service._join_ticket.wait(time.monotonic() + 5).state, 'served')
+        self.assertEqual(self.service._join_tickets[P].wait(time.monotonic() + 5).state, 'served')
         writer = self.service.writer
         parked, release = threading.Event(), threading.Event()
         original = store_layout.open_ledger_readonly
@@ -2364,7 +2755,7 @@ service.serve_forever()
     def test_admitted_callee_remains_original_owned_after_waiter_cut(self):
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
-        self.assertEqual(self.service._join_ticket.wait(time.monotonic() + 5).state, 'served')
+        self.assertEqual(self.service._join_tickets[P].wait(time.monotonic() + 5).state, 'served')
         writer = self.service.writer
         parked, release = threading.Event(), threading.Event()
 
@@ -2437,7 +2828,7 @@ service.serve_forever()
 
     def test_second_service_refuses_store_locked(self):
         ready, _ = self.start()
-        other = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick))
+        other = self.m.ApiService(str(self.root), clock=lambda: next(self.tick))
         self.addCleanup(other.stop)
         with self.assertRaises(self.m.ServiceStartRefused) as caught:
             other.start()
@@ -2449,7 +2840,7 @@ service.serve_forever()
         admission = self.admitted.receipt
         for mode in ('missing', 'unrouted'):
             with self.subTest(mode=mode):
-                service = self.m.ApiService(str(self.root), P, clock=lambda: 1,
+                service = self.m.ApiService(str(self.root), clock=lambda: 1,
                     components=(replace(platform, port_factory=lambda context: None),), admission=admission)
                 self.addCleanup(service.stop)
                 if mode == 'missing':
@@ -2647,7 +3038,8 @@ with daemon.prepare_socket(str(endpoint)):
 import os, signal, sys, threading
 sys.path.insert(0, {str(tools)!r})
 from relay_engine import api_service
-service = api_service.ApiService({str(root)!r}, {P!r}, clock=lambda: 1)
+P = {P!r}
+service = api_service.ApiService({str(root)!r}, clock=lambda: 1)
 service._take_lock()
 for name in (signal.SIGTERM, signal.SIGINT):
     service._signals[name] = signal.getsignal(name)
@@ -2657,10 +3049,10 @@ class Writer:
     def __init__(self):
         self.calls = 0
         self._startup_join_cancelled = False
-        self._startup_join_wake = threading.Event()
+        self._startup_join_waits = {{P: threading.Event()}}
     def settle_private_io(self, deadline):
         assert self._startup_join_cancelled
-        assert self._startup_join_wake.is_set()
+        assert self._startup_join_waits[P].is_set()
         self.calls += 1
         print('drain-entered', flush=True)
         os.kill(os.getpid(), signal.SIGTERM)
@@ -2841,7 +3233,7 @@ print('stopped', flush=True)
         def join(_port, _project):
             pass
 
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                     admission=self.admitted.receipt, writer_hooks=hooks, project_join=join)
         self.addCleanup(service.stop)
 
@@ -2889,7 +3281,7 @@ print('stopped', flush=True)
             if not release.wait(5):
                 raise RuntimeError('fixture join was not released')
 
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                     admission=self.admitted.receipt, project_join=join)
         self.addCleanup(service.stop)
 
@@ -2947,7 +3339,7 @@ print('stopped', flush=True)
                     sign_in_arrived.set()
                 return super()._dispatch(state, request, **options)
 
-        service = ObservedService(str(self.root), P, clock=lambda: next(self.tick),
+        service = ObservedService(str(self.root), clock=lambda: next(self.tick),
                                   admission=self.admitted.receipt, project_join=join)
         self.addCleanup(service.stop)
         try:
@@ -2982,13 +3374,13 @@ print('stopped', flush=True)
     @contextmanager
     def _observe_join_wait(self, writer):
         waiting = threading.Event()
-        real_wait = writer._startup_join_wake.wait
+        real_wait = writer._startup_join_waits[P].wait
 
         def observe(timeout):
             waiting.set()
             return real_wait(timeout)
 
-        with patch.object(writer._startup_join_wake, 'wait', side_effect=observe) as wait:
+        with patch.object(writer._startup_join_waits[P], 'wait', side_effect=observe) as wait:
             yield waiting, wait
 
     def test_unix_client_sign_in_waits_for_published_project_join(self):
@@ -3020,7 +3412,7 @@ print('stopped', flush=True)
                     finally:
                         release.set()
                     self._assert_runtime_not_ready(answer.result(0.6))
-                self.assertEqual(service._join_ticket.wait(time.monotonic() + 1),
+                self.assertEqual(service._join_tickets[P].wait(time.monotonic() + 1),
                                  api_writer.JoinOutcome('held', 'other', 'fixture_hold'))
                 self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
                 self.assertEqual(wait.call_count, 1)
@@ -3035,7 +3427,7 @@ print('stopped', flush=True)
                     finally:
                         release.set()
                     self._assert_runtime_not_ready(answer.result(0.6))
-                self.assertEqual(service._join_ticket.wait(time.monotonic() + 1).state, 'not_served')
+                self.assertEqual(service._join_tickets[P].wait(time.monotonic() + 1).state, 'not_served')
                 self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
                 self.assertEqual(wait.call_count, 1)
 
@@ -3044,10 +3436,10 @@ print('stopped', flush=True)
             with self._observe_join_wait(service.writer) as (_, wait):
                 self._assert_runtime_not_ready(self._one_unix_sign_in(ready))
                 wait.assert_called_once_with(1.0)
-            self.assertEqual(service._join_ticket.wait(time.monotonic()).state, 'pending')
+            self.assertEqual(service._join_tickets[P].wait(time.monotonic()).state, 'pending')
             self.assertEqual(service.writer.served_projects(), frozenset())
             release.set()
-            self.assertEqual(service._join_ticket.wait(time.monotonic() + 2).state, 'served')
+            self.assertEqual(service._join_tickets[P].wait(time.monotonic() + 2).state, 'served')
             self.assertIsInstance(self._one_unix_sign_in(ready), Mapping)
 
     def test_unix_client_join_wait_cap_defers_to_current_served_state(self):
@@ -3056,7 +3448,7 @@ print('stopped', flush=True)
             ready = self.service.start()
         self.assertIsNotNone(ready)
         writer = self.service.writer
-        self.assertIs(self.service._join_ticket, initial_ticket)
+        self.assertIs(self.service._join_tickets[P], initial_ticket)
         self.assertEqual(writer.join_project(P).wait(time.monotonic() + 2).state, 'served')
         self.assertEqual(writer.served_projects(), frozenset({P}))
         serve = threading.Thread(target=self.service.serve_forever)
@@ -3084,7 +3476,7 @@ print('stopped', flush=True)
                             answer.result(0.6)
                         with service._condition:
                             self.assertTrue(service._condition.wait_for(lambda: not service._clients, timeout=0.6))
-                        self.assertTrue(writer._startup_join_wake.is_set())
+                        self.assertTrue(writer._startup_join_waits[P].is_set())
                     finally:
                         release.set()
                     stopping.result(2)
@@ -3118,7 +3510,7 @@ print('stopped', flush=True)
             tickets.append(ticket)
             return ticket
 
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                     admission=self.admitted.receipt, project_join=refuse)
         self.addCleanup(service.stop)
         with patch.object(api_writer.StoreWriter, 'join_project', capture):
@@ -3134,7 +3526,7 @@ print('stopped', flush=True)
             conn.commit()
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                     admission=self.admitted.receipt, retirement_fd=writer)
         self.addCleanup(service.stop)
         self.assertIsNone(service.start())
@@ -3149,7 +3541,7 @@ print('stopped', flush=True)
         raise RuntimeError('fixture ingest refused')
 
     def _held_start(self, *, bridge_port=None):
-        service = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                     admission=self.admitted.receipt, bridge_port=bridge_port, notifier_mode='off')
         self.addCleanup(service.stop)
         with (patch.object(self.m.ingest, 'startup_callback', return_value=self._failing_ingest),
@@ -3216,7 +3608,7 @@ print('stopped', flush=True)
             restore_cancel.cancel_all(ledger, P, str(uuid4()), 1)
         _ready, data = self.start()
         self.assertEqual(data['store_state'], 'serving')
-        outcome = self.service._join_ticket.wait(time.monotonic() + 5)
+        outcome = self.service._join_tickets[P].wait(time.monotonic() + 5)
         self.assertEqual((outcome.state, outcome.kind, outcome.cause), ('held', 'other', 'restore_held'))
         self.assertEqual(self.service.writer.join_project(q).wait(time.monotonic() + 5).state, 'served')
         self.assertEqual(self.service.writer.served_projects(), frozenset({q}))
@@ -3311,7 +3703,7 @@ def settle(writer, attempt):
 api_writer.StoreWriter.wait_started = wait
 api_writer.StoreWriter.settle_service_stop = settle
 ingest.startup_callback = lambda _log_path: hook
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '--project-id', sys.argv[2]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
 """
                 try:
                     with private_idle(admission) as (fd, env), subprocess.Popen(
@@ -3347,16 +3739,34 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
                 with store_layout.IncumbentGuard.acquire(root, expected_lock=admission.idle.lock) as guard:
                     self.assertEqual(guard.read().phase, 'armed')
 
-    def test_no_dependent_assumes_per_store(self):
-        from uuid import UUID
-
-        wrong = str(UUID(int=1, version=4))
-        service = self.m.ApiService(str(self.root), wrong, clock=lambda: next(self.tick),
-                                    admission=self.admitted.receipt, project_join=lambda _port, _project: None)
+    def test_idle_receipt_for_wrong_project_refuses_before_arm(self):
+        wrong_idle = replace(self.admitted.idle, project=str(uuid4()))
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
+                                    admission=(wrong_idle, self.admitted.proof))
         self.addCleanup(service.stop)
-        with self.assertRaises(store_layout.LayoutFault) as caught:
+        with (patch.object(store_layout.IncumbentGuard, 'arm') as arm,
+              self.assertRaises(store_layout.LayoutFault) as caught):
             service.start()
-        self.assertEqual(caught.exception.cause, 'wrong-project')
+        arm.assert_not_called()
+        self.assertEqual(caught.exception.cause, 'incumbent-changed')
+
+    def test_verified_idle_for_stopped_project_arms_and_serves_other(self):
+        other, other_key = self._second_routed_project()
+        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
+            store_layout.record_stop(catalogue, 'project', P, 'operator')
+        with private_idle(self.admitted) as (reader, _env):
+            service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick), idle_fd=os.dup(reader))
+            self.addCleanup(service.stop)
+            _, ready = self.start(service)
+        self.assertEqual(service._owned_arm.project, P)
+        self.assertEqual(service._join_tickets[P].wait(time.monotonic() + 5).state, 'stopped')
+        wait_for_served(service, other)
+        self.assertEqual(service.writer.served_projects(), {other})
+        with self.assertRaises(api_writer.WriterUnavailable) as unserved:
+            service.writer.read(P, lambda _conn: self.fail('stopped selected project served'))
+        self.assertEqual(unserved.exception.reason, 'project_not_served')
+        answer = self.connect(ready).call('seat.identify', other_key)
+        self.assertEqual(answer.get('result', {}).get('project_id'), other, answer)
 
     def test_only_the_service_calls_writer_lifecycle(self):
         calls = []
@@ -3397,7 +3807,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
                 context.port.open_project(P)
                 return factory(context)
             calls.clear()
-            control = self.m.ApiService(str(self.root), P, clock=lambda: next(self.tick),
+            control = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
                                         components=(replace(platform, port_factory=wrong_factory),),
                                         admission=self.service._retired_admission)
             self.addCleanup(control.stop)
@@ -3432,7 +3842,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
         conn = store_layout.open_ledger(root, P, create=True)
         conn.close()
         for attempt in range(2):
-            service = self.m.ApiService(str(root), P, clock=lambda: next(self.tick))
+            service = self.m.ApiService(str(root), clock=lambda: next(self.tick))
             self.addCleanup(service.stop)
             caught = None
             try:
@@ -3455,7 +3865,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1], '
                     root.write_text('not a folder')
                 before = {p.relative_to(self.base) for p in self.base.rglob('*')}
                 for attempt in range(2):
-                    service = self.m.ApiService(str(root), P, clock=lambda: next(self.tick))
+                    service = self.m.ApiService(str(root), clock=lambda: next(self.tick))
                     self.addCleanup(service.stop)
                     with self.assertRaises(store_layout.LayoutFault) as caught:
                         service.start()

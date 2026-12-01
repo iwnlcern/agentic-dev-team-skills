@@ -369,7 +369,7 @@ const { chromium } = require(process.argv[1]);
         program.write_text('#!/bin/sh\nexit 0\n')
         program.chmod(0o700)
         with service_fixture.private_idle(self.admitted) as (idle_fd, environment), subprocess.Popen(
-            [str(cli), 'engine', 'serve', '--store-root', str(self.root), '--project-id', P,
+            [str(cli), 'engine', 'serve', '--store-root', str(self.root),
              '--bridge-port', '0', '--terminal-notifier', str(program)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, pass_fds=(idle_fd,),
         ) as daemon:
@@ -519,7 +519,7 @@ if {phase!r} == 'held':
             finally:
                 catalogue.close()
 
-        args = ['engine', 'serve', '--store-root', str(root), '--project-id', P, '--bridge-port', '0',
+        args = ['engine', 'serve', '--store-root', str(root), '--bridge-port', '0',
                 '--terminal-notifier', str(program)]
         environment = {'HOME': str(home), 'TMPDIR': str(self.temp), 'PYTHONDONTWRITEBYTECODE': '1'}
         command = [sys.executable, str(launcher), *args]
@@ -892,7 +892,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
     from relay_engine.api_service import ApiService
     serve_forever = ApiService.serve_forever
     def serve_after_fixture_join(self):
-        outcome = self._join_ticket.wait(time.monotonic() + 5)
+        outcome = self._join_tickets[{P!r}].wait(time.monotonic() + 5)
         if outcome.state != 'served':
             raise AssertionError(f'notifier fixture join: {{outcome.state}} ({{outcome.cause}})')
         return serve_forever(self)
@@ -962,7 +962,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         env = {'HOME': str(home), 'TMPDIR': str(self.temp), 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': str(arm)}
         command = [sys.executable, str(launcher), 'engine', 'serve', '--store-root', str(root),
-                   '--project-id', P, '--bridge-port', '0', '--terminal-notifier', str(program)]
+                   '--bridge-port', '0', '--terminal-notifier', str(program)]
         with (service_fixture.private_idle(admission, env) as (idle_fd, child_env),
               subprocess.Popen(command, cwd=arm, env=child_env, pass_fds=(idle_fd,), start_new_session=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon):
@@ -1094,7 +1094,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         from contextlib import nullcontext
 
         command = [sys.executable, str(launcher), 'engine', 'serve',
-                   '--store-root', str(root), '--project-id', P]
+                   '--store-root', str(root)]
         if bridge:
             program = directory / 'terminal-notifier'
             program.write_text(notifier_source)
@@ -1663,7 +1663,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
         idle, proof = store_layout._decode_idle_receipt(first_frame)
         with service_fixture.private_idle(service_fixture.AdmissionFixture(idle, proof), env) as (fd, child_env):
             refuse([sys.executable, str(launcher), 'engine', 'serve', '--store-root', str(root),
-                    '--project-id', P, '--bridge-port', '0'], b'startup-unverified',
+                    '--bridge-port', '0'], b'startup-unverified',
                    environment=child_env, pass_fds=(fd,))
         self.assertEqual((root / store_layout._INCUMBENT).read_bytes(), store_layout._canonical_frame(asdict(idle)))
         changed_project = str(uuid4())
@@ -1969,12 +1969,12 @@ out = int(os.environ.pop('ADT_FIXTURE_CHECKPOINT_FD'))
 os.set_inheritable(out, False)
 
 def witnessed(self):
-    project = self.project_id
+    project = {P!r}
     port = self.writer
-    outcome = self._join_ticket.wait(time.monotonic() + 5)
+    outcome = self._join_tickets[project].wait(time.monotonic() + 5)
     if outcome.state != 'served':
         raise AssertionError(f'checkpoint fixture join: {{outcome.state}} ({{outcome.cause}})')
-    ctx = ServiceContext(port, self.clock, self.store_root, project)
+    ctx = ServiceContext(port, self.clock, self.store_root)
     class Operation:
         files = frozenset({{port.ledger_file(project)}})
 
@@ -2498,6 +2498,25 @@ class ForegroundOwnerTests(unittest.TestCase):
                 with self.assertRaisesRegex(owner_start.StartupRefused, 'retirement-unproved'):
                     owner_start.retain_child_retirement(selection, wrong_frame, witness)
                 self.assertEqual(self._receipt(), current)
+
+    def test_owner_refuses_retirement_with_only_witness_project_changed(self):
+        from dataclasses import replace
+        from relay_engine import owner_start
+
+        with self._owner('normal') as owner:
+            self.assertTrue(self._ready(owner).exists())
+            arm = self._arm()
+            owner.terminate()
+            _, error = owner.communicate(timeout=8)
+            self.assertEqual(owner.returncode, 0, error)
+        frame = self._receipt()
+        with patch.object(store_layout, 'production_root', return_value=self.root):
+            selection = owner_start.StartSelection.checked(self.root, arm.store, arm.project)
+            witness = owner_start.ChildEpochWitness(arm.root, arm.lock, arm.store, arm.project, arm.owner)
+            wrong_project = replace(witness, project=str(uuid4()))
+            with self.assertRaisesRegex(owner_start.StartupRefused, 'retirement-unproved'):
+                owner_start.retain_child_retirement(selection, frame, wrong_project)
+            self.assertEqual(self._receipt(), frame)
 
     def test_owner_retention_failure_preserves_prior_receipt(self):
         from relay_engine import owner_start
