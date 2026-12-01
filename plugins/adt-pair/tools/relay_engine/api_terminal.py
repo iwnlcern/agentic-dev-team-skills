@@ -9,11 +9,14 @@ import json
 import secrets
 import threading
 import time
+from typing import TYPE_CHECKING
 
-from relay_engine import api_compose, api_definitions as d, api_protocol, api_wire, jcs, operator_terminal
+from relay_engine import api_compose, api_definitions as d, jcs, operator_terminal
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
-from relay_engine.api_submit import ServiceContext
+
+if TYPE_CHECKING:
+    from relay_engine.api_submit import ServiceContext
 
 
 _CHALLENGE = 'operator.terminal-challenge'
@@ -22,27 +25,6 @@ _LIFETIME_NS = 120_000_000_000
 _MAX_OUTSTANDING = 16
 _TYPES = (('TerminalArgsBase64', 10240), ('TerminalSignatureBase64', 1024),
           ('TerminalResultBase64', 65536))
-
-
-@dataclass(frozen=True)
-class TerminalRegistrationContext(ServiceContext):
-    """Supply the running service's dispatcher to its trusted port factories."""
-    dispatch: Callable
-
-    def dispatch_terminal(self, operation: str, principal: OperatorPrincipal,
-                          args: Mapping) -> Mapping | ComponentRefusal:
-        connected = self.dispatch(api_protocol.initial_connection_state(), api_wire.ApiRequest(
-            '1', 'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}))
-        if connected.state.phase != 'connected':
-            return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
-        response = self.dispatch(connected.state, api_wire.ApiRequest('2', operation, args),
-                                 principal=principal).response
-        if 'error' in response:
-            error = response['error']
-            cause = dict(error['cause'])
-            kind = cause.pop('kind')
-            return ComponentRefusal(error['code'], kind, cause or None)
-        return response['result']
 
 
 class TerminalActs:

@@ -10874,7 +10874,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/api_service.py",
-    "sha256": "e88ae51690b2c9815ebb7119036edc501df03dd7189f75189ca9ab98d9d29171",
+    "sha256": "f0a4635ce718ce341ce5601ec98a585c55b2a1ea9171f3d10099dd428057c54d",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -10904,7 +10904,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/api_terminal.py",
-    "sha256": "d123b619d29798c5a9280491fe8c82bf84c605f8e7fe8ea2ff9bb1c6d563f140",
+    "sha256": "8b70aae8c98368f671487511881317c4a67ddb0d15f8b3c0330c09840213eeb3",
     "source": "tools/relay_engine/api_terminal.py"
   },
   {
@@ -22190,7 +22190,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/api_service.py",
-    "sha256": "e88ae51690b2c9815ebb7119036edc501df03dd7189f75189ca9ab98d9d29171",
+    "sha256": "f0a4635ce718ce341ce5601ec98a585c55b2a1ea9171f3d10099dd428057c54d",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -22220,7 +22220,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/api_terminal.py",
-    "sha256": "d123b619d29798c5a9280491fe8c82bf84c605f8e7fe8ea2ff9bb1c6d563f140",
+    "sha256": "8b70aae8c98368f671487511881317c4a67ddb0d15f8b3c0330c09840213eeb3",
     "source": "tools/relay_engine/api_terminal.py"
   },
   {
@@ -33410,7 +33410,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/api_service.py",
-    "sha256": "e88ae51690b2c9815ebb7119036edc501df03dd7189f75189ca9ab98d9d29171",
+    "sha256": "f0a4635ce718ce341ce5601ec98a585c55b2a1ea9171f3d10099dd428057c54d",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -33440,7 +33440,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/api_terminal.py",
-    "sha256": "d123b619d29798c5a9280491fe8c82bf84c605f8e7fe8ea2ff9bb1c6d563f140",
+    "sha256": "8b70aae8c98368f671487511881317c4a67ddb0d15f8b3c0330c09840213eeb3",
     "source": "tools/relay_engine/api_terminal.py"
   },
   {
