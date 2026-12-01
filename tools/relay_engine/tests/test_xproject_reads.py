@@ -188,7 +188,9 @@ class ForeignInboxTests(admission._SubmitServiceFixture, unittest.TestCase):
 
         key_id, secret = self.writer.submit(
             Q, Job(provision, frozenset({self.writer.ledger_file(Q)}))).value
-        sessions = api_sessions.SessionService(self.writer, lambda: 21000, project_id=Q)
+        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
+            store_layout.add_key_route(catalogue, key_id, Q, 20000)
+        sessions = api_sessions.SessionService(self.writer, lambda: 21000)
         response = sessions.run('session.sign-in', dict(
             key_id=key_id, key_secret=secret, host='codex', host_session_id='remote',
             operation_key='fixture-session'), None)
