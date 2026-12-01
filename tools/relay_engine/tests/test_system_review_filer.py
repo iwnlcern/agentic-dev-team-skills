@@ -212,6 +212,104 @@ class TestSystemReviewFiler(fixture.Store):
         self.assertTrue(self.conn.execute("SELECT body FROM bodies").fetchall())
         self.conn.rollback()
 
+    def test_run_sender_check_public_seam(self):
+        run = submit.run_sender_check
+        calls = []
+        before = self.counts()
+        stale = errors.error_for("E-STORE-BUSY")
+
+        def reader(conn):
+            calls.append(conn.execute("SELECT count(*) FROM seats").fetchone())
+            self.assertIn(conn, submit._CHECK_FRAMES)
+
+        def writer(conn):
+            conn.execute("INSERT INTO caller_marks VALUES ('not allowed')")
+
+        def refuses(conn):
+            raise stale
+
+        def closes(conn):
+            conn.close()
+
+        def installed(action, table, *_):
+            if action == sqlite3.SQLITE_READ and table == "bundles":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        checked = replace(self.review_ctx, sender_check=reader)
+
+        def check_restored(callback):
+            self.assertNotIn(self.conn, submit._CHECK_FRAMES)
+            with closing(self.conn.cursor()) as cursor:
+                if callback is None:
+                    self.assertEqual(cursor.execute("SELECT count(*) FROM bundles").fetchone(),
+                                     (before["bundles"],))
+                else:
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        cursor.execute("SELECT count(*) FROM bundles")
+
+        self.conn.set_authorizer(installed)
+        self.addCleanup(self.conn.set_authorizer, None)
+        self.denied(lambda: run(self.conn, checked, restore_authorizer=None),
+                    "E-SYSTEM-REVIEW-REFUSED")
+        check_restored(installed)
+        self.assertEqual(calls, [])
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.denied(lambda: run(self.conn, self.review_ctx, restore_authorizer=None),
+                    "E-SYSTEM-REVIEW-REFUSED")
+        check_restored(installed)
+        self.assertEqual(calls, [])
+        self.conn.set_authorizer(None)
+
+        def preflight_refuses(connection=self.conn):
+            self.denied(lambda: run(connection, checked, restore_authorizer=None),
+                        "E-SYSTEM-REVIEW-REFUSED")
+
+        preflight_refuses(submit.local_guarded(self.conn))
+        with submit.read_guard(self.conn):
+            preflight_refuses()
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute("SELECT body FROM bodies").fetchall()
+        with submit._hook_frame(self.conn, self.review_ctx, "public-check-test"):
+            preflight_refuses()
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute("SELECT body FROM bodies").fetchall()
+        submit._run_sender_check(self.conn, replace(
+            self.review_ctx, sender_check=lambda conn: preflight_refuses(conn)))
+        self.assertEqual(calls, [])
+        check_restored(None)
+
+        for callback in (None, installed):
+            with self.subTest(callback=callback):
+                self.conn.set_authorizer(callback)
+                run(self.conn, checked, restore_authorizer=callback)
+                check_restored(callback)
+                self.assertTrue(self.conn.in_transaction)
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "not authorized"):
+                    run(self.conn, replace(checked, sender_check=writer),
+                        restore_authorizer=callback)
+                check_restored(callback)
+                self.assertTrue(self.conn.in_transaction)
+                with self.assertRaises(errors.EngineError) as caught:
+                    run(self.conn, replace(checked, sender_check=refuses),
+                        restore_authorizer=callback)
+                self.assertIs(caught.exception, stale)
+                check_restored(callback)
+                self.assertTrue(self.conn.in_transaction)
+        self.conn.set_authorizer(None)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.conn.execute("SELECT value FROM caller_marks").fetchall(), [])
+        self.conn.rollback()
+
+        with closing(sqlite3.connect(":memory:")) as closed_by_check:
+            closed_by_check.execute("BEGIN")
+            with self.assertRaisesRegex(sqlite3.ProgrammingError,
+                                        "the sender check closed the store connection"):
+                run(closed_by_check, replace(checked, sender_check=closes),
+                    restore_authorizer=None)
+            self.assertNotIn(closed_by_check, submit._CHECK_FRAMES)
+
     def test_review_filer_refuses_unknown_or_foreign_bundle(self):
         self.conn.execute("BEGIN IMMEDIATE")
         before = self.counts()

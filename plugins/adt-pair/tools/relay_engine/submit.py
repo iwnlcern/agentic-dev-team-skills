@@ -586,6 +586,29 @@ def _run_sender_check(conn, ctx):
         _CHECK_FRAMES.pop(conn, None)
 
 
+def run_sender_check(conn, ctx, *, restore_authorizer) -> None:
+    """Run the caller's check under Engine's read-only frame in a raw transaction."""
+    def refused(reason):
+        return errors.error_for("E-SYSTEM-REVIEW-REFUSED", reason=reason)
+
+    if (not isinstance(conn, sqlite3.Connection) or conn in _READ_GUARDS
+            or conn in _HOOK_FRAMES or conn in _CHECK_FRAMES):
+        raise refused("the sender check requires a raw connection outside guards and hooks")
+    if _transaction_state(conn) != "active":
+        raise refused("the sender check requires an open transaction")
+    if ctx.sender_check is None:
+        raise refused("the caller context must carry a sender check")
+    if restore_authorizer is not None and not callable(restore_authorizer):
+        raise refused("the caller must supply its authorizer callback or None")
+
+    try:
+        _run_sender_check(conn, ctx)
+    finally:
+        # A closed connection has no authorizer to restore. Keep the check's fault.
+        if _transaction_state(conn) != "closed":
+            conn.set_authorizer(restore_authorizer)
+
+
 def replay_in_snapshot(conn, ctx, data) -> Admitted | None:
     """Check the current sender and replay key in the caller's open transaction."""
     if not conn.in_transaction:
