@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from relay_engine import cli, client, migrate, reconcile
-from relay_engine.envelope import parse_draft
+from relay_engine.envelope import body_sha256, parse_draft
 from relay_engine.ledger import admit, init_schema
 from relay_engine.paths import Root, ensure_engine_dir
 from relay_engine.render import render_relay
@@ -109,7 +109,7 @@ class TestReconcile(unittest.TestCase):
                             "ix_projection_events_relay_seq_event" in detail
                             for detail in details), details)
 
-    def test_status_answer_unchanged(self):
+    def test_status_non_projection_fields_unchanged(self):
         def add(suffix):
             text = DRAFT.replace("reconcile-plan", f"reconcile-{suffix}")
             return admit(self.ledger, self.root, parse_draft(text), text.encode(), suffix)
@@ -123,18 +123,87 @@ class TestReconcile(unittest.TestCase):
                 (conflicted.seq, "conflict", "b" * 64, conflicted.rendered_path),
             ])
         state = {"state": "ready"}
-        self.assertEqual(reconcile.status(self.ledger, state), {
+        status = reconcile.status(self.ledger, state)
+        self.assertEqual(status.pop("projection_events"), [
+            {"target": "relay", "event": "conflict", "path": conflicted.rendered_path,
+             "digest": "b" * 64},
+        ])
+        self.assertEqual(status, {
             "daemon": state, "epoch": "active", "unadmitted": 0,
             "pending_renders": 2, "conflicts": 1,
-            "projection_events": [
-                {"target": "relay", "event": "rendered", "path": self.row.rendered_path,
-                 "digest": hashlib.sha256(DRAFT.encode()).hexdigest()},
-                {"target": "relay", "event": "repaired", "path": repaired.rendered_path,
-                 "digest": "a" * 64},
-                {"target": "relay", "event": "conflict", "path": conflicted.rendered_path,
-                 "digest": "b" * 64},
-            ],
         })
+
+    def _record_status_test_events(self, *rows):
+        self.ledger.executemany(
+            "INSERT INTO projection_events(relay_seq,target,event,digest,detail) "
+            "VALUES(?, ?, ?, ?, ?)", rows)
+
+    def test_status_projection_answer_bounded(self):
+        self._record_status_test_events(
+            (None, "index", "divergence", "a" * 64, None),
+            (None, "seats", "rendered", "b" * 64, None),
+            (None, "foreign-path", "conflict", "c" * 64, "foreign/old.md"),
+            (None, "index", "rendered", "d" * 64, None),
+            (None, "foreign-path", "repaired", "e" * 64, "foreign/latest.md"),
+        )
+
+        def render_more(first, stop):
+            for i in range(first, stop):
+                dispatch = f"reconcile-extra-{i}"
+                text = DRAFT.replace("reconcile-plan", dispatch)
+                row = admit(self.ledger, self.root, parse_draft(text), text.encode(), dispatch)
+                render_relay(self.ledger, self.root, row.seq)
+            return row, body_sha256(text.encode())
+
+        for first, stop in ((0, 12), (12, 32)):
+            with self.subTest(total=stop):
+                latest, digest = render_more(first, stop)
+                answer = reconcile.status(self.ledger, {"state": "ready"})
+                self.assertEqual(answer["projection_events"], [
+                    {"target": "seats", "event": "rendered", "path": "SEATS.md",
+                     "digest": "b" * 64},
+                    {"target": "index", "event": "rendered", "path": "INDEX.md",
+                     "digest": "d" * 64},
+                    {"target": "foreign-path", "event": "repaired", "path": "foreign/latest.md",
+                     "digest": "e" * 64},
+                    {"target": "relay", "event": "rendered", "path": latest.rendered_path,
+                     "digest": digest},
+                ])
+
+    def test_status_conflicts_count_whole_table(self):
+        self._record_status_test_events(
+            (self.row.seq, "relay", "conflict", "a" * 64, None),
+            (None, "index", "divergence", "b" * 64, None),
+            (None, "seats", "modified", "c" * 64, None),
+            (None, "index", "failed", "d" * 64, None),
+            (None, "seats", "rendered", "e" * 64, None),
+            (self.row.seq, "relay", "rendered", body_sha256(DRAFT.encode()), None),
+            (None, "index", "repaired", "f" * 64, None),
+        )
+        full = reconcile.projection_entries(self.ledger)
+        events = {"conflict", "divergence", "modified"}
+        expected = sum(entry["event"] in events for entry in full)
+        self.assertEqual(expected, 3)
+        answer = reconcile.status(self.ledger, {"state": "ready"})
+        self.assertEqual(answer["conflicts"], expected)
+        self.assertTrue(all(entry["event"] not in events for entry in answer["projection_events"]))
+
+    def test_status_bound_leaves_verify_full_history(self):
+        self._record_status_test_events(
+            (None, "index", "conflict", "a" * 64, None),
+            (None, "index", "rendered", "b" * 64, None),
+        )
+        history = reconcile.projection_entries(self.ledger)
+        answer = reconcile.status(self.ledger, {"state": "ready"})
+        verified = reconcile.verify(self.ledger, self.root)
+        self.assertIn({"target": "index", "event": "conflict", "path": "INDEX.md",
+                       "digest": "a" * 64}, verified["dispositions"])
+        self.assertFalse(verified["ok"])
+        self.assertEqual(reconcile.projection_entries(self.ledger), history)
+        self.assertEqual(answer["conflicts"], 1)
+        self.assertEqual([e for e in answer["projection_events"] if e["target"] == "index"], [
+            {"target": "index", "event": "rendered", "path": "INDEX.md", "digest": "b" * 64},
+        ])
 
     def test_active_reconcile_admits_no_hand_file(self):
         from relay_engine.tests.test_e2e_chain import RelayProcess, SOURCE_ROOT, _relay_body
