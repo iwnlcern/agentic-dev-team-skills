@@ -558,6 +558,10 @@ E-SUPERSEDED [policy]
   cause: the admission target has an applied supersession
   remedy: re-read the superseding ruling and admit against current authority
   explanation: admission cannot target authority replaced by an applied ruling
+E-SYSTEM-REVIEW-REFUSED [command]
+  cause: the system review request cannot be filed: {reason}
+  remedy: use a plain seat context and an open writer transaction, and name one reviewer and an existing local bundle
+  explanation: a system review request joins an existing bundle within the caller's writer transaction
 E-VERSION-MISMATCH [policy]
   cause: client identity (kit {client_kit}, fingerprint {client_fp}, install {client_install}) does not match daemon identity (kit {daemon_kit}, fingerprint {daemon_fp}, install {daemon_install})
   remedy: {remedy}

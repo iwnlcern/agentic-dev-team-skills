@@ -627,6 +627,110 @@ def file_system_relay(conn, ctx, data):
         return admitted
 
 
+def file_system_review_request(conn, ctx, *, bundle, to, subject, body_lines,
+                               restore_authorizer) -> Admitted:
+    """File one review in the caller's writer transaction without committing it."""
+    def refused(reason):
+        return errors.error_for("E-SYSTEM-REVIEW-REFUSED", reason=reason)
+
+    if (not isinstance(conn, sqlite3.Connection) or conn in _READ_GUARDS
+            or conn in _HOOK_FRAMES or conn in _CHECK_FRAMES):
+        raise refused("a raw writer connection outside guards and hooks is required")
+    try:
+        active = conn.in_transaction
+    except sqlite3.ProgrammingError:
+        active = False
+    if not active:
+        raise refused("an open writer transaction is required")
+    if any(value is not None for value in (
+            ctx.after_admit, ctx.after_stamp, ctx.after_rollback, ctx.sender_check, ctx.operator)):
+        raise refused("the caller context must not carry hooks, a sender check or an operator")
+    sender = ctx.sender
+    if sender.seat_id in schema.SPECIALS or not sender.seat_id or not sender.team_instance_id:
+        raise refused("the caller must be a real seat")
+    if restore_authorizer is not None and not callable(restore_authorizer):
+        raise refused("the caller must supply its authorizer callback or None")
+
+    def one_line(value):
+        return isinstance(value, str) and "\r" not in value and "\n" not in value
+
+    def address_error(reason):
+        return errors.error_for("E-ADDRESS", line=2, field="TO",
+                                value=header._display(to if isinstance(to, str) else ""), reason=reason)
+
+    if not one_line(to) or not to or "," in to:
+        raise address_error("exactly one address is required")
+    if not one_line(bundle) or not bundle:
+        raise refused("the request must name an existing bundle in the caller's project")
+    if not one_line(subject):
+        raise refused("the subject must be one line")
+    if not isinstance(body_lines, Sequence) or isinstance(body_lines, (str, bytes, bytearray)):
+        raise refused("the body must be a sequence of lines")
+    body_lines = tuple(body_lines)
+    if not all(one_line(line) for line in body_lines):
+        raise refused("each body line must be text without a line break")
+    try:
+        data = ("\n".join(("KIND: REVIEW", f"TO: {to}", f"BUNDLE: {bundle}",
+                           "NEEDS: review", f"SUBJECT: {subject}", "")) + "\n"
+                + "".join(line + "\n" for line in body_lines)).encode("utf-8")
+    except UnicodeEncodeError:
+        raise refused("the request must be UTF-8 text") from None
+    draft = header.parse(data)
+
+    with closing(conn.execute(
+        "SELECT 1 FROM seats s JOIN team_instances t ON t.id = s.team_instance_id"
+        " WHERE s.id = ? AND t.id = ? AND t.project_id = ?",
+        (sender.seat_id, sender.team_instance_id, sender.project_id),
+    )) as cursor:
+        if cursor.fetchone() is None:
+            raise refused("the caller must be a real seat in the named team and project")
+    with closing(conn.execute(
+        "SELECT 1 FROM bundles WHERE project_id = ? AND name = ?",
+        (sender.project_id, draft.bundle),
+    )) as cursor:
+        if cursor.fetchone() is None:
+            raise refused("the request must name an existing bundle in the caller's project")
+
+    system = SeatRef(SYSTEM, SYSTEM, SYSTEM, sender.team_instance_id, sender.project_id)
+    try:
+        recipient = ctx.directory.resolve(draft.to[0], system)
+    except header.AddressRefused as error:
+        raise address_error(error.reason) from None
+    if (recipient.project_id != sender.project_id or
+            not recipient.seat_id or recipient.seat_id in schema.SPECIALS):
+        raise address_error("the address must name a seat in the caller's project")
+
+    class ReviewDirectory:
+        def resolve(self, address, sender):
+            # Admission can only see the single, already resolved address.
+            if address != draft.to[0] or sender != system:
+                raise header.AddressRefused("not this review's checked address")
+            return recipient
+
+    internal = replace(ctx, sender=system, directory=ReviewDirectory(), git_state=None,
+                       after_admit_writes=frozenset(), hook_state=None)
+    now = ctx.now_ms()
+    conn.set_authorizer(None)
+    try:
+        conn.execute("SAVEPOINT engine_system_review").close()
+        try:
+            admitted = _admit(conn, internal, data, now, _system=True)
+            conn.execute("RELEASE engine_system_review").close()
+        except BaseException as error:
+            try:
+                conn.execute("ROLLBACK TO engine_system_review").close()
+                conn.execute("RELEASE engine_system_review").close()
+            except sqlite3.Error as cleanup:
+                error.add_note(f"system review savepoint cleanup failed: {cleanup}")
+            if (isinstance(error, sqlite3.Error)
+                    and getattr(error, "sqlite_errorcode", 0) & 0xff == sqlite3.SQLITE_READONLY):
+                raise refused("the connection is read-only") from error
+            raise
+        return admitted
+    finally:
+        conn.set_authorizer(restore_authorizer)
+
+
 _NOTICE_BY_EVENT = {
     (None, "held", None): "xproject-notice-held",
     ("allowed", "held", None): "xproject-notice-held-again",

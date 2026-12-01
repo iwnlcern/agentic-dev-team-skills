@@ -1,0 +1,188 @@
+"""Caller-owned transaction witnesses for the standalone system review filer."""
+
+from dataclasses import replace
+import sqlite3
+from unittest import mock
+
+from relay_engine import errors, submit
+from relay_engine.tests import test_submit as fixture
+
+
+class TestSystemReviewFiler(fixture.Store):
+    def setUp(self):
+        super().setUp()
+        self.submit(fixture.draft(bundle="review-bundle"))
+        submit._bundle(self.conn, fixture.FOREIGN, "foreign-only", self.now())
+        self.conn.commit()
+        self.conn.execute("CREATE TEMP TABLE caller_marks (value TEXT)")
+        self.review_ctx = self.ctx(git_state=None)
+
+    def file(self, *, conn=None, ctx=None, **overrides):
+        args = dict(bundle="review-bundle", to=fixture.IMPL.address,
+                    subject="Review requested", body_lines=("First line", "Second line"),
+                    restore_authorizer=None)
+        args.update(overrides)
+        return submit.file_system_review_request(
+            self.conn if conn is None else conn,
+            self.review_ctx if ctx is None else ctx, **args)
+
+    def denied(self, call, code=None):
+        with self.assertRaises(errors.EngineError) as caught:
+            call()
+        error = caught.exception
+        self.assertTrue(error.cause)
+        self.assertTrue(error.remedy)
+        if code is not None:
+            self.assertEqual(error.code, code)
+
+    def test_review_filer_files_in_caller_transaction(self):
+        for end in ("ROLLBACK", "COMMIT"):
+            with self.subTest(end=end):
+                before = self.counts()
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    result = self.file()
+                    self.assertIsInstance(result, submit.Admitted)
+                    row = self.relay(result.relay_id)
+                    self.assertEqual((row["kind"], row["needs"], row["subject"], row["parent_id"]),
+                                     ("REVIEW", "review", "Review requested", None))
+                    self.assertEqual((row["sender_seat_id"], row["sender_special"],
+                                      row["team_instance_id"], row["project_id"]),
+                                     (None, "system", fixture.PLANNER.team_instance_id, fixture.PROJECT))
+                    self.assertEqual((row["handle"], row["created_at"]),
+                                     (result.handle, result.created_at_ms))
+                    self.assertEqual(self.conn.execute(
+                        "SELECT name FROM bundles WHERE id = ?", (row["bundle_id"],)).fetchone(),
+                        ("review-bundle",))
+                    self.assertEqual(self.conn.execute(
+                        "SELECT seat_id, special, role FROM recipients WHERE relay_id = ?",
+                        (result.relay_id,)).fetchall(), [(fixture.IMPL.seat_id, None, "to")])
+                    self.assertEqual(self.conn.execute(
+                        "SELECT body FROM bodies WHERE relay_id = ?", (result.relay_id,)).fetchone(),
+                        (b"First line\nSecond line\n",))
+                    self.assertEqual(self.counts()["bundles"], before["bundles"])
+                    self.assertTrue(self.conn.in_transaction)
+                except BaseException:
+                    self.conn.execute("ROLLBACK")
+                    raise
+                self.conn.execute(end)
+                kept = self.conn.execute("SELECT id FROM relays WHERE id = ?",
+                                         (result.relay_id,)).fetchone()
+                self.assertEqual(kept is not None, end == "COMMIT")
+
+    def test_review_filer_refusals(self):
+        ctx = self.review_ctx
+        def noop(*args):
+            return None
+        operator = submit.OperatorPrincipal("page")
+        self.denied(self.file)
+        self.assertFalse(self.conn.in_transaction)
+        self.conn.execute("BEGIN IMMEDIATE")
+        before = self.counts()
+        cases = {
+            "wrapped": dict(conn=submit.local_guarded(self.conn)),
+            "hook": dict(ctx=replace(ctx, after_admit=noop)),
+            "stamp": dict(ctx=replace(ctx, after_stamp=noop)),
+            "rollback": dict(ctx=replace(ctx, after_admit=noop, after_rollback=noop)),
+            "sender check": dict(ctx=replace(ctx, sender_check=noop)),
+            "operator": dict(ctx=replace(ctx, operator=operator)),
+            "special sender": dict(ctx=replace(ctx, sender=fixture.SEATS["operator"])),
+            "multiline subject": dict(subject="Subject\nSecond line"),
+            "multiline body item": dict(body_lines=("First line\rSecond line",)),
+            "several recipients": dict(to=f"{fixture.IMPL.address}, {fixture.OTHER.address}"),
+            "foreign recipient": dict(to=fixture.FOREIGN.address),
+            "special recipient": dict(to="operator"),
+            "unknown recipient": dict(to="missing.planner"),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name):
+                code = "E-ADDRESS" if name in {
+                    "foreign recipient", "special recipient", "unknown recipient"} else None
+                self.denied(lambda: self.file(**kwargs), code)
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.counts(), before)
+        with submit.read_guard(self.conn):
+            self.denied(self.file)
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute("SELECT body FROM bodies").fetchall()
+        ran = []
+        def check(conn):
+            ran.append(conn)
+            self.denied(lambda: self.file(conn=conn))
+        submit._run_sender_check(self.conn, replace(ctx, sender_check=check))
+        self.assertEqual(ran, [self.conn])
+        with submit._hook_frame(self.conn, ctx, "review-filer-test"):
+            self.denied(self.file)
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.conn.execute("SELECT body FROM bodies").fetchall()
+        with self.subTest(case="raw query-only connection"):
+            self.conn.execute("PRAGMA query_only = ON")
+            try:
+                self.denied(self.file, "E-SYSTEM-REVIEW-REFUSED")
+                self.assertTrue(self.conn.in_transaction)
+            finally:
+                self.conn.execute("PRAGMA query_only = OFF")
+        self.assertEqual(self.counts(), before)
+        self.conn.execute("INSERT INTO caller_marks VALUES ('caller is usable')")
+        self.conn.commit()
+
+    def test_review_filer_failure_keeps_caller_usable(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute("INSERT INTO caller_marks VALUES ('before')")
+        before = self.counts()
+        real_admit = submit._admit
+        failure = errors.error_for("E-ADDRESS", line=2, field="TO",
+                                   value=fixture.IMPL.address, reason="injected after admission")
+        def write_then_fail(*args, **kwargs):
+            real_admit(*args, **kwargs)
+            self.assertEqual(self.counts()["relays"], before["relays"] + 1)
+            raise failure
+        with mock.patch.object(submit, "_admit", side_effect=write_then_fail):
+            self.denied(self.file, "E-ADDRESS")
+        self.assertEqual(self.counts(), before)
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.execute("INSERT INTO caller_marks VALUES ('after')")
+        self.conn.commit()
+        self.assertEqual(self.conn.execute(
+            "SELECT value FROM caller_marks ORDER BY rowid").fetchall(), [("before",), ("after",)])
+
+    def test_review_filer_restores_authorizer(self):
+        def authorizer(action, table, *_):
+            if action == sqlite3.SQLITE_INSERT and table == "relays":
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_READ and table == "bodies":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.set_authorizer(authorizer)
+        self.addCleanup(self.conn.set_authorizer, None)
+        self.file(restore_authorizer=authorizer)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.conn.execute("SELECT body FROM bodies").fetchall()
+        self.denied(lambda: self.file(subject="Bad\nsubject", restore_authorizer=authorizer))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.conn.execute("SELECT body FROM bodies").fetchall()
+        failure = errors.error_for("E-ADDRESS", line=2, field="TO",
+                                   value=fixture.IMPL.address, reason="injected inside savepoint")
+        with mock.patch.object(submit, "_admit", side_effect=failure):
+            self.denied(lambda: self.file(restore_authorizer=authorizer), "E-ADDRESS")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.conn.execute("SELECT body FROM bodies").fetchall()
+        self.conn.set_authorizer(None)
+        self.file(restore_authorizer=None)
+        self.assertTrue(self.conn.execute("SELECT body FROM bodies").fetchall())
+        self.conn.rollback()
+
+    def test_review_filer_refuses_unknown_or_foreign_bundle(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        before = self.counts()
+        bundles = self.conn.execute("SELECT * FROM bundles ORDER BY id").fetchall()
+        for name in ("absent", "foreign-only"):
+            with self.subTest(bundle=name):
+                self.denied(lambda: self.file(bundle=name))
+                self.assertEqual(self.counts(), before)
+                self.assertEqual(
+                    self.conn.execute("SELECT * FROM bundles ORDER BY id").fetchall(), bundles)
+                self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
