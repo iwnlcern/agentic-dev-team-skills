@@ -462,6 +462,15 @@ strings.register_inventory(_SUBMIT_TEXT, {
 })
 
 
+strings.register_inventory({
+    "error-system-review-refused-cause": "the system review request cannot be filed: {reason}",
+    "error-system-review-refused-remedy": "use a plain seat context and an open writer transaction, and name one reviewer and an existing local bundle",
+    "error-system-review-refused-explain": "a system review request joins an existing bundle within the caller's writer transaction",
+}, {
+    ("error-system-review-refused-cause", "reason"): _is_reason,
+})
+
+
 # Admission-hook values are type identities only, never exception messages.
 def _is_hook_name(value):
     return (isinstance(value, str) and 0 < len(value) <= 256 and
@@ -856,6 +865,7 @@ ERRORS = {
     "E-ADMISSION-UNKNOWN": _spec("admission-unknown", "integrity"),
     "E-STORE-BUSY": _spec("store-busy", "integrity"),
     "E-SUBMISSION-KEY-REUSED": _spec("submission-key-reused", "integrity"),
+    "E-SYSTEM-REVIEW-REFUSED": _spec("system-review-refused", "command"),
     "E-SENDER-NOT-CURRENT": _spec("sender-not-current", "policy"),
     "E-DRAFT-SHAPE": _spec("draft-shape", "integrity"),
     "no-top-seat": _spec("no-top-seat", "command"),
@@ -1230,11 +1240,16 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
             ("already_bound", "open_new_connection"),
             ("not_operator", "use_operator_surface"),
             ("not_asking_seat", "withdraw_own_item"),
+            ("session_replaced", "sign_in_again"),
+            ("team_closed", "ask_top_seat"),
         )),
         ("E_API_CONFLICT", "conflict", "ApiConflictCause", (
             ("operation_key_reused", "use_new_operation_key"),
             ("submission_key_reused", "use_new_submission_key"),
             ("settings_revision_stale", "reload_settings"),
+            ("claim_held", "reread_deliverable"),
+            ("claim_not_held", "reread_deliverable"),
+            ("not_a_recipient", "resend_valid_request"),
         )),
         ("E_QUEUE_STATE", "conflict", "ApiQueueStateCause", (
             ("revision_mismatch", "refresh_item"),

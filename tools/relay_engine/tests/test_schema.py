@@ -839,13 +839,71 @@ PLATFORM_COLUMNS = {
     "seats": ["id", "team_instance_id", "role", "state"],
     "seat_occupants": ["id", "seat_id", "key_id", "key_verifier", "issued_at", "ended_at"],
     "seat_sessions": ["id", "seat_id", "occupant_id", "host", "host_session_id", "generation",
-                      "signed_in_at", "last_seen_at", "ended_at"],
+                      "signed_in_at", "last_seen_at", "ended_at",
+                      "doorbell_state", "doorbell_reason", "doorbell_at"],
     "mutation_receipts": ["principal_kind", "principal_id", "operation", "operation_key",
                           "request_digest", "result", "committed_at"],
 }
 # Exclusive arcs (v3-engine/SITREP-pair-planner-20261104-074637.md Q1): column prefix, specials.
 ARCS = {"relays": ("sender_", {"operator", "system"}), "recipients": ("", {"operator"}),
         "refusals": ("", {"operator", "system"}), "bundles": ("opened_by_", {"operator", "system"})}
+
+
+class TestDeliverySchema(Store):
+    def test_doorbell_columns_checks(self):
+        conn = self.connect()
+        conn.execute(
+            "INSERT INTO seat_sessions (id, seat_id, occupant_id, host, host_session_id,"
+            " generation, signed_in_at, last_seen_at) VALUES ('s', 's-a', 'o1', 'codex', 'h', 1, 1, 1)")
+        update = "UPDATE seat_sessions SET doorbell_state=?, doorbell_reason=?, doorbell_at=? WHERE id='s'"
+        valid = [(None, None, None), ('armed', None, 0), ('armed', 'backlog', 1),
+                 ('unavailable', 'monitor-tool', 1)]
+        valid.extend(('off', reason, 2) for reason in (
+            'window-gone', 'stood-down', 'project-closed', 'replaced',
+            'version-refused', 'session-not-current', 'new-conversation'))
+        for triple in valid:
+            with self.subTest(valid=triple):
+                conn.execute(update, triple).close()
+                self.assertEqual(conn.execute(
+                    "SELECT doorbell_state, doorbell_reason, doorbell_at FROM seat_sessions WHERE id='s'"
+                ).fetchone(), triple)
+        for triple in ((None, 'backlog', None), (None, None, 1),
+                       ('armed', None, None), ('armed', None, -1), ('armed', 'monitor-tool', 1),
+                       ('unavailable', None, 1), ('unavailable', 'backlog', 1),
+                       ('off', None, 1), ('off', 'backlog', 1), ('unknown', None, 1)):
+            with self.subTest(invalid=triple):
+                self.refused(conn, update, triple)
+        self.relay(conn, 'r', 1)
+        recipient = ("INSERT INTO recipients (relay_id, seat_id, role, delivered_generation)"
+                     " VALUES ('r','s-b','to',?)")
+        self.refused(conn, recipient, (0,))
+        conn.execute(recipient, (1,)).close()
+
+    def test_pre_delivery_store_refused(self):
+        old_tables = tuple(
+            re.sub(r"^    doorbell_state[\s\S]*?(?=^    UNIQUE \(seat_id, generation\),)", "",
+                   sql, flags=re.M) if "CREATE TABLE IF NOT EXISTS seat_sessions " in sql else
+            re.sub(r"^    delivered_generation[^\n]*\n", "", sql, flags=re.M)
+            if "CREATE TABLE IF NOT EXISTS recipients " in sql else sql
+            for sql in schema._TABLES)
+        conn = self.connect(init=False)
+        with mock.patch.object(schema, "_TABLES", old_tables):
+            schema.init_v3(conn)
+        for table, fields in (('seat_sessions', {'doorbell_state', 'doorbell_reason', 'doorbell_at'}),
+                              ('recipients', {'delivered_generation'})):
+            with self.subTest(table=table):
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                self.assertTrue(columns.isdisjoint(fields))
+        before = self.objects(conn)
+        digest, = conn.execute("SELECT ddl_sha256 FROM schema_version").fetchone()
+        with self.assertRaises(errors.EngineError) as caught:
+            schema.init_v3(conn)
+        self.assertEqual(caught.exception.code, "E-SCHEMA-MISMATCH")
+        self.assertNotEqual(schema.ddl_digest(), digest, caught.exception.params["found"])
+        self.assertEqual(caught.exception.params["found"],
+                         f"v3 schema version {schema.SCHEMA_V3} with other table definitions")
+        self.assertEqual((self.objects(conn), conn.execute(
+            "SELECT ddl_sha256 FROM schema_version").fetchone()), (before, (digest,)))
 
 
 class TestPlatform(Store):

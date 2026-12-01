@@ -60,7 +60,9 @@ class ComponentRefusal:
 
 
 PLATFORM_SESSION_OPERATIONS = frozenset({'session.sign-in', 'session.resume', 'session.end'})
-CLEARING_AUTH_CAUSES = frozenset({'key_replaced', 'seat_stood_down', 'session_not_current'})
+CLEARING_AUTH_CAUSES = frozenset({
+    'key_replaced', 'seat_stood_down', 'session_not_current', 'session_replaced', 'team_closed',
+})
 
 
 @dataclass(frozen=True, slots=True)

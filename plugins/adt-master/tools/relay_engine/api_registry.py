@@ -296,6 +296,7 @@ def compile_registry(definitions: d.DefinitionGraph, handlers: Mapping[str, Call
                 or op.effect not in {'connection_metadata', 'pure_observation',
                                      'session_write', 'connection_binding', 'relay_admission',
                                      'catalogue_write', 'relay_open', 'settings_write',
+                                     'delivery_state', 'delivery_mark',
                                      'operator_challenge', 'operator_confirmed_act'}
                 or op.retry not in {'read_repeat', 'operation_key', 'submission_key', 'none'}
                 or op.browser_get not in {'connect', 'schema', 'none'} | queue_get_routes

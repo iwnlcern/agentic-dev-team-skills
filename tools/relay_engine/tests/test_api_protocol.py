@@ -538,7 +538,8 @@ class TestComponentDispatch(unittest.TestCase):
             self.assertEqual(self.call().response['error']['cause']['kind'], 'handler_fault')
 
     def test_clearing_auth_causes_clear_binding_from_any_component(self):
-        for kind in ('key_replaced', 'seat_stood_down', 'session_not_current'):
+        for kind in ('key_replaced', 'seat_stood_down', 'session_not_current',
+                     'session_replaced', 'team_closed'):
             with self.subTest(kind=kind):
                 self.answers['beta.read'] = self.p.ComponentRefusal('E_API_AUTH', kind)
                 result = self.call()

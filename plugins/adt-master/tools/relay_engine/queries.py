@@ -23,7 +23,7 @@ import secrets
 import stat
 import sqlite3
 import threading
-from typing import Callable, NamedTuple, Sequence
+from typing import Callable, Literal, NamedTuple, Sequence
 
 from relay_engine import addresses
 from relay_engine import errors
@@ -344,7 +344,7 @@ def _read_in_transaction(conn, relay_id, seat_id, at_ms, meta, foreign_release):
     read_state = None
     if meta:
         read_state = conn.execute(
-            "SELECT " + party_sql() + ", role, delivered_at, opened_at, answered_by"
+            "SELECT " + party_sql() + ", role, delivered_at, delivered_generation, opened_at, answered_by"
             " FROM recipients"
             " WHERE relay_id = ? ORDER BY rowid", (relay_id,)).fetchall()
     return _project_read_result(conn, row, seats, unopened, meta, read_state)
@@ -374,9 +374,9 @@ def _project_read_result(conn, row, seats, unopened, meta, read_state):
             "digests": {"body_sha256": row[9], "meta_sha256": row[10]},
             "edges": points_to(conn, relay_id),
             "read_state": [
-                {"seat": seat, "role": role, "delivered_at": delivered, "opened_at": opened,
-                 "answered_by": answered}
-                for seat, role, delivered, opened, answered in read_state],
+                {"seat": seat, "role": role, "delivered_at": delivered,
+                 "delivered_generation": generation, "opened_at": opened, "answered_by": answered}
+                for seat, role, delivered, generation, opened, answered in read_state],
             "git_state": _git_state(conn, row[11]),
         }
     repository = None
@@ -419,7 +419,7 @@ def foreign_read(turn, relay_id: str, reader: ForeignReader, at_ms: int, *, rele
     if held_relays.mark_opened(conn, relay_id, reader.project_id, reader.seat_id, at_ms):
         opened_at = at_ms
     parties = [(reader.seat_id, role)]
-    read_state = [(reader.seat_id, role, delivered_at, opened_at, None)] if meta else None
+    read_state = [(reader.seat_id, role, delivered_at, None, opened_at, None)] if meta else None
     return _project_read_result(conn, row, parties, [], meta, read_state)
 
 
@@ -562,11 +562,38 @@ def unopened_in_lineage(conn, relay_id, seat_id) -> list[tuple[str, int]]:
     return [(rid, rows[rid]) for rid in reversed(walk) if rid in rows]
 
 
-def mark_delivered(conn, relay_id, seat_id, at_ms):
-    """The delivery path's mark; a CC row is never delivered (DD § 4)."""
-    conn.execute("UPDATE recipients SET delivered_at = ? WHERE relay_id = ? AND " + party_sql()
-                 + " = ? AND role = 'to' AND delivered_at IS NULL", (at_ms, relay_id, seat_id))
-    conn.commit()
+def mark_delivered_step(conn, relay_id: str, seat_id: str, generation: int,
+                        at_ms: int) -> Literal["first", "reoffer", "repeat", "stale"]:
+    """Record this generation in the caller's write transaction, preserving first delivery."""
+    if not conn.in_transaction:
+        raise ValueError("delivery step needs an open write transaction")
+    target = "relay_id = :relay AND " + party_sql() + " = :seat AND role = 'to'"
+    params = {"relay": relay_id, "seat": seat_id, "gen": generation, "at": at_ms}
+    row = conn.execute("SELECT delivered_at, delivered_generation FROM recipients WHERE " + target,
+                       params).fetchone()
+    if row is None:
+        raise ValueError("no TO row for the seat on this relay")
+    delivered_at, previous = row
+    if previous is not None and previous >= generation:
+        return "repeat" if previous == generation else "stale"
+    conn.execute("UPDATE recipients SET delivered_at = coalesce(delivered_at, :at),"
+                 " delivered_generation = :gen WHERE " + target
+                 + " AND (delivered_generation IS NULL OR delivered_generation < :gen)", params)
+    return "first" if delivered_at is None else "reoffer"
+
+
+def mark_delivered(conn, relay_id, seat_id, generation, at_ms):
+    """Commit the delivery step, as the standalone delivery path used to."""
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        mark_delivered_step(conn, relay_id, seat_id, generation, at_ms)
+        conn.commit()
+    except BaseException:
+        if own_transaction and conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def mark_opened(conn, relay_id, seat_id, at_ms):
@@ -826,6 +853,16 @@ def end_session_step(conn, session_id: str, end_ms: int) -> None:
         raise ValueError("session step needs an open transaction")
     cursor = conn.execute("UPDATE seat_sessions SET ended_at = ? WHERE id = ?"
                           " AND ended_at IS NULL", (end_ms, session_id))
+    if cursor.rowcount != 1:
+        raise ValueError("no open session %s" % session_id)
+
+
+def set_doorbell_state_step(conn, session_id: str, state: str, reason: str | None,
+                            at_ms: int) -> None:
+    """Set doorbell columns only on an open session, without committing."""
+    cursor = conn.execute("UPDATE seat_sessions SET doorbell_state = ?, doorbell_reason = ?,"
+                          " doorbell_at = ? WHERE id = ? AND ended_at IS NULL",
+                          (state, reason, at_ms, session_id))
     if cursor.rowcount != 1:
         raise ValueError("no open session %s" % session_id)
 
@@ -1191,6 +1228,72 @@ class DoorbellCondition(NamedTuple):
     handle: int
     created_at_ms: int
     seat_address: str | None
+
+
+class DeliverableRow(NamedTuple):
+    relay_id: str
+    handle: int
+    kind: str
+    created_at_ms: int
+    sender_address: str | None
+    subject: str
+    reoffer: bool
+
+
+class DeliverablePage(NamedTuple):
+    rows: list[DeliverableRow]
+    more: int
+    newest_handle: int | None
+    held: int | None
+
+
+def deliverable_page(conn, seat_id: str, generation: int, limit: int, *,
+                     after_handle: int | None = None,
+                     exclude: frozenset[str] = frozenset()) -> DeliverablePage:
+    """Read the page and its bounds from one snapshot without marking delivery."""
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit is a positive integer")
+    if after_handle is not None and (type(after_handle) is not int or after_handle < 0):
+        raise ValueError("after_handle is an integer of at least zero")
+    if any(not isinstance(relay_id, str) for relay_id in exclude):
+        raise ValueError("excluded relay ids must be strings")
+
+    params = {"seat": seat_id, "gen": generation, "after": after_handle, "limit": limit}
+    scope = (" WHERE " + party_sql("c.") + " = :seat AND c.role = 'to' AND c.opened_at IS NULL"
+             " AND (c.delivered_at IS NULL OR c.delivered_generation < :gen)")
+    eligible = "(:after IS NULL OR r.handle > :after)"
+    if exclude:
+        bindings = []
+        for i, relay_id in enumerate(sorted(exclude)):
+            name = "excluded_%d" % i
+            params[name] = relay_id
+            bindings.append(":" + name)
+        eligible += " AND r.id NOT IN (" + ", ".join(bindings) + ")"
+    source = " FROM recipients c JOIN relays r ON r.id = c.relay_id"
+
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        raw = conn.execute(
+            "SELECT r.id, r.handle, r.kind, r.created_at, r.subject, c.delivered_at IS NOT NULL,"
+            " ti.name, r.sender_role, ti.closed_at, r.sender_special"
+            + source + " LEFT JOIN team_instances ti ON ti.id = r.team_instance_id"
+            + scope + " AND " + eligible + " ORDER BY r.handle LIMIT :limit", params).fetchall()
+        count, newest, held = conn.execute(
+            "SELECT count(CASE WHEN " + eligible + " THEN 1 END),"
+            " max(CASE WHEN " + eligible + " THEN r.handle END),"
+            " count(CASE WHEN r.handle <= :after THEN 1 END)" + source + scope, params).fetchone()
+    finally:
+        if own_snapshot and conn.in_transaction:
+            conn.execute("ROLLBACK")
+    rows = []
+    for relay_id, handle, kind, at_ms, subject, reoffer, name, role, closed_at, special in raw:
+        address = special
+        if address is None and name is not None and role is not None and closed_at is None:
+            address = addresses.render(addresses.Address(team=name, role=role))
+        rows.append(DeliverableRow(relay_id, handle, kind, at_ms, address, subject, bool(reoffer)))
+    return DeliverablePage(rows, count - len(rows), newest, None if after_handle is None else held)
 
 
 def operator_questions(conn, project_id: str, after_handle: int, limit: int) -> list[QuestionRow]:
