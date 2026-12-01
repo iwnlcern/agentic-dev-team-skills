@@ -1,14 +1,20 @@
 """Approval claims and reviewer verification, using admission metadata only."""
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from . import approvals, errors, header, queries, refs, restore_cancel, strings, submit
 
-CLAIM_KINDS = ('design', 'plan')
+WAIVABLE_KINDS = ('design', 'plan')
+CLAIM_KINDS = (*WAIVABLE_KINDS, 'implementation', 'merge')
 CLAIM_CHECKS = {
     'design': ('approval names this exact document digest',
                'quoted operator answers match the operator relays'),
     'plan': ('approval names this exact plan digest and lineage',
              'independent completeness search with a known-positive control'),
+    'implementation': ("the named tests ran at the reported head (their logs and head match), "
+                       "and one claim spot-checked by the reviewer's own probe",),
+    'merge': ('the head is the verified head, no open blocking finding, '
+              'required checks green on the combined result',),
 }
 CLAIM_WRITES = frozenset({'verification_requests', 'verification_answers', 'authority_events'})
 STANDING_VERDICTS_SQL = (
@@ -77,7 +83,7 @@ def _body_digest(conn, relay_id):
 
 
 def file_verification_request(conn, ctx, claim_relay_id, kind, locks, now_ms):
-    if kind not in CLAIM_KINDS or not locks:
+    if kind not in CLAIM_KINDS or bool(locks) != (kind in WAIVABLE_KINDS):
         raise ValueError('a verification needs a supported claim and its locks')
     _, bundle = relay_bundle(conn, claim_relay_id)
     team = conn.execute('SELECT team_instance_id FROM relays WHERE id = ?',
@@ -119,13 +125,14 @@ def file_verification_request(conn, ctx, claim_relay_id, kind, locks, now_ms):
             request_id = submit.file_system_relay(conn, ctx, data).relay_id
         except errors.EngineError:
             raise AuthorityFilingFault() from None
-    for lock in locks:
+    snapshots = ((lock.artifact, lock.snapshot_handle, lock.request_relay_id, lock.content_sha256)
+                 for lock in locks) if locks else ((kind, None, None, None),)
+    for snapshot in snapshots:
         conn.execute('INSERT INTO verification_requests (claim_relay_id, artifact, kind,'
                      ' snapshot_handle, snapshot_request_relay_id, content_sha256,'
                      ' request_relay_id, reviewer_seat_id, created_at)'
                      ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                     (claim_relay_id, lock.artifact, kind, lock.snapshot_handle,
-                      lock.request_relay_id, lock.content_sha256, request_id, reviewer, now_ms))
+                     (claim_relay_id, snapshot[0], kind, *snapshot[1:], request_id, reviewer, now_ms))
     approvals.record(conn, ctx.sender.project_id, 'claim-recorded', {
         'claim_relay_id': claim_relay_id, 'body_sha256': _body_digest(conn, claim_relay_id),
         'kind': kind, 'locks': [
@@ -145,7 +152,8 @@ def claim_locks(conn, claim_relay_id):
     with submit.read_guard(conn):
         return tuple(ClaimLock(*row) for row in conn.execute(
             'SELECT artifact, snapshot_handle, snapshot_request_relay_id, content_sha256'
-            ' FROM verification_requests WHERE claim_relay_id = ? ORDER BY rowid',
+            ' FROM verification_requests WHERE claim_relay_id = ? AND snapshot_handle IS NOT NULL'
+            ' ORDER BY rowid',
             (claim_relay_id,)))
 
 
@@ -196,6 +204,34 @@ def verification_state(conn, claim_relay_id):
         if verdict is None:
             return 'pending'
         return 'approved' if verdict == 'approve' else 'objected'
+
+
+@dataclass(frozen=True)
+class PendingVerification:
+    claim_relay_id: str
+    kind: Literal['design', 'plan']
+    request_relay_id: str | None
+    reviewer_seat_id: str | None
+    reviewer_address: str | None
+    requested_at: int
+
+
+def pending_verifications(conn, project_id: str) -> list[PendingVerification]:
+    """Read pending design and plan claims and their recorded request routing."""
+    with submit.read_guard(conn):
+        # Multiple locked artifacts share one request and reviewer.
+        rows = conn.execute(
+            'SELECT v.claim_relay_id, v.kind, v.request_relay_id, v.reviewer_seat_id,'
+            " t.name || '.' || s.role, v.created_at"
+            ' FROM verification_requests v JOIN relays c ON c.id = v.claim_relay_id'
+            ' LEFT JOIN seats s ON s.id = v.reviewer_seat_id'
+            ' LEFT JOIN team_instances t ON t.id = s.team_instance_id'
+            ' WHERE c.project_id = ? AND v.kind IN (?, ?)'
+            ' AND v.rowid = (SELECT min(x.rowid) FROM verification_requests x'
+            ' WHERE x.claim_relay_id = v.claim_relay_id)'
+            ' ORDER BY v.created_at, c.handle', (project_id, *WAIVABLE_KINDS)).fetchall()
+        return [PendingVerification(*row) for row in rows
+                if verification_state(conn, row[0]) == 'pending']
 
 
 @dataclass(frozen=True)
@@ -350,7 +386,7 @@ class Waiver:
 def waive(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: str | None = None):
     if conn.in_transaction:
         raise ValueError('waiver needs a clean connection')
-    if by_principal != 'operator' or kind not in CLAIM_KINDS or not words:
+    if by_principal != 'operator' or kind not in WAIVABLE_KINDS or not words:
         raise ValueError('only the operator waives a supported claim with recorded words')
     principal = approvals._principal_fields(by_principal, surface=surface)
     conn.execute('BEGIN IMMEDIATE')
@@ -389,7 +425,10 @@ def waive(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: s
 
 
 def on_admitted_claims(conn, admitted, draft, ctx):
-    claim = claim_of(conn, admitted, draft, ctx.sender.project_id)
+    if draft.kind == 'IMPL' and draft.needs == 'review' and ctx.sender.role == 'implementer':
+        claim = ('implementation', ())
+    else:
+        claim = claim_of(conn, admitted, draft, ctx.sender.project_id)
     if claim is not None:
         file_verification_request(conn, ctx, admitted.relay_id, *claim, ctx.now_ms())
     if draft.kind != 'REVIEW' or draft.verdict is None:

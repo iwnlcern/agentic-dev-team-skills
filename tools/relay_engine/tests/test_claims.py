@@ -153,6 +153,88 @@ class TestClaims(ClaimStore):
         self.claim(paths=())
         self.assertEqual(self.conn.execute('SELECT count(*) FROM verification_requests').fetchone()[0], before)
 
+    def test_implementation_report_files_request(self):
+        seen = []
+        read_request = self.request
+        original_hook = claims.on_admitted_claims
+
+        def observe(conn, admitted, data, ctx):
+            original_hook(conn, admitted, data, ctx)
+            if data.kind == 'IMPL':
+                seen.append((conn.in_transaction, read_request(admitted)))
+
+        ctx = self.ctx
+        self.ctx = lambda *args, **kwargs: replace(ctx(*args, **kwargs), after_admit=observe)
+        act = draft(kind='IMPL', needs='act', to=IMPL.address).replace(
+            b'\n\n', b'\nREPO: bivpak\n\n', 1)
+        grant = self.submit(act, PLANNER)
+        report = self.submit(draft(kind='IMPL', needs='review', parent=grant.relay_id), IMPL)
+        rows = self.conn.execute(
+            'SELECT artifact, kind, snapshot_handle, snapshot_request_relay_id,'
+            ' content_sha256, request_relay_id, reviewer_seat_id'
+            ' FROM verification_requests WHERE claim_relay_id = ?', (report.relay_id,)
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        artifact, kind, handle, snapshot_request, digest, request, reviewer = rows[0]
+        self.assertEqual((artifact, kind, handle, snapshot_request, digest),
+                         ('implementation', 'implementation', None, None, None))
+        self.assertIsNotNone(request)
+        self.assertEqual(reviewer, REVIEWER.seat_id)
+        self.assertIsNone(self.request(grant))
+        self.assertEqual(seen, [(True, None), (True, (request, reviewer))])
+        body = self.conn.execute('SELECT body FROM bodies WHERE relay_id = ?',
+                                 (request,)).fetchone()[0].decode()
+        self.assertIn("the named tests ran at the reported head (their logs and head match),"
+                      " and one claim spot-checked by the reviewer's own probe", body)
+
+    def test_records_waive_refuses_merge_kinds(self):
+        self.assertEqual(claims.WAIVABLE_KINDS, ('design', 'plan'))
+        act = draft(kind='IMPL', needs='act', to=IMPL.address).replace(
+            b'\n\n', b'\nREPO: bivpak\n\n', 1)
+        grant = self.submit(act, PLANNER)
+        report = self.submit(draft(kind='IMPL', needs='review', parent=grant.relay_id), IMPL)
+        self.assertIsNotNone(self.request(report))
+        for kind in ('merge', 'implementation'):
+            with self.subTest(kind=kind):
+                before = self.conn.total_changes
+                with self.assertRaisesRegex(ValueError, 'only the operator waives a supported claim'):
+                    claims.waive(self.conn, report.relay_id, kind, 'operator', 'skip',
+                                 self.clock, surface='page')
+                self.assertEqual(self.conn.total_changes, before)
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [])
+
+    def test_pending_verifications_lists_current_request(self):
+        _, approved = self.claim('design')
+        request_id, reviewer = self.request(approved)
+        self.assertIsNotNone(request_id)
+        expected = claims.PendingVerification(approved.relay_id, 'design', request_id,
+                                              reviewer, REVIEWER.address, self.clock)
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [expected])
+        self.verify(approved)
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [])
+
+        self.clock += 5
+        _, waived = self.claim('plan')
+        self.assertEqual([item.claim_relay_id for item in
+                          claims.pending_verifications(self.conn, PROJECT)], [waived.relay_id])
+        claims.waive(self.conn, waived.relay_id, 'plan', 'operator', 'skip',
+                    self.clock, surface='page')
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [])
+
+        self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?",
+                          (REVIEWER.seat_id,))
+        self.conn.commit()
+        self.clock += 5
+        _, unassigned = self.claim('design')
+        self.assertEqual(self.request(unassigned), (None, None))
+        pending = claims.PendingVerification(unassigned.relay_id, 'design', None,
+                                             None, None, self.clock)
+        self.clock += 10**9
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [pending])
+        claims.assign_reviewer(self.conn, 't1', SECOND.seat_id, 'operator',
+                               self.clock, surface='page')
+        self.assertEqual(claims.pending_verifications(self.conn, PROJECT), [pending])
+
     def test_request_names_checks(self):
         _, reply = self.claim()
         request = self.request(reply)[0]
