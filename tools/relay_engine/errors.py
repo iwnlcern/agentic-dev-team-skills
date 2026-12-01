@@ -1240,11 +1240,16 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
             ("already_bound", "open_new_connection"),
             ("not_operator", "use_operator_surface"),
             ("not_asking_seat", "withdraw_own_item"),
+            ("session_replaced", "sign_in_again"),
+            ("team_closed", "ask_top_seat"),
         )),
         ("E_API_CONFLICT", "conflict", "ApiConflictCause", (
             ("operation_key_reused", "use_new_operation_key"),
             ("submission_key_reused", "use_new_submission_key"),
             ("settings_revision_stale", "reload_settings"),
+            ("claim_held", "reread_deliverable"),
+            ("claim_not_held", "reread_deliverable"),
+            ("not_a_recipient", "resend_valid_request"),
         )),
         ("E_QUEUE_STATE", "conflict", "ApiQueueStateCause", (
             ("revision_mismatch", "refresh_item"),

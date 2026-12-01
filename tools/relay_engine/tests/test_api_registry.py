@@ -323,6 +323,11 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_ADMISSION', 'admission', 'integrity', 'report_nonsecret_failure'),
                 ('E_API_CONFLICT', 'conflict', 'submission_key_reused', 'use_new_submission_key'),
                 ('E_API_CONFLICT', 'conflict', 'settings_revision_stale', 'reload_settings'),
+                ('E_API_AUTH', 'auth', 'session_replaced', 'sign_in_again'),
+                ('E_API_AUTH', 'auth', 'team_closed', 'ask_top_seat'),
+                ('E_API_CONFLICT', 'conflict', 'claim_held', 'reread_deliverable'),
+                ('E_API_CONFLICT', 'conflict', 'claim_not_held', 'reread_deliverable'),
+                ('E_API_CONFLICT', 'conflict', 'not_a_recipient', 'resend_valid_request'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'authority_unavailable', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_not_stored', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_unknown', 'retry_same_submission'),
@@ -425,6 +430,11 @@ class TestErrorCatalog(unittest.TestCase):
             ('E_API_CONFLICT', 'conflict', 'operation_key_reused', 'use_new_operation_key'),
             ('E_API_CONFLICT', 'conflict', 'submission_key_reused', 'use_new_submission_key'),
             ('E_API_CONFLICT', 'conflict', 'settings_revision_stale', 'reload_settings'),
+            ('E_API_AUTH', 'auth', 'session_replaced', 'sign_in_again'),
+            ('E_API_AUTH', 'auth', 'team_closed', 'ask_top_seat'),
+            ('E_API_CONFLICT', 'conflict', 'claim_held', 'reread_deliverable'),
+            ('E_API_CONFLICT', 'conflict', 'claim_not_held', 'reread_deliverable'),
+            ('E_API_CONFLICT', 'conflict', 'not_a_recipient', 'resend_valid_request'),
         }
         observed = set()
         for arm in registry.error_arms():
@@ -441,6 +451,32 @@ class TestErrorCatalog(unittest.TestCase):
             self.assertIsInstance(r.validate_type(registry, d.TypeRef('ApiError'), wrong),
                                   r.ValidationFailure)
         self.assertEqual(observed, expected)
+
+    def test_delivery_causes_in_catalog(self):
+        from relay_engine import api_protocol as p, api_registry as r, errors
+        registry = r.compile_registry(d.discovery_definitions(), p.discovery_handlers(),
+                                      (errors.api_error_catalog(),))
+        expected = {
+            'claim_held': 'reread_deliverable',
+            'claim_not_held': 'reread_deliverable',
+            'not_a_recipient': 'resend_valid_request',
+            'session_replaced': 'sign_in_again',
+            'team_closed': 'ask_top_seat',
+        }
+        kind_type = d.TypeRef('ApiError')
+        available = {arm.cause_kind for variant in errors.api_error_catalog().variants
+                     for arm in variant.branches}
+        for kind, remedy in expected.items():
+            with self.subTest(kind=kind):
+                self.assertIn(kind, available)
+                error = p.api_error(registry, kind)
+                self.assertEqual(error['cause'], {'kind': kind})
+                self.assertEqual(error['remedy'], remedy)
+                self.assertIsInstance(r.validate_type(registry, kind_type, error), r.ValidatedValue)
+                wrong = dict(error, remedy='check_key_file')
+                extra = dict(error, cause={'kind': kind, 'engine_code': 'unexpected'})
+                self.assertIsInstance(r.validate_type(registry, kind_type, wrong), r.ValidationFailure)
+                self.assertIsInstance(r.validate_type(registry, kind_type, extra), r.ValidationFailure)
 
     def test_capabilities_unchanged_by_error_arms(self):
         from relay_engine import api_protocol as p, api_registry as r, errors
@@ -587,6 +623,23 @@ class TestCompile(unittest.TestCase):
                 self.assertEqual(registry.capabilities(), ('test.seat',))
         self.assertEqual(self.compile().capabilities(), ('protocol.connect', 'protocol.schema'))
 
+    def test_delivery_effects_compile(self):
+        from dataclasses import replace
+        op = replace(self.graph.operations[1], name='test.delivery', principal='seat_session',
+                     browser_get='none', rules=())
+        for effect in ('delivery_state', 'delivery_mark', 'unknown_delivery_effect'):
+            with self.subTest(effect=effect):
+                candidate = replace(op, effect=effect)
+                graph = replace(self.graph, operations=(candidate,))
+                handlers = {candidate.name: lambda args: {}}
+                if effect == 'unknown_delivery_effect':
+                    with self.assertRaises(self.r.RegistryCompileError) as caught:
+                        self.compile(graph=graph, handlers=handlers)
+                    self.assertEqual(caught.exception.reason, 'invalid_definition')
+                else:
+                    self.assertEqual(self.compile(graph=graph, handlers=handlers).operation(op.name),
+                                     candidate)
+
     def test_queue_browser_get_metadata_is_closed(self):
         from dataclasses import replace
         from relay_engine import api_schema
@@ -688,7 +741,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 56)
+        self.assertEqual(len(self.compile().error_arms()), 61)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -771,7 +824,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 56)
+        self.assertEqual(len(registry.error_arms()), 61)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]
