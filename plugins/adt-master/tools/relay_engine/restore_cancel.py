@@ -108,10 +108,14 @@ def release(conn, project_id: str, by_principal: str, now_ms: int, *, surface: s
                 raise ValueError('no restore hold')
             conn.execute("UPDATE restore_cancels SET released_at = ?, released_by = 'operator'"
                          ' WHERE project_id = ?', (now_ms, project_id)).close()
-            approvals.record(conn, project_id, 'restore-released', {
-                'project_id': project_id, 'job_id': row.job_id, **principal,
-            })
-        ordinal = approvals._current_turn(conn).ordinal
+            try:
+                approvals.record(conn, project_id, 'restore-released', {
+                    'project_id': project_id, 'job_id': row.job_id, **principal,
+                })
+            finally:
+                turn = approvals._current_turn(conn)
+                if turn is not None and turn.numbers:
+                    ordinal = turn.ordinal
         approvals.commit(conn)
     except BaseException as fault:
         if conn.in_transaction:

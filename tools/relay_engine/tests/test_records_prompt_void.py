@@ -93,3 +93,35 @@ class TestPromptVoidAfterRefusedCommit(unittest.TestCase):
             self.assertIsInstance(raised.exception.__cause__, sqlite3.OperationalError)
             self.assert_void(reader, result, "restore-released")
             self.assertEqual(restore_cancel.held(reader, PROJECT), before)
+
+    def test_restore_release_voids_failed_event_write(self):
+        case = self.fixture(test_records_restore.TestRestoreRecords)
+        with closing(case.conn.execute("PRAGMA database_list")) as rows:
+            path = next(Path(file) for _, name, file in rows if name == "main")
+        test_records_slips.attach_renderer(case, PROJECT, path)
+        restore_cancel.cancel_all(case.conn, PROJECT, "release-write-failed", case.clock)
+        chain = approval_seal.current_chain(PROJECT)
+        fault = sqlite3.OperationalError("fixture restore release event write failed")
+        attempts = []
+        write_event = approvals._write_event
+
+        def fail_release_once(conn, project_id, chain_id, number, kind, canonical):
+            if kind == "restore-released" and not attempts:
+                self.assertIs(conn, case.conn)
+                self.assertEqual((project_id, chain_id), (PROJECT, chain))
+                entry, = approval_seal.reservations_above(PROJECT, chain, number - 1)
+                self.assertEqual((entry.number, entry.kind), (number, kind))
+                attempts.append(entry)
+                raise fault
+            return write_event(conn, project_id, chain_id, number, kind, canonical)
+
+        with self.observer(case) as reader:
+            before = restore_cancel.held(reader, PROJECT)
+            self.assertEqual(before.job_id, "release-write-failed")
+            with mock.patch.object(approvals, "_write_event", side_effect=fail_release_once):
+                with self.assertRaises(sqlite3.OperationalError) as raised:
+                    restore_cancel.release(case.conn, PROJECT, "operator", case.clock + 1,
+                                           surface="terminal")
+            self.assertIs(raised.exception, fault)
+            self.assert_void(reader, (chain, attempts), "restore-released")
+            self.assertEqual(restore_cancel.held(reader, PROJECT), before)

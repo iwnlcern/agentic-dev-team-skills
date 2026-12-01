@@ -11264,7 +11264,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/restore_cancel.py",
-    "sha256": "952227621640c81a6d5b5086264f86bcd81e90301e15edc349c27b6c7cc7fece",
+    "sha256": "c1aa043af2056c477ffab9fa6738032db1e92926286ecdddefd60ffd901a48de",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
@@ -22580,7 +22580,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/restore_cancel.py",
-    "sha256": "952227621640c81a6d5b5086264f86bcd81e90301e15edc349c27b6c7cc7fece",
+    "sha256": "c1aa043af2056c477ffab9fa6738032db1e92926286ecdddefd60ffd901a48de",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
@@ -33800,7 +33800,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/restore_cancel.py",
-    "sha256": "952227621640c81a6d5b5086264f86bcd81e90301e15edc349c27b6c7cc7fece",
+    "sha256": "c1aa043af2056c477ffab9fa6738032db1e92926286ecdddefd60ffd901a48de",
     "source": "tools/relay_engine/restore_cancel.py"
   },
   {
