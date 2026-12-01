@@ -337,6 +337,8 @@ class ApiServiceTests(unittest.TestCase):
         armed_at_arrival = {}
         boundary = {}
         stopped = {project: threading.Event() for project in arrived}
+        wait_entered = {project: threading.Event() for project in arrived}
+        wait_outcome = {}
 
         def join(_port, project):
             if project == other:
@@ -359,7 +361,19 @@ class ApiServiceTests(unittest.TestCase):
                 armed_at_arrival.setdefault(project, project in writer._startup_join_waits)
                 arrived[project].set()
             try:
-                return real_wait(writer, project)
+                wake = writer._startup_join_waits.get(project)
+                if end != 'stop' or project not in wait_entered or wake is None:
+                    return real_wait(writer, project)
+                event_wait = wake.wait
+
+                def observed_event_wait(timeout=None):
+                    wait_entered[project].set()
+                    signalled = event_wait(timeout)
+                    wait_outcome[project] = 'signalled' if signalled else 'timeout'
+                    return signalled
+
+                with patch.object(wake, 'wait', observed_event_wait):
+                    return real_wait(writer, project)
             except api_writer.WriterUnavailable as error:
                 if project in stopped and error.reason == 'stopped':
                     stopped[project].set()
@@ -388,7 +402,8 @@ class ApiServiceTests(unittest.TestCase):
             try:
                 with (patch.object(os, 'replace', side_effect=publish),
                       patch.object(api_writer.StoreWriter, '_await_startup_join', observe_wait),
-                      patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS', 4)):
+                      patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS',
+                                   60 if end == 'stop' else 4)):
                     self.assertIsNotNone(service.start())
                     # Let publication finish so a failed witness does not strand its ready file.
                     self.assertTrue(boundary['arrived'], 'request did not reach publication boundary')
@@ -396,12 +411,17 @@ class ApiServiceTests(unittest.TestCase):
                                      'request found no armed wait at publication')
                     self.assertEqual(boundary['completed'], (), 'request completed before its join')
                     if end == 'stop':
+                        for project, entered in wait_entered.items():
+                            self.assertTrue(entered.wait(2), f'{project}: startup wait was not entered')
+                        self.assertEqual(wait_outcome, {}, 'startup wait returned before stop')
                         stopping = clients.submit(service.stop)
                         try:
                             for project, future in pending.items():
                                 with self.assertRaises(EOFError):
                                     future.result(2)
-                                self.assertTrue(stopped[project].wait(2), project)
+                                observed_stop = stopped[project].wait(2)
+                                outcome = wait_outcome.get(project, 'did not return')
+                                self.assertTrue(observed_stop, f'{project}: startup wait {outcome}')
                         finally:
                             release_first.set()
                             release_other.set()
