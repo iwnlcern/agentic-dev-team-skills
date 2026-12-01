@@ -2644,6 +2644,40 @@ class TestMintingRestore(unittest.TestCase):
             self.assertIn(f'unreadable: approvals on chain {chain} may have been lost without being listed',
                           lines)
 
+    def test_awaited_report_carries_approval_losses(self):
+        from contextlib import closing
+        from relay_engine import approval_seal, store_items
+        from relay_engine.seal_types import SealUnusable
+
+        self.make(P)
+        backup = self.snapshot()
+        damaged = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000008'
+        with (mock.patch.object(approval_seal, 'chains', return_value=(damaged,)),
+              mock.patch.object(approval_seal, 'rendered_through',
+                                side_effect=SealUnusable('counter_unusable', damaged))):
+            result = store_backup.restore(
+                self.root, backup.path, JOB, serving_stopped=True, confirm=True,
+                now_ms=NOW + 100, await_confirmation=True, minting=True)
+
+        path = self.job_path() / 'report.txt'
+        data = path.read_bytes()
+        lines = data.decode('utf-8').splitlines()
+        loss = f'unreadable: approvals on chain {damaged} may have been lost without being listed'
+        self.assertIn(loss, result.approval_losses)
+        for line in result.approval_losses:
+            self.assertIn(line, lines)
+        self.assertEqual(result.backup_now_ms, NOW)
+        self.assertIn('Restored from the backup of 2023-11-14T22:13:20.000Z; '
+                      "every project's go-aheads and approvals are withdrawn.", lines)
+
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            item = store_items.find_raise(conn, kind='report_awaiting_confirmation',
+                                          subject=JOB, project_id=None)
+        self.assertIsNotNone(item)
+        self.assertEqual(item.fields['report_path'], str(path))
+        self.assertEqual(item.fields['report_sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(data, ''.join(line + '\n' for line in result.lines()).encode('utf-8'))
+
     def test_restore_only_clear_targets_clears_pointers(self):
         from relay_engine import approval_seal
 
