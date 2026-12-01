@@ -1,7 +1,10 @@
 """Caller-owned transaction witnesses for the standalone system review filer."""
 
+from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 import sqlite3
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 from relay_engine import errors, submit
@@ -101,6 +104,19 @@ class TestSystemReviewFiler(fixture.Store):
                 self.denied(lambda: self.file(**kwargs), code)
                 self.assertTrue(self.conn.in_transaction)
                 self.assertEqual(self.counts(), before)
+        with self.subTest(case="real seat named with the wrong team"):
+            self.conn.execute("SAVEPOINT wrong_team_case")
+            try:
+                wrong_team = replace(ctx.sender, team_instance_id=fixture.OTHER.team_instance_id)
+                with mock.patch.object(submit, "_admit", wraps=submit._admit) as admit:
+                    self.denied(lambda: self.file(ctx=replace(ctx, sender=wrong_team)),
+                                "E-SYSTEM-REVIEW-REFUSED")
+                    admit.assert_not_called()
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.counts(), before)
+            finally:
+                self.conn.execute("ROLLBACK TO wrong_team_case")
+                self.conn.execute("RELEASE wrong_team_case")
         with submit.read_guard(self.conn):
             self.denied(self.file)
             with self.assertRaises(sqlite3.DatabaseError):
@@ -145,6 +161,28 @@ class TestSystemReviewFiler(fixture.Store):
         self.conn.commit()
         self.assertEqual(self.conn.execute(
             "SELECT value FROM caller_marks ORDER BY rowid").fetchall(), [("before",), ("after",)])
+
+    def test_review_filer_busy_keeps_caller_transaction_open(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "busy.sqlite3"
+            with (closing(sqlite3.connect(path, timeout=0)) as caller,
+                  closing(sqlite3.connect(path, timeout=0)) as other):
+                self.conn.backup(caller)
+                before = caller.execute("SELECT count(*) FROM relays").fetchone()
+                other.execute("BEGIN IMMEDIATE")
+                caller.execute("BEGIN")
+                try:
+                    self.denied(lambda: self.file(conn=caller), "E-STORE-BUSY")
+                    self.assertTrue(caller.in_transaction)
+                    self.assertEqual(caller.execute("SELECT count(*) FROM relays").fetchone(),
+                                     before)
+                finally:
+                    other.rollback()
+                admitted = self.file(conn=caller)
+                caller.commit()
+                self.assertEqual(caller.execute("SELECT id FROM relays WHERE id = ?",
+                                                (admitted.relay_id,)).fetchone(),
+                                 (admitted.relay_id,))
 
     def test_review_filer_restores_authorizer(self):
         def authorizer(action, table, *_):

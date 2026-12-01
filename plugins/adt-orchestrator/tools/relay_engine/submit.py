@@ -710,8 +710,8 @@ def file_system_review_request(conn, ctx, *, bundle, to, subject, body_lines,
     internal = replace(ctx, sender=system, directory=ReviewDirectory(), git_state=None,
                        after_admit_writes=frozenset(), hook_state=None)
     now = ctx.now_ms()
-    conn.set_authorizer(None)
     try:
+        conn.set_authorizer(None)
         conn.execute("SAVEPOINT engine_system_review").close()
         try:
             admitted = _admit(conn, internal, data, now, _system=True)
@@ -722,9 +722,12 @@ def file_system_review_request(conn, ctx, *, bundle, to, subject, body_lines,
                 conn.execute("RELEASE engine_system_review").close()
             except sqlite3.Error as cleanup:
                 error.add_note(f"system review savepoint cleanup failed: {cleanup}")
-            if (isinstance(error, sqlite3.Error)
-                    and getattr(error, "sqlite_errorcode", 0) & 0xff == sqlite3.SQLITE_READONLY):
-                raise refused("the connection is read-only") from error
+            if isinstance(error, sqlite3.Error):
+                code = getattr(error, "sqlite_errorcode", 0) & 0xff
+                if code == sqlite3.SQLITE_BUSY:
+                    raise errors.error_for("E-STORE-BUSY") from error
+                if code == sqlite3.SQLITE_READONLY:
+                    raise refused("the connection is read-only") from error
             raise
         return admitted
     finally:
