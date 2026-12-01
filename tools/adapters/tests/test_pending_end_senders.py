@@ -76,7 +76,7 @@ class PendingEndSendersTests(unittest.TestCase):
         return pe._load(self.home / ".adt/pending-ends" / pe._filename(record))
 
     def drain(self, client, *, ready="a", share=2):
-        return pe.drain_share(client=client, ready_path=ready, home=self.home,
+        return pe.drain_share(open_record=lambda *, deadline: client, ready_path=ready, home=self.home,
                               share_s=share, clock=self.clock)
 
     def test_pending_end_key_survives_reload(self):
@@ -328,7 +328,7 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
         pe.write(rec, home=self.home)
         c, _ = self.hung_client()
         start = time.monotonic()
-        pe.drain_share(client=c, ready_path="a", home=self.home, share_s=0.15, clock=time)
+        pe.drain_share(open_record=lambda *, deadline: c, ready_path="a", home=self.home, share_s=0.15, clock=time)
         self.assertLess(time.monotonic() - start, 0.65)
         self.assertIsNotNone(self.stored(rec).last_attempt_ms)
         self.assertEqual(self.stored(rec).operation_key, rec.operation_key)

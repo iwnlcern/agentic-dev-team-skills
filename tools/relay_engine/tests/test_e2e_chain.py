@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from string import Formatter
 import subprocess
 import tempfile
 import time
@@ -528,6 +529,49 @@ class TestCensus(unittest.TestCase):
         control = replace(report, losses=report.losses[1:])
         with self.assertRaisesRegex(AssertionError, "^missing restore template: unreadable loss$"):
             _assert_restore_report_coverage(control)
+
+    def test_census_reads_every_store_backup_line_constant(self):
+        self._assert_store_backup_line_constants_read()
+
+        with self.subTest(control="new constant"):
+            with mock.patch.object(store_backup, "PROBE_LINE", "A probe line", create=True):
+                with self.assertRaisesRegex(
+                        AssertionError, r"^missing store backup lines: PROBE_LINE$"):
+                    self._assert_store_backup_line_constants_read()
+
+        with self.subTest(control="missing limit"):
+            limit = store_backup.RESTORE_LIMITS[1]
+            kept = [(name, line) for name, line in _restore_report_values() if line != limit]
+            with mock.patch(f"{__name__}._restore_report_values", return_value=kept):
+                with self.assertRaisesRegex(
+                        AssertionError, r"^missing store backup lines: RESTORE_LIMITS\[1\]$"):
+                    self._assert_store_backup_line_constants_read()
+
+    def _assert_store_backup_line_constants_read(self):
+        lines = {line for _, line in _restore_report_values()}
+        missing = []
+        for name, template in sorted(vars(store_backup).items()):
+            if not name.endswith("_LINE") or not isinstance(template, str):
+                continue
+            parts = []
+            fields = {}
+            for literal, field, _, _ in Formatter().parse(template):
+                parts.append(re.escape(literal))
+                if field is None:
+                    continue
+                if field in fields:
+                    parts.append(f"(?P={fields[field]})")
+                else:
+                    group = fields[field] = f"field{len(fields)}"
+                    parts.append(f"(?P<{group}>.*?)")
+            pattern = re.compile("".join(parts))
+            if not any(pattern.fullmatch(line) for line in lines):
+                missing.append(name)
+        missing.extend(f"RESTORE_LIMITS[{index}]"
+                       for index, line in enumerate(store_backup.RESTORE_LIMITS)
+                       if line not in lines)
+        if missing:
+            self.fail("missing store backup lines: " + ", ".join(missing))
 
     def test_census_artifact_schema(self):
         path, _ = write_census_artifact()

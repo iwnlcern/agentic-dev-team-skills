@@ -244,6 +244,19 @@ class SignInTests(unittest.TestCase):
         record = self.record()
         self.assertEqual((record.seat_id, record.project_id), (answer["seat_id"], answer["project_id"]))
 
+    def test_connect_calls_are_inside_the_transaction(self):
+        rel = "tools/adapters/connect.py"
+        file = Path(self.module().__file__).with_name("connect.py")
+        source = file.read_text()
+        self.assertEqual(len(sign_in_census(source)[0]), 1)
+        self.assertEqual(sign_in_misses(rel, source), [])
+        for fragment in ("answer = client.sign_in(", "tx.write("):
+            with self.subTest(moved=fragment):
+                line, = [line for line in source.splitlines() if line.lstrip().startswith(fragment)]
+                mutant = source.replace(line, " " * (len(line) - len(line.lstrip())) + "pass", 1)
+                mutant += "\ndef _out_of_transaction():\n    " + line.lstrip() + "\n"
+                self.assertTrue(sign_in_misses(rel, mutant))
+
     def test_sign_in_calls_are_inside_the_transaction(self):
         mod = self.module()
         source = Path(mod.__file__).read_text()
