@@ -22,6 +22,13 @@ _WRITES = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE}
 _TABLES = {name for name, owner in schema.TABLE_OWNERS.items()
            if owner == "authority" and name != "authority_events"}
 
+# Remove each table when its first writer and census turn land together.
+# Task 11 removes this staging set and restores the full equality.
+_TABLES_WITHOUT_WRITERS = {
+    "merge_claims", "merge_requests", "merge_intents",
+    "waiver_findings", "apply_outcomes", "merge_alarms",
+}
+
 
 class _ObservedConnection(sqlite3.Connection):
     """Observe preparation without dropping the writer's installed guard."""
@@ -213,7 +220,8 @@ class RecordsCensusTests(unittest.TestCase):
                 permission.revoke()
             with turn(permission, ("xproject-refused",), "cross_project_outcomes"):
                 permission.answers("stale", "always", expected_allow_revision=1)
-        self.assertEqual(seen, _TABLES)
+        self.assertLessEqual(_TABLES_WITHOUT_WRITERS, _TABLES)
+        self.assertEqual(seen, _TABLES - _TABLES_WITHOUT_WRITERS)
 
     def test_reserving_commits_go_through_approvals_commit(self):
         tree = _read_tree()

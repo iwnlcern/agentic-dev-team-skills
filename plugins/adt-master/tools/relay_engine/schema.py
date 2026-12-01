@@ -195,16 +195,19 @@ _AUTHORITY_TABLES = (
     """CREATE TABLE IF NOT EXISTS verification_requests (
     claim_relay_id TEXT NOT NULL REFERENCES relays (id),
     artifact TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('design', 'plan')),
-    snapshot_handle INTEGER NOT NULL REFERENCES snapshots (handle),
-    snapshot_request_relay_id TEXT NOT NULL REFERENCES relays (id),
-    content_sha256 TEXT NOT NULL %s,
+    kind TEXT NOT NULL CHECK (kind IN ('design', 'plan', 'implementation', 'merge')),
+    snapshot_handle INTEGER REFERENCES snapshots (handle),
+    snapshot_request_relay_id TEXT REFERENCES relays (id),
+    content_sha256 TEXT %s,
     request_relay_id TEXT REFERENCES relays (id),
     reviewer_seat_id TEXT REFERENCES seats (id),
     created_at INTEGER NOT NULL,
     CHECK ((request_relay_id IS NULL) = (reviewer_seat_id IS NULL)),
+    CHECK ((kind IN ('design', 'plan')) = (snapshot_handle IS NOT NULL)),
+    CHECK ((snapshot_handle IS NULL) = (snapshot_request_relay_id IS NULL)),
+    CHECK ((snapshot_handle IS NULL) = (content_sha256 IS NULL)),
     UNIQUE (claim_relay_id, artifact)
-) STRICT""" % _sha('content_sha256'),
+) STRICT""" % _sha('content_sha256', nullable=True),
     """CREATE TABLE IF NOT EXISTS verification_answers (
     claim_relay_id TEXT NOT NULL REFERENCES relays (id),
     request_relay_id TEXT REFERENCES relays (id),
@@ -225,7 +228,7 @@ _AUTHORITY_TABLES = (
 ) STRICT""" % _sha('body_sha256', nullable=True),
     """CREATE TABLE IF NOT EXISTS waivers (
     claim_relay_id TEXT NOT NULL REFERENCES relays (id),
-    kind TEXT NOT NULL CHECK (kind IN ('design', 'plan')),
+    kind TEXT NOT NULL CHECK (kind IN ('design', 'plan', 'merge')),
     by_special TEXT NOT NULL CHECK (by_special = 'operator'),
     words TEXT NOT NULL CHECK (length(words) > 0),
     created_at INTEGER NOT NULL,
@@ -273,7 +276,7 @@ _AUTHORITY_TABLES += (
     state TEXT NOT NULL CHECK (state IN ('live', 'revoked', 'consumed', 'ended')),
     issued_at INTEGER NOT NULL,
     ended_at INTEGER,
-    end_reason TEXT CHECK (end_reason IN ('revoked', 'bundle-closed', 'merged', 'pr-closed', 'superseded')),
+    end_reason TEXT CHECK (end_reason IN ('revoked', 'bundle-closed', 'merged', 'pr-closed', 'superseded', 'head-moved')),
     revision INTEGER NOT NULL CHECK (revision >= 1),
     UNIQUE (project_id, handle),
     UNIQUE (seat_id, kind, repository_id, issued_at, handle),
@@ -283,7 +286,7 @@ _AUTHORITY_TABLES += (
     """CREATE TABLE IF NOT EXISTS slip_events (
     slip_id TEXT NOT NULL REFERENCES slips (id),
     revision INTEGER NOT NULL CHECK (revision >= 1),
-    event TEXT NOT NULL CHECK (event IN ('issue', 'revoke', 'end')),
+    event TEXT NOT NULL CHECK (event IN ('issue', 'revoke', 'consume', 'end')),
     at INTEGER NOT NULL,
     %s,
     detail TEXT NOT NULL,
@@ -355,6 +358,73 @@ _AUTHORITY_TABLES += (
 )
 TABLE_OWNERS.update({name: 'authority' for name in (
     'cross_project_allows', 'cross_project_decisions', 'cross_project_outcomes',
+)})
+
+_AUTHORITY_TABLES += (
+    """CREATE TABLE IF NOT EXISTS merge_claims (
+    id TEXT PRIMARY KEY REFERENCES relays (id),
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    bundle_id TEXT NOT NULL REFERENCES bundles (id),
+    repository_id TEXT NOT NULL REFERENCES repositories (id),
+    pr INTEGER NOT NULL CHECK (pr >= 1),
+    head TEXT NOT NULL,
+    head_branch TEXT NOT NULL,
+    target_branch TEXT NOT NULL,
+    claimer_seat_id TEXT NOT NULL REFERENCES seats (id),
+    measured_by TEXT NOT NULL CHECK (measured_by = 'seat-supplied'),
+    state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+    close_reason TEXT CHECK (close_reason IN ('head-moved', 'merged', 'pr-closed', 'withdrawn')),
+    created_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    CHECK ((state = 'open') = (closed_at IS NULL)),
+    CHECK ((closed_at IS NULL) = (close_reason IS NULL))
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS merge_requests (
+    claim_id TEXT PRIMARY KEY REFERENCES merge_claims (id),
+    seat_id TEXT NOT NULL REFERENCES seats (id),
+    requested_at INTEGER NOT NULL
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS merge_intents (
+    claim_id TEXT PRIMARY KEY REFERENCES merge_claims (id),
+    source TEXT NOT NULL CHECK (source IN ('orchestrator', 'operator')),
+    surface TEXT,
+    waive INTEGER NOT NULL CHECK (waive IN (0, 1)),
+    slip_id TEXT NOT NULL UNIQUE REFERENCES slips (id),
+    recorded_at INTEGER NOT NULL,
+    CHECK ((source = 'operator') = (surface IS NOT NULL)),
+    CHECK (waive = 0 OR source = 'operator')
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS waiver_findings (
+    claim_relay_id TEXT NOT NULL REFERENCES relays (id),
+    finding_id TEXT NOT NULL REFERENCES findings (id),
+    finding_set TEXT NOT NULL CHECK (finding_set IN ('shown', 'unresolved-at-apply')),
+    UNIQUE (claim_relay_id, finding_id, finding_set)
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS apply_outcomes (
+    apply_key TEXT PRIMARY KEY CHECK (length(CAST(apply_key AS BLOB)) BETWEEN 1 AND 256
+        AND instr(apply_key, char(0)) = 0),
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    call TEXT NOT NULL,
+    arguments_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('applied', 'stale')),
+    receipt_id TEXT NOT NULL,
+    stale_pin TEXT,
+    recorded_at INTEGER NOT NULL,
+    CHECK ((status = 'stale') = (stale_pin IS NOT NULL))
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS merge_alarms (
+    slip_id TEXT PRIMARY KEY REFERENCES slips (id),
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    pr INTEGER NOT NULL CHECK (pr >= 1),
+    merge_commit TEXT NOT NULL CHECK %s,
+    target TEXT NOT NULL CHECK (length(target) >= 1),
+    measured_base TEXT NOT NULL CHECK (length(measured_base) >= 1),
+    recorded_at INTEGER NOT NULL CHECK (recorded_at >= 0),
+    CHECK (measured_base <> target)
+) STRICT""" % _object_id('merge_commit'),
+)
+TABLE_OWNERS.update({name: 'authority' for name in (
+    'merge_claims', 'merge_requests', 'merge_intents', 'waiver_findings', 'apply_outcomes', 'merge_alarms',
 )})
 
 

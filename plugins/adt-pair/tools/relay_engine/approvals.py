@@ -36,6 +36,11 @@ KINDS: Mapping[str, Literal['granting', 'removing', 'receipt'] | None] = Mapping
     'xproject-allowed': 'granting',
     'xproject-denied': 'removing',
     'xproject-revoked': 'removing',
+    'merge-requested': 'granting',
+    'merge-go-ahead': 'granting',
+    'apply-stale': 'granting',
+    'merge-claim-closed': 'removing',
+    'merge-target-changed': 'removing',
 })
 
 

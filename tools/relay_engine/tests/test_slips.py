@@ -3128,11 +3128,14 @@ class TestAuthoritySetupTrace(unittest.TestCase):
     def test_no_direct_authority_rows(self):
         tables = {'slips', 'slip_events', 'branch_bindings', 'reviewer_assignments',
                   'verification_requests', 'verification_answers', 'waivers', 'relays', 'edges', 'snapshots', 'recipients',
-                  'approval_chains', 'authority_events'}
+                  'approval_chains', 'authority_events',
+                  'merge_claims', 'merge_requests', 'merge_intents', 'waiver_findings',
+                  'apply_outcomes', 'merge_alarms'}
         pattern = re.compile(r'^\s*(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', re.I)
         for name in ('test_claims.py', 'test_slips.py', 'test_authority_v3.py', 'lineage_tier.py',
                      'test_records_core.py', 'test_records_commit.py', 'test_records_custody.py',
-                     'test_records_slips.py', 'test_records_claims.py', 'test_records_settlement.py'):
+                     'test_records_slips.py', 'test_records_claims.py', 'test_records_settlement.py',
+                     'test_merges.py'):
             path = Path(__file__).with_name(name)
             self.assertTrue(path.is_file(), 'missing Authority fixture module: ' + name)
             for node in ast.walk(ast.parse(path.read_text())):
