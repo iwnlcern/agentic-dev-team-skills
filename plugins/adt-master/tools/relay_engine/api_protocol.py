@@ -91,6 +91,7 @@ class ConnectionState:
     negotiated_protocol: str | None
     negotiated_schema_digest: str | None
     binding: SeatBinding | None = None
+    connection_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +319,12 @@ def dispatch_api(state: ConnectionState, request: w.ApiRequest | w.ProtocolRefus
     try:
         handler_principal = (principal if op.principal in {'operator', 'service'}
                              else None if op.principal == 'unsigned' else current.binding)
-        outcome = registry.handlers[request.op](request.args, handler_principal, operation_ports[request.op])
+        handler_args = (request.args, handler_principal, operation_ports[request.op])
+        handler = registry.handlers[request.op]
+        if op.effect == 'delivery_state':
+            outcome = handler(*handler_args, connection_id=current.connection_id)
+        else:
+            outcome = handler(*handler_args)
         if isinstance(outcome, (SessionRefusal, ComponentRefusal)):
             payload = outcome.payload if isinstance(outcome, ComponentRefusal) else None
             error = api_error(registry, outcome.cause_kind, **({} if payload is None else payload))

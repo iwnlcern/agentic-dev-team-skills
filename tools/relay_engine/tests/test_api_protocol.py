@@ -509,6 +509,44 @@ class TestComponentDispatch(unittest.TestCase):
         return self.p.dispatch_api(self.bound if state is None else state,
             request(op, request_id, {}), self.runtime, self.registry, self.ports)
 
+    def test_dispatch_passes_connection_id_to_delivery_state_only(self):
+        from relay_engine import api_compose as c, api_protocol as p
+
+        calls = []
+        binding = p.SeatBinding('p', 'team', 'seat', 'occupant', 'key', 'session', 1)
+        port = object()
+        types = (d.TypeDef('TestDeliveryArgs', d.Record(())),
+                 d.TypeDef('TestDeliveryResult', d.Record(())))
+        names = ('dummy.delivery', 'dummy.session')
+        ops = tuple(d.OperationDef(name, d.TypeRef(types[0].name), d.TypeRef(types[1].name),
+                                  d.TypeRef('ApiError'), 'seat_session', effect,
+                                  'read_repeat', 'none')
+                    for name, effect in zip(names, ('delivery_state', 'session_write')))
+
+        def delivery(args, principal, routed, *, connection_id):
+            calls.append((args, principal, routed, connection_id))
+            return {}
+
+        def session(args, principal, routed):
+            calls.append((args, principal, routed))
+            return {}
+
+        composed = c.compose_components((
+            c.ApiComponent('platform', d.discovery_definitions(), p.discovery_handlers(), lambda c: None),
+            c.ApiComponent('dummy', d.DefinitionGraph(types, ops, d.TypeRef('ApiError')),
+                           dict(zip(names, (delivery, session))), lambda c: port),
+        ))
+        registry = r.compile_registry(composed.definitions, composed.handlers, (errors.api_error_catalog(),))
+        runtime = make_runtime(registry)
+        state = p.dispatch_discovery(p.initial_connection_state(), request(), runtime, registry).state
+        self.assertIn('connection_id', state.__dataclass_fields__)
+        bound = replace(state, binding=binding, connection_id='connection')
+        for name in names:
+            answer = p.dispatch_api(bound, request(name, '2', {}), runtime, registry, {name: port})
+            self.assertEqual(answer.response, {'request_id': '2', 'result': {}})
+            self.assertEqual(answer.state.connection_id, 'connection')
+        self.assertEqual(calls, [({}, binding, port, 'connection'), ({}, binding, port)])
+
     def test_each_operation_receives_its_own_port(self):
         for operation in self.ports:
             result = self.call(operation)

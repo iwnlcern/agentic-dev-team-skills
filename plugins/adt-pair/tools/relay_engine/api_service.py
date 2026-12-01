@@ -18,7 +18,7 @@ import time
 import uuid
 
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
-from relay_engine import api_wire, catalogue, errors, lifecycle_paths, owner_start
+from relay_engine import api_wire, catalogue, delivery_state, errors, lifecycle_paths, owner_start
 from relay_engine import store_layout, store_steps, version
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
@@ -562,8 +562,9 @@ class ApiService:
         self._stopping = threading.Event()
         self._signal_requested = False
         self._condition = threading.Condition()
-        self._clients = set()
+        self._clients: dict[socket.socket, str] = {}
         self._threads = set()
+        self._delivery_store_id: str | None = None
         self._signals = {}
         self._signals_orphaned = False
         self._installing_foreground_signals = False
@@ -918,6 +919,13 @@ class ApiService:
             self.registry = build.registry
             context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
                                                   self._dispatch)
+            delivery_store_id = result.port.store_id()
+            with self._condition:
+                if self.is_stopping():
+                    return None
+                delivery_state.install_state(delivery_store_id,
+                                             delivery_state.DeliveryState(self.clock, self.is_open))
+                self._delivery_store_id = delivery_store_id
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
             platform_port = owner_ports.get('platform')
@@ -1173,19 +1181,30 @@ class ApiService:
                     break
                 raise
             with self._condition:
-                self._clients.add(client)
-                if not self._admits() or len(self._clients) > MAX_CONNECTIONS:
+                if not self._admits() or len(self._clients) >= MAX_CONNECTIONS:
                     client.close()
-                    self._clients.remove(client)
                     continue
-                thread = threading.Thread(target=self._connection, args=(client,))
+                connection_id = uuid.uuid4().hex
+                state = replace(api_protocol.initial_connection_state(), connection_id=connection_id)
+                self._clients[client] = connection_id
+                thread = threading.Thread(target=self._connection, args=(client, state))
                 try:
                     thread.start()
                 except BaseException:
                     client.close()
-                    self._clients.remove(client)
+                    del self._clients[client]
                     raise
                 self._threads.add(thread)
+
+    def is_open(self, connection_id: str) -> bool:
+        with self._condition:
+            return connection_id in self._clients.values()
+
+    def _retire_delivery_state_if_drained(self) -> None:
+        # Caller holds the connection-table lock.
+        if not self._clients and self._delivery_store_id is not None:
+            delivery_state.remove_state(self._delivery_store_id)
+            self._delivery_store_id = None
 
     @staticmethod
     def _exact(client, size):
@@ -1231,8 +1250,10 @@ class ApiService:
         finally:
             client.close()
             with self._condition:
-                self._clients.discard(client)
+                self._clients.pop(client, None)
                 self._threads.discard(threading.current_thread())
+                if self.is_stopping():
+                    self._retire_delivery_state_if_drained()
                 self._condition.notify_all()
 
     def stop(self) -> None:
@@ -1318,10 +1339,10 @@ class ApiService:
         for thread in threads:
             if thread is not threading.current_thread():
                 thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
-        if deadline is not None:
-            with self._condition:
-                if self._clients or self._threads:
-                    raise OSError('service transport retirement incomplete')
+        with self._condition:
+            if deadline is not None and (self._clients or self._threads):
+                raise OSError('service transport retirement incomplete')
+            self._retire_delivery_state_if_drained()
         if notify_thread is not None:
             notify_thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
             if notify_thread.is_alive():
