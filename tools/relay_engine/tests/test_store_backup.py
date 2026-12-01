@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -1624,6 +1625,36 @@ class TestRestore(unittest.TestCase):
                     _, durable = store_backup._journal_record(journal, 'restore-await',
                                                               lambda target: target == JOB)
                     self.assertIsNotNone(durable)
+
+    def test_restore_limits_pass_census(self):
+        patterns = (
+            r'sqlite',
+            r'database',
+            r'ledger',
+            r'\bauth\b|\btoken\b',
+            r'fallback|authoring mode',
+            r'credential|tamper-proof|prevents|guarantees exclusivity',
+            r'hand(?:-|[ \t]+)?relay',
+        )
+        holders = (
+            'adt store restore',
+            'adt store migrate start',
+            'adt store migrate continue',
+            'adt store migrate undo',
+            'adt store unmark',
+            'adt store confirm-report',
+        )
+        lines = [
+            (f'RESTORE_LIMITS[{index}]', line)
+            for index, line in enumerate(store_backup.RESTORE_LIMITS)
+        ]
+        lines.append(('HELD_LINE', store_backup.HELD_LINE.format(name='example')))
+        lines.extend((holder, store_backup.kill_line(holder, 4242)) for holder in holders)
+        for label, line in lines:
+            with self.subTest(line=label):
+                self.assertIsInstance(line, str)
+                for pattern in patterns:
+                    self.assertNotRegex(line, re.compile(pattern, re.IGNORECASE))
 
     def test_kill_line_by_holder(self):
         restore = ('If it never finishes, you can end it with: kill 4242. If it had begun replacing '

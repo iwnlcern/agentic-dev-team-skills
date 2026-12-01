@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import replace
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -9,8 +10,9 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from relay_engine import cli, errors, strings
+from relay_engine import cli, errors, store_backup, strings
 from relay_engine.tests.test_identity_matrix import cid_did
 from relay_engine.version import ROSTER
 
@@ -93,6 +95,71 @@ def _occurrences(pattern, values):
             for match in expression.finditer(value)]
 
 
+def _restore_report_case():
+    return store_backup.RestoreReport(
+        new_store_id="store-1",
+        losses=(
+            store_backup.RestoreLoss("p1", "one", None, None, False),
+            store_backup.RestoreLoss("p2", "two", None, None, True),
+            store_backup.RestoreLoss("p3", "three", "relay-1", 12, True),
+        ),
+        moved_jobs=[
+            store_backup.MovedJob(None, None, (), "unavailable"),
+            store_backup.MovedJob("j1", None, (), "unavailable"),
+            store_backup.MovedJob("j2", "two", ("/old",), "journal"),
+        ],
+        held=("p2",),
+        being_created=("p3",),
+        stops_not_kept=("four",),
+    )
+
+
+def _assert_restore_report_coverage(report):
+    lines = set(report.lines())
+    expected = [
+        ("unreadable loss", "Project one: writes after the backup could not be read."),
+        ("no later loss", "Project two: no later relay or receipt was found."),
+        ("newest lost",
+         "Project three: newest relay lost: relay-1, newest receipt lost: 12."),
+        ("move unavailable without job", "The move state is unavailable."),
+        ("move unavailable with job", "The move state for job j1 is unavailable."),
+        ("marked roots", "Project two, job j2: these old folders are still marked as moved: /old."),
+        ("held", store_backup.HELD_LINE.format(name="two")),
+        ("being created", store_backup.BEING_CREATED_LINE.format(name="three")),
+        ("unmark offer", store_backup.UNMARK_OFFER_LINE.format(name="two")),
+        ("stop not kept", store_backup.STOP_NOT_KEPT_LINE.format(name="four")),
+        ("notices", store_backup.NOTICES_LINE),
+    ]
+    expected.extend((f"RESTORE_LIMITS[{index}]", line)
+                    for index, line in enumerate(store_backup.RESTORE_LIMITS))
+    missing = [name for name, line in expected if line not in lines]
+    if missing:
+        raise AssertionError("missing restore template: " + ", ".join(missing))
+
+
+def _restore_report_values():
+    limit_names = {line: f"RESTORE_LIMITS[{index}]"
+                   for index, line in enumerate(store_backup.RESTORE_LIMITS)}
+    values = [
+        (limit_names.get(line, f"RestoreReport.lines()[{index}]"), line)
+        for index, line in enumerate(_restore_report_case().lines())
+    ]
+    holders = (
+        "adt store restore",
+        "adt store migrate start",
+        "adt store migrate continue",
+        "adt store migrate undo",
+        "adt store unmark",
+        "adt store confirm-report",
+    )
+    for holder in holders:
+        line = store_backup.kill_line(holder, 4242)
+        if not line:
+            raise AssertionError(f"missing restore template: kill_line({holder})")
+        values.append((f"kill_line({holder})", line))
+    return values
+
+
 def census_values():
     parser = cli.build_parser()
     synthetic = _subparsers(parser).add_parser(
@@ -110,8 +177,9 @@ def census_values():
     engine_readme = [("tools/relay_engine/README.md",
                       (SOURCE_ROOT / "tools/relay_engine/README.md")
                       .read_text(encoding="utf-8"))]
-    engine_surface = engine_readme + inventory + help_text
-    all_surface = markdown + inventory + help_text
+    restore_text = _restore_report_values()
+    engine_surface = engine_readme + inventory + help_text + restore_text
+    all_surface = markdown + inventory + help_text + restore_text
 
     matches = {
         "sqlite": _occurrences(r"sqlite", all_surface),
@@ -433,6 +501,33 @@ class TestCensus(unittest.TestCase):
         if path is not None:
             self.assertEqual(path.read_text(encoding="utf-8").splitlines()[0],
                              "run " + os.environ["RELAY_ENGINE_MATRIX_RUN"])
+
+    def test_census_reads_restore_report_lines(self):
+        original_lines = store_backup.RestoreReport.lines
+        cases = (
+            ("report", "sQlItE", mock.patch.object(
+                store_backup.RestoreReport, "lines",
+                lambda report: original_lines(report) + ("sQlItE",))),
+            ("loss", "SqLiTe", mock.patch.object(
+                store_backup.RestoreLoss, "line", return_value="SqLiTe")),
+            ("move", "sQLite", mock.patch.object(
+                store_backup.MovedJob, "line", return_value="sQLite")),
+            ("limits", "SQLitE", mock.patch.object(
+                store_backup, "RESTORE_LIMITS", store_backup.RESTORE_LIMITS + ("SQLitE",))),
+            ("kill", "sqlitE", mock.patch.object(
+                store_backup, "kill_line", return_value="sqlitE")),
+        )
+        for label, sentinel, patch in cases:
+            with self.subTest(source=label), patch:
+                with self.assertRaisesRegex(AssertionError, f"sqlite matches: .*'{sentinel}'"):
+                    census_values()
+
+    def test_census_restore_report_coverage(self):
+        report = _restore_report_case()
+        _assert_restore_report_coverage(report)
+        control = replace(report, losses=report.losses[1:])
+        with self.assertRaisesRegex(AssertionError, "^missing restore template: unreadable loss$"):
+            _assert_restore_report_coverage(control)
 
     def test_census_artifact_schema(self):
         path, _ = write_census_artifact()
