@@ -116,7 +116,7 @@ def release(conn, project_id: str, by_principal: str, now_ms: int, *, surface: s
     except BaseException as fault:
         if conn.in_transaction:
             conn.execute('ROLLBACK').close()
-        if (ordinal is None or isinstance(fault, approvals.CommitRefused)
+        if (ordinal is None
                 or not isinstance(fault, Exception)):
             raise
         try:

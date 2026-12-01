@@ -290,7 +290,7 @@ def _record_writer(conn, project_id, kind, payload, write):
     except Exception as fault:
         if conn.in_transaction:
             conn.execute('ROLLBACK')
-        if ordinal is None or isinstance(fault, approvals.CommitRefused):
+        if ordinal is None:
             raise
         try:
             conn.execute('BEGIN IMMEDIATE')
