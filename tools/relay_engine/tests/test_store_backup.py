@@ -764,6 +764,43 @@ class TestRestore(unittest.TestCase):
                 self.assertEqual(store_layout.read_store_id(self.root), report.new_store_id)
                 self.check_held(P, slips=0)
 
+    def test_pointer_fixture_restore_resumes_forward_after_swap_receipt(self):
+        from contextlib import closing
+        from relay_engine import approval_seal
+
+        chain = 'eeeeeeee-eeee-4eee-8eee-000000000002'
+        self.make(P)
+        backup = self.snapshot()
+        self.restore(backup, confirm=False)
+        folder = self.root / 'recovery' / JOB
+        with closing(store_steps.open_journal(folder)) as journal:
+            intent = journal.intent('restore-mint', P, None, 'minted')
+            journal.receipt(intent, {'chain': chain})
+        checkpoint = store_steps.Journal.checkpoint
+
+        def stop(journal, phase, state):
+            checkpoint(journal, phase, state)
+            if phase == 'restore-swapped':
+                raise self.Crash()
+
+        service = approval_seal.SealService(self.scratch / 'seal', runtime_instance_id=JOB,
+                                            clock_ms=lambda: NOW, report=lambda _: None)
+        with approval_seal.install(service):
+            with mock.patch.object(store_steps.Journal, 'checkpoint', stop):
+                with self.assertRaises(self.Crash):
+                    self.restore(backup)
+            self.assertEqual(approval_seal.current_chain(P), chain)
+            with (mock.patch.object(store_backup, '_pointer_step') as step,
+                  mock.patch.object(store_backup, '_pointer_reverse') as reverse):
+                report = self.restore(backup)
+            step.assert_not_called()
+            reverse.assert_not_called()
+            self.assertEqual(store_layout.read_store_id(self.root), report.new_store_id)
+            self.assertEqual(approval_seal.current_chain(P), chain)
+            records, last = store_backup._probe_restore(self.root, folder)
+            self.assertEqual(last, [('restore-done',)])
+            self.assertIs(records['restore-swapped'], True)
+
     def test_restore_completes_pending_creation(self):
         from relay_engine import store_create
 
@@ -2160,3 +2197,502 @@ class TestRestore(unittest.TestCase):
                     self.assertRaisesRegex(sqlite3.OperationalError, 'fixture maintenance hold read failed'):
                 action()
         self.assertEqual(store_backup.open_restores(self.root), ())
+
+
+class TestRestorePointer(unittest.TestCase):
+    ACTIVE, CREATING, NO_ROW, NO_LEDGER, LIVE_ONLY, MISSING, DAMAGED = (
+        f'dddddddd-dddd-4ddd-8ddd-{i:012d}' for i in range(1, 8))
+    OLD = 'eeeeeeee-eeee-4eee-8eee-000000000001'
+    NEW = 'eeeeeeee-eeee-4eee-8eee-000000000002'
+
+    def setUp(self):
+        from contextlib import closing
+        from relay_engine import approval_seal
+
+        def enter(manager):
+            stack = ExitStack()
+            self.addCleanup(stack.close)
+            return stack.enter_context(manager)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        self.root = base / 'root'
+        self.staged = self.root / 'recovery' / JOB / 'store'
+        self.staged.parent.mkdir(mode=0o700, parents=True)
+        cat = store_layout.open_catalogue(self.staged)
+        self.addCleanup(cat.close)
+        all_projects = (self.ACTIVE, self.CREATING, self.NO_ROW, self.NO_LEDGER,
+                        self.MISSING, self.DAMAGED)
+        for project in all_projects:
+            store_layout.reserve_project(cat, project, project, NOW)
+            if project == self.ACTIVE:
+                store_layout.activate_project(cat, project)
+            if project in (self.ACTIVE, self.CREATING, self.NO_ROW, self.DAMAGED):
+                with closing(store_layout.open_ledger(self.staged, project, create=True)) as conn:
+                    if project != self.NO_ROW:
+                        conn.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,?)',
+                                     (project, project, NOW)).close()
+                        conn.commit()
+        cat.commit()
+        self.journal = enter(closing(store_steps.open_journal(self.staged.parent, create=True)))
+        self.start = {'job_id': JOB, 'mode': 'readable',
+                      'payload': {'routes': [{'project_id': self.LIVE_ONLY}]}}
+        self.classes = [[self.ACTIVE, 'cancel'], [self.CREATING, 'cancel'],
+                        [self.DAMAGED, 'cancel'], [self.NO_ROW, 'creating-no-row']]
+        for project, kind in self.classes:
+            if kind == 'cancel':
+                row = self.journal.intent('restore-mint', project, None, 'minted')
+                self.journal.receipt(row, {'chain': self.NEW})
+        self.seal_root = base / 'seal'
+        self.seal = enter(approval_seal.install(approval_seal.SealService(
+            self.seal_root, runtime_instance_id=JOB, clock_ms=lambda: NOW, report=lambda _: None)))
+        self.api = approval_seal
+        prior = base / 'prior.sqlite3'
+        prior.touch(mode=0o600)
+        fd = os.open(prior, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        self.prior_fd = fd
+        for project in (self.ACTIVE, self.NO_ROW, self.NO_LEDGER, self.LIVE_ONLY, self.DAMAGED):
+            self.api.set_current(project, self.OLD, ledger_fd=fd, expected=None, bind='first')
+        (self.seal_root / 'projects' / self.DAMAGED / 'pointer').write_bytes(b'damaged')
+
+    def step(self):
+        method = getattr(store_backup, '_pointer_step', None)
+        self.assertIsNotNone(method, 'restore pointer step is missing')
+        return method(self.journal, self.root, self.staged, self.classes, self.start)
+
+    def reverse(self):
+        method = getattr(store_backup, '_pointer_reverse', None)
+        self.assertIsNotNone(method, 'restore pointer reversal is missing')
+        return method(self.journal, self.root)
+
+    def test_pointer_step_sets_and_clears(self):
+        self.step()
+        for project in (self.ACTIVE, self.CREATING, self.DAMAGED):
+            self.assertEqual(self.api.current_chain(project), self.NEW)
+            fd = os.open(store_layout.ledger_path(self.staged, project), os.O_RDONLY)
+            try:
+                self.assertTrue(self.api.ledger_matches(project, self.NEW, fd))
+            finally:
+                os.close(fd)
+        for project in (self.NO_ROW, self.NO_LEDGER, self.LIVE_ONLY):
+            self.assertIsNone(self.api.current_chain(project))
+        self.assertEqual(self.api.folder_state(self.MISSING), 'absent')
+        for project in (self.ACTIVE, self.CREATING, self.NO_ROW, self.NO_LEDGER, self.LIVE_ONLY):
+            intent, receipt = store_backup._journal_record(
+                self.journal, 'restore-pointer', lambda target: target == project)
+            self.assertIsNotNone(receipt)
+            self.assertEqual(intent.before, None if project == self.CREATING else self.OLD)
+        with (mock.patch.object(self.api, 'set_current') as set_,
+              mock.patch.object(self.api, 'clear_current') as clear):
+            self.step()
+        set_.assert_not_called()
+        clear.assert_not_called()
+
+    def test_pointer_receipt_replay_and_reversal(self):
+        receive = self.journal.receipt
+
+        def stop_before_receipt(*args):
+            if store_backup._journal_record(
+                    self.journal, 'restore-pointer', lambda target: target == self.ACTIVE)[0] is not None:
+                raise RuntimeError('fixture stop')
+            receive(*args)
+
+        with mock.patch.object(self.journal, 'receipt', side_effect=stop_before_receipt):
+            with self.assertRaisesRegex(RuntimeError, 'fixture stop'):
+                self.step()
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.NEW)
+        self.step()
+        self.reverse()
+        for project in (self.ACTIVE, self.NO_ROW, self.NO_LEDGER, self.LIVE_ONLY):
+            self.assertEqual(self.api.current_chain(project), self.OLD)
+        for project in (self.DAMAGED, self.CREATING):
+            self.assertIsNone(self.api.current_chain(project))
+        with mock.patch.object(self.api, 'return_current') as return_:
+            self.reverse()
+        return_.assert_not_called()
+
+    def test_pointer_sentinel_rereads_a_repair_before_counting_done(self):
+        real = self.api.set_current
+        tried = []
+
+        def repair(project, chain, **kwargs):
+            if project == self.DAMAGED and not tried:
+                original = self.seal_root / 'projects' / project / 'pointer'
+                original.unlink()
+                real(project, self.OLD, ledger_fd=self.prior_fd, expected=None, bind='first')
+            if project == self.DAMAGED:
+                tried.append(kwargs['expected'])
+            return real(project, chain, **kwargs)
+
+        with mock.patch.object(self.api, 'set_current', side_effect=repair):
+            self.step()
+        self.assertEqual(tried, [self.api.POINTER_UNREADABLE, self.OLD])
+        self.assertEqual(self.api.current_chain(self.DAMAGED), self.NEW)
+        self.reverse()
+        self.assertIsNone(self.api.current_chain(self.DAMAGED))
+
+    def test_pointer_set_reversal_clears_after_damage_between_read_and_call(self):
+        path = self.seal_root / 'projects' / self.ACTIVE / 'pointer'
+        real = self.api.set_current
+
+        def damage(project, chain, **kwargs):
+            if project == self.ACTIVE and kwargs['expected'] == self.OLD:
+                path.write_bytes(b'damaged in the gap')
+            return real(project, chain, **kwargs)
+
+        with mock.patch.object(self.api, 'set_current', side_effect=damage):
+            self.step()
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.NEW)
+        self.reverse()
+        self.assertIsNone(self.api.current_chain(self.ACTIVE))
+
+    def test_lost_restore_leaves_discards_outside_the_restored_catalogue_untouched(self):
+        self.start['mode'] = 'lost'
+        self.step()
+        self.assertEqual(self.api.current_chain(self.LIVE_ONLY), self.OLD)
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.NEW)
+
+    def test_missing_mint_receipt_refuses_before_pointer_changes(self):
+        self.classes.append([self.NO_LEDGER, 'cancel'])
+        with self.assertRaises(store_backup.RestoreRefused) as error:
+            self.step()
+        self.assertEqual(error.exception.reason, 'restore-mint-not-receipted')
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.OLD)
+        self.assertIsNone(store_backup._journal_record(
+            self.journal, 'restore-pointer', lambda target: target == self.ACTIVE)[0])
+
+    def test_pointer_resume_refuses_substituted_staged_inode(self):
+        def interrupted(*args, **kwargs):
+            raise RuntimeError('stopped before pointer call')
+
+        with mock.patch.object(self.api, 'set_current', side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, 'before pointer call'):
+                self.step()
+        path = store_layout.ledger_path(self.staged, self.ACTIVE)
+        old = path.with_suffix('.orig')
+        path.rename(old)
+        path.write_bytes(old.read_bytes())
+        path.chmod(0o600)
+        with self.assertRaises(store_steps.StepStateUnknown):
+            self.step()
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.OLD)
+
+    def test_pointer_reversal_refuses_after_swap_receipt(self):
+        self.step()
+        self.journal.checkpoint('restore-swapped', True)
+        with self.assertRaisesRegex(ValueError, 'after.*swap'):
+            self.reverse()
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.NEW)
+
+    def test_pointer_reversal_leaves_unmoved_damage_as_it_was(self):
+        path = self.seal_root / 'projects' / self.DAMAGED / 'pointer'
+        original = path.read_bytes()
+        setter = self.api.set_current
+
+        def stop_before_set(project, chain, **kwargs):
+            if project == self.DAMAGED:
+                self.assertIs(kwargs['expected'], self.api.POINTER_UNREADABLE)
+                raise RuntimeError('sentinel chosen but not entered')
+            return setter(project, chain, **kwargs)
+
+        with mock.patch.object(self.api, 'set_current', side_effect=stop_before_set):
+            with self.assertRaisesRegex(RuntimeError, 'sentinel chosen but not entered'):
+                self.step()
+        self.assertNotIn(self.NEW, self.api.chains(self.DAMAGED))
+        self.reverse()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(self.api.current_chain(self.ACTIVE), self.OLD)
+
+    def test_pointer_reversal_refuses_damage_after_partial_sentinel_set(self):
+        write = self.seal._write_pointer
+
+        def stop_before_pointer_write(project, chain, **kwargs):
+            if project == self.DAMAGED:
+                self.assertTrue(kwargs['damaged'])
+                raise RuntimeError('sentinel set interrupted after counter publication')
+            return write(project, chain, **kwargs)
+
+        with mock.patch.object(self.seal, '_write_pointer', side_effect=stop_before_pointer_write):
+            with self.assertRaisesRegex(RuntimeError, 'after counter publication'):
+                self.step()
+        self.assertIn(self.NEW, self.api.chains(self.DAMAGED))
+        with self.assertRaises(self.api.SealUnusable) as caught:
+            self.reverse()
+        self.assertEqual(caught.exception.cause, 'pointer_damaged')
+
+
+class TestMintingRestore(unittest.TestCase):
+    reset = TestRestore.reset
+    reserve = TestRestore.reserve
+    make = TestRestore.make
+    snapshot = TestRestore.snapshot
+    Crash = TestRestore.Crash
+    OTHER = '2255155b-5ae4-480d-8e71-f5dbc9d15b98'
+
+    def setUp(self):
+        from relay_engine import approval_seal
+
+        TestRestore.setUp(self)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.seal = stack.enter_context(approval_seal.install(approval_seal.SealService(
+            self.scratch / 'seal', runtime_instance_id=JOB, clock_ms=lambda: NOW,
+            report=lambda _: None)))
+
+    def restore(self, backup, *, confirm=False, job=JOB):
+        return store_backup.restore(self.root, backup.path, job, serving_stopped=True,
+                                    confirm=confirm, now_ms=NOW + 100, minting=True)
+
+    def job_path(self, job=JOB):
+        return self.root / 'recovery' / job
+
+    def staged(self, project, job=JOB):
+        return store_layout.ledger_path(self.job_path(job) / 'store', project)
+
+    def mint(self, project):
+        from contextlib import closing
+        from relay_engine import approvals
+
+        with closing(store_layout.open_ledger(self.root, project)) as conn:
+            conn.execute('BEGIN IMMEDIATE').close()
+            chain = approvals.mint_chain(conn, project, predecessor=None, job_id=None)
+            conn.commit()
+            return chain
+
+    def assert_staged_chain(self, project, predecessor, *, job=JOB):
+        from contextlib import closing
+        from relay_engine import approvals, restore_cancel
+
+        with closing(sqlite3.connect(self.staged(project, job))) as conn:
+            with closing(conn.execute(
+                    'SELECT chain_id, predecessor_chain_id, predecessor_m'
+                    ' FROM approval_chains WHERE settle_job_id=?', (job,))) as rows:
+                (chain, prior, number), = rows.fetchall()
+            self.assertEqual((prior, number), predecessor)
+            cut = restore_cancel.row_of(conn, project)
+            self.assertEqual(cut.job_id, job)
+            self.assertEqual(cut.held_at, NOW + 100)
+            self.assertIsNone(cut.released_at)
+            start, = approvals.events_after(conn, project, chain, -1)
+            self.assertEqual(start.payload['restore_cancel'], dict(
+                job_id=job, cut_handle=cut.cut_handle, held_at=cut.held_at))
+            self.assertFalse(restore_cancel.approve_counts(
+                cut.cut_handle, cut.cut_handle, cut.cut_handle, False))
+        return chain
+
+    def test_every_restore_mint_attests_its_cut(self):
+        self.make(P)
+        prior = self.mint(P)
+        self.make(Q)
+        self.make(R, active=False)
+        from contextlib import closing
+        from relay_engine import restore_cancel
+
+        with closing(store_layout.open_ledger(self.root, P)) as conn, conn:
+            for handle in (1, 2):
+                conn.execute(
+                    "INSERT INTO relays(id,handle,project_id,kind,needs,subject,sender_special,"
+                    " created_at,body_sha256,meta_sha256,body_bytes,header_bytes)"
+                    " VALUES(?,?,?,'SITREP','none','fixture','operator',?,?,?,0,0)",
+                    (str(handle), handle, P, NOW + handle, 'a' * 64, 'b' * 64)).close()
+        self.assertTrue(restore_cancel.approve_counts(None, 1, 2, False))
+        backup = self.snapshot()
+        self.restore(backup)
+        self.assert_staged_chain(P, (prior, 0))
+        self.assert_staged_chain(Q, (None, None))
+        self.assert_staged_chain(R, (None, None))
+        with closing(sqlite3.connect(self.staged(P))) as conn:
+            cut = restore_cancel.row_of(conn, P)
+            self.assertEqual(cut.cut_handle, 2)
+            self.assertFalse(restore_cancel.approve_counts(cut.cut_handle, 1, 2, False))
+
+    def test_restore_mint_controls_refuse_absent_other_and_released_cut(self):
+        from contextlib import closing
+        from relay_engine import approval_seal, approvals, restore_cancel
+
+        self.make(P)
+        chain = self.mint(P)
+        path = store_layout.ledger_path(self.root, P)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            approval_seal.set_current(P, chain, ledger_fd=fd, expected=None, bind='first')
+        finally:
+            os.close(fd)
+
+        for state in ('absent', 'other', 'released'):
+            with self.subTest(state=state):
+                if state != 'absent':
+                    with closing(store_layout.open_ledger(self.root, P)) as conn:
+                        if state == 'other':
+                            restore_cancel.cancel_all(conn, P, self.OTHER, NOW)
+                        else:
+                            restore_cancel.cancel_all(conn, P, JOB, NOW)
+                            restore_cancel.release(conn, P, 'operator', NOW + 1, surface='terminal')
+                before = path.read_bytes()
+                with closing(sqlite3.connect(path)) as conn:
+                    changes = conn.total_changes
+                    conn.execute('BEGIN IMMEDIATE').close()
+                    try:
+                        with self.assertRaises(ValueError):
+                            approvals.mint_chain(conn, P, predecessor=(chain, 0), job_id=JOB)
+                        self.assertEqual(conn.total_changes, changes)
+                    finally:
+                        conn.rollback()
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_resume_between_cut_and_mint(self):
+        from contextlib import closing
+
+        receipt = store_steps.Journal.receipt
+        for index, split in enumerate(('before-cut', 'cut-unreceipted',
+                                       'cut-receipted', 'mint-unreceipted')):
+            with self.subTest(split=split):
+                self.reset(f'store-{index}')
+                self.make(P)
+                backup = self.snapshot()
+                job = f'019a7850-0000-7000-8000-{index + 10:012d}'
+
+                def stop_before_cut(journal, step, *args, **kwargs):
+                    if step == 'restore-cancel':
+                        raise self.Crash()
+                    return original_intent(journal, step, *args, **kwargs)
+
+                def interrupt(journal, ident, observed):
+                    with closing(journal._conn.execute(
+                            'SELECT step FROM intents WHERE id=?', (ident,))) as rows:
+                        step, = rows.fetchone()
+                    if (step, split) in (('restore-cancel', 'cut-unreceipted'),
+                                         ('restore-mint', 'mint-unreceipted')):
+                        raise self.Crash()
+                    receipt(journal, ident, observed)
+                    if step == 'restore-cancel' and split == 'cut-receipted':
+                        raise self.Crash()
+
+                original_intent = store_steps.Journal.intent
+                with self.assertRaises(self.Crash):
+                    if split == 'before-cut':
+                        with mock.patch.object(store_steps.Journal, 'intent', stop_before_cut):
+                            self.restore(backup, job=job)
+                    else:
+                        with mock.patch.object(store_steps.Journal, 'receipt', interrupt):
+                            self.restore(backup, job=job)
+                precommitted = (self.assert_staged_chain(P, (None, None), job=job)
+                                if split == 'mint-unreceipted' else None)
+                self.restore(backup, job=job)
+                chain = self.assert_staged_chain(P, (None, None), job=job)
+                if precommitted is not None:
+                    self.assertEqual(chain, precommitted)
+                with closing(store_steps.open_journal(self.job_path(job))) as journal:
+                    cut, observed = store_backup._journal_record(
+                        journal, 'restore-cancel', lambda target: target == P)
+                    mint, done = store_backup._journal_record(
+                        journal, 'restore-mint', lambda target: target == P)
+                    self.assertLess(cut.id, mint.id)
+                    self.assertEqual(observed['already'], split == 'cut-unreceipted')
+                    self.assertEqual(done['chain'], chain)
+
+    def test_restore_report_loss_lines(self):
+        from relay_engine import approval_seal
+        from relay_engine.seal_types import RecordUnreadable, ReservationEntry, SealUnusable, SealedRecord
+
+        self.make(P)
+        prior = self.mint(P)
+        absent = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000007'
+        damaged = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000008'
+        bad_record = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000009'
+
+        def head(project, chain):
+            if chain == damaged:
+                raise SealUnusable('counter_unusable', chain)
+            return 1 if chain == prior else 0
+
+        def record(project, chain, number):
+            self.assertEqual(project, P)
+            if chain == bad_record:
+                raise RecordUnreadable(number, 'name_mismatch')
+            return SealedRecord(P, chain, number, {
+                'kind': 'restore-released' if number else 'chain-start',
+                'payload': {'job_id': self.OTHER} if number else {'predecessor': None},
+            }, None, 'key', 'mac')
+
+        open_entry = ReservationEntry(2, 'restore-released', self.OTHER,
+                                      {'job_id': self.OTHER}, JOB, 1, 0, True,
+                                      ('restore-released',))
+
+        def reservations(project, chain, after):
+            self.assertEqual(project, P)
+            self.assertGreaterEqual(after, 0)
+            return (open_entry,) if chain == prior else ()
+
+        with (mock.patch.object(approval_seal, 'chains', return_value=(prior, absent, damaged, bad_record)),
+              mock.patch.object(approval_seal, 'rendered_through', side_effect=head),
+              mock.patch.object(approval_seal, 'read_record', side_effect=record) as read,
+              mock.patch.object(approval_seal, 'reservations_above', side_effect=reservations)):
+            report = self.restore(self.snapshot())
+        self.assertIn(mock.call(P, prior, 1), read.call_args_list)
+        self.assertNotIn(mock.call(P, prior, 0), read.call_args_list)
+        self.assertIn(mock.call(P, absent, 0), read.call_args_list)
+        lines = report.lines()
+        self.assertTrue(lines[0].startswith('Restored from the backup of '))
+        self.assertTrue(any(prior in line and 'restore-released' in line for line in lines))
+        self.assertTrue(any(absent in line and 'chain-start' in line for line in lines))
+        self.assertTrue(any(prior in line and self.OTHER in line and 'not in effect' in line
+                            for line in lines))
+        for chain in (damaged, bad_record):
+            self.assertIn(f'unreadable: approvals on chain {chain} may have been lost without being listed',
+                          lines)
+
+    def test_awaited_report_carries_approval_losses(self):
+        from contextlib import closing
+        from relay_engine import approval_seal, store_items
+        from relay_engine.seal_types import SealUnusable
+
+        self.make(P)
+        backup = self.snapshot()
+        damaged = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000008'
+        with (mock.patch.object(approval_seal, 'chains', return_value=(damaged,)),
+              mock.patch.object(approval_seal, 'rendered_through',
+                                side_effect=SealUnusable('counter_unusable', damaged))):
+            result = store_backup.restore(
+                self.root, backup.path, JOB, serving_stopped=True, confirm=True,
+                now_ms=NOW + 100, await_confirmation=True, minting=True)
+
+        path = self.job_path() / 'report.txt'
+        data = path.read_bytes()
+        lines = data.decode('utf-8').splitlines()
+        loss = f'unreadable: approvals on chain {damaged} may have been lost without being listed'
+        self.assertIn(loss, result.approval_losses)
+        for line in result.approval_losses:
+            self.assertIn(line, lines)
+        self.assertEqual(result.backup_now_ms, NOW)
+        self.assertIn('Restored from the backup of 2023-11-14T22:13:20.000Z; '
+                      "every project's go-aheads and approvals are withdrawn.", lines)
+
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            item = store_items.find_raise(conn, kind='report_awaiting_confirmation',
+                                          subject=JOB, project_id=None)
+        self.assertIsNotNone(item)
+        self.assertEqual(item.fields['report_path'], str(path))
+        self.assertEqual(item.fields['report_sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(data, ''.join(line + '\n' for line in result.lines()).encode('utf-8'))
+
+    def test_restore_only_clear_targets_clears_pointers(self):
+        from relay_engine import approval_seal
+
+        self.reserve(P)
+        backup = self.snapshot()
+        dummy = self.scratch / 'prior.sqlite3'
+        dummy.touch()
+        fd = os.open(dummy, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            approval_seal.set_current(P, self.OTHER, ledger_fd=fd, expected=None, bind='first')
+        finally:
+            os.close(fd)
+        self.assertEqual(approval_seal.current_chain(P), self.OTHER)
+        report = self.restore(backup, confirm=True)
+        self.assertEqual(report.held, ())
+        self.assertIsNone(approval_seal.current_chain(P))
+        records, _ = store_backup._probe_restore(self.root, self.job_path())
+        self.assertIs(records['restore-start']['minting'], True)

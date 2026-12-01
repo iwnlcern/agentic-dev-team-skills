@@ -220,12 +220,27 @@ def show(ledger, target):
             "body": bytes(row[5])}
 
 
+def _status_projection_entries(ledger):
+    rows = ledger.execute(
+        "SELECT p.target,p.event,p.digest,"
+        "CASE p.target WHEN 'relay' THEN r.rendered_path "
+        "WHEN 'index' THEN 'INDEX.md' WHEN 'seats' THEN 'SEATS.md' ELSE p.detail END "
+        "FROM projection_events p LEFT JOIN relays r ON r.seq=p.relay_seq "
+        "WHERE p.seq IN (SELECT MAX(seq) FROM projection_events GROUP BY target) "
+        "ORDER BY p.seq")
+    return [{"target": target, "event": event, "path": path, "digest": digest}
+            for target, event, digest, path in rows]
+
+
 def status(ledger, daemon_state):
     pending = ledger.execute(
         "SELECT COUNT(*) FROM relays r WHERE NOT EXISTS("
         "SELECT 1 FROM projection_events p WHERE p.relay_seq=r.seq "
         "AND p.event IN ('rendered','repaired'))").fetchone()[0]
-    entries = projection_entries(ledger)
+    conflicts = ledger.execute(
+        "SELECT COUNT(*) FROM projection_events "
+        "WHERE event IN ('conflict','divergence','modified')").fetchone()[0]
+    entries = _status_projection_entries(ledger)
     epoch = epoch_state(ledger)
     count = 0
     if epoch == "active":
@@ -237,8 +252,7 @@ def status(ledger, daemon_state):
             count = len(unadmitted)
     return {"daemon": dict(daemon_state), "epoch": epoch,
             "unadmitted": count, "pending_renders": pending,
-            "conflicts": sum(entry["event"] in {
-                "conflict", "divergence", "modified"} for entry in entries),
+            "conflicts": conflicts,
             "projection_events": entries}
 
 

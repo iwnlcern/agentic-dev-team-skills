@@ -1,5 +1,5 @@
 """Binding of a Store write to the ledger the command witnessed."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -8,12 +8,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from relay_engine import seal_slots, store_layout
+from relay_engine import approval_seal, approvals, restore_cancel, seal_slots, store_layout, store_steps
 from relay_engine.tests.test_api_writer import P
 from relay_engine.tests.test_store_lifecycle import _INCUMBENT_STORE_ID
 
 
-class TestStoreBind(unittest.TestCase):
+class _StoreBindFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -53,6 +53,9 @@ class TestStoreBind(unittest.TestCase):
         with closing(sqlite3.connect(path)) as conn:
             return conn.execute('SELECT name FROM projects').fetchone()[0]
 
+
+
+class TestStoreBind(_StoreBindFixture):
     def test_bind_needs_the_guard(self):
         mod, guard, witness = self.binding()
         other = self.root.parent / 'other'
@@ -164,3 +167,154 @@ class TestStoreBind(unittest.TestCase):
             self.assertEqual(bound.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0], 0)
         self.assertEqual(self.name(self.parked), 'written')
         self.assertEqual(self.name(self.path), 'replacement')
+
+
+class TestLiveRestoreBinding(_StoreBindFixture):
+    JOB = '2255155b-5ae4-480d-8e71-f5dbc9d15b98'
+    OTHER = 'b3ef1727-4085-45f9-bc53-ee09cd91d934'
+
+    def setUp(self):
+        super().setUp()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.journal = stack.enter_context(closing(store_steps.open_journal(
+            self.root / 'recovery' / self.JOB, create=True)))
+        stack.enter_context(approval_seal.install(approval_seal.SealService(
+            self.root.parent / 'seal', runtime_instance_id=self.JOB, clock_ms=lambda: 10,
+            report=lambda _: None)))
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute('BEGIN IMMEDIATE').close()
+            self.prior = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+            conn.commit()
+
+    def bound(self):
+        mod, guard, witness = self.binding()
+        return mod.bound_ledger(guard, self.root, P, witness)
+
+    def records(self):
+        with closing(self.journal._conn.execute(
+                'SELECT step, observed FROM intents LEFT JOIN receipts'
+                ' ON intent_id=id ORDER BY id')) as rows:
+            return rows.fetchall()
+
+    def job_chains(self, conn):
+        with closing(conn.execute(
+                'SELECT chain_id FROM approval_chains WHERE project_id=? AND settle_job_id=?',
+                (P, self.JOB))) as rows:
+            return [row[0] for row in rows]
+
+    def mint_intent(self, mod, bound):
+        return mod.mint_intent(self.journal, P, self.JOB,
+                               predecessor=(self.prior, 0), bound=bound)
+
+    def test_bind_refuses_wrong_number(self):
+        mod, guard, witness = self.binding()
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute('INSERT INTO authority_events '
+                         '(project_id,chain_id,number,kind,payload,at_ms) '
+                         "VALUES (?,?,1,'restore-refused','{}',1)", (P, self.prior)).close()
+            conn.commit()
+        with self.assertRaises(mod.BindRefused) as error:
+            with mod.bound_ledger(guard, self.root, P, witness):
+                self.fail('ledger with advanced chain number was admitted')
+        self.assertEqual(error.exception.step, 4)
+
+    def test_live_resume_by_whole_row(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            restore_cancel.cancel_all(bound.conn, P, self.OTHER, 10)
+            bound.conn.execute("UPDATE restore_cancels SET released_at=11, released_by='operator'").close()
+            bound.conn.commit()
+            before = restore_cancel.row_of(bound.conn, P)
+            with mock.patch.object(self.journal, 'receipt', side_effect=OSError('interruption')):
+                with self.assertRaisesRegex(OSError, 'interruption'):
+                    mod.cut(self.journal, bound, P, self.JOB, 12)
+            bound.conn.execute("UPDATE restore_cancels SET released_at=13, released_by='operator'").close()
+            bound.conn.commit()
+            after = restore_cancel.row_of(bound.conn, P)
+            self.assertEqual(before.cut_handle, after.cut_handle)
+            self.assertNotEqual(before, after)
+            with self.assertRaises(store_steps.StepStateUnknown):
+                mod.cut(self.journal, bound, P, self.JOB, 14)
+            self.assertEqual(restore_cancel.row_of(bound.conn, P), after)
+            self.assertEqual(len(self.journal.pending()), 1)
+
+    def test_live_cut_then_mint(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            self.assertEqual(mod.cut(self.journal, bound, P, self.JOB, 10), 0)
+            cut_row, = self.records()
+            self.assertIsNotNone(cut_row[1])
+            intent = self.mint_intent(mod, bound)
+            self.assertIsNone(self.records()[-1][1])
+            bound.conn.execute('BEGIN IMMEDIATE').close()
+            chain = mod.stage_mint(bound.conn, intent)
+            self.assertTrue(bound.conn.in_transaction)
+            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as observer:
+                self.assertEqual(self.job_chains(observer), [])
+                observer.execute('BEGIN').close()
+                with self.assertRaises(mod.GuardMismatch):
+                    mod.stage_mint(observer, intent)
+            bound.conn.commit()
+            mod.publish_mint(self.journal, bound, intent, chain)
+            self.assertIn(chain, self.records()[-1][1])
+            self.assertEqual(self.job_chains(bound.conn), [chain])
+            start, = approvals.events_after(bound.conn, P, chain, -1)
+            self.assertEqual(start.payload['restore_cancel'],
+                             {'job_id': self.JOB, 'cut_handle': 0, 'held_at': 10})
+
+    def test_guard_lost_after_cut_keeps_it(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            mod.cut(self.journal, bound, P, self.JOB, 10)
+            self.incumbent.close()
+            with self.assertRaises(mod.GuardLost):
+                self.mint_intent(mod, bound)
+            self.assertEqual(len(self.records()), 1)
+            self.assertIsNotNone(self.records()[0][1])
+            self.assertEqual(restore_cancel.row_of(bound.conn, P).job_id, self.JOB)
+            self.assertEqual(self.job_chains(bound.conn), [])
+
+    def test_mint_rollback_leaves_no_receipt(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            mod.cut(self.journal, bound, P, self.JOB, 10)
+            intent = self.mint_intent(mod, bound)
+            bound.conn.execute('BEGIN IMMEDIATE').close()
+            chain = mod.stage_mint(bound.conn, intent)
+            bound.conn.rollback()
+            mod.publish_mint(self.journal, bound, intent, chain)
+            self.assertEqual(len(self.journal.pending()), 1)
+            self.assertEqual(self.job_chains(bound.conn), [])
+            self.assertEqual(restore_cancel.row_of(bound.conn, P).job_id, self.JOB)
+
+    def test_mint_commit_before_receipt_restart(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            mod.cut(self.journal, bound, P, self.JOB, 10)
+            intent = self.mint_intent(mod, bound)
+            bound.conn.execute('BEGIN IMMEDIATE').close()
+            chain = mod.stage_mint(bound.conn, intent)
+            bound.conn.commit()
+        with self.bound() as bound:
+            self.assertEqual(mod.cut(self.journal, bound, P, self.JOB, 11), 0)
+            intent = self.mint_intent(mod, bound)
+            self.assertEqual(mod.committed_mint(bound.conn, intent), chain)
+            mod.publish_mint(self.journal, bound, intent, chain)
+            self.assertEqual(self.job_chains(bound.conn), [chain])
+            self.assertEqual(len(self.records()), 2)
+            self.assertEqual(self.journal.pending(), [])
+
+
+    def test_cut_committed_without_receipt_recovers_the_original_hold(self):
+        mod, _, _ = self.binding()
+        with self.bound() as bound:
+            with mock.patch.object(self.journal, 'receipt', side_effect=OSError('interruption')):
+                with self.assertRaisesRegex(OSError, 'interruption'):
+                    mod.cut(self.journal, bound, P, self.JOB, 10)
+            self.assertIsNone(self.records()[0][1])
+        with self.bound() as bound:
+            self.assertEqual(mod.cut(self.journal, bound, P, self.JOB, 99), 0)
+            self.assertEqual(restore_cancel.row_of(bound.conn, P).held_at, 10)
+            self.assertEqual(len(self.records()), 1)
+            self.assertEqual(self.journal.pending(), [])
