@@ -6,8 +6,8 @@ import threading
 import unittest
 from unittest import mock
 
-from relay_engine import approval_seal, approvals
-from relay_engine.tests.records_support import FakeCommit, RecordsStore, StoreSteps
+from relay_engine import approval_seal, approvals, authority
+from relay_engine.tests.records_support import ActJobStandIn, FakeCommit, RecordsStore, StoreSteps
 
 
 class RecordsCommitTests(unittest.TestCase):
@@ -47,6 +47,73 @@ class RecordsCommitTests(unittest.TestCase):
             number = self.record()
         entry, = approval_seal.reservations_above(self.project, self.chain, number - 1)
         return entry
+
+    def test_reserved_attempt_names_the_reserving_turn(self):
+        with self.turn():
+            number = self.record()
+            entry, = approval_seal.reservations_above(self.project, self.chain, number - 1)
+            self.assertEqual(approvals.reserved_attempt(self.conn),
+                             approvals.AttemptToken(self.project, self.chain, entry.transaction))
+
+    def test_reserved_attempt_none_without_reservation(self):
+        self.assertIsNone(approvals.reserved_attempt(self.conn))
+        with self.turn(), mock.patch.object(approval_seal, "reserve",
+                                            side_effect=approvals.RecordsFault("fixture.refusal")) as reserve:
+            with self.assertRaisesRegex(approvals.RecordsFault, "fixture.refusal"):
+                self.record()
+            reserve.assert_called_once()
+            self.assertIsNone(approvals.reserved_attempt(self.conn))
+
+    def test_reserved_attempt_none_after_commit_or_rollback(self):
+        for committed in (True, False):
+            with self.subTest(committed=committed), self.turn():
+                self.record()
+                self.assertIsNotNone(approvals.reserved_attempt(self.conn))
+                if committed:
+                    approvals.commit(self.conn)
+                else:
+                    self.conn.rollback()
+                self.assertIsNone(approvals.reserved_attempt(self.conn))
+
+    def test_reserved_attempt_survives_unable_turn_until_rollback(self):
+        with self.turn(), mock.patch.object(approvals, "_write_event",
+                                           side_effect=sqlite3.OperationalError("fixture event insert")):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "fixture event insert"):
+                self.record()
+            entry, = approval_seal.reservations_above(self.project, self.chain, 0)
+            self.assertEqual(approvals.reserved_attempt(self.conn),
+                             approvals.AttemptToken(self.project, self.chain, entry.transaction))
+            self.conn.rollback()
+            self.assertIsNone(approvals.reserved_attempt(self.conn))
+
+    def test_act_void_begin_failure_returns_outcome_unknown(self):
+        refused_begins = []
+
+        def deny_void_begin(action, operation, _name, _database, _trigger):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == "BEGIN":
+                refused_begins.append(operation)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def fail_after_reservation(conn, _seat, _effect, _now_ms):
+            self.assertIs(conn, self.conn)
+            self.record()
+            # Install the denial only after the act's first BEGIN succeeded.
+            conn.set_authorizer(deny_void_begin)
+            raise approvals.RecordsFault("fixture.act-refused")
+
+        try:
+            with (mock.patch.object(authority, "act_entry", side_effect=fail_after_reservation),
+                  mock.patch.object(approvals, "void_own_open", wraps=approvals.void_own_open) as void):
+                answer = ActJobStandIn(self.store).act("fixture-seat", None, 100)
+            self.assertEqual(refused_begins, ["BEGIN"])
+            self.assertEqual([call.kwargs["occasion"] for call in void.call_args_list], ["running"])
+            self.assertEqual((answer.outcome, answer.code, answer.reason),
+                             ("held", "authority.check-unavailable", "the outcome is not yet known"))
+            self.assertFalse(self.conn.in_transaction)
+            self.assertEqual(self.rows(), [(0, "chain-start")])
+        finally:
+            self.conn.set_authorizer(None)
 
     def test_rolled_back_number_below_later_commit_is_voided(self):
         old = self.open_attempt()

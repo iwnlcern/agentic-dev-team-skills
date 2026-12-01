@@ -309,6 +309,15 @@ def gate_violations(paths):
 
 
 class TestGate(unittest.TestCase):
+    def test_authority_act_prompt_void_words(self):
+        for key, words in (
+            ("authority-act-not-bound", "the branch was not bound"),
+            ("authority-act-not-bound-notice", "the branch was not bound and a notice was raised"),
+            ("authority-act-outcome-unknown", "the outcome is not yet known"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(strings.render(key), words)
+
     @classmethod
     def production_paths(cls):
         package = os.path.dirname(os.path.dirname(__file__))

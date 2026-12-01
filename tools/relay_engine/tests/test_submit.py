@@ -1,5 +1,6 @@
 """v3 submit pipeline (DD-v3-engine § 4, § 5, § 8, E-OP2; plan Task 4 with erratum 1)."""
 
+import contextlib
 import hashlib
 from dataclasses import replace
 import inspect
@@ -2851,6 +2852,803 @@ class TestApprovalStamps(Snapshots):
                                   parent=f"#{request.handle}", to=PLANNER.address,
                                   refs=(ref,)), sender=IMPL)
                 self.assertIsNone(queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT))
+
+
+    def _stamp_state(self):
+        return tuple(self.conn.execute("SELECT * FROM " + table + " ORDER BY rowid").fetchall()
+                     for table in ("approvals", "relays", "bodies", "edges", "snapshots",
+                                   "recipients", "refusals"))
+
+    def _stamp_parties(self, relay_id):
+        return self.conn.execute(
+            "SELECT coalesce(seat_id, special), role FROM recipients "
+            "WHERE relay_id = ? ORDER BY role, 1", (relay_id,)).fetchall()
+
+    def test_stamp_locks_and_notifies(self):
+        from relay_engine import stamps
+        from relay_engine import queries
+
+        refs_ = [self.artifact(name, name.encode()) for name in ("a", "b")]
+        request = self.request(*refs_, cc=OTHER.address)
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, f"#{request.handle}")
+        self.conn.execute("BEGIN IMMEDIATE")
+        stamp = stamps.stamp_step(self.conn, ctx, plan, "looks good")
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.commit()
+
+        notice = self.conn.execute(
+            "SELECT sender_special, kind, needs, parent_id, subject, created_at "
+            "FROM relays WHERE id = ?", (stamp.notice_relay_id,)).fetchone()
+        rows = queries.approvals(self.conn, request.relay_id, project_id=PROJECT)
+        locked = self.conn.execute(
+            "SELECT handle, locked_by, locked_at, approval_id FROM snapshots "
+            "WHERE relay_id = ? ORDER BY handle", (request.relay_id,)).fetchall()
+        opened = self.conn.execute(
+            "SELECT opened_at, answered_by FROM recipients WHERE relay_id = ? AND seat_id = ?",
+            (request.relay_id, IMPL.seat_id)).fetchone()
+        edges = self.conn.execute(
+            "SELECT kind, target_relay_id FROM edges WHERE from_relay_id = ?",
+            (stamp.notice_relay_id,)).fetchall()
+        self.assertEqual(notice, ("system", "SITREP", "none", request.relay_id,
+                                  "Approved by " + IMPL.address, stamp.at_ms))
+        self.assertEqual(rows, [queries.ApprovalRow(stamp.approval_id, request.relay_id,
+                                                    IMPL.seat_id, "looks good", stamp.at_ms,
+                                                    stamp.notice_relay_id)])
+        self.assertEqual(self._stamp_parties(stamp.notice_relay_id),
+                         [(OTHER.seat_id, "cc"), (PLANNER.seat_id, "to")])
+        self.assertEqual(locked, [(n, stamp.notice_relay_id, stamp.at_ms, stamp.approval_id)
+                                  for n in (1, 2)])
+        self.assertEqual(opened, (stamp.at_ms, stamp.notice_relay_id))
+        self.assertEqual(edges, [("parent", request.relay_id)])
+        self.assertEqual(stamp, stamps.Stamp(stamp.approval_id, request.relay_id,
+                                            stamp.notice_relay_id, (1, 2), notice[-1]))
+
+    def test_stamp_plan_bound(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"))
+        another = self.request(self.artifact("another", b"second"))
+        foreign = self.submit(draft(to=FOREIGN.address), sender=FOREIGN)
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        other_plan = stamps.stamp_prepare(self.conn, ctx, another.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.addCleanup(self.conn.rollback)
+        before = self._stamp_state()
+        for invalid in (None, replace(plan, project_id=PROJECT_Q),
+                        replace(plan, request_relay_id="unknown"),
+                        replace(plan, request_relay_id=foreign.relay_id),
+                        replace(plan, project_id=PROJECT_Q, request_relay_id=foreign.relay_id)):
+            with self.subTest(plan=invalid):
+                actual = snapshot_outcome(lambda: stamps.stamp_step(
+                    self.conn, ctx, invalid, "pass"))
+                self.assertEqual(actual[0], "ValueError", actual)
+                self.assertEqual(self._stamp_state(), before)
+        actual = snapshot_outcome(lambda: stamps.stamp_step(
+            self.conn, ctx, replace(plan, current=other_plan.current), "pass"))
+        self.assertEqual(actual[0], "E-SNAPSHOT-STALE", actual)
+        self.assertEqual(actual[1].cause_key,
+                         errors.ERROR_VARIANTS[("E-SNAPSHOT-STALE", "stamp")].cause_key)
+        self.assertEqual(self._stamp_state(), before)
+
+    def test_second_approver_recorded(self):
+        from relay_engine import stamps
+        from relay_engine import queries
+
+        request = self.submit(draft(kind="PLAN", needs="review",
+                                    to=f"{IMPL.address}, {OTHER.address}",
+                                    refs=(self.artifact("a", b"approval"),)))
+        first_ctx, second_ctx = self.ctx(IMPL), self.ctx(OTHER)
+        plan = stamps.stamp_prepare(self.conn, first_ctx, request.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        first = stamps.stamp_step(self.conn, first_ctx, plan, "first")
+        second = stamps.stamp_step(self.conn, second_ctx, plan, "second")
+        before = self._stamp_state()
+        again = snapshot_outcome(lambda: stamps.stamp_step(
+            self.conn, self.ctx(OTHER), plan, "again"))
+        self.assertEqual(again[0], "E-STAMP-REPEATED", again)
+        self.assertEqual(self._stamp_state(), before)
+        self.conn.commit()
+
+        approvals = queries.approvals(self.conn, request.relay_id, project_id=PROJECT)
+        self.assertEqual([(row.approver_seat_id, row.notice_relay_id) for row in approvals],
+                         [(IMPL.seat_id, first.notice_relay_id),
+                          (OTHER.seat_id, second.notice_relay_id)])
+        self.assertEqual(first.locked_handles, (1,))
+        self.assertEqual(second.locked_handles, ())
+        self.assertEqual(self.rows()[0][-1], first.notice_relay_id)
+
+    def test_stamp_shares_the_clock(self):
+        from relay_engine import stamps
+        from relay_engine import queries
+
+        ref = self.artifact("clock", b"time")
+        request = self.request(ref)
+        ctx = replace(self.ctx(IMPL), now_ms=lambda: request.created_at_ms - 100)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        stamp = stamps.stamp_step(self.conn, ctx, plan, "clock")
+        self.conn.commit()
+        approval = queries.approval_for_notice(self.conn, stamp.notice_relay_id,
+                                               project_id=PROJECT)
+        notice_time = self.conn.execute("SELECT created_at FROM relays WHERE id = ?",
+                                        (stamp.notice_relay_id,)).fetchone()[0]
+        self.assertEqual((stamp.at_ms, approval.at_ms, notice_time),
+                         (request.created_at_ms + 1,) * 3)
+        later_request = self.request(ref)
+        later = self.approve(later_request, ref)
+        locked = queries.locked_snapshot(self.conn, ref[5:], project_id=PROJECT)
+        self.assertGreater(later.created_at_ms, stamp.at_ms)
+        self.assertEqual((locked.locked_by, locked.locked_at, locked.approval_id),
+                         (later.relay_id, later.created_at_ms, None))
+
+    def test_stamp_request_spelling(self):
+        from relay_engine import stamps
+
+        ctx = self.ctx(IMPL)
+        wrong_kind = self.submit(draft())
+        request = self.request(self.artifact("spelling", b"draft"))
+        before = self._stamp_state()
+        for spelling in ("#", "#x", "#1a", "#+1", "# 1", "#1_0", "#１", "#0", "#01",
+                         "#1000000000000000000", "#" + "9" * 40, "#1@proj", "not-a-uuid",
+                         "#999999999999999999", "#999", PROJECT_Q, f"#{wrong_kind.handle}"):
+            with self.subTest(spelling=spelling):
+                outcome = snapshot_outcome(lambda: stamps.stamp_prepare(self.conn, ctx,
+                                                                        spelling))
+                self.assertEqual(outcome[0], "E-STAMP-NOT-REQUEST", outcome)
+                self.assertEqual(self._stamp_state(), before)
+        plan = stamps.stamp_prepare(self.conn, ctx, f"#{request.handle}")
+        self.assertIsInstance(plan, stamps.StampPlan)
+        self.assertEqual((plan.project_id, plan.request_relay_id), (PROJECT, request.relay_id))
+        self.assertEqual(self._stamp_state(), before)
+
+    def test_system_filing_unchanged(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("write", b"draft"))
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        with self.assertRaises(RuntimeError):
+            submit.file_system_relay(self.conn, ctx, draft())
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.addCleanup(self.conn.rollback)
+        stamps.stamp_step(self.conn, ctx, plan, "ok")
+        before = self._stamp_state()
+        with self.assertRaises(RuntimeError):
+            submit.file_system_relay(self.conn, ctx, draft())
+        self.assertEqual(self._stamp_state(), before)
+
+
+    def test_stamp_prepare_reads_before_the_lock(self):
+        from relay_engine import stamps
+
+        clean_git_environment(self)
+
+        file_ref = self.artifact("work", b"prepared")
+        file_request = self.request(file_ref)
+        repo = Repo({"d.md": "one\n"})
+        self.addCleanup(repo.close)
+        self.directory.checkouts["bivpak"] = repo.path
+        git_request = self.request("bivpak@main:d.md")
+        ctx = self.ctx(IMPL)
+        transactions = []
+        original = self.directory.checkout
+
+        def checkout(repo_name):
+            transactions.append(self.conn.in_transaction)
+            return original(repo_name)
+
+        with mock.patch.object(self.directory, "checkout", side_effect=checkout):
+            stamps.stamp_prepare(self.conn, ctx, git_request.relay_id)
+        self.assertEqual(transactions, [False])
+        plan = stamps.stamp_prepare(self.conn, ctx, file_request.relay_id)
+        self.assertEqual(plan.current, ((1, hashlib.sha256(b"prepared").hexdigest()),))
+        Path(file_ref[5:]).write_bytes(b"changed")
+        blocked = mock.Mock(spec=FakeDirectory)
+        for method in ("resolve", "checkout", "has_repository"):
+            getattr(blocked, method).side_effect = AssertionError(method)
+        self.conn.execute("BEGIN IMMEDIATE")
+        with mock.patch.object(refs, "read_file", side_effect=AssertionError("file read")):
+            stamp = stamps.stamp_step(self.conn, replace(ctx, directory=blocked), plan, "ok")
+        self.conn.commit()
+        self.assertEqual(blocked.mock_calls, [])
+        self.assertEqual(stamp.locked_handles, (1,))
+        self.assertEqual(self.rows()[0][3], plan.current[0][1])
+
+    def test_stamp_refusals(self):
+        from relay_engine import stamps
+
+        clean_git_environment(self)
+
+        ref = self.artifact("d", b"original")
+        request = self.request(ref, self.artifact("e", b"another"))
+        wrong_kind = self.submit(draft(to=OTHER.address))
+        no_snapshot = self.request()
+        repo = Repo({"d.md": "one\n"})
+        self.addCleanup(repo.close)
+        self.directory.checkouts["bivpak"] = repo.path
+        git_request = self.request("bivpak@main:d.md")
+        repo.commit_files({"d.md": "two\n"})
+        impl, other = self.ctx(IMPL), self.ctx(OTHER)
+        valid = stamps.stamp_prepare(self.conn, impl, request.relay_id)
+        Path(ref[5:]).write_bytes(b"changed")
+        stale = stamps.stamp_prepare(self.conn, impl, request.relay_id)
+        git_stale = stamps.stamp_prepare(self.conn, impl, git_request.relay_id)
+        empty = stamps.stamp_prepare(self.conn, impl, no_snapshot.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.addCleanup(self.conn.rollback)
+        self.conn.execute("UPDATE projects SET name = 'caller-write' WHERE id = ?", (PROJECT,))
+
+        cases = [
+            (other, replace(empty, request_relay_id=wrong_kind.relay_id), "",
+             "E-STAMP-NOT-REQUEST", None),
+            (other, empty, "", "E-SNAPSHOT-NOT-TO", "stamp"),
+            (impl, empty, "", "E-STAMP-NO-SNAPSHOT", None),
+            (impl, stale, "", "E-STAMP-NOTE", None),
+            (impl, stale, "ok", "E-SNAPSHOT-STALE", "stamp"),
+            (impl, git_stale, "ok", "E-SNAPSHOT-STALE", "stamp"),
+            (impl, replace(valid, current=valid.current[:1]), "ok",
+             "E-SNAPSHOT-STALE", "stamp"),
+        ] + [(impl, valid, note, "E-STAMP-NOTE", None)
+             for note in ("é" * 201, "a\nb", "a\u2028b", "a\u00a0b", "a\u202eb")]
+
+        def check(ctx, plan, note, code, variant):
+            before = self._stamp_state()
+            out = snapshot_outcome(lambda: stamps.stamp_step(self.conn, ctx, plan, note))
+            self.assertEqual(out[0], code, out)
+            spec = errors.ERRORS[code] if variant is None else errors.ERROR_VARIANTS[code, variant]
+            self.assertEqual(out[1].cause_key, spec.cause_key)
+            self.assertEqual(self._stamp_state(), before)
+            self.assertTrue(self.conn.in_transaction)
+            self.assertEqual(self.conn.execute("SELECT name FROM projects WHERE id = ?",
+                                               (PROJECT,)).fetchone(), ("caller-write",))
+
+        for ctx, plan, note, code, variant in cases:
+            with self.subTest(note=note, plan=plan, code=code):
+                check(ctx, plan, note, code, variant)
+        passed = stamps.stamp_step(self.conn, impl, valid, "é" * 200)
+        self.assertEqual(passed.locked_handles, (1, 2))
+        check(impl, stale, "ok", "E-SNAPSHOT-STALE", "stamp")
+        check(self.ctx(IMPL), valid, "new key", "E-STAMP-REPEATED", None)
+
+    def test_stamp_outside_transaction(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"))
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        operator = self.ctx(SEATS["operator"])
+        before = self._stamp_state()
+        with self.assertRaises(ValueError):
+            stamps.stamp_step(self.conn, ctx, plan, "ok")
+        with self.assertRaises(ValueError):
+            stamps.stamp_prepare(self.conn, operator, request.relay_id)
+        with submit.read_guard(self.conn):
+            with self.assertRaises(sqlite3.DatabaseError):
+                stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+            with self.assertRaises(sqlite3.DatabaseError):
+                stamps.stamp_step(self.conn, ctx, plan, "ok")
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.addCleanup(self.conn.rollback)
+        with self.assertRaises(ValueError):
+            stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        with self.assertRaises(ValueError):
+            stamps.stamp_step(self.conn, operator, plan, "ok")
+        with submit._hook_frame(self.conn, ctx, "stamp_test"):
+            with self.assertRaises(sqlite3.DatabaseError):
+                stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+            with self.assertRaises(sqlite3.DatabaseError):
+                stamps.stamp_step(self.conn, ctx, plan, "ok")
+        self.assertEqual(self._stamp_state(), before)
+
+    def test_stamp_notice_keeps_stored_parties(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"),
+                               cc=f"{OTHER.address}, {PLANNER.address}")
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        self.conn.execute("UPDATE seat_occupants SET ended_at = 2 WHERE seat_id = ?",
+                          (OTHER.seat_id,))
+        self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (OTHER.seat_id,))
+        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        with mock.patch.object(self.directory, "resolve", side_effect=AssertionError("resolve")):
+            stamp = stamps.stamp_step(self.conn, ctx, plan, "ok")
+        self.conn.commit()
+        self.assertEqual(self._stamp_parties(stamp.notice_relay_id),
+                         [(OTHER.seat_id, "cc"), (PLANNER.seat_id, "to")])
+
+
+    def test_stamp_hook_in_transaction(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"))
+        observed = []
+
+        def hook(conn, stamp, ctx):
+            approval = conn.execute("SELECT notice_relay_id FROM approvals WHERE id = ?",
+                                    (stamp.approval_id,)).fetchone()
+            locked = conn.execute("SELECT locked_by FROM snapshots WHERE approval_id = ?",
+                                  (stamp.approval_id,)).fetchone()
+            notice = conn.execute("SELECT kind FROM relays WHERE id = ?",
+                                  (stamp.notice_relay_id,)).fetchone()
+            observed.append((conn.in_transaction, approval, locked, notice))
+            observed.append(submit.file_system_relay(conn, ctx, draft(
+                parent=stamp.notice_relay_id, subject="Hook relay")))
+
+        ctx = replace(self.ctx(IMPL), after_stamp=hook)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        stamp = stamps.stamp_step(self.conn, ctx, plan, "ok")
+        self.conn.commit()
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0], (True, (stamp.notice_relay_id,),
+                                       (stamp.notice_relay_id,), ("SITREP",)))
+        written = self.conn.execute("SELECT sender_special, parent_id FROM relays WHERE id = ?",
+                                    (observed[1].relay_id,)).fetchone()
+        self.assertEqual(written, ("system", stamp.notice_relay_id))
+
+    def test_stamp_hook_fault_refuses(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"))
+        self.conn.execute("CREATE TABLE stamp_fixture (name TEXT PRIMARY KEY)")
+        self.conn.execute("INSERT INTO stamp_fixture VALUES ('existing')")
+        self.conn.commit()
+        self.enterContext(mock.patch.dict(schema.TABLE_OWNERS, {"stamp_fixture": "authority"}))
+        ctx = replace(self.ctx(IMPL), after_admit_writes=frozenset({"stamp_fixture"}))
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        original = errors.error_for("E-SUPERSEDED")
+        pristine = self._stamp_state()
+
+        def fails(error):
+            def hook(conn, stamp, context):
+                conn.execute("INSERT INTO stamp_fixture VALUES ('hook')")
+                raise error
+            return hook
+
+        for failure in (RuntimeError("private detail"), original):
+            with self.subTest(failure=type(failure).__name__):
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute("INSERT INTO stamp_fixture VALUES ('caller')")
+                before = self._stamp_state()
+                outcome = snapshot_outcome(lambda: stamps.stamp_step(
+                    self.conn, replace(ctx, after_stamp=fails(failure)), plan, "ok"))
+                if failure is original:
+                    self.assertIs(outcome[1], original)
+                else:
+                    self.assertEqual(outcome[0], "E-STAMP-HOOK", outcome)
+                    self.assertEqual(outcome[1].params["kind"], "RuntimeError")
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self._stamp_state(), before)
+                self.assertEqual(self.conn.execute("SELECT name FROM stamp_fixture ORDER BY name")
+                                 .fetchall(), [("caller",), ("existing",)])
+                self.conn.rollback()
+
+        def ended(conn, stamp, context):
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT OR ROLLBACK INTO stamp_fixture VALUES ('existing')")
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        outcome = snapshot_outcome(lambda: stamps.stamp_step(
+            self.conn, replace(ctx, after_stamp=ended), plan, "ok"))
+        self.assertEqual(outcome[0], "E-STAMP-HOOK", outcome)
+        self.assertEqual(outcome[1].cause_key,
+                         errors.ERROR_VARIANTS["E-STAMP-HOOK", "ended-transaction"].cause_key)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self._stamp_state(), pristine)
+        self.assertEqual(self.conn.execute("SELECT name FROM stamp_fixture").fetchall(),
+                         [("existing",)])
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            stamps.stamp_step(self.conn, replace(ctx, after_stamp=lambda c, s, x: c.close()),
+                              plan, "ok")
+
+    def test_stamp_hook_bounds(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("work", b"draft"))
+        denied = []
+
+        def hook(conn, stamp, ctx):
+            for query in ("UPDATE projects SET created_at = 77", "SELECT body FROM bodies"):
+                denied.append(snapshot_outcome(lambda: conn.execute(query))[0])
+
+        ctx = replace(self.ctx(IMPL), after_stamp=hook)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        self.conn.execute("BEGIN IMMEDIATE")
+        stamps.stamp_step(self.conn, ctx, plan, "ok")
+        self.conn.commit()
+        self.assertEqual(denied, ["DatabaseError", "DatabaseError"])
+
+
+    def test_custody_replay_without_artifact_reads(self):
+        from relay_engine import stamps
+
+        ref = self.artifact("replay", b"original")
+        request = self.request(ref)
+        another = self.request(self.artifact("another", b"unchanged"))
+        ctx = self.ctx(IMPL, submission_key="retry")
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        another_plan = stamps.stamp_prepare(self.conn, ctx, another.relay_id)
+        self.assertIsNone(stamps.stamp_replay(self.conn, ctx, request.relay_id, "ok"))
+        first = stamps.stamp(self.conn, ctx, plan, "ok")
+        Path(ref[5:]).write_bytes(b"changed")
+        before = self._stamp_state()
+        blocked = mock.Mock(spec=FakeDirectory)
+        for method in ("resolve", "checkout", "has_repository"):
+            getattr(blocked, method).side_effect = AssertionError(method)
+        readless = replace(ctx, directory=blocked)
+        with mock.patch.object(refs, "read_file", side_effect=AssertionError("file read")):
+            self.assertEqual(stamps.stamp(self.conn, readless, plan, "ok"), first)
+            for spelling in (request.relay_id, f"#{request.handle}"):
+                self.assertEqual(stamps.stamp_replay(self.conn, readless, spelling, "ok"), first)
+            for other_plan, note in ((plan, "changed"), (another_plan, "ok")):
+                out = snapshot_outcome(lambda: stamps.stamp(self.conn, readless, other_plan, note))
+                self.assertEqual(out[0], "E-STAMP-KEY-REUSED", out)
+        self.assertEqual(blocked.mock_calls, [])
+        out = snapshot_outcome(lambda: stamps.stamp(
+            self.conn, replace(ctx, submission_key="second"), plan, "ok"))
+        self.assertEqual(out[0], "E-STAMP-REPEATED", out)
+        self.assertEqual(self._stamp_state(), before)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_custody_after_rollback_pairing(self):
+        from relay_engine import stamps
+
+        base = self.ctx(IMPL)
+        def recovered(conn, ctx):
+            return None
+        with self.assertRaises(ValueError):
+            replace(base, after_rollback=recovered)
+        with self.assertRaises(ValueError):
+            replace(base, after_stamp="not callable")
+        ctx = replace(base, after_stamp=lambda conn, stamp, ctx: None, after_rollback=recovered)
+        request = self.request(self.artifact("pair", b"draft"))
+        self.assertIsInstance(stamps.stamp_prepare(self.conn, ctx, request.relay_id),
+                              stamps.StampPlan)
+
+    def test_stamp_context_is_not_for_draft_admission(self):
+        hook = mock.Mock()
+        recover = mock.Mock()
+        ctx = replace(self.ctx(), after_stamp=hook, after_rollback=recover)
+        data = draft(subject="wrong entry point")
+        before = self._stamp_state()
+        with self.subTest(entry="submit"):
+            with self.assertRaisesRegex(ValueError, "after_stamp"):
+                submit.submit(self.conn, ctx, data)
+            self.assertFalse(self.conn.in_transaction)
+            self.assertEqual(self._stamp_state(), before)
+        with self.subTest(entry="admit_in_turn"):
+            before_turn = self._stamp_state()
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.addCleanup(self.conn.rollback)
+            with self.assertRaisesRegex(ValueError, "after_stamp"):
+                submit.admit_in_turn(self.conn, ctx, data, {})
+            self.assertTrue(self.conn.in_transaction)
+            self.assertEqual(self._stamp_state(), before_turn)
+        hook.assert_not_called()
+        recover.assert_not_called()
+
+    def test_stamp_sender_checks_and_read_only_replay(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("checked", b"draft"))
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        transactions, seen = [], []
+        stale = errors.error_for("E-SENDER-NOT-CURRENT", reason="key_replaced")
+
+        def check(conn):
+            seen.append(transactions[-1])
+            self.assertTrue(conn.in_transaction)
+
+        def check_stale(conn):
+            check(conn)
+            if transactions[-1] == "BEGIN IMMEDIATE":
+                raise stale
+
+        def trace(sql):
+            if sql in ("BEGIN", "BEGIN IMMEDIATE"):
+                transactions.append(sql)
+
+        self.conn.set_trace_callback(trace)
+        self.addCleanup(self.conn.set_trace_callback, None)
+        before = self._stamp_state()
+        with self.assertRaises(errors.EngineError) as caught:
+            stamps.stamp(self.conn, replace(ctx, sender_check=check_stale), plan, "ok")
+        self.assertIs(caught.exception, stale)
+        self.assertEqual(seen, ["BEGIN", "BEGIN IMMEDIATE"])
+        self.assertEqual(self._stamp_state(), before)
+        self.assertFalse(self.conn.in_transaction)
+        seen.clear()
+        transactions.clear()
+        checked = replace(ctx, sender_check=check)
+        first = stamps.stamp(self.conn, checked, plan, "ok")
+        self.assertEqual(seen, ["BEGIN", "BEGIN IMMEDIATE"])
+        self.assertEqual(transactions, ["BEGIN", "BEGIN IMMEDIATE"])
+        seen.clear()
+        transactions.clear()
+        before = self._stamp_state()
+        self.assertEqual(stamps.stamp(self.conn, checked, plan, "ok"), first)
+        self.assertEqual(seen, ["BEGIN"])
+        self.assertEqual(transactions, ["BEGIN"])
+        self.assertEqual(self._stamp_state(), before)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_stamp_rule_refusal_does_not_recover(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("rule", b"draft"))
+        hook = mock.Mock()
+        recover = mock.Mock(return_value=None)
+        ctx = replace(self.ctx(IMPL), after_stamp=hook, after_rollback=recover)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        before = self._stamp_state()
+        out = snapshot_outcome(lambda: stamps.stamp(self.conn, ctx, plan, ""))
+        self.assertEqual(out[0], "E-STAMP-NOTE", out)
+        hook.assert_not_called()
+        recover.assert_not_called()
+        self.assertEqual(self._stamp_state(), before)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_stamp_replay_precedes_reprepared_snapshot_staleness(self):
+        from relay_engine import stamps
+
+        ref = self.artifact("reprepared", b"original")
+        request = self.request(ref)
+        ctx = self.ctx(IMPL)
+        plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        first = stamps.stamp(self.conn, ctx, plan, "ok")
+        before = self._stamp_state()
+        Path(ref[5:]).write_bytes(b"changed")
+        refreshed = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+        self.assertNotEqual(refreshed.current, plan.current)
+        self.assertEqual(stamps.stamp(self.conn, ctx, refreshed, "ok"), first)
+        self.assertEqual(self._stamp_state(), before)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_stamp_committing_hook_faults_recover(self):
+        from relay_engine import stamps
+
+        request = self.request(self.artifact("hook-fault", b"draft"))
+        self.conn.execute("CREATE TABLE stamp_fixture (name TEXT PRIMARY KEY)")
+        self.conn.execute("INSERT INTO stamp_fixture VALUES ('existing')")
+        self.conn.commit()
+        self.enterContext(mock.patch.dict(schema.TABLE_OWNERS, {"stamp_fixture": "authority"}))
+        original = errors.error_for("E-SUPERSEDED")
+
+        def fails(conn, stamp, ctx):
+            raise original
+
+        def ended(conn, stamp, ctx):
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT OR ROLLBACK INTO stamp_fixture VALUES ('existing')")
+
+        before = self._stamp_state()
+        for hook, expected in ((fails, "E-SUPERSEDED"), (ended, "E-STAMP-HOOK")):
+            with self.subTest(hook=hook.__name__):
+                recovery = mock.Mock(return_value=None)
+                ctx = replace(self.ctx(IMPL), after_stamp=hook, after_rollback=recovery,
+                              after_admit_writes=frozenset({"stamp_fixture"}))
+                plan = stamps.stamp_prepare(self.conn, ctx, request.relay_id)
+                out = snapshot_outcome(lambda: stamps.stamp(self.conn, ctx, plan, "ok"))
+                self.assertEqual(out[0], expected, out)
+                if hook is fails:
+                    self.assertIs(out[1], original)
+                else:
+                    self.assertEqual(out[1].cause_key,
+                                     errors.ERROR_VARIANTS["E-STAMP-HOOK", "ended-transaction"].cause_key)
+                recovery.assert_called_once()
+                self.assertEqual(self._stamp_state()[:-1], before[:-1])
+                self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT code FROM refusals ORDER BY id").fetchall(),
+                         [("E-SUPERSEDED",), ("E-STAMP-HOOK",)])
+
+
+    def test_custody_recording_hook_commits_the_token(self):
+        from relay_engine import stamps
+        from relay_engine import approval_seal, approvals
+        from relay_engine.tests.records_support import RecordsStore
+
+        store = RecordsStore()
+        self.addCleanup(store.doCleanups)
+        store.setUp()
+        conn = store.conn
+        ref = self.artifact("custody-token", b"draft")
+        request = submit.submit(conn, store.ctx(), draft(kind="DESIGN",
+            needs="review", to=IMPL.address, refs=(ref,)))
+        chain = approval_seal.current_chain(PROJECT)
+        made = []
+        def hook(c, stamp, ctx):
+            approvals.record(c, PROJECT, "slip-revoked", {"slip_id": "stamp-fixture"},
+                             custody=ctx.hook_state)
+            made.append((ctx.hook_state, ctx.hook_state.token))
+        ctx = replace(store.ctx(IMPL), after_stamp=hook,
+                      after_admit_writes=frozenset({"authority_events"}))
+        plan = stamps.stamp_prepare(conn, ctx, request.relay_id)
+        with (mock.patch.object(approvals, "commit", wraps=approvals.commit) as commit,
+              mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended):
+            stamp = stamps.stamp(conn, ctx, plan, "record")
+        holder, token = made[0]
+        self.assertIsInstance(token, approvals.AttemptToken)
+        commit.assert_called_once_with(conn, transaction=token)
+        ended.assert_called_once_with(holder, "committed")
+        self.assertEqual([e.kind for e in approvals.events_after(conn, PROJECT, chain, -1)],
+                         ["chain-start", "slip-revoked"])
+        self.assertEqual(stamps.stamp_replay(conn, ctx, request.relay_id, "record"), stamp)
+
+        with (mock.patch.object(approvals, "end_turn", wraps=approvals.end_turn) as ended,
+              mock.patch.object(approvals, "commit", wraps=approvals.commit) as commit):
+            refused = snapshot_outcome(lambda: stamps.stamp(
+                conn, replace(ctx, submission_key="new-attempt"), plan, "record"))
+        self.assertEqual(refused[0], "E-STAMP-REPEATED", refused)
+        self.assertEqual(len(made), 1)
+        commit.assert_not_called()
+        refused_holder, outcome = ended.call_args.args
+        self.assertIsNone(refused_holder.token)
+        ended.assert_called_once_with(refused_holder, "discarded")
+        self.assertEqual(outcome, "discarded")
+
+    def test_stamp_resolves_stored_commit_with_recording_token(self):
+        from relay_engine import approval_seal, approvals, stamps
+        from relay_engine.tests.records_support import RecordsStore
+
+        store = RecordsStore()
+        self.addCleanup(store.doCleanups)
+        store.setUp()
+        conn = store.conn
+        request = submit.submit(conn, store.ctx(), draft(
+            kind="DESIGN", needs="review", to=IMPL.address,
+            refs=(self.artifact("ambiguous-custody", b"draft"),)))
+        tokens = []
+
+        def hook(c, stamp, ctx):
+            approvals.record(c, PROJECT, "slip-revoked", {"slip_id": "stamp-fixture"},
+                             custody=ctx.hook_state)
+            tokens.append(ctx.hook_state.token)
+
+        execute = approvals._execute
+
+        def lose_commit_reply(c, sql, *args):
+            result = execute(c, sql, *args)
+            if c is conn and sql == "COMMIT":
+                error = sqlite3.OperationalError("fixture lost the commit reply")
+                error.sqlite_errorcode = sqlite3.SQLITE_IOERR
+                raise error
+            return result
+
+        recovery = mock.Mock(return_value=None)
+        ctx = replace(store.ctx(IMPL), after_stamp=hook, after_rollback=recovery,
+                      after_admit_writes=frozenset({"authority_events"}))
+        plan = stamps.stamp_prepare(conn, ctx, request.relay_id)
+        with (mock.patch.object(approvals, "_execute", side_effect=lose_commit_reply),
+              mock.patch.object(approvals, "resolve_commit_raised",
+                                wraps=approvals.resolve_commit_raised) as resolve):
+            stamp = stamps.stamp(conn, ctx, plan, "recorded")
+        self.assertEqual(len(tokens), 1)
+        self.assertIsInstance(tokens[0], approvals.AttemptToken)
+        resolve.assert_called_once_with(conn, tokens[0])
+        recovery.assert_not_called()
+        self.assertEqual(stamps.stamp_replay(conn, ctx, request.relay_id, "recorded"), stamp)
+        chain = approval_seal.current_chain(PROJECT)
+        self.assertEqual([event.kind for event in approvals.events_after(conn, PROJECT, chain, -1)],
+                         ["chain-start", "slip-revoked"])
+        self.assertFalse(conn.in_transaction)
+
+    def test_custody_fault_paths(self):
+        from relay_engine import stamps
+        from relay_engine import approvals
+
+        for fault, recovery, expected in (
+                ("hook", False, "E-STAMP-HOOK"), ("hook", True, "E-STAMP-HOOK"),
+                ("refused", False, "E-STAMP-HOOK"), ("refused", True, "E-STAMP-HOOK"),
+                ("commit", False, "OperationalError"), ("commit", True, "E-STAMP-COMMIT"),
+                ("busy", True, "E-STAMP-COMMIT"),
+                ("closed", False, "ProgrammingError"), ("closed", True, "E-STAMP-UNKNOWN"),
+                ("stored", True, "ok"), ("recover-hook", True, "E-STAMP-UNKNOWN"),
+                ("busy-recover-hook", True, "E-STAMP-UNKNOWN"),
+                ("recover-commit", True, "E-STAMP-UNKNOWN")):
+            with self.subTest(fault=fault, recovery=recovery):
+                path = self.folder / f"{fault}-{recovery}.sqlite"
+                conn = sqlite3.connect(path, factory=OutcomeConnection)
+                with contextlib.closing(conn):
+                    conn.configure()
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    schema.init_v3(conn)
+                    platform_rows(conn)
+                    request = submit.submit(conn, self.ctx(), draft(
+                        kind="DESIGN", needs="review", to=IMPL.address,
+                        refs=(self.artifact("custody", b"test"),)))
+                    seen, rollback = [], []
+                    def hook(c, stamp, ctx):
+                        seen.append((stamp, ctx.hook_state))
+                        if fault in ("hook", "recover-hook"):
+                            raise RuntimeError("hook refused")
+                        if fault == "closed":
+                            c.close()
+                    def recover(c, ctx):
+                        rollback.append(c.in_transaction)
+                        if fault in ("recover-hook", "busy-recover-hook"):
+                            raise RuntimeError("recovery refused")
+                        return "already-voided"
+                    ctx = replace(self.ctx(IMPL), after_stamp=hook,
+                                  after_rollback=recover if recovery else None)
+                    plan = stamps.stamp_prepare(conn, ctx, request.relay_id)
+                    sql_error = sqlite3.OperationalError("injected commit fault")
+                    sql_error.sqlite_errorcode = (sqlite3.SQLITE_BUSY
+                                                  if fault in ("busy", "busy-recover-hook")
+                                                  else sqlite3.SQLITE_IOERR)
+                    if fault in ("commit", "busy", "stored", "recover-commit", "busy-recover-hook"):
+                        failure = [("COMMIT", 1, fault == "stored", sql_error)]
+                        if fault == "recover-commit":
+                            failure.append(("COMMIT", 2, False, sql_error))
+                        conn.configure(failure)
+                    commit = approvals.commit
+                    def inject_refusal(c, **kwargs):
+                        if inject_refusal.first:
+                            inject_refusal.first = False
+                            raise approvals.CommitRefused("fixture-refused")
+                        return commit(c, **kwargs)
+                    inject_refusal.first = True
+                    injection = (mock.patch.object(approvals, "commit", side_effect=inject_refusal)
+                                 if fault == "refused" else contextlib.nullcontext())
+                    with injection, mock.patch.object(approvals, "end_turn",
+                                                       wraps=approvals.end_turn) as end:
+                        out = snapshot_outcome(lambda: stamps.stamp(conn, ctx, plan, "note"))
+                    self.assertEqual(out[0], expected, out)
+                    self.assertEqual(len(seen), 1)
+                    self.assertIsNotNone(seen[0][1])
+                    end.assert_called_once_with(seen[0][1], "committed" if fault == "stored"
+                                                else "discarded")
+                    if fault == "stored":
+                        self.assertEqual(out[1], seen[0][0])
+                    recover_called = recovery and fault not in ("closed", "stored")
+                    self.assertEqual(rollback, [True] if recover_called else [])
+                    with contextlib.closing(sqlite3.connect(path)) as durable:
+                        marks = durable.execute(
+                            "SELECT code, draft_sha256 FROM refusals ORDER BY id").fetchall()
+                        committed = durable.execute(
+                            "SELECT notice_relay_id FROM approvals").fetchall()
+                        counts = tuple(durable.execute(query).fetchone()[0] for query in (
+                            "SELECT count(*) FROM relays",
+                            "SELECT count(*) FROM snapshots WHERE locked_by IS NOT NULL",
+                            "SELECT count(*) FROM recipients WHERE answered_by IS NOT NULL"))
+                    if fault == "stored":
+                        self.assertEqual(committed, [(out[1].notice_relay_id,)])
+                        self.assertEqual(counts, (2, 1, 1))
+                    else:
+                        self.assertEqual(committed, [])
+                        self.assertEqual(counts, (1, 0, 0))
+                    recovered = recover_called and fault not in (
+                        "recover-hook", "busy-recover-hook", "recover-commit")
+                    if recovered:
+                        self.assertEqual(len(marks), 1)
+                        self.assertEqual(marks[0][0], expected)
+                        parts = (request.relay_id.encode(), b"note", ctx.submission_key.encode())
+                        digest = hashlib.sha256(b"".join(
+                            len(part).to_bytes(4, "big") + part for part in parts)).hexdigest()
+                        self.assertEqual(marks[0][1], digest)
+                        self.assertEqual(out[1].reservation, "undone-with-notice")
+                        self.assertEqual(
+                            out[1].as_dict()["reservation_note"],
+                            f"the reservation made by stamp hook {submit._hook_name(hook)} "
+                            "was undone by another writer, "
+                            "and the operator was told")
+                    else:
+                        self.assertEqual(marks, [])
+                    if expected == "E-STAMP-UNKNOWN":
+                        variant = "commit-unconfirmed" if fault == "recover-commit" else None
+                        spec = (errors.ERROR_VARIANTS[expected, variant] if variant
+                                else errors.ERRORS[expected])
+                        self.assertEqual(out[1].cause_key, spec.cause_key)
+                    if expected == "E-STAMP-COMMIT":
+                        self.assertEqual(out[1].cause_key, errors.ERRORS[expected].cause_key)
+                    if fault == "recover-commit":
+                        self.assertEqual(conn.operations.get("COMMIT"), 2)
 
 
 class TestSnapshots(Snapshots):
