@@ -1,6 +1,9 @@
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -114,6 +117,49 @@ class TestSchemaAndEpoch(LedgerFixture):
             ["epoch-open", "cutover"],
         )
         self.assertEqual(epoch_state(ledger), "active")
+
+    def test_projection_index_on_new_and_existing_ledgers(self):
+        from relay_engine.tests.test_e2e_chain import RelayProcess, SOURCE_ROOT
+
+        index = "ix_projection_events_relay_seq_event"
+
+        def columns(ledger):
+            return [row[2] for row in ledger.execute(f"PRAGMA index_info({index})")]
+
+        ledger = self.initialize()
+        with self.subTest(stage="new-ledger"):
+            self.assertEqual(columns(ledger), ["relay_seq", "event"])
+
+        # Model a previously initialized ledger, not a first start into an empty root.
+        ledger.execute(f"DROP INDEX IF EXISTS {index}")
+        ledger.close()
+        self.ledger = None
+        database = Path(self.root.path, ".engine", "ledger.db")
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+            self.assertEqual(columns(reader), [])
+        # The normal opener used to read an existing ledger also installs nothing.
+        with closing(open_ledger(self.engine_fd)) as reader:
+            self.assertEqual(columns(reader), [])
+
+        process = RelayProcess([sys.executable, SOURCE_ROOT / "tools/relay"],
+                               os.environ, self.temp.name)
+        root_arg = ("--root", self.root.path)
+        schemas = []
+        for start in (1, 2):
+            process.run("daemon", "start", *root_arg, "--run-id", "e2e",
+                        "--seat", "e2e.orchestrator-planner")
+            try:
+                with closing(sqlite3.connect(
+                        database.as_uri() + "?mode=ro", uri=True)) as reader:
+                    with self.subTest(stage="writer-start", start=start):
+                        self.assertEqual(columns(reader), ["relay_seq", "event"])
+                    schemas.append((reader.execute("PRAGMA schema_version").fetchone(),
+                                    reader.execute(
+                                        "SELECT rootpage,sql FROM sqlite_master WHERE name=?",
+                                        (index,)).fetchall()))
+            finally:
+                process.run("daemon", "stop", *root_arg)
+        self.assertEqual(schemas[0], schemas[1])
 
     def test_legacy_root_and_empty_event_stream_are_inert(self):
         ledger = self.initialize(legacy=True)
