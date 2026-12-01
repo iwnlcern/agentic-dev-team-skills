@@ -894,44 +894,85 @@ class TestDeclaredLocks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store_layout.declared_order(True, ids)
 
-    def test_concurrent_declared_sets_never_deadlock(self):
-        def job(index):
-            names = (P, 'catalogue') if index % 2 == 0 else (P,)
-            conns = {name: self.connect(name) for name in names}
-            trace = []
-            for name, conn in conns.items():
-                conn.set_trace_callback(lambda sql, name=name: trace.append((name, sql)))
-            written = 'catalogue' if index % 2 == 0 else P
-            try:
-                store_layout.begin_declared(conns, root=self.root)
-                if written == 'catalogue':
-                    self.scalar(conns[P], 'SELECT ended_at FROM seat_sessions LIMIT 1')
-                    conns[written].execute('UPDATE project_routes SET created_at=created_at+1 '
-                                           'WHERE project_id=?', (P,)).close()
-                else:
-                    conns[P].execute("UPDATE seat_sessions SET last_seen_at=last_seen_at+1 "
-                                     "WHERE id='session-planner'").close()
-                conns[written].execute('COMMIT').close()
-                return written, trace
-            finally:
-                try:
-                    store_layout.rollback_declared(conns)
-                finally:
-                    for conn in conns.values():
-                        conn.close()
+    def _declared_lock_job(self, names, *, on_project_begin=None, on_acquired=None):
+        conns = {name: self.connect(name, timeout=60) for name in names}
+        trace = []
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            futures = [pool.submit(job, index) for index in range(200)]
-            results = [future.result(timeout=15) for future in futures]
-        self.assertEqual(len(results), 200)
-        for written, trace in results:
-            self.assertEqual([name for name, sql in trace if sql == 'COMMIT'], [written])
-            self.assertEqual([name for name, sql in trace if sql.startswith('UPDATE ')], [written])
+        def record(name, sql):
+            trace.append((name, sql))
+            if on_project_begin is not None and name == P and sql == 'BEGIN IMMEDIATE':
+                on_project_begin()
+
+        written = 'catalogue' if 'catalogue' in names else P
+        try:
+            for name, conn in conns.items():
+                conn.set_trace_callback(lambda sql, name=name: record(name, sql))
+            store_layout.begin_declared(conns, root=self.root)
+            if on_acquired is not None:
+                on_acquired()
+            if written == 'catalogue':
+                self.scalar(conns[P], 'SELECT ended_at FROM seat_sessions LIMIT 1')
+                conns[written].execute('UPDATE project_routes SET created_at=created_at+1 '
+                                       'WHERE project_id=?', (P,)).close()
+            else:
+                conns[P].execute("UPDATE seat_sessions SET last_seen_at=last_seen_at+1 "
+                                 "WHERE id='session-planner'").close()
+            conns[written].execute('COMMIT').close()
+            return written, trace
+        finally:
+            try:
+                store_layout.rollback_declared(conns)
+            finally:
+                for conn in conns.values():
+                    conn.close()
+
+    def _assert_declared_lock_trace(self, written, trace):
+        # Compare against the contract, not the declared_order function under test.
+        expected = ['catalogue', P] if written == 'catalogue' else [P]
+        self.assertEqual([name for name, sql in trace if sql == 'BEGIN IMMEDIATE'],
+                         expected, 'declared BEGIN IMMEDIATE order')
+        self.assertEqual([name for name, sql in trace if sql == 'COMMIT'], [written])
+        self.assertEqual([name for name, sql in trace if sql.startswith('UPDATE ')], [written])
+
+    def _assert_declared_lock_counts(self, catalogue, project):
         conns = self.connections()
         self.assertEqual(self.scalar(conns['catalogue'],
-                         "SELECT created_at FROM project_routes WHERE project_id='" + P + "'"), 101)
+                         "SELECT created_at FROM project_routes WHERE project_id='" + P + "'"), catalogue)
         self.assertEqual(self.scalar(conns[P],
-                         "SELECT last_seen_at FROM seat_sessions WHERE id='session-planner'"), 101)
+                         "SELECT last_seen_at FROM seat_sessions WHERE id='session-planner'"), project)
+
+    def test_concurrent_declared_sets_never_deadlock(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(self._declared_lock_job,
+                                   (P, 'catalogue') if index % 2 == 0 else (P,))
+                       for index in range(200)]
+            results = [future.result(timeout=120) for future in futures]
+        self.assertEqual(len(results), 200)
+        for written, trace in results:
+            self._assert_declared_lock_trace(written, trace)
+        self._assert_declared_lock_counts(101, 101)
+
+    def test_declared_sets_wait_out_a_slow_holder(self):
+        acquired = threading.Event()
+        project_begins = [threading.Event() for _ in range(7)]
+
+        def hold():
+            acquired.set()
+            for event in project_begins:
+                self.assertTrue(event.wait(15), 'waiter did not reach BEGIN IMMEDIATE')
+            # Each waiter is at its BEGIN while P is still owned by the holder.
+            time.sleep(3)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            holder = pool.submit(self._declared_lock_job, (P, 'catalogue'), on_acquired=hold)
+            self.assertTrue(acquired.wait(15), 'holder did not acquire the project lock')
+            waiters = [pool.submit(self._declared_lock_job, (P,), on_project_begin=event.set)
+                       for event in project_begins]
+            results = [job.result(timeout=120) for job in (holder, *waiters)]
+        self.assertEqual(len(results), 8)
+        for written, trace in results:
+            self._assert_declared_lock_trace(written, trace)
+        self._assert_declared_lock_counts(2, 8)
 
     def test_read_lock_holds_binding_stable(self):
         conns = self.connections()
