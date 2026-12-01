@@ -28,7 +28,8 @@ TABLES = {"approvals", "approval_chains", "authority_events", "verification_answ
           "evidence_captures", "evidence_uploads", "evidence_retention",
           "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
           "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices",
-          "cross_project_allows", "cross_project_decisions", "cross_project_outcomes"}
+          "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",
+          "merge_claims", "merge_requests", "merge_intents", "waiver_findings", "apply_outcomes", "merge_alarms"}
 
 INDEXES = {
     "verification_requests": {("artifact", "content_sha256")},
@@ -1181,11 +1182,12 @@ class TestTableOwners(Store):
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 56)
+        self.assertEqual(len(actual), 62)
         authority = {"reviewer_assignments", "verification_requests", "verification_answers", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
                      "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",
-                     "approval_chains", "authority_events"}
+                     "approval_chains", "authority_events", "merge_claims", "merge_requests",
+                     "merge_intents", "waiver_findings", "apply_outcomes", "merge_alarms"}
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "authority"}, authority)
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "platform"}, platform)
         self.assertEqual({t for t, owner in schema.TABLE_OWNERS.items() if owner == "store"}, store)

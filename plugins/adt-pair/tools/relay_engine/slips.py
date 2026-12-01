@@ -857,7 +857,7 @@ def revoke(conn, slip_id, by_principal, reason, now_ms, *, surface: str | None =
     except BaseException as fault:
         if conn.in_transaction:
             conn.execute('ROLLBACK')
-        if (ordinal is None or isinstance(fault, approvals.CommitRefused)
+        if (ordinal is None
                 or not isinstance(fault, Exception)):
             raise
         try:

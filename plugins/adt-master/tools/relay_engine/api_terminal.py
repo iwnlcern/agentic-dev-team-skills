@@ -38,6 +38,18 @@ class TerminalActs:
             raise ValueError('invalid terminal registration')
         self._handlers[purpose] = (handler, max_result_bytes)
 
+    def register_ports(self, ports) -> None:
+        previous = self._handlers.copy()
+        try:
+            for port in ports:
+                registrations = getattr(port, 'terminal_registrations', None)
+                if registrations is not None:
+                    for purpose, handler, limit in registrations():
+                        self.register(purpose, handler, max_result_bytes=limit)
+        except BaseException:
+            self._handlers = previous
+            raise
+
     def handler(self, purpose: str) -> tuple[Callable, int] | None:
         return self._handlers.get(purpose)
 
@@ -161,6 +173,12 @@ def terminal_handlers() -> Mapping[str, Callable]:
     return {_CHALLENGE: _challenge, _ACT: _act}
 
 
-def terminal_component(acts: TerminalActs) -> api_compose.ApiComponent:
+def register_port_acts(ports: Mapping[str, object]) -> None:
+    terminal = ports.get('terminal')
+    if isinstance(terminal, TerminalService):
+        terminal._acts.register_ports(ports.values())
+
+
+def terminal_component() -> api_compose.ApiComponent:
     return api_compose.ApiComponent('terminal', terminal_definitions(), terminal_handlers(),
-                                    lambda context: TerminalService(context, acts))
+                                    lambda context: TerminalService(context, TerminalActs()))

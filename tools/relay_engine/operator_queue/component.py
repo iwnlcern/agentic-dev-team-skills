@@ -239,11 +239,19 @@ def _question_top_seat(ledger, project_id, item):
 
 class QueueService:
     def __init__(self, port: records.JobPort, runtime: saga.QueueRuntime, clock,
-                 enabled: frozenset[str] = kinds.ENABLED_TAGS):
+                 enabled: frozenset[str] = kinds.ENABLED_TAGS, *, dispatch_terminal=None):
         self.port = port
         self.runtime = runtime
         self.clock = clock
         self.enabled = enabled
+        self._dispatch_terminal = dispatch_terminal
+
+    def terminal_registrations(self):
+        from relay_engine.operator_queue import terminal_acts
+
+        if self._dispatch_terminal is None:
+            return ()
+        return terminal_acts.registrations(self._dispatch_terminal)
 
     def run(self, operation: str, args: Mapping, principal) -> Mapping | records.QueueRefusal:
         from relay_engine.operator_queue import operations, records
@@ -353,7 +361,8 @@ class QueueService:
 def queue_port_factory(ctx: ServiceContext) -> QueueService:
     from relay_engine.operator_queue import saga
 
-    return QueueService(PlatformJobPort(ctx), saga.QueueRuntime(ctx.submit_context), ctx.clock)
+    return QueueService(PlatformJobPort(ctx), saga.QueueRuntime(ctx.submit_context), ctx.clock,
+                        dispatch_terminal=getattr(ctx, 'dispatch_terminal', None))
 
 
 _WITHDRAW_REFUSALS = {

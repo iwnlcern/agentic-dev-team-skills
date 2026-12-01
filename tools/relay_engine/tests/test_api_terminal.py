@@ -94,7 +94,7 @@ class TerminalTests(unittest.TestCase):
 
     def test_operations_compile(self):
         self.assertEqual({self.build.composition.owners[name] for name in (CHALLENGE, ACT)}, {'terminal'})
-        component = terminal.terminal_component(self.acts)
+        component = terminal.terminal_component()
         graph = component.definitions
         unknown = replace(graph.operations[0], effect='future_effect')
         broken = replace(component, definitions=replace(graph, operations=(unknown, *graph.operations[1:])))

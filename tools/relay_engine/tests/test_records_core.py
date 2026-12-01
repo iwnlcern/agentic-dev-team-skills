@@ -24,6 +24,8 @@ KINDS = {
     "restore-refused": "receipt", "xproject-refused": "receipt",
     "xproject-allowed": "granting", "xproject-denied": "removing",
     "xproject-revoked": "removing",
+    "merge-requested": "granting", "merge-go-ahead": "granting",
+    "apply-stale": "granting", "merge-claim-closed": "removing", "merge-target-changed": "removing",
 }
 
 

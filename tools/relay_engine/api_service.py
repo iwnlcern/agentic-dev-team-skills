@@ -1,5 +1,5 @@
 """Explicit foreground API serving for one project, with bounded request reads."""
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 import io
@@ -21,7 +21,10 @@ from relay_engine import api_compose, api_platform, api_protocol, api_registry, 
 from relay_engine import api_wire, catalogue, errors, lifecycle_paths, owner_start
 from relay_engine import store_layout, store_steps, version
 from relay_engine.api_compose import ApiComponent
+from relay_engine.api_principals import OperatorPrincipal
+from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.api_submit import ServiceContext
+from relay_engine.api_terminal import register_port_acts
 from relay_engine.api_writer import JoinPort, StoreWriter, WriterHooks, WriterUnavailable
 from relay_engine.operator_queue import ingest, notifier, records, saga
 
@@ -31,6 +34,27 @@ MAX_CONNECTIONS = 64
 QUEUE_INTERVAL = 1.0
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
+
+
+@dataclass(frozen=True)
+class TerminalRegistrationContext(ServiceContext):
+    """Supply the running service's dispatcher to its trusted port factories."""
+    dispatch: Callable
+
+    def dispatch_terminal(self, operation: str, principal: OperatorPrincipal,
+                          args: Mapping) -> Mapping | ComponentRefusal:
+        connected = self.dispatch(api_protocol.initial_connection_state(), api_wire.ApiRequest(
+            '1', 'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}))
+        if connected.state.phase != 'connected':
+            return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+        response = self.dispatch(connected.state, api_wire.ApiRequest('2', operation, args),
+                                 principal=principal).response
+        if 'error' in response:
+            error = response['error']
+            cause = dict(error['cause'])
+            kind = cause.pop('kind')
+            return ComponentRefusal(error['code'], kind, cause or None)
+        return response['result']
 
 
 @dataclass(frozen=True)
@@ -894,12 +918,17 @@ class ApiService:
                 build = api_platform.PlatformBuild(api_registry.compile_registry(
                     composition.definitions, composition.handlers, (errors.api_error_catalog(),)), composition)
             self.registry = build.registry
-            context = ServiceContext(result.port, self.clock, self.store_root, self.project_id)
+            context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
+                                                  self.project_id, self._dispatch)
             owner_ports = {owner: factory(context)
                            for owner, factory in build.composition.port_factories.items()}
             platform_port = owner_ports.get('platform')
             if isinstance(platform_port, api_platform.PlatformPort):
                 owner_ports['platform'] = replace(platform_port, open_at=self._open_console_at)
+            try:
+                register_port_acts(owner_ports)
+            except (TypeError, ValueError):
+                raise ServiceStartRefused('start_fault') from None
             self._queue = (owner_ports.get('console')
                            if serving and self.bridge_port is not None else None)
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
