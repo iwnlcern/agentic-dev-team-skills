@@ -29,7 +29,7 @@ class TestSystemReviewFiler(fixture.Store):
             self.conn if conn is None else conn,
             self.review_ctx if ctx is None else ctx, **args)
 
-    def denied(self, call, code=None):
+    def denied(self, call, code=None, *, reason=None):
         with self.assertRaises(errors.EngineError) as caught:
             call()
         error = caught.exception
@@ -37,6 +37,8 @@ class TestSystemReviewFiler(fixture.Store):
         self.assertTrue(error.remedy)
         if code is not None:
             self.assertEqual(error.code, code)
+        if reason is not None:
+            self.assertEqual(error.params.get("reason"), reason)
 
     def test_review_filer_files_in_caller_transaction(self):
         for end in ("ROLLBACK", "COMMIT"):
@@ -251,19 +253,27 @@ class TestSystemReviewFiler(fixture.Store):
         self.conn.set_authorizer(installed)
         self.addCleanup(self.conn.set_authorizer, None)
         self.denied(lambda: run(self.conn, checked, restore_authorizer=None),
-                    "E-SYSTEM-REVIEW-REFUSED")
+                    "E-SYSTEM-REVIEW-REFUSED",
+                    reason="the sender check requires an open transaction")
         check_restored(installed)
         self.assertEqual(calls, [])
         self.conn.execute("BEGIN IMMEDIATE")
         self.denied(lambda: run(self.conn, self.review_ctx, restore_authorizer=None),
-                    "E-SYSTEM-REVIEW-REFUSED")
+                    "E-SYSTEM-REVIEW-REFUSED",
+                    reason="the caller context must carry a sender check")
         check_restored(installed)
+        self.denied(lambda: run(self.conn, checked, restore_authorizer=object()),
+                    "E-SYSTEM-REVIEW-REFUSED",
+                    reason="the caller must supply its authorizer callback or None")
+        check_restored(installed)
+        self.assertTrue(self.conn.in_transaction)
         self.assertEqual(calls, [])
         self.conn.set_authorizer(None)
 
         def preflight_refuses(connection=self.conn):
             self.denied(lambda: run(connection, checked, restore_authorizer=None),
-                        "E-SYSTEM-REVIEW-REFUSED")
+                        "E-SYSTEM-REVIEW-REFUSED",
+                        reason="the sender check requires a raw connection outside guards and hooks")
 
         preflight_refuses(submit.local_guarded(self.conn))
         with submit.read_guard(self.conn):
