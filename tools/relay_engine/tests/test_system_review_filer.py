@@ -1,6 +1,6 @@
 """Caller-owned transaction witnesses for the standalone system review filer."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
@@ -213,6 +213,91 @@ class TestSystemReviewFiler(fixture.Store):
         self.file(restore_authorizer=None)
         self.assertTrue(self.conn.execute("SELECT body FROM bodies").fetchall())
         self.conn.rollback()
+
+    def test_frames_never_left_registered_by_interrupt(self):
+        class InterruptOnce(dict):
+            def __init__(self, prior, interrupt):
+                super().__init__(prior)
+                self.interrupt = interrupt
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if self.interrupt is not None:
+                    interrupt, self.interrupt = self.interrupt, None
+                    raise interrupt
+
+        def installed(action, table, *_):
+            if action == sqlite3.SQLITE_READ and table == "seats":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        cases = (
+            ("sender check", "_CHECK_FRAMES"),
+            ("admission hook", "_HOOK_FRAMES"),
+            ("outermost read guard", "_READ_GUARDS"),
+            ("widened read guard", "_READ_GUARDS"),
+        )
+        for case, table_name in cases:
+            with self.subTest(frame=case):
+                conn = self.conn
+                callback = mock.Mock()
+                nested = case == "widened read guard"
+                sender = case == "sender check"
+                hook = case == "admission hook"
+
+                def enter():
+                    if sender:
+                        return submit.run_sender_check(
+                            conn, replace(self.ctx(git_state=None), sender_check=callback),
+                            restore_authorizer=installed)
+                    if hook:
+                        return submit.submit(
+                            conn, replace(self.ctx(git_state=None), after_admit=callback),
+                            fixture.draft(bundle="review-bundle", subject="Hook cleanup"))
+                    denied = frozenset({"bundles" if nested else "seats"})
+                    with submit.read_guard(conn, denied=denied):
+                        self.fail("interrupted guard yielded")
+
+                if not hook:
+                    conn.execute("BEGIN IMMEDIATE")
+                if sender:
+                    conn.set_authorizer(installed)
+                outer = (submit.read_guard(conn, denied=frozenset({"seats"}))
+                         if nested else nullcontext())
+                try:
+                    with outer:
+                        previous = getattr(submit, table_name)
+                        interrupt = KeyboardInterrupt("test-only registration interrupt")
+                        patched = InterruptOnce(previous, interrupt)
+                        with mock.patch.object(submit, table_name, patched):
+                            with self.assertRaises(KeyboardInterrupt) as caught:
+                                enter()
+                            self.assertIs(caught.exception, interrupt)
+                            if nested:
+                                self.assertIs(patched.get(conn), previous[conn])
+                            else:
+                                self.assertNotIn(conn, patched)
+
+                            callback.assert_not_called()
+                            if nested or sender:
+                                with self.assertRaisesRegex(sqlite3.DatabaseError,
+                                                            "prohibited|not authorized"):
+                                    conn.execute("SELECT count(*) FROM seats").fetchone()
+                            else:
+                                self.assertGreater(conn.execute(
+                                    "SELECT count(*) FROM seats").fetchone()[0], 0)
+                                conn.execute("INSERT INTO caller_marks VALUES ('control')")
+                                self.assertEqual(conn.execute(
+                                    "SELECT value FROM caller_marks").fetchall(), [("control",)])
+
+                            if sender:
+                                conn.set_authorizer(None)
+                            with submit.read_guard(conn):
+                                with self.assertRaises(sqlite3.DatabaseError):
+                                    conn.execute("SELECT count(*) FROM bodies").fetchone()
+                finally:
+                    conn.set_authorizer(None)
+                    conn.rollback()
 
     def test_run_sender_check_public_seam(self):
         run = submit.run_sender_check
