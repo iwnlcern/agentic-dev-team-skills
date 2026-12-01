@@ -324,7 +324,7 @@ HELD_LINE = 'Restoring cancels every go-ahead and approval in project {name} and
 BEING_CREATED_LINE = 'Project {name} was still being created at the backup\'s moment; the restore finishes creating it, and it is not held.'
 RESTORE_LIMITS = (
     'A restore always cancels every go-ahead and approval, even when nothing was lost.',
-    'Only a restore through the restore command is caught. A ledger file put back by hand, or an old copy a disk returns, is not noticed, and nothing is cancelled.',
+    'Only a restore through the restore command is caught. A store file put back by hand, or an old copy a disk returns, is not noticed, and nothing is cancelled.',
     'Objections and waivers come back as they stood at the backup moment. An objection filed after it is gone until its reviewer files it again.',
     'During the hold no agent gets a go-ahead, and you end the hold at the terminal.',
     'Re-approval means each planner asks again for its plan or design to be reviewed, the implementer approves it, and its reviewer approves the new request.',
