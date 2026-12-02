@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_definitions as d, api_registry as r, errors, jcs
+from relay_engine import api_definitions as d, api_registry as r, errors, jcs, strings
 
 
 def registry():
@@ -689,6 +689,11 @@ def null_id_consumer_scenarios():
 
 
 class TestGeneratedConsumers(unittest.TestCase):
+    def test_submit_slip_reason_inventory_matches_schema(self):
+        reason = next(t.shape for t in d.platform_definitions().types if t.name == 'SlipNoneReason')
+        rendered = {strings.render(key) for key in strings.INVENTORY if key.startswith('submit-slip-')}
+        self.assertEqual(set(reason.values), rendered)
+
     def test_submit_result_schema_and_consumers(self):
         from relay_engine import api_platform
         compiled = api_platform.build_platform().registry

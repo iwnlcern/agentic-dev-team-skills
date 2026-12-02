@@ -570,6 +570,7 @@ def on_admitted(conn, admitted, draft, ctx):
     if outcome is not None:
         outcome.issuance = _live_issuance(sid, handle)
 
+
 def working_path(conn, artifact, effect):
     with submit.read_guard(conn):
         if artifact.startswith('file:'):

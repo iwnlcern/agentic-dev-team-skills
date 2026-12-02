@@ -12,13 +12,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
 from relay_engine import api_keys, api_sessions, queries, slips, store_evidence, store_layout
 from relay_engine import approval_seal, approvals, restore_cancel, submit
-from relay_engine import api_platform, api_protocol as p, api_schema, api_wire, api_writer
+from relay_engine import api_platform, api_protocol as p, api_schema, api_submit, api_wire, api_writer
 from relay_engine import api_registry, api_definitions as d, api_compose, errors, strings
 from relay_engine.tests.writer_support import serve_for_test
 from relay_engine.tests.test_submit import draft
@@ -246,14 +247,19 @@ class SubmitServiceTests(unittest.TestCase):
                              [('IMPL', 'act')])
         return value
 
-    def report_grant_draft(self):
+    def report_grant_draft(self, plan_file=None, *, delegated_lineage=False):
         # The caller may submit or refuse more relays after creating the grant.
         self.enterContext(approval_seal.install(self.approval_service))
-        plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
+        if plan_file is None:
+            plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
         plan_file.write_bytes(b'report parent plan\n')
         ref = 'file:' + str(plan_file)
+        delegation = None
+        if delegated_lineage:
+            delegation = self.admitted(self.call(draft(kind='PLAN', to='platform.planner',
+                cc='platform.implementer', needs='act'), 'delegate', 'orchestrator-planner'))['relay_id']
         plan = self.admitted(self.call(draft(kind='PLAN', to='platform.implementer',
-                                            needs='review', refs=(ref,)), 'report-plan'))
+            needs='review', refs=(ref,), parent=delegation), 'report-plan'))
         review = self.admitted(self.call(draft(kind='PLAN-REVIEW', to='platform.planner',
             parent=plan['relay_id'], verdict='approve', refs=(ref,), cc='v3.orchestrator-planner'),
             'report-plan-review', 'implementer'))
@@ -282,16 +288,12 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertEqual(result.get('slip'), self.issued_live_outcome(result['relay_id']))
 
     def test_submit_reports_no_slip_with_reason(self):
-        data = self.report_grant_draft()
         seat = slips._seat
         issuer = slips._issuer
 
         def target_not_implementer(conn, seat_id):
             row = seat(conn, seat_id)
             return (*row[:2], 'planner', *row[3:]) if seat_id == 'implementer' else row
-
-        with closing(store_layout.open_ledger(self.root, P)) as conn:
-            restore_cancel.cancel_all(conn, P, 'test-restore-hold', next(self.tick))
 
         cases = (
             ('target', patch.object(slips, '_seat', side_effect=target_not_implementer),
@@ -303,18 +305,22 @@ class SubmitServiceTests(unittest.TestCase):
              {'reason': 'the issuer has no open principal'}),
             ('repository', patch.object(submit, '_repository', return_value=None),
              {'reason': 'the repository is not in the project'}),
-            ('hold', ExitStack(), {'reason': 'a restore hold refused it'}),
         )
         for case, isolation, expected in cases:
-            with self.subTest(case=case), isolation:
-                result = self.admitted(self.call(data, 'no-slip-' + case, 'orchestrator-planner'))
-                self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?',
-                                           (result['relay_id'],)), [])
-                self.assertEqual(result.get('slip'), dict(kind='none', **expected))
+            with self.subTest(case=case):
+                data = self.report_grant_draft()
+                with isolation:
+                    result = self.admitted(self.call(data, 'no-slip-' + case, 'orchestrator-planner'))
+                    self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?',
+                                               (result['relay_id'],)), [])
+                    self.assertEqual(result.get('slip'), dict(kind='none', **expected))
+            self.doCleanups()
+            self.setUp()
 
         def pair_for_filing(conn, principal, target):
             return 'pair' if principal == 'orchestrator-planner' else issuer(conn, principal, target)
 
+        data = self.report_grant_draft()
         with (patch.object(slips, '_evidence', return_value=(None, {}, None)),
               patch.object(slips, '_issuer', side_effect=pair_for_filing),
               patch.object(slips, '_open_delegation', return_value=False)):
@@ -322,6 +328,78 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (result['relay_id'],)), [])
         self.assertEqual(result.get('slip'),
                          {'kind': 'none', 'reason': 'a pair grant has no open delegation'})
+
+    def test_submit_reports_restore_hold_in_isolation(self):
+        data = self.report_grant_draft()
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            restore_cancel.cancel_all(conn, P, 'test-restore-hold', next(self.tick))
+        result = self.admitted(self.call(data, 'no-slip-hold', 'orchestrator-planner'))
+        self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (result['relay_id'],)), [])
+        self.assertEqual(result.get('slip'), {'kind': 'none', 'reason': 'a restore hold refused it'})
+
+    def test_slip_outcome_does_not_change_issuance(self):
+        def exercise(plan_file, *, report_outcome):
+            # Keep real UUID generation but make its random counter reproducible, so the
+            # parent references, exact draft bytes and stored hashes can be compared too.
+            ids = itertools.count(1 << 32)
+            records_clock = itertools.count(20000)
+            with (patch.object(submit, 'secrets', SimpleNamespace(randbits=lambda _n: next(ids))),
+                  patch.object(approvals, '_at_ms', side_effect=lambda: next(records_clock))):
+                data = self.report_grant_draft(plan_file, delegated_lineage=True)
+                [(authority_baseline,)] = self.rows('SELECT max(number) FROM authority_events')
+                receipts = []
+                for role, key in (('orchestrator-planner', 'first-issue'),
+                                  ('planner', 'superseding-issue')):
+                    if report_outcome:
+                        result = self.admitted(self.call(data, key, role))
+                        self.assertEqual(result.pop('slip'), self.issued_live_outcome(result['relay_id']))
+                    else:
+                        args = {'draft_base64': base64.b64encode(data).decode(), 'submission_key': key}
+                        binding = self.states[role].binding
+                        job = api_submit._SubmitJob(self.context, args, binding)
+                        result = self.writer.submit_callee(P, job)
+                        self.assertNotIn('slip', result)
+                    receipts.append(result)
+            self.assertEqual(self.rows('SELECT issuer_seat_id,state,revision FROM slips ORDER BY handle'),
+                             [('orchestrator-planner', 'ended', 2), ('planner', 'live', 1)])
+            events = self.rows(
+                'SELECT number,kind,payload,at_ms FROM authority_events WHERE number>? ORDER BY number',
+                (authority_baseline,))
+            self.assertEqual([event[1] for event in events].count('slip-issued'), 2)
+            return data, receipts, [
+                self.rows('SELECT * FROM slips ORDER BY handle'),
+                self.rows('SELECT * FROM slip_events ORDER BY slip_id,revision'),
+                self.rows('SELECT * FROM approvals ORDER BY request_relay_id,approver_seat_id'),
+                events,
+                self.rows("SELECT * FROM relays WHERE submission_key IN ('first-issue','superseding-issue')"
+                          ' ORDER BY handle'),
+            ]
+
+        with tempfile.TemporaryDirectory() as shared:
+            plan_file = Path(shared) / 'plan.md'
+            without = exercise(plan_file, report_outcome=False)
+            self.doCleanups()
+            self.setUp()
+            with_outcome = exercise(plan_file, report_outcome=True)
+        self.assertEqual(with_outcome, without)
+
+    def test_local_no_slip_replay_reports_not_reported(self):
+        data = self.report_grant_draft()
+        with patch.object(slips, '_open_principal', return_value=False):
+            first = self.admitted(self.call(data, 'local-none-replay', 'orchestrator-planner'))
+        retry = self.admitted(self.call(data, 'local-none-replay', 'orchestrator-planner'))
+        self.assertEqual(first.pop('slip'), {'kind': 'none', 'reason': 'the issuer has no open principal'})
+        self.assertEqual(retry.pop('slip'), {'kind': 'none', 'reason': 'not-reported'})
+        self.assertEqual(retry, first)
+
+    def test_local_declared_read_refusal_keeps_replay_success(self):
+        first, data = self.report_grant()
+        with (patch.object(self.writer, 'read_declared', side_effect=api_writer.WriterUnavailable('stopped')) as read,
+              patch.object(slips, 'issuance_outcome') as issuance):
+            retry = self.admitted(self.call(data, 'report-grant', 'orchestrator-planner'))
+        read.assert_called_once()
+        issuance.assert_not_called()
+        self.assertEqual(retry, dict(first, slip={'kind': 'unread'}))
 
     def test_exact_key_retry_reports_issuance(self):
         first, data = self.report_grant()

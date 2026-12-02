@@ -352,6 +352,24 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
     def test_recovered_transfer_success_reports_outcome(self):
         self.check_recovered_transfer_outcome(readable=True)
 
+    def test_racing_transfer_replay_reports_original_issuance(self):
+        self.seed()
+        self.grants = {}
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.prepare()
+        first = self.issued(self.issue())
+        # Simulate the preflight snapshot missing a receipt now visible under lock.
+        with (mock.patch.object(submit, 'replay_in_snapshot', return_value=None) as preflight,
+              mock.patch.object(slips, 'issuance_outcome', wraps=slips.issuance_outcome) as outcome):
+            retry = self.issued(self.issue())
+        preflight.assert_called_once()
+        outcome.assert_called_once()
+        conn, relay_id = outcome.call_args.args
+        self.assertIsInstance(conn, api_writer.TurnConnection)
+        self.assertEqual(relay_id, first['relay_id'])
+        self.assertEqual(retry, first)
+        self.assertEqual(retry['slip']['kind'], 'live')
+
     def test_outcome_read_failure_keeps_transfer_success(self):
         self.check_recovered_transfer_outcome(readable=False)
 
