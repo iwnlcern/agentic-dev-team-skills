@@ -4036,189 +4036,6 @@ class TransferModeTests(ProjectWriterFixture):
         self.assertEqual((failures[0].project_id, failures[0].reason), (Q, 'project_not_served'))
         self.assertEqual(self.value(), 'before')
 
-    def stopped_receiver(self, fail_close):
-        # Exercise the real guarded stopped route rather than patching the router.
-        GuardedWriterFixture.setUp(self)
-        writer = self.writer
-        GuardedWriterFixture.admit_second(self)
-        writer.open_project(Q)
-        self.assertEqual(writer.request_project_stop(Q, 'fixture'), 'stopped')
-        self.flush(writer)
-        handles = []
-        requests = []
-        error = OSError('injected transient close failure')
-        guarded_open = writer._open_guarded
-        close = writer._close_handle
-
-        def open_guarded(project, *, purpose, **options):
-            conn, members = guarded_open(project, purpose=purpose, **options)
-            self.assertEqual((project, purpose), (Q, 'stopped_read'))
-            handles.append(conn)
-            return conn, members
-
-        def close_handle(conn):
-            if fail_close and handles and conn is handles[0]:
-                close(conn)
-                raise error
-            return close(conn)
-
-        def run(turn):
-            requests.append(writer._active_request)
-            self.assertEqual(turn.read_receiver(Q, 'required', self.read_name, route='stopped'), 'second')
-            return self.write(turn)
-
-        submit_transfer = writer.submit_transfer
-        run_transfer = writer._run_transfer
-
-        def check_closed(request):
-            outcome = run_transfer(request)
-            with self.assertRaisesRegex(sqlite3.ProgrammingError, 'closed database'):
-                handles[0].execute('SELECT 1')
-            return outcome
-
-        with (mock.patch.object(writer, '_open_guarded', side_effect=open_guarded),
-              mock.patch.object(writer, '_close_handle', side_effect=close_handle),
-              mock.patch.object(writer, '_run_transfer', side_effect=check_closed)):
-            self.assertTrue(submit_transfer(api_writer.TransferJob(P, run)).commit)
-        self.assertEqual(len(handles), 1)
-        self.assertIsNone(requests[0].transient)
-        if fail_close:
-            self.assertIs(writer._rollback_errors[Q], error)
-        self.assertEqual(self.value(), 'after')
-
-    def test_required_stopped_route_reads_and_closes_transient(self):
-        self.stopped_receiver(False)
-
-    def test_transient_close_failure_is_isolated(self):
-        self.stopped_receiver(True)
-
-    def stopped_guard_snapshot_case(self, case):
-        GuardedWriterFixture.setUp(self)
-        writer = self.writer
-        GuardedWriterFixture.admit_second(self)
-        writer.open_project(Q)
-        self.assertEqual(writer.request_project_stop(Q, 'fixture'), 'stopped')
-        self.flush(writer)
-        self.assertIn(P, writer.served_projects())
-        self.assertNotIn(Q, writer.served_projects())
-        before = self.value()
-        catalogue_path = store_layout.catalogue_path(self.root)
-
-        def change_blocker(present):
-            with closing(sqlite3.connect(catalogue_path)) as conn, conn:
-                if case == 'cleared_store_stop':
-                    if present:
-                        store_layout.record_stop(conn, 'store', None, 'fixture')
-                    else:
-                        store_layout.record_start(conn, 'store', None, 'fixture')
-                elif present:
-                    conn.execute("INSERT INTO maintenance_holds VALUES ('fixture', 'job', 'cutover', 1)").close()
-                else:
-                    conn.execute("DELETE FROM maintenance_holds WHERE scope='fixture'").close()
-
-        if case != 'late_hold':
-            change_blocker(True)
-
-        pin = getattr(writer, '_pin_transfer_catalogue', None)
-        pinned_guard = getattr(writer, '_require_transfer_stopped_snapshot', None)
-        runtime = self.guard.runtime_admission
-        authorizer = writer._transfer_authorizer
-        run_transfer = writer._run_transfer
-        guard_calls, pinned_causes, handles = [], [], []
-        authorised, observed, ran, live, closed = [], [], [], [], []
-
-        def pin_and_interleave(pinned_conn):
-            pin(pinned_conn)
-            if case == 'late_hold':
-                change_blocker(True)
-
-        def after_begin(phase):
-            if phase == 'began' and case != 'late_hold':
-                change_blocker(False)
-
-        def authorizer_factory(turn, label):
-            authorised.append(label)
-            return authorizer(turn, label)
-
-        def snapshot_check(pinned_conn, project):
-            try:
-                return pinned_guard(pinned_conn, project)
-            except store_layout.LayoutFault as error:
-                pinned_causes.append(error.cause)
-                raise
-
-        def check_private(arm, project, conn, *, purpose):
-            handles.append(conn)
-            common = (project, purpose, conn is writer._catalogue,
-                      writer._catalogue.in_transaction, 'catalogue' in authorised)
-            try:
-                runtime(arm, project, conn, purpose=purpose)
-            except store_layout.LayoutFault as error:
-                guard_calls.append((*common, error.cause))
-                raise
-            else:
-                guard_calls.append((*common, None))
-
-        def read(conn):
-            ran.append(self.read_name(conn))
-            return ran[-1]
-
-        def run(turn):
-            try:
-                turn.read_receiver(Q, 'required', read, route='stopped')
-            except api_writer.ReceiverRequired as error:
-                observed.append(error)
-            for conn in handles:
-                try:
-                    conn.execute('SELECT 1').close()
-                except sqlite3.ProgrammingError as error:
-                    live.append(str(error))
-                else:
-                    live.append(True)
-            return self.write(turn)
-
-        def close_witness(request):
-            outcome = run_transfer(request)
-            for conn in handles:
-                try:
-                    conn.execute('SELECT 1').close()
-                except sqlite3.ProgrammingError as error:
-                    closed.append(str(error))
-                else:
-                    closed.append(False)
-            return outcome
-
-        with (mock.patch.object(writer, '_pin_transfer_catalogue', side_effect=pin_and_interleave, create=True),
-              mock.patch.object(writer, '_require_transfer_stopped_snapshot', side_effect=snapshot_check, create=True),
-              mock.patch.object(writer, '_phase_hook', side_effect=after_begin),
-              mock.patch.object(writer, '_transfer_authorizer', side_effect=authorizer_factory),
-              mock.patch.object(self.guard, 'runtime_admission', side_effect=check_private),
-              mock.patch.object(writer, '_run_transfer', side_effect=close_witness)):
-            outcome = self.transfer(writer, run)
-        self.assertEqual(ran, [], 'stopped receiver callback ran despite the catalogue blocker')
-        prefix = (Q, 'stopped_read', False, True, True)
-        if case == 'late_hold':
-            self.assertEqual(guard_calls, [(*prefix, 'incumbent-hold')])
-            self.assertEqual(pinned_causes, [])
-        else:
-            self.assertEqual(guard_calls, [(*prefix, None)] * 3)
-            self.assertEqual(pinned_causes, ['incumbent-hold'])
-        self.assertEqual(len({id(conn) for conn in handles}), 1)
-        self.assertEqual(live, [True] * len(handles))
-        self.assertEqual(closed, ['Cannot operate on a closed database.'] * len(handles))
-        self.assertEqual(len(observed), 1)
-        self.assertEqual((observed[0].project_id, observed[0].reason), (Q, 'layout_fault'))
-        self.assertEqual(outcome, api_writer.JobOutcome(False, observed[0], False, 'receiver_required'))
-        self.assertEqual(self.value(), before)
-
-    def test_stopped_route_guard_sees_a_hold_after_the_turn_snapshot(self):
-        self.stopped_guard_snapshot_case('late_hold')
-
-    def test_stopped_route_refuses_a_blocker_cleared_after_the_turn_snapshot(self):
-        for case in ('cleared_hold', 'cleared_store_stop'):
-            with self.subTest(case=case):
-                self.stopped_guard_snapshot_case(case)
-
     def test_receiver_naming_the_sender_is_refused(self):
         writer = self.writer()
         def run(turn):
@@ -4794,3 +4611,198 @@ class TransferModeTests(ProjectWriterFixture):
         with self.assertRaises(TypeError):
             self.transfer(writer, run)
         self.assertEqual(self.value(), 'before')
+
+
+class GuardedTransferModeTests(GuardedWriterFixture):
+    declared = WriterTests.declared
+    flush = ProjectWriterFixture.flush
+    value = WriterTests.value
+    change = WriterTests.change
+    transfer = TransferModeTests.transfer
+    write = TransferModeTests.write
+    read_name = staticmethod(TransferModeTests.read_name)
+
+    def stopped_receiver(self, fail_close):
+        # Exercise the real guarded stopped route rather than patching the router.
+        writer = self.writer
+        self.admit_second()
+        writer.open_project(Q)
+        self.assertEqual(writer.request_project_stop(Q, 'fixture'), 'stopped')
+        self.flush(writer)
+        handles = []
+        requests = []
+        error = OSError('injected transient close failure')
+        guarded_open = writer._open_guarded
+        close = writer._close_handle
+
+        def open_guarded(project, *, purpose, **options):
+            conn, members = guarded_open(project, purpose=purpose, **options)
+            self.assertEqual((project, purpose), (Q, 'stopped_read'))
+            handles.append(conn)
+            return conn, members
+
+        def close_handle(conn):
+            if fail_close and handles and conn is handles[0]:
+                close(conn)
+                raise error
+            return close(conn)
+
+        def run(turn):
+            requests.append(writer._active_request)
+            self.assertEqual(turn.read_receiver(Q, 'required', self.read_name, route='stopped'), 'second')
+            return self.write(turn)
+
+        submit_transfer = writer.submit_transfer
+        run_transfer = writer._run_transfer
+
+        def check_closed(request):
+            outcome = run_transfer(request)
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, 'closed database'):
+                handles[0].execute('SELECT 1')
+            return outcome
+
+        with (mock.patch.object(writer, '_open_guarded', side_effect=open_guarded),
+              mock.patch.object(writer, '_close_handle', side_effect=close_handle),
+              mock.patch.object(writer, '_run_transfer', side_effect=check_closed)):
+            self.assertTrue(submit_transfer(api_writer.TransferJob(P, run)).commit)
+        self.assertEqual(len(handles), 1)
+        self.assertIsNone(requests[0].transient)
+        if fail_close:
+            self.assertIs(writer._rollback_errors[Q], error)
+        self.assertEqual(self.value(), 'after')
+
+    def test_required_stopped_route_reads_and_closes_transient(self):
+        self.stopped_receiver(False)
+
+    def test_transient_close_failure_is_isolated(self):
+        self.stopped_receiver(True)
+
+    def stopped_guard_snapshot_case(self, case):
+        writer = self.writer
+        self.admit_second()
+        writer.open_project(Q)
+        self.assertEqual(writer.request_project_stop(Q, 'fixture'), 'stopped')
+        self.flush(writer)
+        self.assertIn(P, writer.served_projects())
+        self.assertNotIn(Q, writer.served_projects())
+        before = self.value()
+        catalogue_path = store_layout.catalogue_path(self.root)
+
+        def change_blocker(present):
+            with closing(sqlite3.connect(catalogue_path)) as conn, conn:
+                if case == 'cleared_store_stop':
+                    if present:
+                        store_layout.record_stop(conn, 'store', None, 'fixture')
+                    else:
+                        store_layout.record_start(conn, 'store', None, 'fixture')
+                elif present:
+                    conn.execute("INSERT INTO maintenance_holds VALUES ('fixture', 'job', 'cutover', 1)").close()
+                else:
+                    conn.execute("DELETE FROM maintenance_holds WHERE scope='fixture'").close()
+
+        if case != 'late_hold':
+            change_blocker(True)
+
+        pin = getattr(writer, '_pin_transfer_catalogue', None)
+        pinned_guard = getattr(writer, '_require_transfer_stopped_snapshot', None)
+        runtime = self.guard.runtime_admission
+        authorizer = writer._transfer_authorizer
+        run_transfer = writer._run_transfer
+        guard_calls, pinned_causes, handles = [], [], []
+        authorised, observed, ran, live, closed = [], [], [], [], []
+
+        def pin_and_interleave(pinned_conn):
+            pin(pinned_conn)
+            if case == 'late_hold':
+                change_blocker(True)
+
+        def after_begin(phase):
+            if phase == 'began' and case != 'late_hold':
+                change_blocker(False)
+
+        def authorizer_factory(turn, label):
+            authorised.append(label)
+            return authorizer(turn, label)
+
+        def snapshot_check(pinned_conn, project):
+            try:
+                return pinned_guard(pinned_conn, project)
+            except store_layout.LayoutFault as error:
+                pinned_causes.append(error.cause)
+                raise
+
+        def check_private(arm, project, conn, *, purpose):
+            handles.append(conn)
+            common = (project, purpose, conn is writer._catalogue,
+                      writer._catalogue.in_transaction, 'catalogue' in authorised)
+            try:
+                runtime(arm, project, conn, purpose=purpose)
+            except store_layout.LayoutFault as error:
+                guard_calls.append((*common, error.cause))
+                raise
+            else:
+                guard_calls.append((*common, None))
+
+        def read(conn):
+            ran.append(self.read_name(conn))
+            return ran[-1]
+
+        def run(turn):
+            try:
+                turn.read_receiver(Q, 'required', read, route='stopped')
+            except api_writer.ReceiverRequired as error:
+                observed.append(error)
+            for conn in handles:
+                try:
+                    conn.execute('SELECT 1').close()
+                except sqlite3.ProgrammingError as error:
+                    live.append(str(error))
+                else:
+                    live.append(True)
+            return self.write(turn)
+
+        def close_witness(request):
+            outcome = run_transfer(request)
+            for conn in handles:
+                try:
+                    conn.execute('SELECT 1').close()
+                except sqlite3.ProgrammingError as error:
+                    closed.append(str(error))
+                else:
+                    closed.append(False)
+            return outcome
+
+        with (mock.patch.object(writer, '_pin_transfer_catalogue', side_effect=pin_and_interleave, create=True),
+              mock.patch.object(writer, '_require_transfer_stopped_snapshot', side_effect=snapshot_check, create=True),
+              mock.patch.object(writer, '_phase_hook', side_effect=after_begin),
+              mock.patch.object(writer, '_transfer_authorizer', side_effect=authorizer_factory),
+              mock.patch.object(self.guard, 'runtime_admission', side_effect=check_private),
+              mock.patch.object(writer, '_run_transfer', side_effect=close_witness)):
+            outcome = self.transfer(writer, run)
+        self.assertEqual(ran, [], 'stopped receiver callback ran despite the catalogue blocker')
+        prefix = (Q, 'stopped_read', False, True, True)
+        if case == 'late_hold':
+            self.assertEqual(guard_calls, [(*prefix, 'incumbent-hold')])
+            self.assertEqual(pinned_causes, [])
+        else:
+            self.assertEqual(guard_calls, [(*prefix, None)] * 3)
+            self.assertEqual(pinned_causes, ['incumbent-hold'])
+        self.assertEqual(len({id(conn) for conn in handles}), 1)
+        self.assertEqual(live, [True] * len(handles))
+        self.assertEqual(closed, ['Cannot operate on a closed database.'] * len(handles))
+        self.assertEqual(len(observed), 1)
+        self.assertEqual((observed[0].project_id, observed[0].reason), (Q, 'layout_fault'))
+        self.assertEqual(outcome, api_writer.JobOutcome(False, observed[0], False, 'receiver_required'))
+        self.assertEqual(self.value(), before)
+
+    def test_stopped_route_guard_sees_a_hold_after_the_turn_snapshot(self):
+        self.stopped_guard_snapshot_case('late_hold')
+
+    def test_stopped_route_refuses_a_blocker_cleared_after_the_turn_snapshot(self):
+        for case in ('cleared_hold', 'cleared_store_stop'):
+            with self.subTest(case=case):
+                if case == 'cleared_store_stop':
+                    # Each blocker case needs its own guarded store.
+                    self.doCleanups()
+                    self.setUp()
+                self.stopped_guard_snapshot_case(case)

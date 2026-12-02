@@ -106,9 +106,24 @@ class TestQueueTerminalActs(unittest.TestCase):
                          ('E_QUEUE_INVALID', 'choice_not_allowed'))
 
     def test_six_registered(self):
-        service = self.start()
+        registrations = {}
+        register = component.QueueService.terminal_registrations
+
+        def capture(queue):
+            claimed = tuple(register(queue))
+            registrations[queue] = claimed
+            return claimed
+
+        # Capture the exact handler objects the queue hands to the composed service.
+        with patch.object(component.QueueService, 'terminal_registrations', capture):
+            service = self.start()
+        queue = service.operation_ports['queue.answer']
+        claimed = registrations[queue]
         acts = service.operation_ports[ACT]._acts
-        self.assertEqual(set(acts._handlers), PURPOSES)
+        self.assertEqual({purpose for purpose, _, _ in claimed}, PURPOSES)
+        for purpose, handler, limit in claimed:
+            with self.subTest(purpose=purpose):
+                self.assertEqual(acts.handler(purpose), (handler, limit))
 
     def test_answer_purpose_refuses_waiver_choice(self):
         service = self.start()
