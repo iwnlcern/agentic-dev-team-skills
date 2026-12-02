@@ -517,6 +517,8 @@ def on_admitted(conn, admitted, draft, ctx):
     if target is None or target[1] != ctx.sender.project_id or target[2] != 'implementer':
         no_issue(strings.render('submit-slip-target-role'))
         return
+    if (ctx.sender.seat_id == 'operator') != (ctx.operator is not None):
+        raise ValueError('operator principal must match the issuer')
     failed, binds, _ = _evidence(conn, admitted.relay_id, ctx.sender.seat_id, holder)
     if failed:
         no_issue(strings.render('submit-slip-lineage'), failed)
@@ -541,8 +543,6 @@ def on_admitted(conn, admitted, draft, ctx):
                                       holder, bundle, repo, hold.job_id)
         no_issue(strings.render('submit-slip-restore-hold'))
         return
-    if (mode == 'operator') != (ctx.operator is not None):
-        raise ValueError('operator principal must match the issuer')
     principal = approvals._principal_fields(ctx.sender.seat_id,
                                             surface=ctx.operator.surface if ctx.operator else None)
     handle = conn.execute('SELECT coalesce(max(handle), 0) + 1 FROM slips WHERE project_id = ?',

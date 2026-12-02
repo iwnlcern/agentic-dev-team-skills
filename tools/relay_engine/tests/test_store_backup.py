@@ -2508,6 +2508,21 @@ class TestMintingRestore(unittest.TestCase):
             self.assertEqual(cut.cut_handle, 2)
             self.assertFalse(restore_cancel.approve_counts(cut.cut_handle, 1, 2, False))
 
+    def test_store_command_events_keep_job_form(self):
+        from contextlib import closing
+        from relay_engine import approvals
+
+        self.make(P)
+        backup = self.snapshot()
+        store_backup.restore(self.root, backup.path, JOB, serving_stopped=True,
+                             confirm=False, now_ms=NOW + 100, minting=True,
+                             start_fields=TestRestore._start_fields())
+        chain = self.assert_staged_chain(P, (None, None))
+        with closing(sqlite3.connect(self.staged(P))) as conn:
+            start, = approvals.events_after(conn, P, chain, -1)
+            self.assertEqual(start.payload['restore_cancel']['job_id'], JOB)
+            self.assertNotIn('surface', start.payload)
+
     def test_restore_mint_controls_refuse_absent_other_and_released_cut(self):
         from contextlib import closing
         from relay_engine import approval_seal, approvals, restore_cancel
