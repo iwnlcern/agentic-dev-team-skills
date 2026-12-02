@@ -3381,6 +3381,65 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             [g["file"] for g in early + rest], [f"lane/r{i}.md" for i in range(1, 13)]
         )
 
+    def _assert_tail_readiness_armed(self):
+        rm = self.rm
+        w = rm.window
+        samples = {}
+
+        def capture(owner, name, label, stack, pick=lambda value: value):
+            original = getattr(owner, name)
+
+            def wrapped(*args, **kwargs):
+                value = original(*args, **kwargs)
+                samples.setdefault(label, []).append(pick(value))
+                return value
+
+            stack.enter_context(mock.patch.object(owner, name, wrapped))
+
+        @contextlib.contextmanager
+        def read_proc_stat(*args, **kwargs):
+            with open(*args, **kwargs) as handle:
+                def lines():
+                    for line in handle:
+                        if line.startswith("btime "):
+                            samples.setdefault("observed_btime", []).append(line.strip())
+                        yield line
+                yield lines()
+
+        def record_open(path, *args, **kwargs):
+            if path == "/proc/stat":
+                return read_proc_stat(path, *args, **kwargs)
+            return open(path, *args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            capture(rm.WindowLock, "holder", "stamp", stack)
+            capture(rm.NoteStore, "load", "leader", stack, lambda n: n.get("leader"))
+            capture(rm, "process_probe", "pid_probe", stack)
+            capture(rm, "process_start_time", "observed_start_time", stack)
+            capture(w, "process_start_id", "observed_start_id", stack)
+            capture(w, "_linux_start_ticks", "observed_ticks", stack)
+            stack.enter_context(mock.patch.object(w, "open", record_open, create=True))
+            actual, note = rm.readiness(rm.NoteStore("psess"))
+
+        if actual != "armed":
+            stamp = (samples.get("stamp") or [None])[-1] or {}
+            leader = note.get("leader") or {}
+            process = stamp if stamp.get("pid") is not None else (
+                leader if stamp and leader.get("instance") == stamp.get("instance") else {}
+            )
+            diagnostic = {
+                **samples,
+                "phase": note.get("phase"),
+                "pid": process.get("pid"),
+                "recorded_start_time": process.get("start_time"),
+                "recorded_start_id": process.get("start_id"),
+                "stamp_time_btime": "unavailable",
+                "stamp_time_raw_ticks": "unavailable",
+            }
+            for label in ("observed_start_time", "observed_start_id", "observed_btime", "observed_ticks"):
+                diagnostic.setdefault(label, "not read")
+            self.assertEqual(actual, "armed", "readiness inputs: " + json.dumps(diagnostic, sort_keys=True))
+
     def test_env_bound_follower_at_index_tail_is_armed_without_new_rows(
         self,
     ):  # final review FR1
@@ -3388,12 +3447,12 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         p = self.spawn(seat="b.implementer")
         note = self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         self.assertEqual(note["progress"][str(self.root)]["file"], "lane/r1.md")
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
         self.assertEqual(
             self.read_lines(p, 1)[0]["file"], "lane/r2.md"
         )  # arrival control
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         p.kill()
         p.wait()
         q = self.spawn(seat="b.implementer")
@@ -3401,7 +3460,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             lambda n: n.get("phase") == "following"
             and n.get("leader", {}).get("pid") == q.pid
         )  # resume at the tail: armed with no backlog
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         q.kill()
         q.wait()
 
