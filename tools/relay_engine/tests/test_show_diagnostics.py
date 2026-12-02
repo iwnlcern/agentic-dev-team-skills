@@ -456,6 +456,49 @@ class TestTimeoutDiagnostics(unittest.TestCase):
                     self.assertNotIn("submission key", err)
                     connection.sendall.assert_called_once()
 
+    def test_closed_after_send_is_unanswered(self):
+        connection = Mock()
+        received = []
+
+        def read_then_close(_maximum):
+            message, = client.FrameDecoder().feed(connection.sendall.call_args.args[0])
+            received.append(json.loads(message)["op"])
+            return b""
+
+        connection.recv.side_effect = read_then_close
+        rc, err = self._status(connection)
+        self.assertEqual(received, ["status"])
+        connection.connect.assert_called_once()
+        connection.sendall.assert_called_once()
+        connection.recv.assert_called_once()
+        self.assertEqual(rc, 4, err)
+        self.assertEqual(err.splitlines()[0], "E-REQUEST-UNANSWERED")
+
+    def test_reset_after_send_is_unanswered(self):
+        connection = Mock()
+        connection.recv.side_effect = ConnectionResetError("scripted reset")
+        rc, err = self._status(connection)
+        connection.connect.assert_called_once()
+        connection.sendall.assert_called_once()
+        connection.recv.assert_called_once()
+        self.assertEqual(rc, 4, err)
+        self.assertEqual(err.splitlines()[0], "E-REQUEST-UNANSWERED")
+
+    def test_refused_before_send_stays_down(self):
+        for stage, failure in (
+            ("connect", ConnectionRefusedError("scripted refusal")),
+            ("sendall", BrokenPipeError("scripted broken pipe")),
+        ):
+            with self.subTest(stage=stage):
+                connection = Mock()
+                getattr(connection, stage).side_effect = failure
+                rc, err = self._status(connection)
+                connection.connect.assert_called_once()
+                self.assertEqual(connection.sendall.call_count, int(stage == "sendall"))
+                connection.recv.assert_not_called()
+                self.assertEqual(err.splitlines()[0], "E-DAEMON-DOWN")
+                self.assertNotEqual(rc, 4, err)
+
     def test_other_failures_keep_unexpected_error(self):
         connection = Mock()
         connection.recv.return_value = client.encode_frame([])

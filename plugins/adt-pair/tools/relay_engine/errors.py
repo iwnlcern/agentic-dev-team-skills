@@ -61,7 +61,7 @@ _TEXT = {
     "error-no-root-unstarted-cause": "{directory} holds .engine/ but no relay record",
     "error-no-root-unstarted-remedy": "if {directory} is not the relay root, pass --root with the relay root's path. If it is, its daemon has never been started. " + E_DAEMON_DOWN_ESCALATION,
     "error-relay-not-found-cause": "no filed relay is {target} under the root {root}",
-    "error-relay-not-found-remedy": "pass the relay's root-relative path as INDEX.md's file cell gives it, or its seq number",
+    "error-relay-not-found-remedy": "pass the relay's root-relative path or its seq number",
     "error-no-top-seat-cause": "no top seat is recorded on this root",
     "error-no-top-seat-remedy": "have the eligible starter run daemon start --seat <address> on this root",
     "error-no-top-seat-explain": "declarations require the current key of an explicitly designated top seat",
