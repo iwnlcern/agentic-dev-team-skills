@@ -110,6 +110,136 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
             self.assertEqual(tuple(value for value in PURPOSES if value != 'seat_unseat'), helper)
 
 
+    def test_every_purpose_has_a_stated_path(self):
+        from relay_engine import api_platform, api_terminal
+        from relay_engine.api_service import TerminalRegistrationContext
+
+        service = {
+            'authority.release_restore', 'queue.answer', 'queue.open',
+            'queue.dismiss', 'queue.dismiss_all', 'queue.go_ahead_without_review',
+            'queue.waive_verification',
+        }
+        local = {
+            'engine_start': (('engine', 'run'), 'owner_start.authorize_owner_start'),
+            'report_confirmation': (('store', 'confirm-report'), 'adt.confirm_locally'),
+            'migrate_start': (('store', 'migrate', 'start'), 'store_cli._terminal_check'),
+            'migrate_continue': (('store', 'migrate', 'continue'), 'store_cli._terminal_check'),
+            'migrate_undo': (('store', 'migrate', 'undo'), 'store_cli._terminal_check'),
+            'unmark': (('store', 'unmark'), 'store_cli._terminal_check'),
+        }
+        owed = {
+            'engine_stop', 'project_stop', 'project_start', 'restore',
+            'adopt_restored', 'abandonment', 'new_folder_pass', 'answer_5d',
+            'slip.revoke', 'slip.reissue',
+            'checkout_register', 'checkout_unregister', 'seat_unseat',
+        }
+        table = {purpose: ('service', None) for purpose in service}
+        for status, rows in (('local', local), ('owed', dict.fromkeys(owed))):
+            for purpose, caller in rows.items():
+                self.assertNotIn(purpose, table)
+                table[purpose] = (status, caller)
+        self.assertCountEqual(table.keys(), terminal.PURPOSES)
+
+        def no_dispatch(*_args, **_kw):
+            self.fail('registration called a real operation')
+
+        context = TerminalRegistrationContext(None, lambda: 0, '/unused', no_dispatch)
+        composition = api_platform.build_platform().composition
+        ports = {owner: factory(context) for owner, factory in composition.port_factories.items()}
+        api_terminal.register_port_acts(ports)
+        self.assertEqual(set(ports['terminal']._acts._handlers), service)
+        for purpose, (command, confirmer) in local.items():
+            with self.subTest(purpose=purpose, command=command, confirmer=confirmer):
+                observed, called = self._local_confirmed_purpose(command, confirmer)
+                self.assertEqual(observed, purpose, f'{command} requested {observed}, expected {purpose}')
+                self.assertEqual(called, 1, f'{command} did not reach {confirmer} exactly once')
+
+    def _local_confirmed_purpose(self, command, confirmer):
+        from contextlib import ExitStack, nullcontext, redirect_stderr
+        from io import StringIO
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from relay_engine import owner_start, store_cli
+
+        # adt_cli.main reports ordinary Exceptions as CLI failures.
+        class ConfirmationReached(BaseException):
+            pass
+
+        observed = []
+
+        def prove(message, _act_line, **_kwargs):
+            namespace, purpose, *_ = message.split(b'\0')
+            self.assertEqual(namespace, b'adt-terminal-check-v1')
+            observed.append(purpose.decode('ascii'))
+            raise ConfirmationReached
+
+        job = '01888888-8888-7888-8888-888888888889'
+        store = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+        confirm_locally = ADT['confirm_locally']
+        globals_adt = confirm_locally.__globals__
+        with TemporaryDirectory() as directory, ExitStack() as patches:
+            root = Path(directory).resolve() / 'selected'
+            patches.enter_context(patch.dict(globals_adt, {'prove': prove}))
+            diagnostics = StringIO()
+            patches.enter_context(redirect_stderr(diagnostics))
+            module, name = confirmer.split('.')
+            if module == 'adt':
+                original = globals_adt[name]
+                confirmer_spy = Mock(wraps=original)
+                patches.enter_context(patch.dict(globals_adt, {name: confirmer_spy}))
+            else:
+                owner = {'owner_start': owner_start, 'store_cli': store_cli}[module]
+                original = getattr(owner, name)
+                confirmer_spy = patches.enter_context(patch.object(owner, name, wraps=original))
+
+            if command[0] == 'engine':
+                patches.enter_context(patch.object(owner_start, '_production_root', return_value=root))
+                patches.enter_context(patch.object(owner_start, '_receipt_directory',
+                                                  return_value=nullcontext()))
+                patches.enter_context(patch.object(owner_start, '_owner_stop',
+                                                  return_value=nullcontext(SimpleNamespace(require_running=lambda: None))))
+                patches.enter_context(patch.object(owner_start.NativeIdentity, 'current',
+                                                  return_value=owner_start.NativeIdentity(50, 'birth', 'boot')))
+                launch = patches.enter_context(patch.object(owner_start, '_run_child',
+                                                            side_effect=AssertionError('unexpected launch')))
+                groups = (ADT['_engine_owner_group'](),)
+                args = ('--initialize', '--project-name', 'fixture', '--project-id', PROJECT)
+            else:
+                layout = store_cli.store_layout
+                patches.enter_context(patch.object(store_cli, 'held_store', side_effect=lambda *_: nullcontext(None)))
+                patches.enter_context(patch.object(layout, 'read_store_id', return_value=store))
+                patches.enter_context(patch.object(store_cli, 'find_started', return_value=()))
+                patches.enter_context(patch.object(store_cli, '_finished', return_value=True))
+                patches.enter_context(patch.object(store_cli, '_report_digest', return_value='a' * 64))
+                patches.enter_context(patch.object(store_cli.store_backup, '_ordinary_file'))
+                patches.enter_context(patch.object(store_cli.store_backup, '_offline_read',
+                                                  return_value=SimpleNamespace(close=lambda: None)))
+                report = root / 'recovery' / job / store_cli.store_backup.REPORT_FILE
+                patches.enter_context(patch.object(store_cli, '_read_await', return_value=SimpleNamespace(
+                    end_id=None, fields={'report_path': str(report)})))
+                patches.enter_context(patch.object(store_cli, '_unmark_offer', return_value={'project_name': 'fixture'}))
+                patches.enter_context(patch.object(store_cli, '_prior_unmark', return_value=None))
+                patches.enter_context(patch.object(store_cli.store_migrate, '_cutover_route', return_value=None))
+                phase = 'cutover' if command[-1] == 'undo' else 'manifest'
+                input_store = 'previous-store' if command[-1] == 'unmark' else store
+                patches.enter_context(patch.object(store_cli, '_job_state', return_value=(
+                    phase, {'project_name': 'fixture', 'store_id': input_store, 'roots': ()}, False)))
+                groups = (store_cli.store_group(globals_adt['confirm_locally'],
+                    prove=ADT['_default_terminal_prove'], stdout=StringIO()),)
+                args = ('fixture', str(root.parent / 'legacy')) if command[-1] == 'start' else (job,)
+
+            try:
+                status = ADT['main']([*command, *args, '--store-root', str(root)], groups=groups)
+            except ConfirmationReached:
+                pass
+            else:
+                self.fail(f'confirmation not reached, exit {status}: {diagnostics.getvalue()}')
+            if command[0] == 'engine':
+                launch.assert_not_called()
+        self.assertEqual(len(observed), 1)
+        return observed[0], confirmer_spy.call_count
+
 class OperatorTerminalClientTests(unittest.TestCase):
     @staticmethod
     def challenge():
