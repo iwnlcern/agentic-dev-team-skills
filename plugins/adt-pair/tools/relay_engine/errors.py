@@ -87,6 +87,14 @@ _TEXT = {
     "error-storage-remedy": "ask the operator to inspect diagnostics and retry after repair",
     "error-daemon-down-cause": "no live designated writer owns this root",
     "error-daemon-down-remedy": E_DAEMON_DOWN_ESCALATION,
+    "error-request-not-sent-explain": "the deadline passed before the request was fully sent",
+    "error-request-unanswered-explain": "the deadline passed after the request was fully sent, so its outcome is unknown",
+    "error-request-not-sent-cause": "the service did not receive the full request in time, so nothing was applied",
+    "error-request-not-sent-remedy": "run the command again",
+    "error-request-unanswered-cause": "the request was sent but no answer came in time, so its outcome is unknown",
+    "error-request-unanswered-remedy": (
+        "before retrying, check whether it took effect; "
+        "sending the same draft again replays it rather than filing it twice"),
     "error-seat-occupied-cause": "the seat already has a current occupancy",
     "error-seat-occupied-remedy": "use explicit replacement or another seat",
     "error-commission-conflict-cause": "a different commissioning record already exists",
@@ -878,6 +886,8 @@ ERRORS = {
     "E-REPLAY-MISMATCH": _spec("replay", "integrity"),
     "E-STORAGE": _spec("storage", "integrity"),
     "E-DAEMON-DOWN": _spec("daemon-down", "client"),
+    "E-REQUEST-NOT-SENT": _spec("request-not-sent", "client"),
+    "E-REQUEST-UNANSWERED": _spec("request-unanswered", "client"),
     "E-NO-ROOT": _spec("no-root", "client"),
     "seat-occupied": _spec("seat-occupied", "registration"),
     "commission-conflict": _spec("commission-conflict", "command"),

@@ -251,10 +251,10 @@ def store_item_texts(row: StoreItemRow) -> tuple[Mapping[str, str], Mapping] | s
                          'a no undoes them, with a notice for each, unless the store was put back, when nothing '
                          'changes and <project> waits for adopt-restored; a yes or not sure starts adopt-restored.')
         elif command.startswith('abandon '):
-            sentence += (f' It withdraws nothing and grants nothing; {scope} stays held until the step its '
+            sentence += (f' It cancels nothing and grants nothing; {scope} stays held until the step its '
                          'report names has run.')
         else:
-            sentence += ' It will withdraw go-aheads and approvals there and grants none; what it did follows in its report.'
+            sentence += ' It will cancel go-aheads and approvals there and grants none; what it did follows in its report.'
         pins = {'at': at}
 
     try:

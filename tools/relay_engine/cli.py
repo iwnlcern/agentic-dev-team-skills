@@ -606,6 +606,10 @@ def main(argv=None):
         return parsed.handler(parsed)
     except (client.RemoteError, errors.EngineError) as exc:
         _report_command_error(exc)
+        if exc.code == "E-REQUEST-NOT-SENT":
+            return 3
+        if exc.code == "E-REQUEST-UNANSWERED":
+            return 4
         return 1
     except SystemExit as exc:
         return int(exc.code)
