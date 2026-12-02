@@ -37,6 +37,40 @@ Run the release runner's own tests (they need Docker):
 
     python3 -m unittest discover -s tools/release_check_tests -v
 
+## Ordinary batch driver
+
+For an admitted batch, invoke `python3 -B tools/release-check.py batch STAGE --file MANIFEST.json --out OUT` from its dedicated linked worktree.
+Use the same manifest and evidence path for every stage, and keep `OUT` under the operator's home and outside the worktree.
+Run `assembly`, `admission`, `mac`, `entry` and `full` in that order.
+The separate `native` stage needs the sealed assembly and a grant for the configured host.
+Run `report` after all six stage receipts pass.
+The operator claims and releases test hosts through the existing relay process, outside this command.
+A failed stage is sealed as stopped and is never overwritten or accepted as input.
+
+The JSON file names the full base OID, members in replay order, each predicted replay tree, selectors, native base evidence, and immutable local image ID.
+For example, the object shape is:
+
+```json
+{
+  "base": "<40-hex base commit>",
+  "members": [{"name": "member-label", "donor": "<40-hex donor commit>", "tree": "<40-hex replay tree>"}],
+  "entry_modules": {"relay_engine.tests.test_addresses": ["member-label"]},
+  "kit_modules": ["test_kit_b_rulebook"],
+  "native_base": "/absolute/path/to/sealed/native-base",
+  "native": {"host": "debianHome", "expected": {"os": "Linux debian 13 x86_64", "python": "3.13.5", "git": "git version 2.47.3", "uid": 1000}},
+  "image": "sha256:<64-hex local image ID>",
+  "differences": {}
+}
+```
+
+Omit unchanged differences.
+The options are `adapter_shell` (default true), `mac_generator_fixture` (default false unless a generator script changed), `workers` (4), `cap_seconds` (1500), `removed_steps`, `native_added_steps`, and `full_added_steps`.
+The three difference lists default to empty.
+Native list entries are group/module names, such as `engine/test_retired`.
+Full list entries are the existing full check's step IDs, such as `relay_engine.tests.test_new`.
+The full stage invokes the existing ordinary full check without changing its step table, exclusions, or verdict rules.
+A batch report is ordinary integration evidence, not a release verdict.
+
 ## The release check
 
 The check never builds or pulls the release image.
