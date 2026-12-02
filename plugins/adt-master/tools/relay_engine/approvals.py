@@ -186,6 +186,7 @@ def _declaration(kind, declared_kinds):
 
 _SUBJECT_FIELDS = {
     'claim-recorded': 'claim_relay_id',
+    'merge-claim-closed': 'claim_id',
     'verification-approved': 'claim_relay_id',
     'verification-objected': 'claim_relay_id',
     'verification-interrupted': 'claim_relay_id',
@@ -483,6 +484,22 @@ def _settlement_effect(conn, project_id, chain_id, entry):
                      (sid, row[0] + 1, at, *actor, reason))
 
         return ('slip', sid), entry.kind, payload, apply
+
+    if entry.kind == 'merge-claim-closed':
+        claim, reason, closed_at = (payload.get(k) for k in ('claim_id', 'reason', 'closed_at'))
+        if (not isinstance(claim, str) or not claim
+                or reason not in ('head-moved', 'merged', 'pr-closed', 'withdrawn')
+                or type(closed_at) is not int or not 0 <= closed_at < 2**63):
+            return None
+        if not _fetchone(conn, 'SELECT 1 FROM merge_claims WHERE project_id=? AND id=?',
+                         (project_id, claim)):
+            return None
+
+        def apply(_at):
+            _execute(conn, "UPDATE merge_claims SET state='closed', close_reason=?, closed_at=?"
+                           ' WHERE project_id=? AND id=?', (reason, closed_at, project_id, claim))
+
+        return ('merge-claim', claim), entry.kind, payload, apply
 
     if entry.kind == 'branch-bound':
         parts = tuple(payload.get(key) for key in ('repository_id', 'branch', 'seat_id', 'bundle_id'))

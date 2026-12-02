@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_definitions as d, api_registry as r, errors, jcs
+from relay_engine import api_definitions as d, api_registry as r, errors, jcs, strings
 
 
 def registry():
@@ -534,8 +534,16 @@ def consumer_scenarios():
         add(case, expected)
     decode(connected.response, 'protocol.connect', '1', '')
     decode(schema.response)
-    decode({'request_id': '3', 'result': {'relay_id': 'relay', 'handle': '1', 'created_at': '2'}},
-           'relay.submit', '3')
+    receipt = {'relay_id': 'relay', 'handle': '1', 'created_at': '2'}
+    decode({'request_id': '3', 'result': receipt}, 'relay.submit', '3')
+    live = {'kind': 'live', 'slip_id': 'slip', 'handle': '1'}
+    none = {'kind': 'none', 'reason': 'not-reported'}
+    unread = {'kind': 'unread'}
+    for slip in (live, none, unread):
+        decode({'request_id': '3', 'result': dict(receipt, slip=slip)}, 'relay.submit', '3')
+    for slip in (dict(live, extra='x'), dict(none, handle='1'), dict(unread, reason='not-reported')):
+        decode({'request_id': '3', 'result': dict(receipt, slip=slip)},
+               'relay.submit', '3', valid=False)
     item_id = '00000000-0000-7000-8000-000000000001'
     action = dict(item_id=item_id, expected_revision='1', operation_key='act')
     subject = dict(kind='doorbell_off', seat_id='s-a', generation='7')
@@ -681,6 +689,26 @@ def null_id_consumer_scenarios():
 
 
 class TestGeneratedConsumers(unittest.TestCase):
+    def test_submit_slip_reason_inventory_matches_schema(self):
+        reason = next(t.shape for t in d.platform_definitions().types if t.name == 'SlipNoneReason')
+        rendered = {strings.render(key) for key in strings.INVENTORY if key.startswith('submit-slip-')}
+        self.assertEqual(set(reason.values), rendered)
+
+    def test_submit_result_schema_and_consumers(self):
+        from relay_engine import api_platform
+        compiled = api_platform.build_platform().registry
+        receipt = {'relay_id': 'relay', 'handle': '1', 'created_at': '2'}
+        arms = (
+            ({'kind': 'live', 'slip_id': 'slip', 'handle': '1'}, True),
+            ({'kind': 'none', 'reason': 'not-reported'}, True),
+            ({'kind': 'unread'}, True),
+            ({'kind': 'unread', 'extra': 'x'}, False),
+        )
+        for slip, valid in arms:
+            with self.subTest(slip=slip):
+                result = r.validate_type(compiled, d.TypeRef('SubmitResult'), dict(receipt, slip=slip))
+                self.assertEqual(not isinstance(result, r.ValidationFailure), valid)
+
     def test_null_request_id_failure_decodes_typed(self):
         cases = null_id_consumer_scenarios()
         self.assertEqual([answer['connection_error']['cause']['kind']

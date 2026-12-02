@@ -312,15 +312,23 @@ def reviewer_for(conn, team_instance_id):
 
 def _record_writer(conn, project_id, kind, payload, write):
     """Record and commit a callee-owned change, including its prompt void on fault."""
+    def record_and_write():
+        approvals.record(conn, project_id, kind, payload)
+        return write()
+
+    return _commit_recorded_change(conn, project_id, record_and_write)
+
+
+def _commit_recorded_change(conn, project_id, change):
+    """Commit a callback that records its own change, or promptly void its turn."""
     ordinal = None
     try:
         try:
-            approvals.record(conn, project_id, kind, payload)
+            result = change()
         finally:
             turn = approvals._current_turn(conn)
             if turn is not None and turn.numbers:
                 ordinal = turn.ordinal
-        result = write()
         approvals.commit(conn)
         return result
     except Exception as fault:

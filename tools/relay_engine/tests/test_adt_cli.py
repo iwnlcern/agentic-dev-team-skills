@@ -1,6 +1,6 @@
 """Explicit adt commands on scratch services, including lost-reply recovery."""
 import ast
-from contextlib import redirect_stdout, redirect_stderr, nullcontext
+from contextlib import closing, redirect_stdout, redirect_stderr, nullcontext
 import io
 import hashlib
 import tempfile
@@ -164,6 +164,89 @@ class AdtTests(unittest.TestCase):
         result = json.loads(out)
         self.assertEqual(set(result), {'relay_id', 'handle', 'created_at'})
         self.assertEqual(self.rows('SELECT id FROM relays'), [(result['relay_id'],)])
+
+    def test_adt_submit_record_unchanged_but_slip(self):
+        self.begin()
+        status, out, err = self.submit()
+        self.assertEqual((status, err), (0, ''))
+        receipt = json.loads(out)
+        self.assertEqual(set(receipt), {'relay_id', 'handle', 'created_at'})
+        operation_result = dict(receipt, slip={
+            'kind': 'live', 'slip_id': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            'handle': '1',
+        })
+        original = self.c.ApiClient.call
+
+        def call(client, operation, args):
+            if operation == 'relay.submit':
+                return operation_result
+            return original(client, operation, args)
+
+        with patch.object(self.c.ApiClient, 'call', call):
+            status, out, err = self.submit()
+        self.assertEqual((status, err, len(out.splitlines())), (0, '', 1))
+        self.assertEqual(json.loads(out), operation_result)
+
+    def test_adt_submit_real_service_reports_live_slip(self):
+        from relay_engine import api_keys, approval_seal, store_layout
+        from relay_engine.tests.test_api_submit import SubmitServiceTests
+
+        project = fixture.P
+        with closing(store_layout.open_ledger(self.root, project)) as conn:
+            conn.execute("INSERT INTO repositories(id,project_id,name) VALUES (?,?,?)",
+                         ('cli-repository', project, 'cli-fixture')).close()
+            conn.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                         " VALUES ('root-team',?,'v3','pair',1,'operator')", (project,)).close()
+            conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                         " VALUES ('root','root-team','orchestrator-planner','vacant')").close()
+            root_key_id, root_secret = api_keys.issue_occupant_key(conn, 'root', next(self.tick))
+            conn.commit()
+            seal = SubmitServiceTests.seal_for_ledger(self, conn, self.root)
+        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
+            store_layout.add_key_route(catalogue, root_key_id, project, next(self.tick))
+        self.keys['root'] = {'key_id': root_key_id, 'key_secret': root_secret}
+
+        def sign_in(role):
+            key = self.keys[role]
+            path = self.base / ('key-' + role)
+            path.write_text(f"adt-seat-key-v1 {key['key_id']} {key['key_secret']}\n")
+            path.chmod(0o600)
+            client = self.c.ApiClient.open(self.c.read_ready_file(str(ready)))
+            try:
+                signed = client.sign_in(self.c.read_key_file(str(path)), 'codex', role, role)
+            finally:
+                client.close()
+            self.assertIsInstance(signed, dict)
+            return ['--key', str(path), '--session-id', signed['session_id'], '--ready', str(ready)]
+
+        def submit_line(data, flags):
+            path = self.base / 'grant-draft.md'
+            path.write_bytes(data)
+            status, out, err = self.run_command(['submit', str(path), *flags])
+            self.assertEqual((status, err, len(out.splitlines())), (0, '', 1), (out, err))
+            return json.loads(out)
+
+        plan_file = self.base / 'grant-plan.md'
+        plan_file.write_bytes(b'CLI grant plan\n')
+        refs = ('file:' + str(plan_file),)
+        with approval_seal.install(seal):
+            ready, _ = self.start()
+            plan = submit_line(draft('PLAN', needs='review', refs=refs, to='platform.implementer'),
+                               sign_in('planner'))
+            review = submit_line(draft('PLAN-REVIEW', verdict='approve', refs=refs,
+                to='platform.planner', cc='v3.orchestrator-planner', parent=plan['relay_id']),
+                sign_in('implementer'))
+            data = draft('IMPL', needs='act', to='platform.implementer', parent=review['relay_id'])
+            data = data.replace(b'\n\n', b'\nREPO: cli-fixture\n\n', 1)
+            result = submit_line(data, sign_in('root'))
+
+        relay_id, handle, created_at, slip_id, slip_handle = self.rows(
+            "SELECT r.id,r.handle,r.created_at,s.id,s.handle FROM relays r JOIN slips s "
+            "ON s.issued_in=r.id JOIN slip_events e ON e.slip_id=s.id "
+            "AND e.revision=1 AND e.event='issue' WHERE r.kind='IMPL'")[0]
+        self.assertEqual(result, {'relay_id': relay_id, 'handle': str(handle),
+                                 'created_at': str(created_at),
+                                 'slip': {'kind': 'live', 'slip_id': slip_id, 'handle': str(slip_handle)}})
 
     def test_lost_submit_response_rerun_replays(self):
         self.begin(); dropped, captured = self.drop_reply('relay_id')
