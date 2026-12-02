@@ -374,6 +374,47 @@ class RecordsSlipTests(RecordsStore):
                 self.assertEqual(rejected.exception.code, "E-ADMISSION-HOOK")
         self.assertEqual(len(self.events("slip-issued")), 2)
 
+    def test_operator_party_without_principal_refused(self):
+        operator = SEATS["operator"]
+        _, claim, _ = self.build(design=False, issue=False)
+        parent = self.submit(draft(kind="SITREP", to="operator", bundle="long-lineage"), ORCH)
+        for _ in range(256):
+            parent = self.submit(draft(kind="SITREP", to="operator", parent=parent.relay_id), ORCH)
+
+        cases = (
+            (operator, None, draft(kind="IMPL", needs="act", bundle="operator-missing", to=IMPL.address),
+             True),
+            (ORCH, OperatorPrincipal("page"),
+             draft(kind="IMPL", needs="act", parent=claim.relay_id, to=IMPL.address), True),
+            (operator, None, draft(kind="IMPL", needs="act", parent=parent.relay_id, to=IMPL.address),
+             False),
+            (ORCH, OperatorPrincipal("page"),
+             draft(kind="IMPL", needs="act", parent=parent.relay_id, to=IMPL.address), False),
+        )
+
+        def stored():
+            return (self.counts()["relays"],
+                    self.conn.execute("SELECT count(*) FROM slips").fetchone()[0],
+                    self.conn.execute("SELECT count(*) FROM slip_events").fetchone()[0],
+                    tuple(self.events()))
+
+        for sender, wrong, data, issuing in cases:
+            with self.subTest(sender=sender.seat_id, issuing=issuing):
+                data = with_repo(data, "bivpak")
+                before = stored()
+                with self.assertRaises(errors.EngineError) as rejected:
+                    submit.submit(self.conn, replace(self.ctx(sender), operator=wrong), data)
+                self.assertEqual(rejected.exception.code, "E-ADMISSION-HOOK")
+                self.assertEqual(stored(), before)
+
+                admitted = submit.submit(self.conn, self.ctx(sender), data)
+                if issuing:
+                    self.assertIsNotNone(self.slip(admitted))
+                else:
+                    self.assertIsNone(self.slip(admitted))
+                    self.assertEqual(slips._evidence(self.conn, admitted.relay_id, sender.seat_id,
+                                                     IMPL.seat_id)[0], "lineage-long")
+
     def test_seat_submit_records_no_surface(self):
         self.assertIsNone(self.ctx(ORCH).operator)
         _, claim, _ = self.build(design=False, issue=False)

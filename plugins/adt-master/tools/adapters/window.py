@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Mapping
+from uuid import UUID
 
 ProcessTable = Callable[[int], "tuple[int, str, str] | None"]
 
@@ -112,20 +113,28 @@ LSTART = "%a %b %d %H:%M:%S %Y"
 _LIBPROC: list = []
 
 
+def _linux_start_ticks(pid: int) -> int:
+    with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+        return int(handle.read().rsplit(")", 1)[1].split()[19])
+
+
 def _kernel_start_epoch(pid: int) -> int | None:
-    """Start time in whole seconds since the epoch, read from the kernel: `proc_pidinfo` on macOS, `/proc` on
-    Linux; None when the kernel will not say (no such process, not permitted, another platform)."""
+    """Legacy start time in whole seconds since the epoch, if the kernel will say."""
     if pid <= 0:
         return None
     if os.path.isdir("/proc/self"):
         try:
-            with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
-                ticks = int(handle.read().rsplit(")", 1)[1].split()[19])
+            ticks = _linux_start_ticks(pid)
             with open("/proc/stat", encoding="utf-8") as handle:
                 btime = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
             return btime + ticks // os.sysconf("SC_CLK_TCK")  # procps truncates the same way
         except (OSError, ValueError, IndexError, StopIteration):
             return None
+    start = _darwin_start(pid)
+    return start[0] if start is not None else None
+
+
+def _darwin_start(pid: int) -> tuple[int, int] | None:
     try:
         import ctypes
 
@@ -143,9 +152,28 @@ def _kernel_start_epoch(pid: int) -> int | None:
         filled = lib.proc_pidinfo(pid, 3, ctypes.c_uint64(0), ctypes.byref(info), ctypes.sizeof(info))  # PROC_PIDTBSDINFO
         if filled != ctypes.sizeof(info) or info.pid != pid:
             return None
-        return int(info.start_tvsec)
+        return int(info.start_tvsec), int(info.start_tvusec)
     except (OSError, AttributeError, TypeError, ValueError):
         return None
+
+
+def process_start_id(pid: int) -> str | None:
+    """Read local kernel start identity without converting Linux ticks to wall time."""
+    if pid <= 0:
+        return None
+    if os.path.isdir("/proc/self"):
+        try:
+            ticks = _linux_start_ticks(pid)
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+                boot = UUID(handle.read().strip())
+            return f"linux:{boot}:{ticks}" if ticks >= 0 else None
+        except (OSError, ValueError, IndexError):
+            return None
+    start = _darwin_start(pid)
+    if start is None:
+        return None
+    seconds, micros = start
+    return f"darwin:{seconds}.{micros:06d}"
 
 
 def process_start(pid: int, timeout: float = 5.0) -> str | None:

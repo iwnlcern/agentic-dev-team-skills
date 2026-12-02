@@ -649,14 +649,94 @@ class WindowLockTests(TmpEnv):
         self.assertTrue(b.acquire())
         b.release()
 
+    @contextlib.contextmanager
+    def linux_start_fixture(self, pid, *, ticks, clock, boot_id):
+        # Exercise the real kernel readers against controlled /proc bytes on either host.
+        w = self.rm.window
+        isdir = os.path.isdir
+
+        def read(path, *args, **kwargs):
+            if path == f"/proc/{pid}/stat":
+                fields = ["S"] + ["0"] * 18 + [str(ticks)]
+                return io.StringIO(f"{pid} (test (follower)) " + " ".join(fields))
+            if path == "/proc/stat":
+                return io.StringIO(f"cpu 0 0 0 0\nbtime {clock[0]}\n")
+            if path == "/proc/sys/kernel/random/boot_id":
+                if boot_id is None:
+                    raise FileNotFoundError(path)
+                return io.StringIO(boot_id + "\n")
+            raise AssertionError(f"unexpected kernel read: {path}")
+
+        with (
+            mock.patch.object(w.os.path, "isdir", side_effect=lambda p: p == "/proc/self" or isdir(p)),
+            mock.patch.object(w, "open", side_effect=read, create=True),
+            mock.patch.object(w.os, "sysconf", return_value=100),
+        ):
+            yield
+
+    def test_clock_move_keeps_follower_armed(self):
+        rm = self.rm
+        pid = os.getpid()
+        boot_id = "1085065a-8cfd-4cb7-8527-38e8fa759cfd"
+        clock = [1700000000]
+        store = rm.NoteStore("clock-test")
+        key = rm.session_window_key(store.session)
+        lock = rm.WindowLock(key)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        with self.linux_start_fixture(pid, ticks=12345, clock=clock, boot_id=boot_id):
+            stamp = dict(instance="clock-test", pid=pid, start_time=rm.process_start_time(pid),
+                         start_id=f"linux:{boot_id}:12345")
+            # A wire-format fixture so the base can exercise its real stamp reader.
+            lock._path.write_text(json.dumps(stamp))
+            store.update(lambda n: n.update(window=key, leader=stamp, phase="following",
+                                           root="/fixture", progress={"/fixture": {"file": "lane/r1.md"}}))
+            clock[0] += 7
+            self.assertEqual(rm.readiness(store)[0], "armed")
+
+    def test_reused_pid_is_dead_even_with_equal_legacy_start_time(self):
+        rm = self.rm
+        pid = os.getpid()
+        boot_id = "1085065a-8cfd-4cb7-8527-38e8fa759cfd"
+        with self.linux_start_fixture(pid, ticks=12346, clock=[1700000000], boot_id=boot_id):
+            record = dict(pid=pid, start_time=rm.process_start_time(pid),
+                          start_id=f"linux:{boot_id}:12345")
+            self.assertEqual(rm.process_liveness(record), "dead")
+
+    def test_missing_observed_identity_does_not_fall_back_to_legacy_start(self):
+        rm = self.rm
+        pid = os.getpid()
+        with self.linux_start_fixture(pid, ticks=12345, clock=[1700000007], boot_id=None):
+            record = dict(pid=pid, start_time="1970-01-01 00:00:00",
+                          start_id="linux:1085065a-8cfd-4cb7-8527-38e8fa759cfd:12345")
+            self.assertEqual(rm.process_liveness(record), "alive")
+
+    def test_dead_pid_probe_wins_even_with_equal_start_identity(self):
+        rm = self.rm
+        pid = os.getpid()
+        boot_id = "1085065a-8cfd-4cb7-8527-38e8fa759cfd"
+        with (
+            self.linux_start_fixture(pid, ticks=12345, clock=[1700000000], boot_id=boot_id),
+            mock.patch.object(rm, "process_probe", return_value="dead"),
+        ):
+            record = dict(pid=pid, start_time=rm.process_start_time(pid),
+                          start_id=f"linux:{boot_id}:12345")
+            self.assertEqual(rm.process_liveness(record), "dead")
+
     def test_leader_record_matches_live_process(self):
         rec = self.rm.leader_record()
         self.assertEqual(rec["pid"], os.getpid())
         self.assertEqual(self.rm.process_liveness(rec), "alive")
-        self.assertEqual(
-            self.rm.process_liveness({**rec, "start_time": "1970-01-01 00:00:00"}),
-            "dead",
-        )
+        start_id = rec.get("start_id")
+        if sys.platform == "darwin":
+            self.assertRegex(start_id or "", r"^darwin:[0-9]+\.[0-9]{6}$")
+        elif sys.platform.startswith("linux"):
+            self.assertRegex(start_id or "", r"^linux:[0-9a-f-]+:[0-9]+$")
+        wrong_time = {**rec, "start_time": "1970-01-01 00:00:00"}
+        if start_id is not None:
+            self.assertEqual(self.rm.process_liveness(wrong_time), "alive")
+        wrong_time.pop("start_id", None)
+        self.assertEqual(self.rm.process_liveness(wrong_time), "dead")
         self.assertEqual(self.rm.process_liveness({**rec, "pid": 2**22 - 1}), "dead")
         for pid in (0, -1, True, "invalid"):
             with self.subTest(pid=pid):
@@ -3301,6 +3381,65 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             [g["file"] for g in early + rest], [f"lane/r{i}.md" for i in range(1, 13)]
         )
 
+    def _assert_tail_readiness_armed(self):
+        rm = self.rm
+        w = rm.window
+        samples = {}
+
+        def capture(owner, name, label, stack, pick=lambda value: value):
+            original = getattr(owner, name)
+
+            def wrapped(*args, **kwargs):
+                value = original(*args, **kwargs)
+                samples.setdefault(label, []).append(pick(value))
+                return value
+
+            stack.enter_context(mock.patch.object(owner, name, wrapped))
+
+        @contextlib.contextmanager
+        def read_proc_stat(*args, **kwargs):
+            with open(*args, **kwargs) as handle:
+                def lines():
+                    for line in handle:
+                        if line.startswith("btime "):
+                            samples.setdefault("observed_btime", []).append(line.strip())
+                        yield line
+                yield lines()
+
+        def record_open(path, *args, **kwargs):
+            if path == "/proc/stat":
+                return read_proc_stat(path, *args, **kwargs)
+            return open(path, *args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            capture(rm.WindowLock, "holder", "stamp", stack)
+            capture(rm.NoteStore, "load", "leader", stack, lambda n: n.get("leader"))
+            capture(rm, "process_probe", "pid_probe", stack)
+            capture(rm, "process_start_time", "observed_start_time", stack)
+            capture(w, "process_start_id", "observed_start_id", stack)
+            capture(w, "_linux_start_ticks", "observed_ticks", stack)
+            stack.enter_context(mock.patch.object(w, "open", record_open, create=True))
+            actual, note = rm.readiness(rm.NoteStore("psess"))
+
+        if actual != "armed":
+            stamp = (samples.get("stamp") or [None])[-1] or {}
+            leader = note.get("leader") or {}
+            process = stamp if stamp.get("pid") is not None else (
+                leader if stamp and leader.get("instance") == stamp.get("instance") else {}
+            )
+            diagnostic = {
+                **samples,
+                "phase": note.get("phase"),
+                "pid": process.get("pid"),
+                "recorded_start_time": process.get("start_time"),
+                "recorded_start_id": process.get("start_id"),
+                "stamp_time_btime": "unavailable",
+                "stamp_time_raw_ticks": "unavailable",
+            }
+            for label in ("observed_start_time", "observed_start_id", "observed_btime", "observed_ticks"):
+                diagnostic.setdefault(label, "not read")
+            self.assertEqual(actual, "armed", "readiness inputs: " + json.dumps(diagnostic, sort_keys=True))
+
     def test_env_bound_follower_at_index_tail_is_armed_without_new_rows(
         self,
     ):  # final review FR1
@@ -3308,12 +3447,12 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         p = self.spawn(seat="b.implementer")
         note = self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         self.assertEqual(note["progress"][str(self.root)]["file"], "lane/r1.md")
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
         self.assertEqual(
             self.read_lines(p, 1)[0]["file"], "lane/r2.md"
         )  # arrival control
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         p.kill()
         p.wait()
         q = self.spawn(seat="b.implementer")
@@ -3321,7 +3460,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             lambda n: n.get("phase") == "following"
             and n.get("leader", {}).get("pid") == q.pid
         )  # resume at the tail: armed with no backlog
-        self.assertEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
+        self._assert_tail_readiness_armed()
         q.kill()
         q.wait()
 
@@ -7044,6 +7183,7 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
     def test_refused_probe_never_reads_dead(self):
         rm = self.rm
         leader = rm.leader_record()
+        leader.pop("start_id", None)  # legacy stamp/leader pair exercises the old time comparison
         lock = rm.WindowLock("sess-sess")
         self.assertTrue(lock.acquire())
         self.addCleanup(lock.release)

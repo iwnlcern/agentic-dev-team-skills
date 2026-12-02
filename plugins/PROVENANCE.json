@@ -446,7 +446,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/relay-monitor.py",
-    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
+    "sha256": "52e0141e90871b420ea70771024755f822b163d8ea95ed063aed117eab75d6d8",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -608,7 +608,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "8657d992dc5e228d546e5ee964ccb43c1e52c2c5f2a1f7b8090b4249727b1935",
+    "sha256": "45314ab51a4e7643a459df781f6b7d8777652dcce072fa707a6fd7a90c3a5c22",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -662,7 +662,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/window.py",
-    "sha256": "db41604a25894e468428a5ea4ace6e3989e8f7c7a206855c308ac3a24b0e6c29",
+    "sha256": "b599479abd88b29898a56a56d6039cc3e087430d349b8edf9c8410a563a4977f",
     "source": "tools/adapters/window.py"
   },
   {
@@ -11366,7 +11366,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/slips.py",
-    "sha256": "8784b49e2ebeab44d584d445fee97ebd8771a30e68268cb417e3912d09462907",
+    "sha256": "38957e612830949e86efa71d6fd1f7e5029618256f7e575571f9ad02ef966931",
     "source": "tools/relay_engine/slips.py"
   },
   {
@@ -11798,7 +11798,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/relay-monitor.py",
-    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
+    "sha256": "52e0141e90871b420ea70771024755f822b163d8ea95ed063aed117eab75d6d8",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -11960,7 +11960,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "8657d992dc5e228d546e5ee964ccb43c1e52c2c5f2a1f7b8090b4249727b1935",
+    "sha256": "45314ab51a4e7643a459df781f6b7d8777652dcce072fa707a6fd7a90c3a5c22",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -12014,7 +12014,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/window.py",
-    "sha256": "db41604a25894e468428a5ea4ace6e3989e8f7c7a206855c308ac3a24b0e6c29",
+    "sha256": "b599479abd88b29898a56a56d6039cc3e087430d349b8edf9c8410a563a4977f",
     "source": "tools/adapters/window.py"
   },
   {
@@ -22718,7 +22718,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/slips.py",
-    "sha256": "8784b49e2ebeab44d584d445fee97ebd8771a30e68268cb417e3912d09462907",
+    "sha256": "38957e612830949e86efa71d6fd1f7e5029618256f7e575571f9ad02ef966931",
     "source": "tools/relay_engine/slips.py"
   },
   {
@@ -23054,7 +23054,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/relay-monitor.py",
-    "sha256": "9e56f8bf6627011c56f42365be47fb1803a1a043e8e053618a374afd614afc30",
+    "sha256": "52e0141e90871b420ea70771024755f822b163d8ea95ed063aed117eab75d6d8",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -23216,7 +23216,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "8657d992dc5e228d546e5ee964ccb43c1e52c2c5f2a1f7b8090b4249727b1935",
+    "sha256": "45314ab51a4e7643a459df781f6b7d8777652dcce072fa707a6fd7a90c3a5c22",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -23270,7 +23270,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/window.py",
-    "sha256": "db41604a25894e468428a5ea4ace6e3989e8f7c7a206855c308ac3a24b0e6c29",
+    "sha256": "b599479abd88b29898a56a56d6039cc3e087430d349b8edf9c8410a563a4977f",
     "source": "tools/adapters/window.py"
   },
   {
@@ -33974,7 +33974,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/slips.py",
-    "sha256": "8784b49e2ebeab44d584d445fee97ebd8771a30e68268cb417e3912d09462907",
+    "sha256": "38957e612830949e86efa71d6fd1f7e5029618256f7e575571f9ad02ef966931",
     "source": "tools/relay_engine/slips.py"
   },
   {
