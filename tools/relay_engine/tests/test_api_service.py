@@ -205,6 +205,47 @@ class ApiServiceTests(unittest.TestCase):
             store_layout.add_key_route(conn, key_id, project, next(self.tick))
         return project, {'key_id': key_id, 'key_secret': key_secret}
 
+    def test_connection_ids_and_is_open(self):
+        ids = []
+        dispatch = self.service._dispatch
+
+        def observed(state, request, **kwargs):
+            if getattr(request, 'op', None) == 'protocol.connect':
+                ids.append(getattr(state, 'connection_id', None))
+            return dispatch(state, request, **kwargs)
+
+        with patch.object(self.service, '_dispatch', observed):
+            _, ready = self.start()
+            first, second = self.connect(ready), self.connect(ready)
+            self.assertEqual(len(ids), 2)
+            self.assertTrue(all(isinstance(value, str) and value for value in ids), ids)
+            a, b = ids
+            self.assertNotEqual(a, b)
+            self.assertTrue(self.service.is_open(a))
+            self.assertTrue(self.service.is_open(b))
+            first.close()
+            with self.service._condition:
+                self.assertTrue(self.service._condition.wait_for(
+                    lambda: not self.service.is_open(a), timeout=5))
+            self.assertTrue(self.service.is_open(b))
+            second.close()
+            with self.service._condition:
+                self.assertTrue(self.service._condition.wait_for(
+                    lambda: not self.service.is_open(b), timeout=5))
+
+    def test_service_installs_delivery_state(self):
+        from relay_engine import delivery_state
+
+        _, ready = self.start()
+        store = ready['store_id']
+        installed = delivery_state.state_for(store)
+        self.assertIsInstance(installed, delivery_state.DeliveryState)
+        with self.assertRaises(RuntimeError):
+            delivery_state.install_state(store, installed)
+        self.assertIs(delivery_state.state_for(store), installed)
+        self.service.stop()
+        self.assertIsNone(delivery_state.state_for(store))
+
     def test_sign_in_routes_by_key_locator(self):
         other, other_key = self._second_routed_project()
         _, ready = self.start()

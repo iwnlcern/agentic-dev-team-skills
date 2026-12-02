@@ -50,6 +50,7 @@ ROSTER = (
     "relay_engine/console_page/page.js",
     "relay_engine/cycles.py",
     "relay_engine/daemon.py",
+    "relay_engine/delivery_state.py",
     "relay_engine/ed25519_verify.py",
     "relay_engine/envelope.py",
     "relay_engine/errors.py",
