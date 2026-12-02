@@ -73,7 +73,7 @@ class OperatorDaemonJoinTests(unittest.TestCase):
         deadline = started + ADMISSION_CEILING_SECONDS
         closed_unanswered = 0
 
-        def observation(outcome):
+        def observation(outcome, **details):
             return json.dumps({
                 'path': path,
                 'outcome': outcome,
@@ -81,6 +81,7 @@ class OperatorDaemonJoinTests(unittest.TestCase):
                 'elapsed_seconds': time.monotonic() - started,
                 'service_exit': daemon.poll(),
                 'locator_exists': (root / lifecycle_paths._LIVE_LOCATOR).exists(),
+                **details,
             })
 
         while True:
@@ -90,6 +91,13 @@ class OperatorDaemonJoinTests(unittest.TestCase):
             connection = HTTPConnection(urlsplit(origin).netloc, timeout=min(4, remaining))
             try:
                 try:
+                    try:
+                        connection.connect()
+                    except (ConnectionResetError, BrokenPipeError, TimeoutError):
+                        # Keep the existing retry and timeout handling below.
+                        raise
+                    except OSError as error:
+                        self.fail(observation('connect error', origin=origin, errno=error.errno))
                     connection.request('GET', path)
                     response = connection.getresponse()
                 except (ConnectionResetError, BrokenPipeError):
@@ -107,6 +115,18 @@ class OperatorDaemonJoinTests(unittest.TestCase):
             finally:
                 connection.close()
             time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+
+    def test_admitted_request_names_origin_on_connect_error(self):
+        origin = 'http://127.0.0.1:43123'
+        daemon = type('DaemonStub', (), {'poll': lambda self: None})()
+        with (patch.object(HTTPConnection, 'connect',
+                           side_effect=OSError(49, "Can't assign requested address")) as connect,
+              self.assertRaises(self.failureException) as failed):
+            self.admitted_request(origin, '/api/connect', daemon, self.base)
+        connect.assert_called_once_with()
+        observation = json.loads(str(failed.exception))
+        self.assertEqual(observation.get('origin'), origin, observation)
+        self.assertEqual(observation.get('errno'), 49, observation)
 
     def wait_until(self, observe):
         deadline = time.monotonic() + 6
