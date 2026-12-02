@@ -364,10 +364,22 @@ def process_liveness(record: dict | None, timeout: float = 5.0) -> str:
     probe = process_probe(pid)
     if probe == PROC_DEAD:
         return PROC_DEAD
-    if "start_id" in record:
+    recorded_id = record.get("start_id")
+    if isinstance(recorded_id, str) and recorded_id:
         observed_id = window.process_start_id(pid)
-        if observed_id is not None and record["start_id"] != observed_id:
-            return PROC_DEAD
+        if observed_id is not None:
+            return PROC_DEAD if recorded_id != observed_id else probe
+        linux_id = re.fullmatch(r"linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:([0-9]+)", recorded_id)
+        if linux_id:
+            ticks = window.linux_partial_start_ticks(pid)
+            if ticks is not None and str(ticks) != linux_id[1]:
+                return PROC_DEAD
+        elif sys.platform == "darwin" and re.fullmatch(r"darwin:[0-9]+\.[0-9]{6}", recorded_id):
+            recorded = record.get("start_time")
+            if recorded:
+                row = window.ps_process_table(pid, timeout)
+                if row is not None and not window._within_a_second(recorded, row[2]):
+                    return PROC_DEAD
         return probe
     recorded = record.get("start_time")
     observed = process_start_time(pid, timeout)

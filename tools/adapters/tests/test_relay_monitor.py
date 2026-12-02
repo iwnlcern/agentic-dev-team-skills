@@ -657,6 +657,8 @@ class WindowLockTests(TmpEnv):
 
         def read(path, *args, **kwargs):
             if path == f"/proc/{pid}/stat":
+                if ticks is None:
+                    raise PermissionError(path)
                 fields = ["S"] + ["0"] * 18 + [str(ticks)]
                 return io.StringIO(f"{pid} (test (follower)) " + " ".join(fields))
             if path == "/proc/stat":
@@ -722,6 +724,94 @@ class WindowLockTests(TmpEnv):
             record = dict(pid=pid, start_time=rm.process_start_time(pid),
                           start_id=f"linux:{boot_id}:12345")
             self.assertEqual(rm.process_liveness(record), "dead")
+
+    def test_followup_malformed_id_uses_equal_legacy_time(self):
+        rm = self.rm
+        for value in (None, 42, ""):
+            with (
+                self.subTest(value=value),
+                mock.patch.object(rm, "process_probe", return_value="alive"),
+                mock.patch.object(rm.window, "process_start_id", return_value="darwin:1700000000.000000"),
+                mock.patch.object(rm, "process_start_time", return_value="Tue Nov 14 22:13:20 2023"),
+            ):
+                record = dict(pid=23, start_id=value, start_time="Tue Nov 14 22:13:20 2023")
+                self.assertEqual(rm.process_liveness(record), "alive")
+
+    def test_followup_malformed_id_unequal_legacy_time(self):
+        rm = self.rm
+        for value in (None, 42, ""):
+            with (
+                self.subTest(value=value),
+                mock.patch.object(rm, "process_probe", return_value="alive"),
+                mock.patch.object(rm.window, "process_start_id", return_value="darwin:1700000000.000000"),
+                mock.patch.object(rm, "process_start_time", return_value="Tue Nov 14 22:13:22 2023"),
+            ):
+                record = dict(pid=23, start_id=value, start_time="Tue Nov 14 22:13:20 2023")
+                self.assertEqual(rm.process_liveness(record), "dead")
+
+    def _followup_darwin_liveness(self, start):
+        rm = self.rm
+        w = rm.window
+        row = (1, "monitor", start) if start else None
+        isdir = os.path.isdir
+        with (
+            mock.patch.object(w.os.path, "isdir", side_effect=lambda p: p != "/proc/self" and isdir(p)),
+            mock.patch.object(w, "_darwin_start", return_value=None),
+            mock.patch.object(rm.sys, "platform", "darwin"),
+            mock.patch.object(w, "ps_process_table", return_value=row),
+            mock.patch.object(rm, "process_probe", return_value="alive"),
+        ):
+            record = dict(pid=23, start_id="darwin:1700000000.000000", start_time="Tue Nov 14 22:13:20 2023")
+            return rm.process_liveness(record, timeout=0.25)
+
+    def test_followup_darwin_ps_mismatch(self):
+        self.assertEqual(self._followup_darwin_liveness("Tue Nov 14 22:14:00 2023"), "dead")
+
+    def test_followup_darwin_ps_boundary(self):
+        self.assertEqual(self._followup_darwin_liveness("Tue Nov 14 22:13:21 2023"), "alive")
+        self.assertEqual(self._followup_darwin_liveness("Tue Nov 14 22:13:22 2023"), "dead")
+
+    def test_followup_darwin_ps_controls(self):
+        for start in ("Tue Nov 14 22:13:20 2023", None, "unparseable"):
+            with self.subTest(start=start):
+                self.assertEqual(self._followup_darwin_liveness(start), "alive")
+
+    def _followup_linux_liveness(self, ticks, boot_id):
+        rm = self.rm
+        pid = os.getpid()
+        record = dict(pid=pid, start_id="linux:1085065a-8cfd-4cb7-8527-38e8fa759cfd:12345",
+                      start_time="Tue Nov 14 22:13:20 2023")
+        with (
+            self.linux_start_fixture(pid, ticks=ticks, clock=[1700000007], boot_id=boot_id),
+            mock.patch.object(rm, "process_probe", return_value="alive"),
+            mock.patch.object(rm, "process_start_time", side_effect=AssertionError("Linux identity used legacy time")),
+        ):
+            return rm.process_liveness(record)
+
+    def test_followup_linux_partial_ticks_mismatch(self):
+        self.assertEqual(self._followup_linux_liveness(12346, None), "dead")
+
+    def test_followup_linux_partial_controls(self):
+        self.assertEqual(self._followup_linux_liveness(None, None), "alive")
+        self.assertEqual(self._followup_linux_liveness(12345, None), "alive")
+        self.assertEqual(self._followup_linux_liveness(12345, "1085065a-8cfd-4cb7-8527-38e8fa759cfe"), "dead")
+
+    def test_followup_readiness_rejects_reused_pid(self):
+        rm = self.rm
+        store = rm.NoteStore("reused-pid")
+        key = rm.session_window_key(store.session)
+        lock = rm.WindowLock(key)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        stamp = dict(instance="prior", pid=os.getpid(), start_id="darwin:1700000000.000000")
+        lock._path.write_text(json.dumps(stamp))
+        store.update(lambda n: n.update(window=key, leader=stamp, phase="following",
+                                       root="/fixture", progress={"/fixture": {"file": "lane/r1.md"}}))
+        with (
+            mock.patch.object(rm.window, "process_start_id", return_value="darwin:1700000001.000000"),
+            mock.patch.object(rm, "process_probe", return_value="alive"),
+        ):
+            self.assertEqual(rm.readiness(store)[0], "not-started")
 
     def test_leader_record_matches_live_process(self):
         rec = self.rm.leader_record()
@@ -3411,9 +3501,25 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
                 return read_proc_stat(path, *args, **kwargs)
             return open(path, *args, **kwargs)
 
+        load = rm.NoteStore.load
+        note_reads = 0
+
+        def capture_note(store):
+            nonlocal note_reads
+            value = load(store)
+            note_reads += 1
+            sample = {"window": value.get("window"), "leader": value.get("leader")}
+            if note_reads == 1:
+                samples["note_read_1_window_key"] = sample
+            elif note_reads == 2:
+                samples["note_read_2_state"] = sample
+            else:
+                samples.setdefault("reread", []).append(sample)
+            return value
+
         with contextlib.ExitStack() as stack:
             capture(rm.WindowLock, "holder", "stamp", stack)
-            capture(rm.NoteStore, "load", "leader", stack, lambda n: n.get("leader"))
+            stack.enter_context(mock.patch.object(rm.NoteStore, "load", capture_note))
             capture(rm, "process_probe", "pid_probe", stack)
             capture(rm, "process_start_time", "observed_start_time", stack)
             capture(w, "process_start_id", "observed_start_id", stack)
@@ -3439,6 +3545,28 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             for label in ("observed_start_time", "observed_start_id", "observed_btime", "observed_ticks"):
                 diagnostic.setdefault(label, "not read")
             self.assertEqual(actual, "armed", "readiness inputs: " + json.dumps(diagnostic, sort_keys=True))
+
+    def test_followup_tail_diagnostic_labels_decision_reads(self):
+        rm = self.rm
+        first = {"window": "sess-psess", "leader": {"instance": "first"}}
+        second = {"window": "sess-other", "leader": {"instance": "second"}, "phase": "following"}
+        with (
+            mock.patch.object(rm.NoteStore, "load", side_effect=[first, second]) as reads,
+            mock.patch.object(rm.WindowLock, "holder", return_value=None),
+            self.assertRaises(AssertionError) as failure,
+        ):
+            self._assert_tail_readiness_armed()
+        self.assertEqual(reads.call_count, 2, "a diagnostic reread cannot substitute for a decision read")
+        msg = str(failure.exception)
+        payload = json.loads(msg.split("readiness inputs: ", 1)[1])
+        self.assertIn("note_read_1_window_key", payload)
+        self.assertIn("note_read_2_state", payload)
+        self.assertEqual(payload["note_read_1_window_key"],
+                         {"window": "sess-psess", "leader": {"instance": "first"}})
+        self.assertEqual(payload["note_read_2_state"],
+                         {"window": "sess-other", "leader": {"instance": "second"}})
+        self.assertLess(msg.index("note_read_1_window_key"), msg.index("note_read_2_state"))
+        self.assertNotIn("reread", payload)  # the two decision-time reads are not later samples
 
     def test_env_bound_follower_at_index_tail_is_armed_without_new_rows(
         self,
