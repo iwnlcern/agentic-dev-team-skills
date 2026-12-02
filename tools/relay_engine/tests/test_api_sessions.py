@@ -199,7 +199,7 @@ class SessionTests(unittest.TestCase):
     def args(self, key=None, operation_key='operation', **changes):
         key = self.key if key is None else key
         return dict(key_id=key['key_id'], key_secret=key['key_secret'], host='codex',
-                    host_session_id='host-session', operation_key=operation_key, **changes)
+                    host_session_id='host-session-' + key['seat'], operation_key=operation_key, **changes)
 
     def call(self, op='session.sign-in', args=None, state=None):
         state = self.connection() if state is None else state
