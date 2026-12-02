@@ -2426,7 +2426,7 @@ class TestQueueReaders(Store):
                      "generation,signed_in_at,last_seen_at,ended_at) "
                      "VALUES (?,?,?,'codex',?,?,?,?,?)",
                      ("session-"+seat.seat_id+str(generation),seat.seat_id,"o-"+seat.seat_id,
-                      "host-"+str(generation),generation,signed,signed,ended))
+                      f"host-{seat.seat_id}-{generation}",generation,signed,signed,ended))
 
     def reopen_queue_team(self, old=PLANNER, *, conn=None):
         conn = self.conn if conn is None else conn

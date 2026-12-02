@@ -930,6 +930,8 @@ _INDEXES = (
     " WHERE ended_at IS NULL",
     "CREATE UNIQUE INDEX IF NOT EXISTS seat_sessions_open ON seat_sessions (seat_id)"
     " WHERE ended_at IS NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS seat_sessions_host_open ON seat_sessions"
+    " (host, host_session_id) WHERE ended_at IS NULL",
     "CREATE INDEX IF NOT EXISTS repositories_project ON repositories (project_id)",
     "CREATE INDEX IF NOT EXISTS snapshots_relay ON snapshots (relay_id)",
     "CREATE INDEX IF NOT EXISTS snapshots_artifact ON snapshots (artifact, handle)",

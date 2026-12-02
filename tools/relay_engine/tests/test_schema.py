@@ -11,6 +11,7 @@ from unittest import mock
 
 from relay_engine import errors
 from relay_engine import header
+from relay_engine import queries
 from relay_engine import schema
 from relay_engine import refs
 from relay_engine.tests import test_submit
@@ -43,7 +44,7 @@ INDEXES = {
     "findings": {("bundle_id", "status"), ("raised_in",), ("resolved_in",)},
     "finding_events": {("finding_id",)},
     "refusals": {("project_id", "code")},
-    "seat_sessions": {("seat_id",)},
+    "seat_sessions": {("seat_id",), ("host", "host_session_id")},
     "token_counts": {("bundle_id",)},
     "verification_answers": {("claim_relay_id",)},
     "xproject_transfers": {("receiver_project_id", "state"), ("receiver_project_id", "admit_seq")},
@@ -543,7 +544,7 @@ class TestShape(Store):
         stored = {name for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")}
         self.assertEqual(stored, named)
-        self.assertEqual(len(named), 34)
+        self.assertEqual(len(named), 35)
 
 
 class TestChecks(Store):
@@ -935,6 +936,29 @@ class TestPlatform(Store):
             conn.execute("UPDATE seat_sessions SET ended_at = 9 WHERE ended_at IS NULL")
             conn.execute(row, ("x%d" % generation, "s-a", "o1", host, generation, None))
         conn.execute(row, ("y1", "s-b", "o2", "other", 1, None))  # generations are per seat
+
+    def test_record_session_refuses_second_open_seat_for_host_session(self):
+        conn = self.connect()
+        conn.execute("UPDATE seats SET state = 'occupied' WHERE id = 's-b'")
+        conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)"
+                     " VALUES ('o2', 's-b', 'k2', ?, 1)", (SHA,))
+        first = queries.record_session_step(conn, "shared-session", "codex", "s-a", 10)
+        conn.commit()
+
+        conn.execute("BEGIN")
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                queries.record_session_step(conn, "shared-session", "codex", "s-b", 20)
+        finally:
+            conn.rollback()
+
+        conn.execute("UPDATE seat_sessions SET ended_at = 20 WHERE id = ?", (first,))
+        second = queries.record_session_step(conn, "shared-session", "codex", "s-b", 30)
+        conn.commit()
+        self.assertEqual(conn.execute(
+            "SELECT id, seat_id, ended_at FROM seat_sessions"
+            " WHERE host = 'codex' AND host_session_id = 'shared-session' ORDER BY signed_in_at"
+        ).fetchall(), [(first, "s-a", 20), (second, "s-b", None)])
 
     def test_platform_invariants(self):
         conn = self.connect()
