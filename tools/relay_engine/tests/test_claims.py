@@ -181,7 +181,9 @@ class TestClaims(ClaimStore):
         self.assertIsNotNone(request)
         self.assertEqual(reviewer, REVIEWER.seat_id)
         self.assertIsNone(self.request(grant))
-        self.assertEqual(seen, [(True, None), (True, (request, reviewer))])
+        planner_review = self.submit(draft(kind='IMPL', needs='review', to=IMPL.address), PLANNER)
+        self.assertIsNone(self.request(planner_review))
+        self.assertEqual(seen, [(True, None), (True, (request, reviewer)), (True, None)])
         body = self.conn.execute('SELECT body FROM bodies WHERE relay_id = ?',
                                  (request,)).fetchone()[0].decode()
         self.assertIn("the named tests ran at the reported head (their logs and head match),"

@@ -9,12 +9,13 @@ import unittest
 from unittest import mock
 
 from relay_engine import approval_seal, approvals, claims, restore_cancel, schema, slips
+from relay_engine.tests import test_merges as merge_cases
 from relay_engine.tests import test_records_claims as claim_cases
 from relay_engine.tests import test_records_restore as restore_cases
 from relay_engine.tests import test_records_slips as slip_cases
 from relay_engine.tests.records_support import ActJobStandIn, StoreSteps
 from relay_engine.tests.test_claims import SECOND
-from relay_engine.tests.test_submit import IMPL, PROJECT
+from relay_engine.tests.test_submit import IMPL, ORCH, PROJECT
 
 
 _ENGINE = Path(__file__).resolve().parents[1]
@@ -25,7 +26,7 @@ _TABLES = {name for name, owner in schema.TABLE_OWNERS.items()
 # Remove each table when its first writer and census turn land together.
 # Task 11 removes this staging set and restores the full equality.
 _TABLES_WITHOUT_WRITERS = {
-    "merge_claims", "merge_requests", "merge_intents",
+    "merge_requests", "merge_intents",
     "waiver_findings", "apply_outcomes", "merge_alarms",
 }
 
@@ -205,6 +206,14 @@ class RecordsCensusTests(unittest.TestCase):
                 case.issue(claim)
             with turn(case, ("restore-released",), "restore_cancels"):
                 restore_cancel.release(case.conn, PROJECT, "operator", case.clock, surface="page")
+            case.doCleanups()
+
+            case = self.fixture(merge_cases.TestMergeClaims)
+            with turn(case, ("claim-recorded",), "merge_claims", "verification_requests"):
+                claim = case.merge_claim()
+            from relay_engine import merges
+            with turn(case, ("merge-claim-closed",), "merge_claims"):
+                merges.pr_closed(case.conn, ORCH.seat_id, claim, case.clock)
             case.doCleanups()
 
             permission = self.fixture(restore_cases.TestPermissionRecords).permission()
