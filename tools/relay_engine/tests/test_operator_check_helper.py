@@ -15,8 +15,7 @@ PURPOSES = (
     'engine_stop', 'engine_start', 'project_stop', 'project_start',
     'restore', 'migrate_start', 'migrate_continue', 'migrate_undo', 'unmark', 'adopt_restored', 'abandonment',
     'new_folder_pass', 'answer_5d', 'report_confirmation',
-    'authority.set_reapproval', 'authority.release_restore',
-    'authority.assign_reviewer', 'authority.unbind_branch',
+    'authority.release_restore',
     'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss_all',
     'checkout_register', 'checkout_unregister', 'queue.go_ahead_without_review',
     'queue.waive_verification', 'slip.revoke', 'slip.reissue', 'seat_unseat',
@@ -30,6 +29,10 @@ class OperatorCheckHelperTests(unittest.TestCase):
 
     def test_helper_purpose_list(self):
         self.assertEqual(HELPER['PURPOSES'], PURPOSES)
+        for purpose in (b'mirror_recovery', b'authority.set_reapproval', b'authority.unbind_branch',
+                        b'authority.assign_reviewer'):
+            with self.subTest(purpose=purpose), self.assertRaises(ValueError):
+                HELPER['parse_message'](b'\0'.join(FIELDS[:1] + (purpose,) + FIELDS[2:]))
 
     def test_helper_parse(self):
         self.assertEqual(HELPER['parse_message'](b'\0'.join(FIELDS)).store_id, 'store')

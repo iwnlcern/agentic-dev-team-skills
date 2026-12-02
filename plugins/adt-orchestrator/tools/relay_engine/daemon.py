@@ -727,7 +727,7 @@ class _SocketService:
         self.writer = writer
         self.did = did
         self.stopping = threading.Event()
-        self.connections = []
+        self.connections = set()
         self._lock = threading.Lock()
 
     def _send(self, connection, value):
@@ -794,6 +794,13 @@ class _SocketService:
         finally:
             connection.close()
 
+    def _run_connection(self, connection):
+        try:
+            self._connection(connection)
+        finally:
+            with self._lock:
+                self.connections.discard(threading.current_thread())
+
     def serve(self):
         self.listener.settimeout(0.2)
         while not self.stopping.is_set():
@@ -805,12 +812,23 @@ class _SocketService:
                 if self.stopping.is_set():
                     break
                 raise
-            thread = threading.Thread(target=self._connection,
+            thread = threading.Thread(target=self._run_connection,
                                       args=(connection,), daemon=True)
             with self._lock:
-                self.connections.append(thread)
-            thread.start()
-        for thread in self.connections:
+                self.connections.add(thread)
+            try:
+                thread.start()
+            except BaseException:
+                with self._lock:
+                    self.connections.discard(thread)
+                try:
+                    connection.close()
+                except OSError:
+                    pass  # Do not replace the thread start error.
+                raise
+        with self._lock:
+            active = tuple(self.connections)
+        for thread in active:
             thread.join(2.5)
 
 
