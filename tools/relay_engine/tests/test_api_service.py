@@ -899,19 +899,61 @@ class ApiServiceTests(unittest.TestCase):
         reader, writer = os.pipe()
         gate = self.m._NotifierGate(writer)
         custody = None
+        child_stderr = tempfile.TemporaryFile()
+
+        def launch(*args, **kwargs):
+            return subprocess.Popen(*args, **{**kwargs, 'stderr': child_stderr})
+
+        def late_observation(sock, expected):
+            limit = time.monotonic() + 0.25
+            state = 'nothing'
+            try:
+                while (left := limit - time.monotonic()) > 0:
+                    if not select.select([sock], [], [], left)[0]:
+                        break
+                    try:
+                        data = sock.recv(65537, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+                    except BlockingIOError:
+                        continue
+                    if not data:
+                        return 'eof'
+                    frame, separator, _ = data.partition(b'\n')
+                    if separator:
+                        try:
+                            return 'ready' if json.loads(frame) == expected else 'different-frame'
+                        except (ValueError, RecursionError):
+                            return 'invalid-frame'
+                    state = f'partial ({len(data)} bytes)'
+                    time.sleep(max(0, min(0.005, limit - time.monotonic())))
+            except OSError as exc:
+                return f'unavailable ({exc})'
+            return state
+
         try:
             os.set_blocking(reader, False)
             command = [sys.executable, str(adt), '--private-notifier-custodian', '']
-            custody = cls(command, 'fixture', gate, reader, lambda: False, 'real-custodian')
+            with patch.dict(cls.__init__.__globals__, subprocess=SimpleNamespace(
+                    Popen=launch, DEVNULL=subprocess.DEVNULL)):
+                custody = cls(command, 'fixture', gate, reader, lambda: False, 'real-custodian')
             deadline = custody.spawned_at + 2
             sock = custody._channel.socket
-            self.assertEqual(select.select([sock], [], [], max(0, deadline - time.monotonic()))[0], [sock],
-                             'custodian did not send the ready frame by the deadline')
+            expected = {'epoch': 'real-custodian', 'kind': 'ready', 'gate': custody._read_identity}
+            if select.select([sock], [], [], max(0, deadline - time.monotonic()))[0] != [sock]:
+                elapsed = time.monotonic() - custody.spawned_at
+                status = custody._process.poll()
+                late = late_observation(sock, expected)
+                try:
+                    fd = child_stderr.fileno()
+                    size = os.fstat(fd).st_size
+                    stderr = os.pread(fd, 4096, max(0, size - 4096))
+                except OSError as exc:
+                    stderr = f'unavailable ({exc})'
+                self.fail('custodian did not send the ready frame by the deadline: '
+                          f'elapsed={elapsed:.3f}s exit={status if status is not None else "running"} '
+                          f'late={late} stderr_tail={stderr!r}')
             ready = sock.recv(65537, socket.MSG_PEEK | socket.MSG_DONTWAIT)
             self.assertTrue(ready.endswith(b'\n'), ready)
-            self.assertEqual(json.loads(ready), {
-                'epoch': 'real-custodian', 'kind': 'ready', 'gate': custody._read_identity,
-            })
+            self.assertEqual(json.loads(ready), expected)
             self.assertLess(time.monotonic(), deadline)
 
             diagnostics = io.StringIO()
@@ -923,12 +965,25 @@ class ApiServiceTests(unittest.TestCase):
             self.assertFalse(custody._disabled)
             self.assertEqual(diagnostics.getvalue(), '')
         finally:
-            os.close(reader)
-            gate.retire()
-            if custody is not None and not custody.retire(time.monotonic() + 2):
-                custody._process.kill()
-                custody._process.wait()
-                self.fail('custodian did not retire cleanly')
+            original = sys.exc_info()[1]
+            try:
+                os.close(reader)
+                gate.retire()
+                if custody is not None and not custody.retire(time.monotonic() + 2):
+                    custody._process.kill()
+                    custody._process.wait(timeout=2)
+                    self.fail('custodian did not retire cleanly')
+            except Exception as exc:
+                if original is None:
+                    raise
+                original.add_note(f'custodian cleanup: {exc!r}')
+            finally:
+                try:
+                    child_stderr.close()
+                except OSError as exc:
+                    if original is None:
+                        raise
+                    original.add_note(f'custodian stderr cleanup: {exc!r}')
 
     def test_failed_acknowledgement_stays_disabled(self):
         from contextlib import redirect_stderr
