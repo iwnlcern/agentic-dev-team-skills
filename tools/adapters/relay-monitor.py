@@ -318,14 +318,20 @@ def own_identity(plugin_root: str | None) -> dict:
     return {"kit": kit, "sha": sha}
 
 
-def leader_record(plugin_root: str | None = None, start_time: str | None = None) -> dict:
+def leader_record(
+    plugin_root: str | None = None, start_time: str | None = None, *, start_id: str | None = None
+) -> dict:
     version, rc = run_relay(None, "version", timeout=IDENTITY_BUDGET)  # a wedged engine never stalls startup (F7)
     identity = None
     if rc == 0 and isinstance(version, dict) and version.get("kit") and version.get("fingerprint"):
         identity = {"kit": version["kit"], "fp": version["fingerprint"]}
+    pid = os.getpid()
+    if start_id is None:
+        start_id = window.process_start_id(pid)
     return {
-        "pid": os.getpid(),
-        "start_time": start_time or process_start_time(os.getpid()),
+        "pid": pid,
+        "start_time": start_time or process_start_time(pid),
+        **({"start_id": start_id} if start_id is not None else {}),
         "instance": str(uuid.uuid4()),
         "identity": identity,
         "doorbell": own_identity(plugin_root),
@@ -358,6 +364,11 @@ def process_liveness(record: dict | None, timeout: float = 5.0) -> str:
     probe = process_probe(pid)
     if probe == PROC_DEAD:
         return PROC_DEAD
+    if "start_id" in record:
+        observed_id = window.process_start_id(pid)
+        if observed_id is not None and record["start_id"] != observed_id:
+            return PROC_DEAD
+        return probe
     recorded = record.get("start_time")
     observed = process_start_time(pid, timeout)
     if recorded is not None and observed is not None:
@@ -403,7 +414,10 @@ class WindowLock:
         self._fd = fd
         return True
 
-    def stamp(self, instance: str | None, pid: int | None = None, start_time: str | None = None) -> bool:
+    def stamp(
+        self, instance: str | None, pid: int | None = None, start_time: str | None = None,
+        *, start_id: str | None = None,
+    ) -> bool:
         """Write the holder's stamp; False, writing nothing, once the lock is released (a stop handler can
         release it at any bytecode, so the descriptor is taken once and a closed one is not an error; G1)."""
         fd = self._fd
@@ -412,7 +426,10 @@ class WindowLock:
         try:
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, json.dumps({"instance": instance, "pid": pid, "start_time": start_time}).encode("utf-8"))
+            record = {"instance": instance, "pid": pid, "start_time": start_time}
+            if start_id is not None:
+                record["start_id"] = start_id
+            os.write(fd, json.dumps(record).encode("utf-8"))
             os.fsync(fd)
         except OSError:
             return False
@@ -1490,11 +1507,13 @@ def _follow(args, session: str) -> int:
         os.close(ready_fd)
     if TEST_STARTUP_DELAY:
         time.sleep(TEST_STARTUP_DELAY)
-    started = process_start_time(os.getpid())
-    if _STOP_SIGNAL or not leader.stamp(None, os.getpid(), started):  # status reads `starting` from here (F2)
+    pid = os.getpid()
+    started = process_start_time(pid)
+    start_id = window.process_start_id(pid)
+    if _STOP_SIGNAL or not leader.stamp(None, pid, started, start_id=start_id):  # status reads `starting` (F2)
         return _stopped_at_startup(leader)  # a stop before or during the stamp (fold 2 G1)
-    me = leader_record(getattr(args, "plugin_root", None), started)
-    if _STOP_SIGNAL or not leader.stamp(me["instance"], me["pid"], me["start_time"]):
+    me = leader_record(getattr(args, "plugin_root", None), started, start_id=start_id)
+    if _STOP_SIGNAL or not leader.stamp(me["instance"], me["pid"], me["start_time"], start_id=me.get("start_id")):
         return _stopped_at_startup(leader)  # stopped before any leader record was written
     watch = (
         window.ExitWatch(win.pid, win.proc_start_utc)
