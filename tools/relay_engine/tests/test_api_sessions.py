@@ -360,7 +360,7 @@ class SessionTests(unittest.TestCase):
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
         terminal = ('operator.terminal-act', 'operator.terminal-challenge')
         assembled = names + ('console.open-at',)
-        self.assertEqual(self.registry.capabilities(), tuple(sorted(assembled + queue + terminal)))
+        self.assertEqual(self.registry.capabilities(), tuple(sorted(assembled + queue + terminal + ('authority.end-hold',))))
         self.assertEqual(set(platform.platform_handlers(include_open_at=True)), set(assembled))
         self.assertEqual(set(platform.platform_handlers()), set(names))
         with patch.object(p, 'session_handlers', return_value={'protocol.connect': lambda: None}):

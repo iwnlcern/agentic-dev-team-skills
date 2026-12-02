@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_writer, store_layout, store_steps, strings, submit, catalogue
+from relay_engine import api_writer, store_layout, store_steps, strings, submit, catalogue, restore_cancel
 from relay_engine.tests.writer_support import serve_for_test
 
 
@@ -3217,6 +3217,8 @@ class JoinRetryTests(ProjectWriterFixture):
 
 
 class GuardedWriterFixture(unittest.TestCase):
+    writer_mode = None
+
     def setUp(self):
         from uuid import uuid4
         from relay_engine.tests.test_store_lifecycle import (
@@ -3239,8 +3241,10 @@ class GuardedWriterFixture(unittest.TestCase):
         self.writer = api_writer.StoreWriter(self.root, runtime_instance_id='fixture-runtime')
         self.writer.bind_store_arm(self.guard, self.arm, lambda: False,
                                    self.guard._admit_members(self.arm))
-        self.writer.start()
+        self.writer.start(mode=self.writer_mode)
         self.addCleanup(self.writer.close)
+        if self.writer_mode == 'service':
+            self.assertEqual(self.writer.wait_started().state, 'serving')
         self.writer.open_project(P)
         self.catalogue_conn = store_layout.open_catalogue(self.root)
         self.addCleanup(self.catalogue_conn.close)
@@ -3308,6 +3312,110 @@ class GuardedWriterFixture(unittest.TestCase):
         self.addCleanup(retire_test_handles)
         with mock.patch.object(sqlite3, 'connect', side_effect=connect):
             yield handles, closed
+
+
+class HoldReleaseTests(GuardedWriterFixture):
+    writer_mode = 'service'
+
+    def setUp(self):
+        super().setUp()
+        self.admit_second()
+        self.ledger = store_layout.ledger_path(self.root, Q)
+        with closing(store_layout.open_ledger(self.root, Q)) as conn:
+            restore_cancel.cancel_all(conn, Q, 'restore', 11)
+        joined = self.writer.join_project(Q).wait(time.monotonic() + 2)
+        self.assertEqual(joined, api_writer.JoinOutcome('held', 'other', 'restore_held'))
+        self.assertEqual(self.writer.served_projects(), frozenset({P}))
+
+    def job(self, run):
+        return Job(run, frozenset({str(self.ledger)}))
+
+    def release(self, conn):
+        self.assertTrue(conn.in_transaction)
+        self.assertNotIn(Q, self.writer.served_projects())
+        conn.execute("UPDATE restore_cancels SET released_at=12, released_by='operator'").close()
+        return api_writer.JobOutcome(True, 'released')
+
+    def persisted_hold(self):
+        with closing(sqlite3.connect(self.ledger.as_uri() + '?mode=ro', uri=True)) as conn:
+            return restore_cancel.held(conn, Q)
+
+    def test_committed_release_rejoins(self):
+        entered = threading.Event()
+
+        def on_join(_port, project):
+            if project == Q:
+                self.assertIsNone(self.persisted_hold())
+                entered.set()
+
+        self.writer._project_join = on_join
+        self.assertEqual(self.writer.submit_hold_release(Q, self.job(self.release)),
+                         api_writer.JobOutcome(True, 'released'))
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.writer.join_project(Q).wait(time.monotonic() + 2).state, 'served')
+        self.assertIsNone(self.persisted_hold())
+        run = mock.Mock()
+        self.unavailable('project_not_restore_held',
+                         lambda: self.writer.submit_hold_release(Q, self.job(run)))
+        run.assert_not_called()
+
+    def test_failed_release_rolls_back_and_leaves_hold(self):
+        def fail(conn):
+            self.release(conn)
+            raise RuntimeError('after write')
+
+        with self.assertRaisesRegex(RuntimeError, 'after write'):
+            self.writer.submit_hold_release(Q, self.job(fail))
+        self.assertIsNotNone(self.persisted_hold())
+        self.assertEqual(self.writer.join_project(Q).wait(time.monotonic() + 2).cause, 'restore_held')
+        self.assertNotIn(Q, self.writer.served_projects())
+
+    def test_not_held_project_refused_before_job(self):
+        run = mock.Mock()
+        self.unavailable('project_not_restore_held',
+                         lambda: self.writer.submit_hold_release(P, self.job(run)))
+        run.assert_not_called()
+
+    def test_ordinary_job_still_refused(self):
+        run = mock.Mock()
+        self.unavailable('project_not_served', lambda: self.writer.submit(Q, self.job(run)))
+        run.assert_not_called()
+        self.assertIsNotNone(self.persisted_hold())
+
+    def test_catalogue_stop_refuses_before_job(self):
+        store_layout.record_stop(self.catalogue_conn, 'store', None, 'test')
+        self.catalogue_conn.commit()
+        run = mock.Mock()
+        self.fault('incumbent-hold', lambda: self.writer.submit_hold_release(Q, self.job(run)))
+        run.assert_not_called()
+        self.assertIsNotNone(self.persisted_hold())
+
+    def test_file_from_another_project_refused(self):
+        run = mock.Mock()
+        other = store_layout.ledger_path(self.root, P)
+        with self.assertRaises(api_writer.UndeclaredFile):
+            self.writer.submit_hold_release(Q, Job(run, frozenset({str(other)})))
+        run.assert_not_called()
+        self.assertIsNotNone(self.persisted_hold())
+
+    def test_guard_refuses_replaced_file_before_calling_job(self):
+        run = mock.Mock()
+        with self.ledger_connects(Q, swap_on_first=True) as (handles, closed):
+            self.fault('member-changed', lambda: self.writer.submit_hold_release(Q, self.job(run)))
+            self.assertEqual(len(handles), 1)
+            self.assertEqual(handles, closed)
+        run.assert_not_called()
+        self.assertNotIn(Q, self.writer.served_projects())
+
+    def test_job_cannot_commit_without_releasing(self):
+        def incomplete(conn):
+            self.assertTrue(conn.in_transaction)
+            return api_writer.JobOutcome(True, 'not released')
+
+        self.unavailable('restore_hold_not_released',
+                         lambda: self.writer.submit_hold_release(Q, self.job(incomplete)))
+        self.assertIsNotNone(self.persisted_hold())
+        self.assertNotIn(Q, self.writer.served_projects())
 
 
 class GuardedOpenTests(GuardedWriterFixture):

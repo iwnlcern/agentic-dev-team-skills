@@ -93,46 +93,63 @@ def cancel_all(conn, project_id: str, job_id: str, now_ms: int) -> Cancelled:
         raise
 
 
+def release_in_transaction(
+    conn, project_id: str, by_principal: str, now_ms: int, *, surface: str,
+) -> None:
+    """Write the release and its event, leaving commit to the caller."""
+    if not conn.in_transaction:
+        raise ValueError('release needs an open transaction')
+    if by_principal != 'operator':
+        raise ValueError('operator only')
+    principal = approvals._principal_fields(by_principal, surface=surface)
+    with submit.read_guard(conn):
+        row = held(conn, project_id)
+        if row is None:
+            raise ValueError('no restore hold')
+        conn.execute("UPDATE restore_cancels SET released_at = ?, released_by = 'operator'"
+                     ' WHERE project_id = ?', (now_ms, project_id)).close()
+        approvals.record(conn, project_id, 'restore-released', {
+            'project_id': project_id, 'job_id': row.job_id, **principal,
+        })
+
+
+def settle_refused_release(conn, project_id: str, ordinal: int, fault: Exception, *,
+                          permit_commit=None) -> None:
+    """Settle a release's reservation after the caller rolls back its turn."""
+    try:
+        conn.execute('BEGIN IMMEDIATE').close()
+        settled = approvals.void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
+        if permit_commit is not None and not permit_commit():
+            conn.execute('ROLLBACK').close()
+            return
+        approvals.commit(conn)
+    except Exception as unresolved:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK').close()
+        raise approvals.OutcomeUnknown('authority.outcome-unknown') from unresolved
+    if settled == 'already-voided':
+        fault.add_note('restore release failed with an undone notice raised')
+
+
 def release(conn, project_id: str, by_principal: str, now_ms: int, *, surface: str) -> None:
     if conn.in_transaction:
         raise ValueError('release needs a clean connection')
     if by_principal != 'operator':
         raise ValueError('operator only')
-    principal = approvals._principal_fields(by_principal, surface=surface)
+    approvals._principal_fields(by_principal, surface=surface)
     conn.execute('BEGIN IMMEDIATE').close()
-    ordinal = None
+    attempt = None
     try:
-        with submit.read_guard(conn):
-            row = held(conn, project_id)
-            if row is None:
-                raise ValueError('no restore hold')
-            conn.execute("UPDATE restore_cancels SET released_at = ?, released_by = 'operator'"
-                         ' WHERE project_id = ?', (now_ms, project_id)).close()
-            try:
-                approvals.record(conn, project_id, 'restore-released', {
-                    'project_id': project_id, 'job_id': row.job_id, **principal,
-                })
-            finally:
-                turn = approvals._current_turn(conn)
-                if turn is not None and turn.numbers:
-                    ordinal = turn.ordinal
+        try:
+            release_in_transaction(conn, project_id, by_principal, now_ms, surface=surface)
+        finally:
+            attempt = approvals.reserved_attempt(conn)
         approvals.commit(conn)
     except BaseException as fault:
         if conn.in_transaction:
             conn.execute('ROLLBACK').close()
-        if (ordinal is None
-                or not isinstance(fault, Exception)):
-            raise
-        try:
-            conn.execute('BEGIN IMMEDIATE').close()
-            settled = approvals.void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
-            approvals.commit(conn)
-        except Exception as unresolved:
-            if conn.in_transaction:
-                conn.execute('ROLLBACK').close()
-            raise approvals.OutcomeUnknown('authority.outcome-unknown') from unresolved
-        if settled == 'already-voided':
-            fault.add_note('restore release failed with an undone notice raised')
+        if attempt is not None and isinstance(fault, Exception):
+            settle_refused_release(conn, project_id, attempt.ordinal, fault)
         raise
 
 

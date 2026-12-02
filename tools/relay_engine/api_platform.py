@@ -64,10 +64,12 @@ def platform_component(*, include_open_at: bool = False) -> api_compose.ApiCompo
 
 
 def platform_components() -> tuple[api_compose.ApiComponent, ...]:
+    from relay_engine.api_authority import authority_component
     from relay_engine.api_terminal import terminal_component
     from relay_engine.operator_queue.component import queue_component
 
-    return (platform_component(include_open_at=True), queue_component(), terminal_component())
+    return (platform_component(include_open_at=True), queue_component(),
+            authority_component(), terminal_component())
 
 
 def build_platform() -> PlatformBuild:

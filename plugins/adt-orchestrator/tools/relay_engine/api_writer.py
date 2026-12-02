@@ -321,6 +321,8 @@ class WriterHooks(Protocol):
 class StorePort(Protocol):
     def submit(self, project_id: str, job: WriterJob) -> JobOutcome: ...
     def submit_callee(self, project_id: str, job: CalleeJob) -> JobOutcome: ...
+    def submit_hold_release(self, project_id: str, job: WriterJob) -> JobOutcome: ...
+    def hold_release_file(self, project_id: str) -> str: ...
     def submit_declared(self, job: DeclaredJob) -> JobOutcome: ...
     def submit_transfer(self, job: TransferJob) -> JobOutcome: ...
     def read_declared(self, declared: store_steps.Declared,
@@ -365,6 +367,7 @@ class _HeldPort:
         raise WriterUnavailable('store_held')
 
     submit = submit_callee = submit_transfer = read = ledger_file = served_projects = _refuse
+    submit_hold_release = hold_release_file = _refuse
     request_project_stop = request_project_start = _refuse
 
 
@@ -378,6 +381,7 @@ class _FaultedPort:
 
     submit = submit_callee = submit_declared = submit_transfer = _refuse
     read_declared = read = read_catalogue = ledger_file = store_id = served_projects = _refuse
+    submit_hold_release = hold_release_file = _refuse
     request_project_stop = request_project_start = _refuse
 
 
@@ -691,12 +695,16 @@ class StoreWriter:
             raise WriterUnavailable('project_not_served')
 
     def _check_files(self, project_id, job):
+        self._check_job_file(self._ledger_files[project_id], job)
+
+    @staticmethod
+    def _check_job_file(path, job):
         files = getattr(job, 'files', None)
         if not isinstance(files, frozenset) or len(files) != 1:
             raise UndeclaredFile()
         try:
             actual = os.stat(next(iter(files)))
-            expected = os.stat(self._ledger_files[project_id])
+            expected = os.stat(path)
         except (OSError, TypeError, ValueError):
             raise UndeclaredFile() from None
         if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
@@ -991,6 +999,9 @@ class StoreWriter:
                 elif request.kind in {'job', 'callee'}:
                     self._require_served(request.project_id)
                     self._check_files(request.project_id, request.job)
+                elif request.kind == 'hold_release':
+                    self._require_hold_release(request.project_id)
+                    self._check_job_file(self._file_path(request.project_id), request.job)
                 elif request.kind == 'open':
                     self._require_project_startup()
                 elif request.kind == 'declared':
@@ -1020,7 +1031,7 @@ class StoreWriter:
             try:
                 if request.join_token is not None:
                     self._phase('join_port_queued')
-                elif request.kind in {'job', 'callee', 'declared', 'read', 'transfer'}:
+                elif request.kind in {'job', 'callee', 'declared', 'read', 'transfer', 'hold_release'}:
                     self._phase('queued')
             except BaseException:
                 request.withdrawn = True
@@ -1418,6 +1429,28 @@ class StoreWriter:
     def submit_callee(self, project_id: str, job: CalleeJob) -> JobOutcome:
         return self._call(_Request('callee', project_id, job))
 
+    def _require_hold_release(self, project_id):
+        self._require_running()
+        self._require_project_startup()
+        if self._join_stopped():
+            raise WriterUnavailable('stopped')
+        if (self._store_guard is None or project_id in self._connections
+                or not self._project_available(project_id)
+                or self._held.get(project_id) != Hold('other', 'restore_held')):
+            raise WriterUnavailable('project_not_restore_held')
+        if project_id in self._rollback_errors:
+            raise _unavailable('rollback_failed', self._rollback_errors[project_id])
+
+    def hold_release_file(self, project_id: str) -> str:
+        """Declare the ledger for this one write path without making it served."""
+        with self._lock:
+            self._require_hold_release(project_id)
+            return str(self._file_path(project_id))
+
+    def submit_hold_release(self, project_id: str, job: WriterJob) -> JobOutcome:
+        """Run one worker turn on an unserved restore-held ledger."""
+        return self._call(_Request('hold_release', project_id, job))
+
     def submit_declared(self, job: DeclaredJob) -> JobOutcome:
         return self._call(_Request('declared', job=job))
 
@@ -1642,7 +1675,7 @@ class StoreWriter:
     def _publish_stop_outcome(self, request):
         if request.done.is_set():
             return
-        if request.kind in {'job', 'declared', 'callee', 'transfer', 'join_submit'}:
+        if request.kind in {'job', 'declared', 'callee', 'transfer', 'join_submit', 'hold_release'}:
             uncertain = request.committing or request.kind == 'callee'
             fault = 'stop_commit_unknown' if uncertain else 'stop_unwritten'
             request.result = JobOutcome(False, None, uncertain, fault)
@@ -1662,7 +1695,7 @@ class StoreWriter:
                     request.ready.set()
             self._request_close()
             connections = [conn for conn in self._readers.values() if conn is not None]
-            if active is not None and active.kind in {'declared', 'read', 'transfer', 'join_read_catalogue'}:
+            if active is not None and active.kind in {'declared', 'read', 'transfer', 'join_read_catalogue', 'hold_release'}:
                 connections.extend(binding.conn for binding in active.bindings.values())
                 if active.transient is not None:
                     connections.append(active.transient)
@@ -1807,7 +1840,8 @@ class StoreWriter:
             self._guarded_failed_close(project_id, conn, failure)
             original.add_note('cleanup close failed: ' + type(failure).__name__)
 
-    def _open_guarded(self, project_id, *, purpose, guard_catalogue=None, cleanup=None):
+    def _open_guarded(self, project_id, *, purpose, guard_catalogue=None, cleanup=None,
+                      restore_release=False):
         guard, arm = self._store_guard, self._store_arm
         self._check_store_open()
         members = guard.runtime_members(arm, project_id, phase='initial')
@@ -1833,7 +1867,10 @@ class StoreWriter:
         conn = store_layout.open_ledger_runtime(self._root, project_id, check=check,
                                                 on_failed_close=on_failed_close)
         try:
-            if restore_cancel.held(conn, project_id) is not None:
+            restore_held = restore_cancel.held(conn, project_id) is not None
+            if restore_release and not restore_held:
+                raise WriterUnavailable('project_not_restore_held')
+            if restore_held and not restore_release:
                 if cleanup is not None:
                     cleanup._restore_hold = True
                 raise store_layout.LayoutFault('incumbent-hold')
@@ -1947,7 +1984,8 @@ class StoreWriter:
             return _unavailable('rollback_failed', failure)
         return original
 
-    def _run_job(self, job):
+    def _run_job(self, job, *, rollback=None, before_commit=None, commit=None, run=None):
+        rollback = self._rollback if rollback is None else rollback
         if self._active_project in self._rollback_errors:
             return None, _unavailable('rollback_failed', self._rollback_errors[self._active_project])
         self._phase('dequeued')
@@ -1961,7 +1999,7 @@ class StoreWriter:
         outcome = None
         try:
             self._phase('began')
-            outcome = job.run(self._conn)
+            outcome = (job.run if run is None else run)(self._conn)
             self._phase('finishing')
         except BaseException as error:
             original = error
@@ -1969,26 +2007,144 @@ class StoreWriter:
             value = original if original is not None else outcome.value
             return JobOutcome(False, value, True, 'job_ended_transaction'), None
         if original is not None:
-            return None, self._rollback(original)
+            return None, rollback(original)
         try:
             if outcome.commit:
+                if before_commit is not None:
+                    before_commit()
                 if not self._permit_commit():
-                    failure = self._rollback()
+                    failure = rollback()
                     return JobOutcome(False, None, False, 'stop_unwritten'), failure
-                self._conn.execute('COMMIT').close()
+                if commit is None:
+                    self._conn.execute('COMMIT').close()
+                else:
+                    try:
+                        commit(self._conn)
+                    except approvals.CommitRefused:
+                        if self._active_request.kind == 'hold_release':
+                            # Only the hold-release approvals callable promises
+                            # this exception was raised before issuing COMMIT.
+                            with self._lock:
+                                self._active_request.committing = False
+                        raise
             else:
-                failure = self._rollback()
+                failure = rollback()
                 if failure is not None:
                     return None, failure
         except BaseException as error:
             original = error
         if original is not None:
             if self._conn is not None and self._conn.in_transaction:
-                original = self._rollback(original)
+                original = rollback(original)
             if self._epoch is not None and self._active_request.committing:
                 return JobOutcome(False, original, True, 'commit_unknown'), None
             return None, original
         return outcome, None
+
+    def _run_hold_release(self, request):
+        project = request.project_id
+        path = self._file_path(project)
+        with self._lock:
+            self._require_hold_release(project)
+            self._check_job_file(path, request.job)
+        conn, members = self._open_guarded(project, purpose='join', restore_release=True)
+        with self._lock:
+            request.transient = conn
+        previous_project, previous_conn = self._active_project, self._conn
+        self._active_project, self._conn = project, conn
+
+        attempt = None
+
+        def check_turn(*, released):
+            with self._lock:
+                self._require_hold_release(project)
+                self._check_job_file(path, request.job)
+            guard, arm = self._store_guard, self._store_arm
+            if guard.runtime_members(arm, project, phase='connected') != members:
+                raise store_layout.LayoutFault('member-changed')
+            _require_identity(path, members[-1])
+            guard.runtime_admission(arm, project, self._catalogue, purpose='join')
+            has_hold = restore_cancel.held(conn, project) is not None
+            if released and has_hold:
+                raise WriterUnavailable('restore_hold_not_released')
+            if not released and not has_hold:
+                raise WriterUnavailable('project_not_restore_held')
+
+        def before_release_commit():
+            nonlocal attempt
+            attempt = approvals.reserved_attempt(conn)
+            check_turn(released=True)
+
+        def settle_commit(ledger):
+            approvals.commit(ledger)
+            # The durable settlement did not cross the release's commit gate.
+            with self._lock:
+                request.committing = False
+
+        def rollback(original=None):
+            reservation = attempt or approvals.reserved_attempt(conn)
+            try:
+                conn.execute('ROLLBACK').close()
+            except BaseException as failure:
+                with self._lock:
+                    self._rollback_errors[project] = failure
+                if original is not None:
+                    original.add_note('hold-release rollback failed: ' + type(failure).__name__)
+                    return original
+                return failure
+            if reservation is not None and isinstance(original, Exception):
+                release_committing = request.committing
+                try:
+                    restore_cancel.settle_refused_release(
+                        conn, project, reservation.ordinal, original, permit_commit=self._permit_commit)
+                except approvals.OutcomeUnknown as unresolved:
+                    return unresolved
+                finally:
+                    # The prompt void, even when committed, is not the release.
+                    with self._lock:
+                        request.committing = release_committing
+            return original
+
+        result = error = None
+        try:
+            _require_identity(path, members[-1])
+            settle = getattr(request.job, 'settle_prior', None)
+            if settle is not None:
+                result, error = self._run_job(
+                    request.job, run=settle, rollback=rollback,
+                    before_commit=lambda: check_turn(released=False), commit=settle_commit)
+            if settle is None or (
+                    error is None and result is not None and not result.indeterminate
+                    and result.fault is None and (result.commit or result.value == 'nothing-open')):
+                # Same worker request. No queued writer can interleave the passes.
+                result = None
+                check_turn(released=False)
+                result, error = self._run_job(request.job, rollback=rollback,
+                                              before_commit=before_release_commit, commit=approvals.commit)
+        finally:
+            self._active_project, self._conn = previous_project, previous_conn
+            try:
+                self._close_handle(conn)
+            except BaseException as failure:
+                with self._lock:
+                    self._rollback_errors[project] = failure
+                if result is not None and (result.commit or result.indeterminate):
+                    result = JobOutcome(False, None, True, 'hold_release_close_failed')
+                elif error is None:
+                    raise
+                else:
+                    error.add_note('hold-release close failed: ' + type(failure).__name__)
+            finally:
+                with self._lock:
+                    request.transient = None
+        if result is not None and result.indeterminate:
+            with self._lock:
+                self._rollback_errors.setdefault(project, RuntimeError(result.fault))
+        if result is not None and result.commit and error is None:
+            with self._lock:
+                if self._held.get(project) == Hold('other', 'restore_held'):
+                    self.end_hold(project, rejoin=True)
+        return result, error
 
     def _run_callee(self, job):
         if self._active_project in self._rollback_errors:
@@ -2540,6 +2696,8 @@ class StoreWriter:
                     self._project_stop(request.project_id)
                 elif request.kind == 'declared':
                     result = self._run_declared(request)
+                elif request.kind == 'hold_release':
+                    result, error = self._run_hold_release(request)
                 elif request.kind == 'transfer':
                     result = self._run_transfer(request)
                 elif request.kind == 'read':
