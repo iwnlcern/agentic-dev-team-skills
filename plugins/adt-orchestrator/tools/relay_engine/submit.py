@@ -474,8 +474,8 @@ def _hook_frame(conn, ctx, name):
         # Prepared VMs are not re-authorized; stop them after any conflict rollback.
         return 0 if guarded.in_transaction else 1
 
-    _HOOK_FRAMES[conn] = (ctx, guarded, progress)
     try:
+        _HOOK_FRAMES[conn] = (ctx, guarded, progress)
         with guarded.guard(authorize, progress=progress):
             yield
     finally:
@@ -573,8 +573,8 @@ def _run_sender_check(conn, ctx):
         if action == sqlite3.SQLITE_READ and table in denied:
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK if action in reads else sqlite3.SQLITE_DENY
-    _CHECK_FRAMES[conn] = ctx
     try:
+        _CHECK_FRAMES[conn] = ctx
         with _guarded(conn).guard(authorize):
             ctx.sender_check(conn)
             state = _transaction_state(conn)
@@ -1734,13 +1734,14 @@ def read_guard(conn, denied=frozenset({"bodies"})):
         if action == sqlite3.SQLITE_READ and table in active:
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
-    _READ_GUARDS[conn] = (active, authorize)
     try:
+        _READ_GUARDS[conn] = (active, authorize)
         conn.set_authorizer(authorize)
         yield
     finally:
-        _READ_GUARDS.pop(conn, None)
-        if previous is not None:
+        if previous is None:
+            _READ_GUARDS.pop(conn, None)
+        else:
             _READ_GUARDS[conn] = previous
         failure = None
         try:

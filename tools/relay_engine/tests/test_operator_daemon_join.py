@@ -13,6 +13,7 @@ import select
 import shutil
 import signal
 import socket as network
+import stat
 import subprocess
 import sys
 import tempfile
@@ -73,7 +74,7 @@ class OperatorDaemonJoinTests(unittest.TestCase):
         deadline = started + ADMISSION_CEILING_SECONDS
         closed_unanswered = 0
 
-        def observation(outcome):
+        def observation(outcome, **details):
             return json.dumps({
                 'path': path,
                 'outcome': outcome,
@@ -81,6 +82,7 @@ class OperatorDaemonJoinTests(unittest.TestCase):
                 'elapsed_seconds': time.monotonic() - started,
                 'service_exit': daemon.poll(),
                 'locator_exists': (root / lifecycle_paths._LIVE_LOCATOR).exists(),
+                **details,
             })
 
         while True:
@@ -90,6 +92,13 @@ class OperatorDaemonJoinTests(unittest.TestCase):
             connection = HTTPConnection(urlsplit(origin).netloc, timeout=min(4, remaining))
             try:
                 try:
+                    try:
+                        connection.connect()
+                    except (ConnectionResetError, BrokenPipeError, TimeoutError):
+                        # Keep the existing retry and timeout handling below.
+                        raise
+                    except OSError as error:
+                        self.fail(observation('connect error', origin=origin, errno=error.errno))
                     connection.request('GET', path)
                     response = connection.getresponse()
                 except (ConnectionResetError, BrokenPipeError):
@@ -107,6 +116,18 @@ class OperatorDaemonJoinTests(unittest.TestCase):
             finally:
                 connection.close()
             time.sleep(max(0, min(0.05, deadline - time.monotonic())))
+
+    def test_admitted_request_names_origin_on_connect_error(self):
+        origin = 'http://127.0.0.1:43123'
+        daemon = type('DaemonStub', (), {'poll': lambda self: None})()
+        with (patch.object(HTTPConnection, 'connect',
+                           side_effect=OSError(49, "Can't assign requested address")) as connect,
+              self.assertRaises(self.failureException) as failed):
+            self.admitted_request(origin, '/api/connect', daemon, self.base)
+        connect.assert_called_once_with()
+        observation = json.loads(str(failed.exception))
+        self.assertEqual(observation.get('origin'), origin, observation)
+        self.assertEqual(observation.get('errno'), 49, observation)
 
     def wait_until(self, observe):
         deadline = time.monotonic() + 6
@@ -2212,7 +2233,15 @@ def foreground_fixture_main():
         child = TracedChild([sys.executable, '-c',
                             'from relay_engine.tests.test_operator_daemon_join import foreground_fixture_main;'
                             'foreground_fixture_main()', mode, str(root), str(key), 'child', *command], **options)
-        (root.parent / 'child').write_text(str(child.pid))
+        try:
+            birth, boot = lifecycle_paths._native_identity(child.pid)
+        except (OSError, ValueError, IndexError):
+            birth = boot = None
+        marker = root.parent / 'child'
+        temporary = marker.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'owner_pid': os.getpid(), 'pid': child.pid,
+                                         'birth': birth, 'boot': boot}))
+        temporary.replace(marker)
         if mode == 'spawn-barrier':
             limit = time.monotonic() + 5
             while not (root.parent / 'release-spawn').exists():
@@ -2295,28 +2324,144 @@ class ForegroundOwnerTests(unittest.TestCase):
 
     def _child_pid(self):
         path = self.base / 'child'
-        return self._wait(lambda: int(path.read_text() or '0') if path.exists() else None)
+        return self._wait(lambda: json.loads(path.read_bytes())['pid'] if path.exists() else None)
+
+    @staticmethod
+    def _file_snapshot(path, limit, parse):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return {'state': 'unavailable', 'reason': 'not a regular file'}
+                raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                return {'state': 'unavailable', 'reason': 'size limit'}
+            return {'state': 'present', 'value': parse(raw)}
+        except FileNotFoundError:
+            return {'state': 'absent'}
+        except Exception as exc:
+            return {'state': 'unavailable', 'reason': repr(exc)}
+
+    def _marker_snapshot(self):
+        return self._file_snapshot(self.base / 'child', 1024, json.loads)
+
+    @staticmethod
+    def _child_identity(marker):
+        if marker.get('state') != 'present':
+            return marker['state']
+        try:
+            row = marker['value']
+            pid = row['pid']
+            recorded = row['birth'], row['boot']
+            if type(pid) is not int or not 0 < pid < 2**31 or None in recorded:
+                return 'unavailable'
+            os.kill(pid, 0)
+            live = lifecycle_paths._native_identity(pid)
+            return 'matching-live-identity' if live == recorded else 'different-identity'
+        except ProcessLookupError:
+            return 'not-present'
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            return 'unavailable'
+
+    def _arm_snapshot(self):
+        return self._file_snapshot(self.root / store_layout._INCUMBENT, 16 * 1024,
+                                   lambda raw: asdict(store_layout.IncumbentGuard._parse_record(raw)))
+
+    def _receipt_snapshot(self):
+        def summarize(raw):
+            idle, proof = store_layout._decode_idle_receipt(raw)
+            try:
+                arm = json.loads(proof.evidence).get('arm')
+            except (ValueError, AttributeError, RecursionError):
+                arm = 'unavailable'
+            return {'record': asdict(idle), 'prior_epoch': proof.prior_epoch, 'prior_arm': arm}
+
+        try:
+            with os.scandir(self.receipts) as entries:
+                names = [entry.name for entry in itertools.islice(entries, 5)]
+            if len(names) > 4:
+                return {'state': 'unavailable', 'reason': 'more than four receipts'}
+            if not names:
+                return {'state': 'absent'}
+            return {'state': 'present', 'files': {
+                name: self._file_snapshot(self.receipts / name, store_layout._IDLE_RECEIPT_LIMIT,
+                                          summarize)
+                for name in sorted(names)
+            }}
+        except FileNotFoundError:
+            return {'state': 'absent'}
+        except OSError as exc:
+            return {'state': 'unavailable', 'reason': repr(exc)}
 
     @contextmanager
     def _owner(self, mode, initialize=True):
+        prior = self._marker_snapshot() if not initialize else None
+        if prior is not None and prior['state'] != 'absent':
+            prior = {'marker': prior, 'arm_before_launch': self._arm_snapshot(),
+                     'receipt_before_launch': self._receipt_snapshot()}
+        else:
+            prior = None
         child = subprocess.Popen(self._command(mode, initialize), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        child._fixture_prior = prior
         try:
             yield child
         finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.communicate(timeout=6)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.communicate(timeout=3)
-            child.stdout.close()
-            child.stderr.close()
+            original = sys.exc_info()[1]
+            try:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.communicate(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.communicate(timeout=3)
+            except Exception as exc:
+                if original is None:
+                    raise
+                original.add_note(f'owner cleanup: {exc!r}')
+            finally:
+                for pipe in (child.stdout, child.stderr):
+                    try:
+                        pipe.close()
+                    except OSError as exc:
+                        if original is None:
+                            raise
+                        original.add_note(f'owner pipe cleanup: {exc!r}')
+
+    def _no_ready(self, process, reason):
+        def snapshot():
+            status = process.poll()
+            try:
+                stderr = (os.read(process.stderr.fileno(), 4096)
+                          if select.select([process.stderr], [], [], 0)[0] else b'')
+                stderr = stderr.decode(errors='replace')
+            except OSError as exc:
+                stderr = f'unavailable ({exc})'
+            marker = self._marker_snapshot()
+            prior = process._fixture_prior
+            if marker.get('state') == 'present':
+                record = marker['value']
+                if not isinstance(record, dict):
+                    marker = {'state': 'unavailable', 'reason': 'invalid marker'}
+                elif record.get('owner_pid') != process.pid or (prior is not None and marker == prior['marker']):
+                    marker = {'state': 'absent', 'reason': 'marker is not from this owner attempt'}
+            return {'exit': status if status is not None else 'running', 'stderr': stderr,
+                    'current': {'marker': marker, 'liveness': self._child_identity(marker),
+                                'arm_at_failure': self._arm_snapshot(),
+                                'receipts_at_failure': self._receipt_snapshot()},
+                    'prior': None if prior is None else {
+                        **prior, 'liveness_at_failure': self._child_identity(prior['marker'])}}
+        try:
+            details = snapshot()
+        except Exception as exc:
+            details = {'diagnostic': f'unavailable ({exc!r})'}
+        self.fail(f'owner did not print a ready line ({reason}): {json.dumps(details, sort_keys=True)}')
 
     def _ready(self, process):
-        self.assertTrue(select.select([process.stdout], [], [], 6)[0])
+        if not select.select([process.stdout], [], [], 6)[0]:
+            self._no_ready(process, 'wait expired')
         line = process.stdout.readline().strip()
-        self.assertTrue(line, process.stderr.read() if process.poll() is not None else b'')
+        if not line:
+            self._no_ready(process, 'empty line or EOF')
         return Path(os.fsdecode(line))
 
     def _assert_retired(self, arm):
