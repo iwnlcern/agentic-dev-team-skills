@@ -1,5 +1,6 @@
 """Merge-path and queue-apply contracts."""
 
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 import re
@@ -408,6 +409,54 @@ class TestMergeClaims(SlipStore):
         chain = approval_seal.current_chain(PROJECT)
         return [event for event in approvals.events_after(self.conn, PROJECT, chain, -1)
                 if event.kind == kind]
+
+    def assert_close_fault_voids_promptly(self, close):
+        claim_id = self.merge_claim()
+        path = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
+        attach_renderer(self, PROJECT, path)
+        chain = approval_seal.current_chain(PROJECT)
+        before = approvals.events_after(self.conn, PROJECT, chain, -1)[-1].number
+        relay_count = self.counts()['relays']
+        execute = approvals._execute
+        attempted = []
+
+        def refuse_commit_once(conn, sql, arguments=()):
+            if conn is self.conn and sql == 'COMMIT' and not attempted:
+                event, = approval_seal.reservations_above(PROJECT, chain, before)
+                self.assertEqual((event.kind, event.subject), ('merge-claim-closed', claim_id))
+                attempted.append(event.number)
+                raise sqlite3.OperationalError('fixture COMMIT did not store')
+            return execute(conn, sql, arguments)
+
+        def rows(conn):
+            return conn.execute('SELECT id, state, close_reason FROM merge_claims').fetchall()
+
+        with mock.patch.object(approvals, '_execute', side_effect=refuse_commit_once):
+            with self.assertRaisesRegex(approvals.RecordsFault, 'authority.change-failed'):
+                close(claim_id)
+        number, = attempted
+        with closing(sqlite3.connect(path)) as reader:
+            events = approvals.events_after(reader, PROJECT, chain, before)
+            self.assertEqual([(e.number, e.kind) for e in events], [(number, 'void')])
+            self.assertEqual(rows(reader), [(claim_id, 'open', None)])
+        self.assertEqual(self.counts()['relays'], relay_count)
+
+        records_support.crash(self)
+        attach_renderer(self, PROJECT, path)
+        settlement = records_support.StoreSteps(self).start(PROJECT)
+        self.assertEqual(settlement.outcome, 'nothing-open')
+        self.assertEqual(rows(self.conn), [(claim_id, 'open', None)])
+        self.assertEqual(self.counts()['relays'], relay_count)
+
+    def test_pr_closed_commit_fault_voids_promptly(self):
+        from relay_engine import merges
+
+        self.assert_close_fault_voids_promptly(
+            lambda claim: merges.pr_closed(self.conn, ORCH.seat_id, claim, self.clock),
+        )
+
+    def test_head_moved_close_commit_fault_voids_promptly(self):
+        self.assert_close_fault_voids_promptly(lambda _claim: self.merge_claim(head='b' * 40))
 
     def test_stopped_close_rolls_forward(self):
         from relay_engine import merges

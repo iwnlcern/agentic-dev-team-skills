@@ -167,8 +167,9 @@ def merge_claim(conn, ctx, repository_id: str, pr: int, head: str, head_branch: 
                 if existing[1] == head:
                     conn.rollback()
                     return existing[0]
-                _close_claim(conn, existing[0], 'head-moved', now_ms)
-                approvals.commit(conn)
+                claims._commit_recorded_change(
+                    conn, sender.project_id, lambda: _close_claim(conn, existing[0], 'head-moved', now_ms),
+                )
                 # Read again under the new writer turn. Another writer may have won it.
                 continue
 
@@ -213,8 +214,9 @@ def pr_closed(conn, seat_id: str, claim_id: str, now_ms: int) -> None:
         if claim[1] == 'closed':
             conn.rollback()
             return
-        _close_claim(conn, claim_id, 'pr-closed', now_ms)
-        approvals.commit(conn)
+        claims._commit_recorded_change(
+            conn, claim[0], lambda: _close_claim(conn, claim_id, 'pr-closed', now_ms),
+        )
     except BaseException as fault:
         _rollback(conn, fault)
         raise
