@@ -11036,7 +11036,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/daemon.py",
-    "sha256": "7ab742febf71f418b5fdd9fd9c8f8c85f535e54910fff8d90aa31b400bd19539",
+    "sha256": "11bcf8e29f6010e4f9221eacad0c8b9eb82bcaf3b896f4b4ef691a9d3f0b442a",
     "source": "tools/relay_engine/daemon.py"
   },
   {
@@ -22382,7 +22382,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/daemon.py",
-    "sha256": "7ab742febf71f418b5fdd9fd9c8f8c85f535e54910fff8d90aa31b400bd19539",
+    "sha256": "11bcf8e29f6010e4f9221eacad0c8b9eb82bcaf3b896f4b4ef691a9d3f0b442a",
     "source": "tools/relay_engine/daemon.py"
   },
   {
@@ -33632,7 +33632,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/daemon.py",
-    "sha256": "7ab742febf71f418b5fdd9fd9c8f8c85f535e54910fff8d90aa31b400bd19539",
+    "sha256": "11bcf8e29f6010e4f9221eacad0c8b9eb82bcaf3b896f4b4ef691a9d3f0b442a",
     "source": "tools/relay_engine/daemon.py"
   },
   {

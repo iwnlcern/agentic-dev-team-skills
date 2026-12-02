@@ -29,6 +29,172 @@ from relay_engine.tests.test_identity_matrix import cid_did
 CID, DID = cid_did()
 
 
+class TestSocketServiceConnections(unittest.TestCase):
+    @contextlib.contextmanager
+    def _socket_service(self, handler, before_start=None):
+        with tempfile.TemporaryDirectory(prefix="adt-sock-") as folder:
+            path = str(Path(folder) / "daemon.sock")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(path)
+                listener.listen()
+                service = daemon._SocketService(listener, None, DID)
+                service._connection = handler
+                failures = []
+                finished = threading.Event()
+
+                def serve():
+                    try:
+                        service.serve()
+                    except Exception as exc:
+                        failures.append(exc)
+                    finally:
+                        finished.set()
+
+                thread = threading.Thread(target=serve, daemon=True)
+                if before_start is not None:
+                    before_start(service)
+                thread.start()
+                try:
+                    yield service, path, finished, failures
+                finally:
+                    service.stopping.set()
+                    thread.join(4)
+                    self.assertFalse(thread.is_alive(), "scratch service did not stop")
+
+    def _client(self, path):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(2)
+            client.connect(path)
+        except BaseException:
+            client.close()
+            raise
+        return client
+
+    @staticmethod
+    def _connection_count(service):
+        with service._lock:
+            return len(service.connections)
+
+    def _assert_retired(self, service):
+        deadline = time.monotonic() + 1
+        while self._connection_count(service) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(self._connection_count(service), 0)
+
+    def test_socket_service_keeps_only_live_connections(self):
+        completed = threading.Semaphore(0)
+
+        def handle(connection):
+            with connection:
+                connection.settimeout(2)
+                connection.recv(1)
+            completed.release()
+
+        with self._socket_service(handle) as (service, path, _, failures):
+            for _ in range(200):
+                with self._client(path):
+                    pass
+                self.assertTrue(completed.acquire(timeout=2), failures)
+            self._assert_retired(service)
+        self.assertEqual(failures, [])
+
+    def test_socket_service_joins_a_held_connection_at_stop(self):
+        entered = threading.Event()
+        joining = threading.Event()
+        release = threading.Event()
+        join_args = []
+
+        def handle(connection):
+            worker = threading.current_thread()
+            join = worker.join
+
+            def observed_join(timeout=None):
+                join_args.append(timeout)
+                joining.set()
+                return join(timeout)
+
+            worker.join = observed_join
+            with connection:
+                entered.set()
+                release.wait(4)
+
+        with self._socket_service(handle) as (service, path, finished, failures):
+            try:
+                with self._client(path):
+                    self.assertTrue(entered.wait(2))
+                    self.assertEqual(self._connection_count(service), 1)
+                    service.stopping.set()
+                    self.assertTrue(joining.wait(1.5), "serve did not join the held worker")
+                    self.assertEqual(join_args, [2.5])
+                    self.assertFalse(finished.wait(0.05), "serve returned while handler was held")
+                    release.set()
+                    self.assertTrue(finished.wait(1), "serve did not return after release")
+            finally:
+                release.set()
+        self.assertEqual(failures, [])
+
+    def test_socket_service_drops_thread_after_handler_error(self):
+        sentinel = RuntimeError("fixture handler failed")
+        observed = threading.Event()
+        prior_hook = threading.excepthook
+
+        def handle(connection):
+            with connection:
+                raise sentinel
+
+        def hook(args):
+            if args.exc_value is sentinel:
+                observed.set()
+            else:
+                prior_hook(args)
+
+        with mock.patch.object(threading, "excepthook", hook):
+            with self._socket_service(handle) as (service, path, _, failures):
+                with self._client(path):
+                    self.assertTrue(observed.wait(2))
+                self._assert_retired(service)
+        self.assertEqual(failures, [])
+
+    def test_socket_service_failed_start_closes_connection(self):
+        sentinel = RuntimeError("fixture thread start failed")
+        accepted = []
+        real_thread = threading.Thread
+
+        def worker_factory(*args, **kwargs):
+            accepted.append(kwargs["args"][0])
+            worker = real_thread(*args, **kwargs)
+            worker.start = mock.Mock(side_effect=sentinel)
+            return worker
+
+        def wrap_serve(service):
+            serve = service.serve
+            threading_proxy = mock.Mock(wraps=threading, Thread=worker_factory)
+
+            def run():
+                with mock.patch.object(daemon, "threading", threading_proxy):
+                    serve()
+
+            service.serve = run
+
+        def unexpected_handler(connection):
+            connection.close()
+            self.fail("worker ran after start failed")
+
+        try:
+            with self._socket_service(unexpected_handler, wrap_serve) as (
+                    service, path, finished, failures):
+                with self._client(path):
+                    self.assertTrue(finished.wait(2))
+                self.assertEqual(failures, [sentinel])
+                self.assertEqual(len(accepted), 1)
+                self.assertEqual(self._connection_count(service), 0)
+                self.assertEqual(accepted[0].fileno(), -1)
+        finally:
+            for connection in accepted:
+                connection.close()
+
+
 class TestWire(unittest.TestCase):
     def request(self, **changes):
         value = {"v": 2, "id": str(uuid.uuid4()), "op": "status",
