@@ -405,7 +405,7 @@ E-PATH-ESCAPE, variant not-found [policy]
   remedy: author the {field} beneath the root and pass its root-relative path; an absolute path must lie inside the root
 E-PATH-ESCAPE, variant relay-not-found [policy]
   cause: no filed relay is {target} under the root {root}
-  remedy: pass the relay's root-relative path as INDEX.md's file cell gives it, or its seq number
+  remedy: pass the relay's root-relative path or its seq number
 E-QUESTION-ADDRESS [integrity]
   cause: line {line}: a QUESTION goes to operator alone, and TO is {value}
   remedy: address the QUESTION to operator alone; to ask a seat, use another kind with NEEDS: answer

@@ -208,6 +208,10 @@ def _roundtrip(socket_name, request_value, timeout=10.0):
         # A completed send says nothing about whether the peer accepted it.
         code = "E-REQUEST-UNANSWERED" if sent else "E-REQUEST-NOT-SENT"
         raise RemoteError(errors.error_for(code).as_dict()) from exc
+    except OSError as exc:
+        if not sent:
+            raise
+        raise RemoteError(errors.error_for("E-REQUEST-UNANSWERED").as_dict()) from exc
     finally:
         connection.close()
 
