@@ -796,6 +796,12 @@ class WindowLockTests(TmpEnv):
         self.assertEqual(self._followup_linux_liveness(12345, None), "alive")
         self.assertEqual(self._followup_linux_liveness(12345, "1085065a-8cfd-4cb7-8527-38e8fa759cfe"), "dead")
 
+    def test_followup_linux_known_boot_unreadable_stat_uses_probe(self):
+        self.assertEqual(
+            self._followup_linux_liveness(None, "1085065a-8cfd-4cb7-8527-38e8fa759cfd"),
+            "alive",
+        )
+
     def test_followup_readiness_rejects_reused_pid(self):
         rm = self.rm
         store = rm.NoteStore("reused-pid")
@@ -3550,13 +3556,16 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         rm = self.rm
         first = {"window": "sess-psess", "leader": {"instance": "first"}}
         second = {"window": "sess-other", "leader": {"instance": "second"}, "phase": "following"}
+        sequence = mock.Mock()
+        sequence.read.side_effect = [first, second]
+        sequence.holder.return_value = None
         with (
-            mock.patch.object(rm.NoteStore, "load", side_effect=[first, second]) as reads,
-            mock.patch.object(rm.WindowLock, "holder", return_value=None),
+            mock.patch.object(rm.NoteStore, "load", sequence.read),
+            mock.patch.object(rm.WindowLock, "holder", sequence.holder),
             self.assertRaises(AssertionError) as failure,
         ):
             self._assert_tail_readiness_armed()
-        self.assertEqual(reads.call_count, 2, "a diagnostic reread cannot substitute for a decision read")
+        self.assertEqual([call[0] for call in sequence.mock_calls], ["read", "holder", "read"])
         msg = str(failure.exception)
         payload = json.loads(msg.split("readiness inputs: ", 1)[1])
         self.assertIn("note_read_1_window_key", payload)
@@ -3565,8 +3574,32 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
                          {"window": "sess-psess", "leader": {"instance": "first"}})
         self.assertEqual(payload["note_read_2_state"],
                          {"window": "sess-other", "leader": {"instance": "second"}})
-        self.assertLess(msg.index("note_read_1_window_key"), msg.index("note_read_2_state"))
         self.assertNotIn("reread", payload)  # the two decision-time reads are not later samples
+
+    def test_followup_tail_diagnostic_labels_extra_read_as_reread(self):
+        rm = self.rm
+        first = {"window": "sess-psess", "leader": {"instance": "first"}}
+        second = {"window": "sess-psess", "leader": {"instance": "second"}, "phase": "following"}
+        extra = {"window": "sess-extra", "leader": {"instance": "extra"}}
+
+        def probe_with_extra_read(*_args):
+            # This probe runs inside real readiness, after it has loaded the decision note.
+            rm.NoteStore("psess").load()
+            return rm.PROC_DEAD
+
+        with (
+            mock.patch.object(rm.NoteStore, "load", side_effect=[first, second, extra]) as reads,
+            mock.patch.object(rm.WindowLock, "holder", return_value={"pid": 123, "instance": "second"}),
+            mock.patch.object(rm, "process_liveness", side_effect=probe_with_extra_read) as probe,
+            self.assertRaises(AssertionError) as failure,
+        ):
+            self._assert_tail_readiness_armed()
+        probe.assert_called_once()
+        self.assertEqual(reads.call_count, 3)
+        payload = json.loads(str(failure.exception).split("readiness inputs: ", 1)[1])
+        self.assertEqual(payload["note_read_1_window_key"], first)
+        self.assertEqual(payload["note_read_2_state"], {"window": second["window"], "leader": second["leader"]})
+        self.assertEqual(payload["reread"], [extra])
 
     def test_env_bound_follower_at_index_tail_is_armed_without_new_rows(
         self,
