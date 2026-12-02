@@ -2920,6 +2920,107 @@ class JoinTests(ProjectWriterFixture):
         writer.close()
         self.assertFalse(thread_observations[0].is_alive())
 
+    def test_slow_join_does_not_delay_other_project(self):
+        self.make_ledger(Q)
+        entered, release = threading.Event(), threading.Event()
+
+        def join(_, project):
+            if project == P:
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('first join was not released')
+
+        writer = self.join_writer(join=join)
+        try:
+            first = writer.join_project(P)
+            self.assertTrue(entered.wait(2))
+            writer.prepare_startup_join((Q,))
+            with mock.patch.object(api_writer, 'STARTUP_PROJECT_JOIN_WAIT_SECONDS', 1):
+                second = writer.start_published_join(Q)
+                actual = writer.ledger_file(Q)
+            self.assertEqual(actual, str(store_layout.ledger_path(self.root, Q).resolve()))
+            self.wait_join(second, 'served')
+            self.assertEqual(first.wait(time.monotonic()).state, 'pending')
+        finally:
+            release.set()
+        self.wait_join(first, 'served')
+
+    def test_same_project_joins_stay_ordered(self):
+        entered, release, pause = self.block()
+        seen = []
+
+        def join(_, project):
+            if not seen:
+                seen.append(('first-enter', threading.current_thread()))
+                pause()
+                seen.append(('first-exit', threading.current_thread()))
+                raise api_writer.ProjectHeld(project, 'seal', 'counter_unusable')
+            seen.append(('successor-enter', threading.current_thread()))
+
+        writer = self.join_writer(join=join)
+        try:
+            first = writer.join_project(P)
+            self.assertTrue(entered.wait(2))
+            writer.seal_cleared(P, 'counter repaired')
+            self.assertEqual([label for label, _ in seen], ['first-enter'])
+        finally:
+            release.set()
+        self.wait_join(first, 'served')
+        self.assertEqual([label for label, _ in seen],
+                         ['first-enter', 'first-exit', 'successor-enter'])
+        self.assertEqual(len({thread for _, thread in seen}), 1)
+
+    def test_close_ends_every_join_lane(self):
+        third = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        for project in (Q, third):
+            self.make_ledger(project)
+        entered, release, pause = self.block()
+        writer = self.join_writer(join=pause)
+        started = []
+        start = threading.Thread.start
+
+        def record_start(thread):
+            if thread.name.startswith('store-writer-join'):
+                started.append(thread)
+            return start(thread)
+
+        with self.pool(1, release) as pool:
+            with mock.patch.object(threading.Thread, 'start', record_start):
+                writer.join_project(P)
+                self.assertTrue(entered.wait(2))
+                with writer._project_request_lock(Q), writer._project_request_lock(third):
+                    queued = (writer.join_project(Q), writer.join_project(third))
+                    closed = pool.submit(writer.close)
+                    for ticket in queued:
+                        self.wait_join(ticket, 'stopped')
+                    self.assertFalse(closed.done())
+                release.set()
+                closed.result(timeout=2)
+        self.assertEqual(len(set(started)), 3)
+        self.assertTrue(all(not thread.is_alive() for thread in started))
+
+    def test_join_lane_is_exempt_from_startup_wait(self):
+        self.make_ledger(Q)
+        calls = []
+
+        def join(_, project):
+            if project == Q:
+                with self.assertRaises(api_writer.WriterUnavailable) as denied:
+                    writer.ledger_file(Q)
+                self.assertEqual(denied.exception.reason, 'project_not_served')
+                with self.assertRaises(api_writer.NestedWriterJob):
+                    writer.close()
+                calls.append(project)
+
+        writer = self.join_writer(join=join)
+        self.wait_join(writer.join_project(P), 'served')
+        writer.prepare_startup_join((Q,))
+        with mock.patch.object(writer._startup_join_waits[Q], 'wait',
+                               side_effect=AssertionError('join lane waited on itself')) as wait:
+            self.wait_join(writer.start_published_join(Q), 'served')
+            wait.assert_not_called()
+        self.assertEqual(calls, [Q])
+
     def test_writer_settle_false_with_join_blocked_at_work(self):
         entered, release, pause = self.block()
         writer = self.join_writer(join=pause)

@@ -622,8 +622,14 @@ class StoreWriter:
         self._stop_epochs = {}
         self._next_join_id = 0
         self._ledger_hook_handles = set()
-        self._join_queue = queue.Queue()
-        self._join_thread = None
+        self._join_lanes = {}
+
+    @property
+    def _join_thread(self):
+        """Retain the first lane as the single-project custody observation."""
+        with self._lock:
+            first = next(iter(self._join_lanes.values()), None)
+            return None if first is None else first[1]
 
     @property
     def runtime_instance_id(self) -> str:
@@ -733,7 +739,8 @@ class StoreWriter:
 
     def _await_startup_join(self, project_id):
         wake = self._startup_join_waits.get(project_id)
-        if wake is None or threading.current_thread() in (self._worker, self._join_thread, self._start_hook):
+        if (wake is None or getattr(self._local, 'join_lane', False)
+                or threading.current_thread() in (self._worker, self._start_hook)):
             return
         # Never hold the writer lock or enqueue a project request while waiting.
         if not wake.is_set():
@@ -1089,11 +1096,17 @@ class StoreWriter:
             return self._queue_join(_JoinSlot(project_id, JoinTicket()))
 
     def _queue_join(self, slot):
-        self._join_slot[slot.project_id] = slot
-        self._join_queue.put(slot)
-        if self._join_thread is None:
-            self._join_thread = threading.Thread(target=self._run_joins, name='store-writer-join')
-            self._join_thread.start()
+        project = slot.project_id
+        self._join_slot[project] = slot
+        lane = self._join_lanes.get(project)
+        if lane is None:
+            jobs = queue.Queue()
+            jobs.put(slot)
+            thread = threading.Thread(target=self._run_joins, args=(jobs,), name='store-writer-join')
+            self._join_lanes[project] = (jobs, thread)
+            thread.start()
+        else:
+            lane[0].put(slot)
         return slot.ticket
 
     def _join_epochs(self, project):
@@ -1180,8 +1193,9 @@ class StoreWriter:
             request.done.set()
             request.ready.set()
 
-    def _run_joins(self):
-        while (slot := self._join_queue.get()) is not None:
+    def _run_joins(self, jobs):
+        self._local.join_lane = True
+        while (slot := jobs.get()) is not None:
             self._run_join(slot)
 
     def _run_join(self, slot):
@@ -1652,8 +1666,8 @@ class StoreWriter:
                     slot.successor.ticket._resolve(JoinOutcome('stopped'))
                     slot.successor = None
                 self._release_queued_join(slot)
-            if self._join_thread is not None:
-                self._join_queue.put(None)
+            for jobs, _ in self._join_lanes.values():
+                jobs.put(None)
             self._changed.notify_all()
             if self._worker is not None:
                 request = _Request('close')
@@ -1662,7 +1676,8 @@ class StoreWriter:
 
     def close(self) -> None:
         if (self._nested() or getattr(self._local, 'reader', False)
-                or threading.current_thread() in (self._start_hook, self._join_thread)):
+                or getattr(self._local, 'join_lane', False)
+                or threading.current_thread() is self._start_hook):
             raise NestedWriterJob()
         with self._lock:
             self._request_close()
@@ -1670,7 +1685,7 @@ class StoreWriter:
         if worker is not None:
             worker.join()
         self._join_start_hook(None)
-        self._join_thread_settled(None)
+        self._join_lanes_settled(None)
 
     def _publish_stop_outcome(self, request):
         if request.done.is_set():
@@ -1736,15 +1751,14 @@ class StoreWriter:
         hook.join(None if deadline is None else max(0, deadline - time.monotonic()))
         return not hook.is_alive()
 
-    def _join_thread_settled(self, deadline):
+    def _join_lanes_settled(self, deadline):
         with self._lock:
-            thread = self._join_thread
-        if thread is None:
-            return True
-        if thread is threading.current_thread():
+            threads = tuple(thread for _, thread in self._join_lanes.values())
+        if threading.current_thread() in threads:
             return False
-        thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
-        return not thread.is_alive()
+        for thread in threads:
+            thread.join(None if deadline is None else max(0, deadline - time.monotonic()))
+        return all(not thread.is_alive() for thread in threads)
 
     def settle_service_stop(self, attempt):
         with self._lock:
@@ -1754,7 +1768,7 @@ class StoreWriter:
         if worker is not None:
             worker.join(max(0, attempt.work - time.monotonic()))
         hook_ended = self._join_start_hook(attempt.work)
-        join_ended = self._join_thread_settled(attempt.work)
+        join_ended = self._join_lanes_settled(attempt.work)
         with self._changed:
             worker_ended = worker is None or (not worker.is_alive()
                                              and (self._close_complete or self._start_error is not None))
@@ -1774,7 +1788,7 @@ class StoreWriter:
         if worker is not None:
             worker.join(None if deadline is None else max(0, deadline - time.monotonic()))
         hook_ended = self._join_start_hook(deadline)
-        join_ended = self._join_thread_settled(deadline)
+        join_ended = self._join_lanes_settled(deadline)
         with self._changed:
             worker_ended = worker is None or (not worker.is_alive()
                                              and (self._close_complete or self._start_error is not None))
