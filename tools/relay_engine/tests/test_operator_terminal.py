@@ -265,7 +265,7 @@ class OperatorTerminalClientTests(unittest.TestCase):
     def test_engine_up_round_trip_through_the_service(self):
         from hashlib import sha256
 
-        from relay_engine import api_platform, api_service, api_terminal, jcs
+        from relay_engine import api_platform, api_service, jcs
         from relay_engine.api_client import ApiClient, read_ready_file
         from relay_engine.operator_queue.component import queue_component
         from relay_engine.tests.test_api_service import ApiServiceTests
@@ -286,11 +286,10 @@ class OperatorTerminalClientTests(unittest.TestCase):
             port = queue.port_factory(context)
             port.terminal_registrations = lambda: (('engine_start', handle, 256),)
             return port
+        components = tuple(replace(item, port_factory=factory) if item.owner == queue.owner else item
+                           for item in api_platform.platform_components())
         service = api_service.ApiService(str(fixture.root), clock=lambda: 10000,
-                                         admission=fixture.admitted.receipt, components=(
-                                             api_platform.platform_component(include_open_at=True),
-                                             replace(queue, port_factory=factory),
-                                             api_terminal.terminal_component()))
+                                         admission=fixture.admitted.receipt, components=components)
         self.addCleanup(service.stop)
         ready, _ = fixture.start(service)
         info = read_ready_file(str(ready))

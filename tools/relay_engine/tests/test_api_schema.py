@@ -821,6 +821,38 @@ class TestGeneratedConsumers(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     self.run_consumer(language, cases=control, controls=False)
 
+    def test_authority_end_hold_consumer_vectors(self):
+        from relay_engine import api_platform, api_protocol as p, api_schema, api_wire as w
+
+        registry = api_platform.build_platform().registry
+        artifact = api_schema.export_schema(registry, '3.0')
+        runtime = p.RuntimeContext('store', 'isolated', 'runtime', '3.0.0', 'a' * 64,
+                                   True, {'3.0': artifact})
+        connected = p.dispatch_discovery(p.initial_connection_state(), w.ApiRequest('1',
+            'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}), runtime, registry)
+
+        def frame(value):
+            raw = jcs.jcs_encode(value)
+            return (len(raw).to_bytes(4, 'big') + raw).hex()
+
+        operation = 'authority.end-hold'
+        args = {'project_id': '00000000-0000-7000-8000-000000000001'}
+        cases = [
+            ({'action': 'encode_checked', 'id': '2', 'operation': operation, 'value': args},
+             {'hex': frame({'request_id': '2', 'op': operation, 'args': args})}),
+            ({'action': 'encode_checked', 'id': '2', 'operation': operation,
+              'value': dict(args, extra='invalid')}, {'invalid': True}),
+        ]
+        for outcome in ('ended', 'not-held', 'other'):
+            result = {'outcome': outcome}
+            expected = {'unavailable': True} if outcome == 'other' else {'result': result}
+            cases.append(({'action': 'decode', 'id': '2', 'operation': operation,
+                           'connect': frame(connected.response),
+                           'frame': frame({'request_id': '2', 'result': result})}, expected))
+        for language in ('rs', 'ts'):
+            with self.subTest(language=language):
+                self.run_consumer(language, cases=cases, controls=False)
+
     def test_auth_and_conflict_consumer_vectors(self):
         rows = [('key_rejected', 'check_key_file'), ('key_replaced', 'obtain_current_key'),
                 ('seat_stood_down', 'ask_top_seat'), ('session_not_current', 'sign_in_again'),
@@ -890,7 +922,7 @@ class TestGeneratedConsumers(unittest.TestCase):
         self.assertEqual(manifest['schema_byte_count'], str(artifact.byte_count))
         self.assertEqual(manifest['protocol'], '3.0')
         self.assertEqual(manifest['operations'], [
-            'console.open-at', 'operator.terminal-act', 'operator.terminal-challenge',
+            'authority.end-hold', 'console.open-at', 'operator.terminal-act', 'operator.terminal-challenge',
             'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema', 'queue.answer', 'queue.dismiss',
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
             'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify', 'session.end',

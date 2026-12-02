@@ -458,8 +458,16 @@ class ApiServiceTests(unittest.TestCase):
                         stopping = clients.submit(service.stop)
                         try:
                             for project, future in pending.items():
-                                with self.assertRaises(EOFError):
-                                    future.result(2)
+                                try:
+                                    answer = future.result(2)
+                                except EOFError:
+                                    pass
+                                else:
+                                    expected = p.api_error(service.registry, 'runtime_not_ready')
+                                    self.assertTrue(
+                                        isinstance(answer, dict) and 'result' not in answer
+                                        and answer.get('error') == expected,
+                                        f'{project}: unexpected sign-in reply {answer!r}')
                                 observed_stop = stopped[project].wait(2)
                                 outcome = wait_outcome.get(project, 'did not return')
                                 self.assertTrue(observed_stop, f'{project}: startup wait {outcome}')

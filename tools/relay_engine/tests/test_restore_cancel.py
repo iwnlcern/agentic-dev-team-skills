@@ -2,7 +2,7 @@
 import importlib
 import unittest
 
-from relay_engine import approvals, slips
+from relay_engine import approval_seal, approvals, slips
 from relay_engine.tests.test_slips import SlipStore, with_repo
 from relay_engine.tests.test_submit import PLANNER, draft
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
@@ -201,6 +201,52 @@ class TestCancel(RestoreStore):
             self.release()
         self.assertEqual(self.saved(), after)
         self.assertIsNotNone(self.rc().cut_of(self.conn, PROJECT))
+
+    def test_writer_owned_release_commits_without_ending_the_transaction(self):
+        self.cancel()
+        chain = approval_seal.current_chain(PROJECT)
+        self.conn.execute('BEGIN IMMEDIATE').close()
+        self.rc().release_in_transaction(self.conn, PROJECT, 'operator', self.clock,
+                                         surface='terminal')
+        self.assertTrue(self.conn.in_transaction)
+        self.assertIsNone(self.rc().held(self.conn, PROJECT))
+        approvals.commit(self.conn)
+        self.assertEqual(self.conn.execute('SELECT released_at, released_by FROM restore_cancels'
+                                          ' WHERE project_id=?', (PROJECT,)).fetchone(),
+                         (self.clock, 'operator'))
+        events = [event for event in approvals.events_after(self.conn, PROJECT, chain, 0)
+                  if event.kind == 'restore-released']
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].payload, {'project_id': PROJECT, 'job_id': 'job-a',
+                                            'by_principal': 'operator', 'surface': 'terminal'})
+
+    def test_writer_owned_release_refusals_leave_transaction_to_writer(self):
+        self.cancel()
+        before = self.saved()
+        for project, principal, message in (
+                ('p', PLANNER.seat_id, 'operator only'), ('q', 'operator', 'no restore hold')):
+            with self.subTest(project=project, principal=principal):
+                self.conn.execute('BEGIN IMMEDIATE').close()
+                with self.assertRaisesRegex(ValueError, message):
+                    self.rc().release_in_transaction(self.conn, project, principal, self.clock,
+                                                         surface='terminal')
+                self.assertTrue(self.conn.in_transaction)
+                self.conn.rollback()
+                self.assertEqual(self.saved(), before)
+
+    def test_legacy_release_refuses_an_open_transaction(self):
+        self.cancel()
+        before = self.saved()
+        self.conn.execute('BEGIN IMMEDIATE').close()
+        with self.assertRaisesRegex(ValueError, 'release needs a clean connection'):
+            self.release()
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+        self.assertEqual(self.saved(), before)
+        with self.assertRaisesRegex(ValueError, 'release needs an open transaction'):
+            self.rc().release_in_transaction(self.conn, PROJECT, 'operator', self.clock,
+                                                 surface='terminal')
+        self.assertEqual(self.saved(), before)
 
     def test_cut_of_absent_and_zero(self):
         rc = self.rc()
