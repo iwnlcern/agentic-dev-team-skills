@@ -17,7 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from relay_engine import api_keys, api_sessions, queries, slips, store_evidence, store_layout
-from relay_engine import approval_seal, approvals, submit
+from relay_engine import approval_seal, approvals, restore_cancel, submit
 from relay_engine import api_platform, api_protocol as p, api_schema, api_wire, api_writer
 from relay_engine import api_registry, api_definitions as d, api_compose, errors, strings
 from relay_engine.tests.writer_support import serve_for_test
@@ -193,16 +193,19 @@ class SubmitServiceTests(unittest.TestCase):
         artifact = api_schema.export_schema(self.registry, '3.0')
         self.runtime = p.RuntimeContext('scratch-store', 'isolated', 'test', '3.0.0',
                                        'a' * 64, True, {'3.0': artifact})
-        self.states = {}
-        for role, (key_id, secret) in self.keys.items():
-            connected = p.dispatch_api(p.initial_connection_state(), api_wire.ApiRequest('1',
-                'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}),
-                self.runtime, self.registry, self.ports)
-            signed = p.dispatch_api(connected.state, api_wire.ApiRequest('2', 'session.sign-in',
-                dict(key_id=key_id, key_secret=secret, host='codex', host_session_id=role,
-                     operation_key=role)), self.runtime, self.registry, self.ports)
-            self.assertIn('result', signed.response, signed.response)
-            self.states[role] = signed.state
+        # Cross-module fixtures call this setup without inheriting its methods.
+        self.states = {role: SubmitServiceTests.sign_in(self, role, role) for role in self.keys}
+
+    def sign_in(self, role, host_session_id):
+        key_id, secret = self.keys[role]
+        connected = p.dispatch_api(p.initial_connection_state(), api_wire.ApiRequest('1',
+            'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}),
+            self.runtime, self.registry, self.ports)
+        signed = p.dispatch_api(connected.state, api_wire.ApiRequest('2', 'session.sign-in',
+            dict(key_id=key_id, key_secret=secret, host='codex', host_session_id=host_session_id,
+                 operation_key=host_session_id)), self.runtime, self.registry, self.ports)
+        self.assertIn('result', signed.response, signed.response)
+        return signed.state
 
     def rows(self, sql, args=()):
         conn = store_layout.open_ledger(self.root, P)
@@ -236,10 +239,14 @@ class SubmitServiceTests(unittest.TestCase):
         self.assertIn('result', result.response, result.response)
         value = result.response['result']
         row = self.rows('SELECT id,handle,created_at FROM relays WHERE id=?', (value['relay_id'],))[0]
-        self.assertEqual(value, {'relay_id': row[0], 'handle': str(row[1]), 'created_at': str(row[2])})
+        receipt = {key: val for key, val in value.items() if key != 'slip'}
+        self.assertEqual(receipt, {'relay_id': row[0], 'handle': str(row[1]), 'created_at': str(row[2])})
+        if 'slip' in value:
+            self.assertEqual(self.rows('SELECT kind,needs FROM relays WHERE id=?', (row[0],)),
+                             [('IMPL', 'act')])
         return value
 
-    def report_grant(self):
+    def report_grant_draft(self):
         # The caller may submit or refuse more relays after creating the grant.
         self.enterContext(approval_seal.install(self.approval_service))
         plan_file = Path(self.tmp.name) / 'report-parent-plan.md'
@@ -252,12 +259,230 @@ class SubmitServiceTests(unittest.TestCase):
             'report-plan-review', 'implementer'))
         grant_data = draft(kind='IMPL', needs='act', to='platform.implementer',
                            parent=review['relay_id'])
-        grant_data = grant_data.replace(b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+        return grant_data.replace(b'\n\n', b'\nREPO: platform-fixture\n\n', 1)
+
+    def report_grant(self):
+        grant_data = self.report_grant_draft()
         grant = self.admitted(self.call(grant_data, 'report-grant', 'orchestrator-planner'))
         self.assertEqual(self.rows(
             'SELECT seat_id,repository_id FROM slips WHERE kind=? AND issued_in=?',
             ('implement', grant['relay_id'])), [('implementer', 'platform-repository')])
         return grant, grant_data
+
+    def issued_live_outcome(self, relay_id):
+        [(slip_id, handle)] = self.rows(
+            "SELECT s.id,s.handle FROM slips s JOIN slip_events e ON e.slip_id=s.id"
+            " AND e.revision=1 AND e.event='issue' WHERE s.issued_in=?", (relay_id,))
+        return {'kind': 'live', 'slip_id': slip_id, 'handle': str(handle)}
+
+    def test_submit_reports_live_slip(self):
+        with patch.object(slips, 'issuance_outcome', create=True) as read:
+            result, _ = self.report_grant()
+        read.assert_not_called()
+        self.assertEqual(result.get('slip'), self.issued_live_outcome(result['relay_id']))
+
+    def test_submit_reports_no_slip_with_reason(self):
+        data = self.report_grant_draft()
+        seat = slips._seat
+        issuer = slips._issuer
+
+        def target_not_implementer(conn, seat_id):
+            row = seat(conn, seat_id)
+            return (*row[:2], 'planner', *row[3:]) if seat_id == 'implementer' else row
+
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            restore_cancel.cancel_all(conn, P, 'test-restore-hold', next(self.tick))
+
+        cases = (
+            ('target', patch.object(slips, '_seat', side_effect=target_not_implementer),
+             {'reason': "the one TO seat is not an Implementer in the sender's project"}),
+            ('lineage', patch.object(slips, '_evidence',
+                                    return_value=('lineage-incomplete', {}, None)),
+             {'reason': 'the lineage evidence failed', 'code': 'lineage-incomplete'}),
+            ('principal', patch.object(slips, '_open_principal', return_value=False),
+             {'reason': 'the issuer has no open principal'}),
+            ('repository', patch.object(submit, '_repository', return_value=None),
+             {'reason': 'the repository is not in the project'}),
+            ('hold', ExitStack(), {'reason': 'a restore hold refused it'}),
+        )
+        for case, isolation, expected in cases:
+            with self.subTest(case=case), isolation:
+                result = self.admitted(self.call(data, 'no-slip-' + case, 'orchestrator-planner'))
+                self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?',
+                                           (result['relay_id'],)), [])
+                self.assertEqual(result.get('slip'), dict(kind='none', **expected))
+
+        def pair_for_filing(conn, principal, target):
+            return 'pair' if principal == 'orchestrator-planner' else issuer(conn, principal, target)
+
+        with (patch.object(slips, '_evidence', return_value=(None, {}, None)),
+              patch.object(slips, '_issuer', side_effect=pair_for_filing),
+              patch.object(slips, '_open_delegation', return_value=False)):
+            result = self.admitted(self.call(data, 'no-slip-delegation', 'orchestrator-planner'))
+        self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (result['relay_id'],)), [])
+        self.assertEqual(result.get('slip'),
+                         {'kind': 'none', 'reason': 'a pair grant has no open delegation'})
+
+    def test_exact_key_retry_reports_issuance(self):
+        first, data = self.report_grant()
+        original = self.issued_live_outcome(first['relay_id'])
+        queries = (
+            'SELECT * FROM slips ORDER BY id',
+            'SELECT * FROM slip_events ORDER BY slip_id, revision',
+            'SELECT * FROM approvals ORDER BY id',
+            'SELECT * FROM authority_events ORDER BY chain_id, number',
+            'SELECT * FROM relays ORDER BY id',
+        )
+        submit_local = submit.submit
+        replay_local = submit._replay
+        read_declared = self.writer.read_declared
+        issuance = getattr(slips, 'issuance_outcome', None)
+
+        def checked_retry(*, miss_before_lock=False, state=None):
+            trace = []
+
+            def replay(conn, ctx, data, *, before_lock):
+                trace.append(('replay', before_lock, conn.in_transaction))
+                if before_lock and miss_before_lock:
+                    # Inject a pre-lock miss to exercise the real under-lock replay.
+                    return None
+                return replay_local(conn, ctx, data, before_lock=before_lock)
+
+            def submit_once(conn, ctx, data):
+                receipt = submit_local(conn, ctx, data)
+                trace.append(('returned', receipt.relay_id, conn.in_transaction))
+                return receipt
+
+            def declared(declaration, fn):
+                trace.append(('declared', declaration.catalogue, dict(declaration.ledgers)))
+                return read_declared(declaration, fn)
+
+            def read_outcome(conn, relay_id):
+                trace.append(('read', relay_id, conn.in_transaction))
+                return issuance(conn, relay_id) if issuance is not None else original
+
+            with (patch.object(submit, '_replay', side_effect=replay),
+                  patch.object(submit, 'submit', side_effect=submit_once),
+                  patch.object(self.writer, 'read_declared', side_effect=declared),
+                  patch.object(slips, 'issuance_outcome', side_effect=read_outcome, create=True)):
+                result = self.admitted(self.call(data, 'report-grant', 'orchestrator-planner',
+                                                 state=state))
+            expected = [('replay', True, True)]
+            if miss_before_lock:
+                expected.append(('replay', False, True))
+            expected.extend([
+                ('returned', first['relay_id'], False),
+                ('declared', None, {P: 'read'}),
+                ('read', first['relay_id'], True),
+            ])
+            return result, trace, expected
+
+        old_state = self.states['orchestrator-planner']
+        before = [self.rows(query) for query in queries]
+        retry = checked_retry()
+        new_state = self.sign_in('orchestrator-planner', 'fresh-retry-window')
+        self.assertNotEqual(old_state.binding, new_state.binding)
+        new_session_retry = checked_retry(miss_before_lock=True, state=new_state)
+        self.assertEqual([self.rows(query) for query in queries], before)
+
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            answer = slips.revoke(conn, original['slip_id'], 'orchestrator-planner',
+                                  'test revocation', next(self.tick))
+        self.assertEqual(answer.outcome, 'allow')
+        self.assertEqual(self.rows('SELECT state,revision FROM slips WHERE id=?',
+                                   (original['slip_id'],)), [('revoked', 2)])
+        revoked = [self.rows(query) for query in queries]
+        revoked_retry = checked_retry()
+        self.assertEqual([self.rows(query) for query in queries], revoked)
+        for result, trace, expected in (retry, new_session_retry, revoked_retry):
+            self.assertEqual(result['relay_id'], first['relay_id'])
+            self.assertEqual(result.get('slip'), original)
+            self.assertEqual(trace, expected)
+
+    def test_outcome_read_failure_keeps_replay_success(self):
+        first, data = self.report_grant()
+        with patch.object(slips, 'issuance_outcome', create=True,
+                          side_effect=OSError('test-only outcome read refused')):
+            retry = self.admitted(self.call(data, 'report-grant', 'orchestrator-planner'))
+        self.assertEqual(retry['relay_id'], first['relay_id'])
+        self.assertEqual(retry.get('slip'), {'kind': 'unread'})
+        self.assertEqual(self.rows('SELECT count(*) FROM slips WHERE issued_in=?',
+                                   (first['relay_id'],)), [(1,)])
+
+    def test_recovered_local_success_reports_outcome_without_read(self):
+        data = self.report_grant_draft()
+        execute = approvals._execute
+        raised = []
+
+        def commit_then_report_error(conn, sql, *args, **kwargs):
+            result = execute(conn, sql, *args, **kwargs)
+            if sql == 'COMMIT' and not raised:
+                raised.append(sql)
+                raise OSError('test-only commit result lost')
+            return result
+
+        with (patch.object(approvals, '_execute', side_effect=commit_then_report_error),
+              patch.object(slips, 'issuance_outcome', create=True) as read):
+            result = self.admitted(self.call(data, 'local-recovered', 'orchestrator-planner'))
+        self.assertEqual(raised, ['COMMIT'])
+        read.assert_not_called()
+        self.assertEqual(result.get('slip'), self.issued_live_outcome(result['relay_id']))
+
+    def test_recovered_local_no_slip_keeps_first_reason(self):
+        data = self.report_grant_draft()
+        execute = approvals._execute
+        raised = []
+
+        def commit_then_report_error(conn, sql, *args, **kwargs):
+            result = execute(conn, sql, *args, **kwargs)
+            if sql == 'COMMIT' and not raised:
+                raised.append(sql)
+                raise OSError('test-only commit result lost')
+            return result
+
+        with (patch.object(approvals, '_execute', side_effect=commit_then_report_error),
+              patch.object(slips, '_open_principal', return_value=False),
+              patch.object(slips, 'issuance_outcome', create=True) as read):
+            result = self.admitted(self.call(data, 'local-no-slip-recovered',
+                                             'orchestrator-planner'))
+        self.assertEqual(raised, ['COMMIT'])
+        read.assert_not_called()
+        self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (result['relay_id'],)), [])
+        self.assertEqual(result.get('slip'),
+                         {'kind': 'none', 'reason': 'the issuer has no open principal'})
+
+    def test_unconfirmed_local_recovery_does_not_report_slip(self):
+        data = self.report_grant_draft()
+        execute = approvals._execute
+        raised = []
+
+        def commit_then_report_error(conn, sql, *args, **kwargs):
+            result = execute(conn, sql, *args, **kwargs)
+            if sql == 'COMMIT' and not raised:
+                raised.append(sql)
+                raise OSError('test-only commit result lost')
+            return result
+
+        with (patch.object(approvals, '_execute', side_effect=commit_then_report_error),
+              patch.object(approvals, 'resolve_commit_raised',
+                           side_effect=OSError('test-only approval settlement unavailable')) as resolve,
+              patch.object(slips, 'issuance_outcome', create=True) as read):
+            reply = self.call(data, 'local-unconfirmed', 'orchestrator-planner').response
+        self.assertEqual(raised, ['COMMIT'])
+        resolve.assert_called_once()
+        read.assert_not_called()
+        self.assertNotIn('result', reply)
+        self.assertEqual(reply['error']['cause']['kind'], 'admission_unknown')
+        self.assertNotIn('slip', reply['error'])
+
+    def test_non_issuing_relay_has_no_slip_field(self):
+        ordinary = self.admitted(self.call(key='non-issuing-sitrep'))
+        note = self.admitted(self.call(draft(kind='IMPL', needs='none',
+            to='platform.implementer', bundle='non-issuing-note'), 'non-issuing-impl'))
+        for result in (ordinary, note):
+            self.assertNotIn('slip', result)
+            self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?',
+                                       (result['relay_id'],)), [])
 
     def implementation_report(self, parent=None, **kwargs):
         values = dict(kind='IMPL', needs='review', to='platform.planner', bundle='report-without-parent')

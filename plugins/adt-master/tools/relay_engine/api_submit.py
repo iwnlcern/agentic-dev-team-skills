@@ -66,10 +66,17 @@ def map_refusal(error: errors.EngineError) -> ComponentRefusal:
 
 
 @dataclass(frozen=True)
+class _LocalResult:
+    receipt: submit.Admitted
+    issuance: dict | None
+
+
+@dataclass(frozen=True)
 class _SubmitJob:
     context: ServiceContext
     args: Mapping
     binding: SeatBinding
+    reports_slip: bool = False
 
     @property
     def files(self) -> frozenset[str]:
@@ -77,7 +84,11 @@ class _SubmitJob:
 
     def run(self, conn):
         data = base64.b64decode(self.args['draft_base64'], validate=True)
-        return _admitted_result(submit.submit(conn, self.context_for(conn), data))
+        if not self.reports_slip:
+            return _admitted_result(submit.submit(conn, self.context_for(conn), data))
+        holder = slips.IssuanceHookState(ledger_path=self.context.port.ledger_file(self.binding.project_id))
+        receipt = submit.submit(conn, self.context_for(conn, hook_state=holder), data)
+        return _LocalResult(receipt, holder.issuance)
 
     def context_for(self, conn, *, in_transfer=False, hook_state=None):
         try:
@@ -92,9 +103,28 @@ class _SubmitJob:
             in_transfer=in_transfer, hook_state=hook_state)
 
 
-def _admitted_result(admitted):
-    return {'relay_id': admitted.relay_id, 'handle': str(admitted.handle),
-            'created_at': str(admitted.created_at_ms)}
+def _admitted_result(admitted, issuance=None):
+    result = {'relay_id': admitted.relay_id, 'handle': str(admitted.handle),
+              'created_at': str(admitted.created_at_ms)}
+    if issuance is not None:
+        result['slip'] = issuance
+    return result
+
+
+def _read_issuance(conn, receipt):
+    try:
+        return slips.issuance_outcome(conn, receipt.relay_id)
+    except Exception:
+        # The existing receipt has already established success.
+        return {'kind': 'unread'}
+
+
+def _read_local_replay(port, sender, receipt):
+    try:
+        return port.read_declared(store_steps.Declared(None, {sender: 'read'}),
+                                  lambda handles: _read_issuance(handles[sender], receipt))
+    except Exception:
+        return {'kind': 'unread'}
 
 
 def _route(conn, name):
@@ -115,7 +145,8 @@ def _classify(port, sender, data):
     try:
         draft = header.parse(data)
     except errors.EngineError:
-        return {}
+        return {}, False
+    reports_slip = draft.kind == 'IMPL' and draft.needs == 'act'
     by_name = {}
     for field, role, group in (('TO', 'to', draft.to), ('CC', 'cc', draft.cc)):
         for address in group:
@@ -126,7 +157,7 @@ def _classify(port, sender, data):
         if spelling and (name := spelling.partition('@')[2]):
             by_name.setdefault(name, ([], []))[1].append(spelling)
     if not by_name:
-        return {}
+        return {}, reports_slip
 
     def resolve(conn):
         foreign = {}
@@ -136,7 +167,7 @@ def _classify(port, sender, data):
                 foreign[project] = name, tuple(targets), tuple(spellings)
         return foreign
 
-    return port.read_catalogue(resolve)
+    return port.read_catalogue(resolve), reports_slip
 
 
 @dataclass
@@ -148,6 +179,7 @@ class AdmissionAttempt:
     hook_reached: bool = False
     receipt: submit.Admitted | None = None
     refusal: errors.EngineError | None = None
+    replay_issuance: dict | None = None
 
 
 def _attempt_context(conn, job, attempt):
@@ -194,6 +226,10 @@ def _run_transfer(turn, job, data, foreign, *, attempt):
     if result is None:
         return JobOutcome(False, None)
     token = attempt.holder.token if isinstance(result, submit.Admitted) else None
+    if (isinstance(result, submit.Admitted) and job.reports_slip
+            and attempt.holder.issuance is None):
+        # A racing replay reached the existing sender turn, but ran no hook.
+        attempt.replay_issuance = _read_issuance(turn.sender, result)
     return JobOutcome(True, result, records=token)
 
 
@@ -202,6 +238,7 @@ class FollowUpResult:
     answer: str | None = None
     refusal: errors.EngineError | None = None
     receipt: submit.Admitted | None = None
+    issuance: dict | None = None
     custody: Literal['unknown'] | None = None
     unknown: bool = False
 
@@ -237,8 +274,9 @@ class _FollowUpJob:
                     token = ctx.hook_state.token
                     if token is not None:
                         approvals.resolve_commit_raised(conn, token)
+                    issuance = _read_issuance(conn, receipt) if self.job.reports_slip else None
                     conn.execute('ROLLBACK').close()
-                    return FollowUpResult(receipt=receipt)
+                    return FollowUpResult(receipt=receipt, issuance=issuance)
             answer = submit._run_after_rollback(conn, ctx)
             if self.path != 'unwritten':
                 submit._refusal_row(conn, ctx, self.data, ctx.now_ms(), error)
@@ -269,17 +307,17 @@ def _follow_up(job, data, attempt, path, *, variant=None):
     if not isinstance(result, FollowUpResult) or result.unknown or result.custody == 'unknown':
         _unknown_transfer(variant=variant)
     if result.receipt is not None:
-        return _admitted_result(result.receipt)
+        return _admitted_result(result.receipt, result.issuance)
     if result.refusal is not None:
         raise result.refusal
     _unknown_transfer(variant=variant)
 
 
-def _transfer_result(outcome):
+def _transfer_result(outcome, issuance=None):
     if outcome.commit:
         if isinstance(outcome.value, submit.TurnRefusal):
             raise outcome.value.error
-        return _admitted_result(outcome.value)
+        return _admitted_result(outcome.value, issuance)
     if outcome.fault in ('commit_unknown', 'stop_commit_unknown'):
         return ComponentRefusal('E_API_UNAVAILABLE', 'admission_unknown')
     if outcome.fault in ('commit_failed', 'stop_unwritten', 'receiver_required'):
@@ -289,7 +327,12 @@ def _transfer_result(outcome):
 
 def _answer_transfer(job, data, attempt, outcome=None, raised=None):
     if outcome is not None and outcome.commit:
-        return _transfer_result(outcome)
+        issuance = None
+        if job.reports_slip and attempt is not None and isinstance(outcome.value, submit.Admitted):
+            issuance = attempt.holder.issuance
+            if issuance is None:
+                issuance = attempt.replay_issuance
+        return _transfer_result(outcome, issuance)
     fault = outcome.fault if outcome is not None else None
     if (attempt is None or attempt.custody == 'unknown'
             or (outcome is not None and fault is None and not outcome.indeterminate
@@ -325,21 +368,31 @@ class SubmitService:
 
     def run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
         try:
-            job = _SubmitJob(self.context, dict(args), binding)
             port, sender = self.context.port, binding.project_id
             data = base64.b64decode(args['draft_base64'], validate=True)
-            foreign = _classify(port, sender, data)
+            foreign, reports_slip = _classify(port, sender, data)
+            job = _SubmitJob(self.context, dict(args), binding, reports_slip)
             if not foreign:
-                return port.submit_callee(sender, job)
+                result = port.submit_callee(sender, job)
+                if not reports_slip:
+                    return result
+                issuance = result.issuance
+                if issuance is None:
+                    issuance = _read_local_replay(port, sender, result.receipt)
+                return _admitted_result(result.receipt, issuance)
 
             def replay(handles):
                 conn = handles[sender]
-                return submit.replay_in_snapshot(conn, job.context_for(conn), data)
+                receipt = submit.replay_in_snapshot(conn, job.context_for(conn), data)
+                if receipt is None:
+                    return None
+                issuance = _read_issuance(conn, receipt) if reports_slip else None
+                return _admitted_result(receipt, issuance)
 
             prior = port.read_declared(store_steps.Declared(None, {sender: 'read'}), replay)
             if prior is not None:
-                return _admitted_result(prior)
-            holder = submit.HookState(ledger_path=port.ledger_file(sender))
+                return prior
+            holder = slips.IssuanceHookState(ledger_path=port.ledger_file(sender))
             attempt = AdmissionAttempt(sender, args['submission_key'], holder)
             end = 'discarded'
             outcome = raised = None

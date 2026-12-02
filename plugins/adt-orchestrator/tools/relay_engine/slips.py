@@ -1,6 +1,6 @@
 """Authority value contracts, admission-time implement slips and queries."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -467,36 +467,79 @@ def _supersede(conn, sid: str, seat_id: str, bundle_id: str, repository_id: str,
     return [old_id for old_id, _ in previous]
 
 
+class IssuanceHookState(submit.HookState):
+    """Carries an admission's first slip outcome, separate from its custody token."""
+
+    def __init__(self, *, ledger_path):
+        super().__init__(ledger_path=ledger_path)
+        self.issuance = None
+
+
+def _live_issuance(sid, handle):
+    return {'kind': 'live', 'slip_id': sid, 'handle': str(handle)}
+
+
+def _no_issuance(reason, code=None):
+    result = {'kind': 'none', 'reason': reason}
+    if code is not None:
+        result['code'] = code
+    return result
+
+
+def issuance_outcome(conn, relay_id):
+    """Read only immutable issuance identity and its revision-1 issue event."""
+    with closing(conn.execute(
+        "SELECT s.id,s.handle FROM slips s JOIN slip_events e ON e.slip_id=s.id"
+        " AND e.revision=1 AND e.event='issue' WHERE s.issued_in=?",
+        (relay_id,),
+    )) as cursor:
+        row = cursor.fetchone()
+    return _live_issuance(*row) if row is not None else _no_issuance(strings.render('submit-slip-not-reported'))
+
+
 def on_admitted(conn, admitted, draft, ctx):
     claims.on_admitted_claims(conn, admitted, draft, ctx)
     if draft.kind != 'IMPL' or draft.needs != 'act':
         return
+    outcome = ctx.hook_state if isinstance(ctx.hook_state, IssuanceHookState) else None
+
+    def no_issue(reason, code=None):
+        if outcome is not None:
+            outcome.issuance = _no_issuance(reason, code)
+
     targets = conn.execute("SELECT seat_id FROM recipients WHERE relay_id = ? AND role = 'to'",
                            (admitted.relay_id,)).fetchall()
     if len(targets) != 1 or targets[0][0] is None:
+        no_issue(strings.render('submit-slip-recipient-count'))
         return
     holder = targets[0][0]
     target = _seat(conn, holder)
     if target is None or target[1] != ctx.sender.project_id or target[2] != 'implementer':
+        no_issue(strings.render('submit-slip-target-role'))
         return
     failed, binds, _ = _evidence(conn, admitted.relay_id, ctx.sender.seat_id, holder)
     if failed:
+        no_issue(strings.render('submit-slip-lineage'), failed)
         return
     if not _open_principal(conn, ctx.sender.seat_id):
+        no_issue(strings.render('submit-slip-principal'))
         return
     mode = _issuer(conn, ctx.sender.seat_id, target)
     if mode == 'pair' and not _open_delegation(conn, admitted.relay_id, ctx.sender.seat_id, target):
+        no_issue(strings.render('submit-slip-delegation'))
         return
     repo, digest = conn.execute('SELECT repository_id, body_sha256 FROM relays WHERE id = ?',
                                 (admitted.relay_id,)).fetchone()
     if repo is None or conn.execute('SELECT 1 FROM repositories WHERE id = ? AND project_id = ?',
                                     (repo, ctx.sender.project_id)).fetchone() is None:
+        no_issue(strings.render('submit-slip-repository'))
         return
     bundle = claims.relay_bundle(conn, admitted.relay_id)[0]
     hold = restore_cancel.held(conn, ctx.sender.project_id)
     if hold is not None and mode != 'operator':
         restore_cancel.record_refusal(conn, admitted.relay_id, ctx.sender.project_id,
                                       holder, bundle, repo, hold.job_id)
+        no_issue(strings.render('submit-slip-restore-hold'))
         return
     if (mode == 'operator') != (ctx.operator is not None):
         raise ValueError('operator principal must match the issuer')
@@ -524,6 +567,8 @@ def on_admitted(conn, admitted, draft, ctx):
         'supersedes': superseded, **principal,
     }, custody=ctx.hook_state)
 
+    if outcome is not None:
+        outcome.issuance = _live_issuance(sid, handle)
 
 def working_path(conn, artifact, effect):
     with submit.read_guard(conn):

@@ -165,6 +165,28 @@ class AdtTests(unittest.TestCase):
         self.assertEqual(set(result), {'relay_id', 'handle', 'created_at'})
         self.assertEqual(self.rows('SELECT id FROM relays'), [(result['relay_id'],)])
 
+    def test_adt_submit_record_unchanged_but_slip(self):
+        self.begin()
+        status, out, err = self.submit()
+        self.assertEqual((status, err), (0, ''))
+        receipt = json.loads(out)
+        self.assertEqual(set(receipt), {'relay_id', 'handle', 'created_at'})
+        operation_result = dict(receipt, slip={
+            'kind': 'live', 'slip_id': 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            'handle': '1',
+        })
+        original = self.c.ApiClient.call
+
+        def call(client, operation, args):
+            if operation == 'relay.submit':
+                return operation_result
+            return original(client, operation, args)
+
+        with patch.object(self.c.ApiClient, 'call', call):
+            status, out, err = self.submit()
+        self.assertEqual((status, err, len(out.splitlines())), (0, '', 1))
+        self.assertEqual(json.loads(out), operation_result)
+
     def test_lost_submit_response_rerun_replays(self):
         self.begin(); dropped, captured = self.drop_reply('relay_id')
         with dropped:

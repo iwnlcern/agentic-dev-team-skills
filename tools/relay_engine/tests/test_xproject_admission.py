@@ -1,7 +1,7 @@
 """Cross-project relay admission through the real StoreWriter."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
@@ -289,7 +289,8 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         self.assertIn('result', response, response)
         receipt = response['result']
         row, = self.durable('SELECT id,handle,created_at FROM relays WHERE submission_key=?', (key,))
-        self.assertEqual(receipt, dict(relay_id=row[0], handle=str(row[1]), created_at=str(row[2])))
+        self.assertEqual({k: v for k, v in receipt.items() if k != 'slip'},
+                         dict(relay_id=row[0], handle=str(row[1]), created_at=str(row[2])))
         self.assertEqual(self.durable('SELECT issuer_seat_id,seat_id FROM slips WHERE issued_in=?',
                                       (row[0],)), [('orchestrator-planner', 'implementer')])
         return receipt
@@ -323,6 +324,63 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         recovery.assert_called_once()
         self.assertEqual(outcomes, [api_writer.JobOutcome(False, None)])
         self.assertEqual(self.durable('SELECT code FROM refusals'), [('E-ADMISSION-HOOK',)])
+
+    def test_submit_reports_no_slip_with_reason_for_sole_foreign_to(self):
+        self.doCleanups()
+        fixtures.SubmitServiceTests.setUp(self)
+        self.seed()
+        self.grants = {}
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.prepare()
+        target = REMOTE.encode()
+        before = self.grants['a']
+        self.grants['a'] = before.replace(b'TO: platform.implementer\n', b'TO: ' + target + b'\n', 1)
+        self.grants['a'] = self.grants['a'].replace(b'CC: ' + target + b'\n', b'', 1)
+        self.assertNotEqual(before, self.grants['a'])
+        first = self.issue()
+        relay_id = self.admitted(first)
+        self.assertEqual(self.durable("SELECT seat_id FROM recipients WHERE relay_id=? AND role='to'",
+                                     (relay_id,)), [])
+        self.assertEqual(self.durable('SELECT id FROM slips WHERE issued_in=?', (relay_id,)), [])
+        self.assertEqual(first['result'].get('slip'), {
+            'kind': 'none', 'reason': 'no single TO seat in the sender\'s project',
+        })
+        replay = self.issue()
+        self.assertEqual(self.admitted(replay), relay_id)
+        self.assertEqual(replay['result'].get('slip'), {'kind': 'none', 'reason': 'not-reported'})
+
+    def test_recovered_transfer_success_reports_outcome(self):
+        self.check_recovered_transfer_outcome(readable=True)
+
+    def test_outcome_read_failure_keeps_transfer_success(self):
+        self.check_recovered_transfer_outcome(readable=False)
+
+    def check_recovered_transfer_outcome(self, *, readable):
+        self.doCleanups()
+        fixtures.SubmitServiceTests.setUp(self)
+        self.seed()
+        self.grants = {}
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.prepare()
+        commit = api_writer._commit_sender
+
+        def commit_then_report_error(conn, **kwargs):
+            commit(conn, **kwargs)
+            raise sqlite3.IntegrityError('test-only transfer commit answer lost')
+
+        read_context = nullcontext()
+        if not readable:
+            read_context = mock.patch.object(slips, 'issuance_outcome', create=True,
+                side_effect=sqlite3.OperationalError('test-only outcome read refused'))
+        with (self.intercept() as outcomes,
+              mock.patch.object(api_writer, '_commit_sender', side_effect=commit_then_report_error),
+              read_context):
+            receipt = self.issued(self.issue())
+        self.assertEqual([outcome.fault for outcome in outcomes], ['commit_unknown'])
+        [(slip_id, handle)] = self.durable('SELECT id,handle FROM slips WHERE issued_in=?',
+                                         (receipt['relay_id'],))
+        expected = {'kind': 'live', 'slip_id': slip_id, 'handle': str(handle)}
+        self.assertEqual(receipt.get('slip'), expected if readable else {'kind': 'unread'})
 
     def test_commit_raised_read_back_answers(self):
         self.seed()
