@@ -1739,8 +1739,9 @@ def read_guard(conn, denied=frozenset({"bodies"})):
         conn.set_authorizer(authorize)
         yield
     finally:
-        _READ_GUARDS.pop(conn, None)
-        if previous is not None:
+        if previous is None:
+            _READ_GUARDS.pop(conn, None)
+        else:
             _READ_GUARDS[conn] = previous
         failure = None
         try:

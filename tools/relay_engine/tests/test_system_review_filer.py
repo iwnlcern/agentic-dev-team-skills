@@ -299,6 +299,49 @@ class TestSystemReviewFiler(fixture.Store):
                     conn.set_authorizer(None)
                     conn.rollback()
 
+    def test_interrupted_nested_teardown_retains_outer_read_guard(self):
+        class InterruptOnMutation(dict):
+            interrupt = None
+
+            def after_mutation(self):
+                if self.interrupt is not None:
+                    interrupt, self.interrupt = self.interrupt, None
+                    raise interrupt
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                self.after_mutation()
+
+            def pop(self, key, default=None):
+                value = super().pop(key, default)
+                self.after_mutation()
+                return value
+
+        conn = self.conn
+        interrupt = KeyboardInterrupt("test-only nested teardown interrupt")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            with submit.read_guard(conn, denied=frozenset({"seats"})):
+                frames = submit._READ_GUARDS
+                outer = frames[conn]
+                patched = InterruptOnMutation(frames)
+                with mock.patch.object(submit, "_READ_GUARDS", patched):
+                    with self.assertRaises(KeyboardInterrupt) as caught:
+                        with submit.read_guard(conn, denied=frozenset({"bundles"})):
+                            patched.interrupt = interrupt
+                    self.assertIs(caught.exception, interrupt)
+                    self.assertIs(patched.get(conn), outer)
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        conn.execute("SELECT count(*) FROM seats").fetchone()
+                    with submit.read_guard(conn):
+                        with self.assertRaises(sqlite3.DatabaseError):
+                            conn.execute("SELECT count(*) FROM bodies").fetchone()
+                    self.assertIs(patched.get(conn), outer)
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        conn.execute("SELECT count(*) FROM seats").fetchone()
+        finally:
+            conn.rollback()
+
     def test_run_sender_check_public_seam(self):
         run = submit.run_sender_check
         calls = []
