@@ -682,6 +682,9 @@ class StoreWriter:
     def _admission_closed(self):
         return self._epoch is not None and self._epoch.admission_closed
 
+    def _service_stopping(self):
+        return self._stop_pending is not None and self._stop_pending()
+
     def _require_running(self):
         if self._admission_closed():
             raise WriterUnavailable('stopped')
@@ -746,7 +749,8 @@ class StoreWriter:
         if not wake.is_set():
             wake.wait(STARTUP_PROJECT_JOIN_WAIT_SECONDS)
         # Even at the cap, normal admission owns the current served-state decision.
-        if self._startup_join_cancelled:
+        if (self._startup_join_cancelled or self._admission_closed()
+                or self._service_stopping()):
             raise WriterUnavailable('stopped')
 
     def ledger_file(self, project_id: str) -> str:

@@ -2875,6 +2875,55 @@ class JoinTests(ProjectWriterFixture):
                 writer.cancel_startup_join_wait()
             self.assertEqual([future.result(2) for future in pending], ['stopped', 'stopped'])
 
+    def test_startup_wait_woken_by_stopped_ticket_raises_stopped(self):
+        writer = self.join_writer()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        writer.prepare_startup_join((P,))
+        wake = writer._startup_join_waits[P]
+        ticket = api_writer.JoinTicket()
+        ticket._wake_startup_waiter(wake)
+        wait = wake.wait
+
+        def stop_before_cancel(timeout):
+            epoch.admission_closed = True
+            ticket._resolve(api_writer.JoinOutcome('stopped'))
+            self.assertFalse(writer._startup_join_cancelled)
+            self.assertTrue(wait(timeout))
+            return True
+
+        with mock.patch.object(wake, 'wait', side_effect=stop_before_cancel) as parked:
+            with self.assertRaises(api_writer.WriterUnavailable) as refusal:
+                writer._await_startup_join(P)
+            parked.assert_called_once()
+        self.assertEqual(refusal.exception.reason, 'stopped')
+
+    def test_startup_wait_woken_by_not_served_ticket_sees_bound_stop(self):
+        writer = self.join_writer()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        stopping = threading.Event()
+        writer.bind_service_owner(None, epoch)
+        writer.bind_store_arm(None, None, stopping.is_set, None)
+        writer.prepare_startup_join((P,))
+        wake = writer._startup_join_waits[P]
+        ticket = api_writer.JoinTicket()
+        ticket._wake_startup_waiter(wake)
+        wait = wake.wait
+
+        def resolve_while_stopping(timeout):
+            self.assertFalse(stopping.is_set())
+            stopping.set()
+            ticket._resolve(api_writer.JoinOutcome('not_served'))
+            self.assertFalse(writer._admission_closed())
+            self.assertFalse(writer._startup_join_cancelled)
+            return wait(timeout)
+
+        with mock.patch.object(wake, 'wait', side_effect=resolve_while_stopping) as parked:
+            with self.assertRaises(api_writer.WriterUnavailable) as refusal:
+                writer._await_startup_join(P)
+            parked.assert_called_once()
+        self.assertEqual(refusal.exception.reason, 'stopped')
+
     def test_join_ticket_outcomes(self):
         entered, release, pause = self.block()
         writer = self.join_writer(join=pause)
