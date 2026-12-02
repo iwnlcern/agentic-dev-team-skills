@@ -2924,6 +2924,38 @@ class JoinTests(ProjectWriterFixture):
             parked.assert_called_once()
         self.assertEqual(refusal.exception.reason, 'stopped')
 
+    def test_join_released_during_bound_stop_answers_stopped(self):
+        join = mock.Mock()
+        writer = self.join_writer(join=join)
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        stopping = threading.Event()
+        writer.bind_service_owner(None, epoch)
+        writer.bind_store_arm(mock.Mock(), None, stopping.is_set, None)
+        read = writer.read_catalogue
+
+        def read_while_stopping(fn):
+            stopping.set()
+            return read(fn)
+
+        with mock.patch.object(writer, 'read_catalogue', side_effect=read_while_stopping) as eligibility:
+            ticket = writer.join_project(P)
+            self.wait_join(ticket, 'stopped')
+            eligibility.assert_called_once()
+        self.assertFalse(writer._admission_closed())
+        self.assertTrue(stopping.is_set())
+        join.assert_not_called()
+
+    def test_request_during_bound_stop_refused_stopped(self):
+        writer = self.join_writer()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        writer.bind_store_arm(None, None, lambda: True, None)
+        self.assertFalse(writer._admission_closed())
+
+        with self.assertRaises(api_writer.WriterUnavailable) as refusal:
+            writer.ledger_file(P)
+        self.assertEqual(refusal.exception.reason, 'stopped')
+
     def test_join_ticket_outcomes(self):
         entered, release, pause = self.block()
         writer = self.join_writer(join=pause)

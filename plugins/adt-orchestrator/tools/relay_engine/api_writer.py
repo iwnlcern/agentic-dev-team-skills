@@ -686,7 +686,7 @@ class StoreWriter:
         return self._stop_pending is not None and self._stop_pending()
 
     def _require_running(self):
-        if self._admission_closed():
+        if self._admission_closed() or self._service_stopping():
             raise WriterUnavailable('stopped')
         if self._closed or self._worker is None:
             if self._checkpoint_only:
@@ -1066,7 +1066,8 @@ class StoreWriter:
             self._local.active = False
 
     def _join_stopped(self):
-        return self._closed or self._admission_closed() or self._stop_deadline.at() is not None
+        return (self._closed or self._admission_closed() or self._stop_deadline.at() is not None
+                or self._service_stopping())
 
     def _join_outcome(self, token):
         if self._join_stopped() or self._stop_epochs.get(token.project_id, 0) != token.stop_epoch:
