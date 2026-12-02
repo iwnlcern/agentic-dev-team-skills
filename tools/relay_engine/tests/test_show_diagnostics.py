@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from relay_engine import cli, client, errors
 from relay_engine.tests.test_identity_matrix import RunningDaemon, cid_did, DRAFT
@@ -418,3 +418,48 @@ class TestItem11Fold(TestItem11Diagnostics):
                                              '--key', 'k', '--root', str(self.root), env=env)
         self.assertNotEqual(self.code(stderr), 'E-FILE-MISSING', stderr)
         self.assertNotIn('unexpected error', stderr)
+
+
+class TestTimeoutDiagnostics(unittest.TestCase):
+    def _status(self, connection):
+        record = {"version": 1, "state": "ready", "socket": "/unused-test-socket"}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(client, "discover_root", return_value="/unused-test-root"), \
+                patch.object(client, "_daemon_record", return_value=record), \
+                patch.object(client.socket, "socket", return_value=connection), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = cli.main(["status", "--root", "/unused-test-root", "--timeout", "1"])
+        self.assertEqual(out.getvalue(), "")
+        return result, err.getvalue()
+
+    def test_timeout_exit_codes_and_explanations(self):
+        for stage, label, exit_code in (
+            ("connect", "E-REQUEST-NOT-SENT", 3),
+            ("sendall", "E-REQUEST-NOT-SENT", 3),
+            ("recv", "E-REQUEST-UNANSWERED", 4),
+        ):
+            with self.subTest(stage=stage):
+                connection = Mock()
+                getattr(connection, stage).side_effect = TimeoutError("scripted deadline")
+                rc, err = self._status(connection)
+                self.assertEqual(rc, exit_code, err)
+                self.assertEqual(err.splitlines()[0], label)
+                self.assertIn("cause:", err)
+                self.assertIn("remedy:", err)
+                self.assertNotIn("unexpected error", err)
+                if stage == "recv":
+                    self.assertIn("unknown", err)
+                    self.assertIn(
+                        "remedy: before retrying, check whether it took effect; "
+                        "sending the same draft again replays it rather than filing it twice", err)
+                    self.assertNotIn("INDEX.md", err)
+                    self.assertNotIn("submission key", err)
+                    connection.sendall.assert_called_once()
+
+    def test_other_failures_keep_unexpected_error(self):
+        connection = Mock()
+        connection.recv.return_value = client.encode_frame([])
+        rc, err = self._status(connection)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("unexpected error", err)
+        self.assertNotIn("E-REQUEST-", err)

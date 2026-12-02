@@ -442,6 +442,14 @@ E-REPO-UNKNOWN [integrity]
   cause: line {line}: REPO {value} names no repository of this project
   remedy: name a repository this project has registered, by its name; a path or a URL is not a name
   explanation: REPO names the repository a go-ahead is for, among the sender's own project's repositories
+E-REQUEST-NOT-SENT [client]
+  cause: the service did not receive the full request in time, so nothing was applied
+  remedy: run the command again
+  explanation: the deadline passed before the request was fully sent
+E-REQUEST-UNANSWERED [client]
+  cause: the request was sent but no answer came in time, so its outcome is unknown
+  remedy: before retrying, check whether it took effect; sending the same draft again replays it rather than filing it twice
+  explanation: the deadline passed after the request was fully sent, so its outcome is unknown
 E-RESOLVE-NOT-RAISER [integrity]
   cause: line {line}: finding {value} was raised by another seat, and you do not hold the orchestrator-planner role
   remedy: ask the seat that raised the finding, or the orchestrator planner, to resolve it

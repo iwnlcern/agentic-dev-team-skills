@@ -178,6 +178,7 @@ def _daemon_record(root_name):
 def _roundtrip(socket_name, request_value, timeout=10.0):
     connection = socket.socket(socket.AF_UNIX)
     deadline = time.monotonic() + timeout
+    sent = False
 
     def remaining():
         value = deadline - time.monotonic()
@@ -191,6 +192,7 @@ def _roundtrip(socket_name, request_value, timeout=10.0):
         frame = encode_frame(request_value)
         connection.settimeout(remaining())
         connection.sendall(frame)
+        sent = True
         decoder = FrameDecoder()
         while True:
             connection.settimeout(remaining())
@@ -202,6 +204,10 @@ def _roundtrip(socket_name, request_value, timeout=10.0):
                 response = json.loads(frames[0].decode("utf-8"))
                 remaining()
                 return response
+    except TimeoutError as exc:
+        # A completed send says nothing about whether the peer accepted it.
+        code = "E-REQUEST-UNANSWERED" if sent else "E-REQUEST-NOT-SENT"
+        raise RemoteError(errors.error_for(code).as_dict()) from exc
     finally:
         connection.close()
 

@@ -170,6 +170,7 @@ _CODE_VALUES = {
     "E-KEY-MISMATCH", "E-ID-COLLISION", "E-SUPERSEDED",
     "E-PATH-ESCAPE", "E-HEADER", "E-ENVELOPE", "E-DRAFT-SHAPE",
     "E-REPLAY-MISMATCH", "E-STORAGE", "E-DAEMON-DOWN", "E-NO-ROOT",
+    "E-REQUEST-NOT-SENT", "E-REQUEST-UNANSWERED",
     "E-VERSION-MISMATCH",
     "no-top-seat", "seat-occupied", "commission-conflict", "commission-late",
     "run-id-mismatch", "run-id-uninitialized", "run-id-invalid",

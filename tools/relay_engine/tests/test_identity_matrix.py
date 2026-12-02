@@ -952,5 +952,88 @@ class TestIdentityMatrix(unittest.TestCase):
                 self.assertNotIn("bad", stderr.getvalue())
 
 
+class TestRequestDeadline(unittest.TestCase):
+    """Exercise the real client request path over scripted local socket stages."""
+
+    def _run_request(self, connection):
+        record = {"version": 1, "state": "ready", "socket": "/unused-test-socket"}
+        with mock.patch.object(client, "_daemon_record", return_value=record), \
+                mock.patch.object(client.socket, "socket", return_value=connection) as dial:
+            try:
+                return client.request("/unused-test-root", "status", {}, timeout=1, cid={})
+            finally:
+                dial.assert_called_once()
+                connection.close.assert_called_once()
+
+    def test_timeout_before_send_is_not_sent(self):
+        for stage in ("connect", "sendall"):
+            with self.subTest(stage=stage):
+                connection = mock.Mock()
+                getattr(connection, stage).side_effect = TimeoutError("scripted deadline")
+                with self.assertRaises(client.RemoteError) as raised:
+                    self._run_request(connection)
+                self.assertEqual(raised.exception.code, "E-REQUEST-NOT-SENT")
+                self.assertEqual(raised.exception.cls, "client")
+                self.assertEqual(connection.sendall.call_count, int(stage == "sendall"))
+                connection.recv.assert_not_called()
+
+    def test_timeout_after_send_is_unanswered(self):
+        for service_reads in (True, False):
+            with self.subTest(service_reads=service_reads):
+                connection = mock.Mock()
+                read_requests = []
+
+                def read_then_wait(_maximum):
+                    if service_reads:
+                        frame = connection.sendall.call_args.args[0]
+                        message, = client.FrameDecoder().feed(frame)
+                        read_requests.append(json.loads(message))
+                    raise TimeoutError("scripted deadline")
+
+                connection.recv.side_effect = read_then_wait
+                with self.assertRaises(client.RemoteError) as raised:
+                    self._run_request(connection)
+                self.assertEqual(raised.exception.code, "E-REQUEST-UNANSWERED")
+                self.assertEqual(raised.exception.cls, "client")
+                self.assertIn("unknown", raised.exception.cause)
+                self.assertEqual(
+                    raised.exception.remedy,
+                    "before retrying, check whether it took effect; "
+                    "sending the same draft again replays it rather than filing it twice",
+                )
+                connection.sendall.assert_called_once()
+                connection.recv.assert_called_once()
+                self.assertEqual([req["op"] for req in read_requests],
+                                 ["status"] if service_reads else [])
+
+    def test_deadline_at_final_check_is_unanswered(self):
+        connection = mock.Mock()
+
+        def reply(_maximum):
+            message, = client.FrameDecoder().feed(connection.sendall.call_args.args[0])
+            request = json.loads(message)
+            return client.encode_frame({"v": 1, "id": request["id"], "ok": True, "result": {}})
+
+        connection.recv.side_effect = reply
+        with mock.patch.object(client.time, "monotonic", side_effect=(100, 100, 100, 100, 101)):
+            with self.assertRaises(client.RemoteError) as raised:
+                self._run_request(connection)
+        self.assertEqual(raised.exception.code, "E-REQUEST-UNANSWERED")
+        self.assertEqual([call.args[0] for call in connection.settimeout.call_args_list],
+                         [1, 1, 1])
+        connection.sendall.assert_called_once()
+        connection.recv.assert_called_once()
+
+    def test_partial_response_is_unanswered(self):
+        connection = mock.Mock()
+        complete = client.encode_frame({"v": 1, "id": "ignored", "ok": True, "result": {}})
+        connection.recv.side_effect = [complete[:len(complete)//2], TimeoutError("scripted deadline")]
+        with self.assertRaises(client.RemoteError) as raised:
+            self._run_request(connection)
+        self.assertEqual(raised.exception.code, "E-REQUEST-UNANSWERED")
+        connection.sendall.assert_called_once()
+        self.assertEqual(connection.recv.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
