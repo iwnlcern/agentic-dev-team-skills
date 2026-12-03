@@ -16,13 +16,12 @@ from dataclasses import dataclass, replace
 import hashlib
 import os
 from pathlib import Path
-import pwd
 import re
 import secrets
 import sqlite3
 from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
-from relay_engine import addresses, approvals
+from relay_engine import account_paths, addresses, approvals
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine import errors
 from relay_engine import header
@@ -255,7 +254,7 @@ def new_uuid7(now_ms, last=None):
 
 def _home():
     """The engine user's home from the password database, not $HOME (R8)."""
-    return os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    return account_paths.account_home()
 
 
 class _Lines:

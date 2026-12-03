@@ -27,6 +27,7 @@ assert ENGINE_SET == (
     "relay",
     "relay_engine/README.md",
     "relay_engine/__init__.py",
+    "relay_engine/account_paths.py",
     "relay_engine/addresses.py",
     "relay_engine/adt_cli.py",
     "relay_engine/api_bridge.py",
