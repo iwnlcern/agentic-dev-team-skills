@@ -493,7 +493,7 @@ class _FolderRules:
 
     def match(self, value: str, *, home: str | None, cwd: str | None,
               content_reader: bool = False, resolve: Callable[[str], str] | None = None) -> Match | None:
-        if not self.folders or not value:
+        if not self.folders or not value or "\x00" in value:
             return None
         prefix = _HOME_PREFIX.match(value)
         if prefix:
@@ -512,7 +512,11 @@ class _FolderRules:
         if not os.path.isabs(candidate):
             candidate = os.path.join(cwd, candidate)
         # A resolver must see the anchored spelling, including parent components.
-        parts = _components(resolve(candidate) if resolve is not None else os.path.normpath(candidate))
+        try:
+            resolved = resolve(candidate) if resolve is not None else os.path.normpath(candidate)
+        except (OSError, ValueError):
+            resolved = os.path.normpath(candidate)
+        parts = _components(resolved)
         if any(_exact_prefix(exemption, parts) for exemption in self.exceptions):
             return None
         for supplied, folder in self.folders:
@@ -522,6 +526,15 @@ class _FolderRules:
                     and not any(_exact_prefix(exemption, folder) for exemption in self.exceptions)):
                 return Match("key-file-read", path=supplied)
         return None
+
+    def match_word(self, word: str, *, home: str | None, cwd: str | None) -> Match | None:
+        if not self.folders:
+            return None
+        match = self.match(word.removeprefix("@"), home=home, cwd=cwd)
+        if match is not None or "=" not in word:
+            return match
+        value = word.partition("=")[2].removeprefix("@")
+        return self.match(value, home=home, cwd=cwd)
 
 
 def _launch_page_match(value: str, bases: Sequence[str], home: str | None,
@@ -1032,7 +1045,7 @@ def _shell(text: str, paths: Sequence[str], depth: int = 0,
                 matches.append(Match('key-file-read', path=key))
             else:
                 folder = next((found for item in segment[1:]
-                               if (found := folder_rules.match(item, home=home, cwd=segment_cwd))), None)
+                               if (found := folder_rules.match_word(item, home=home, cwd=segment_cwd))), None)
                 if folder or match:
                     matches.append(folder or match)
             piped = None

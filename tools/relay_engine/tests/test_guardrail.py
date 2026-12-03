@@ -1051,3 +1051,44 @@ class TestRefusedFolders(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_denied(self.classify("Read", {"path": path}, **roles), folder)
         self.assertIsNone(self.classify("Read", {"path": self.OWN + "/k.key"}, **roles))
+
+    def test_refused_folder_value_never_raises(self):
+        def checked(inputs, resolver, tool="Read"):
+            context = g.ClassifierContext(None, (), (), (), {}, resolver)
+            try:
+                return self.classify(tool, inputs, refused_folders=(self.SEAL,), context=context, cwd="/w")
+            except (OSError, ValueError) as error:
+                self.fail(f"folder classification raised {type(error).__name__}: {error}")
+
+        with self.subTest(value="non-path"):
+            self.assertIsNone(checked({"file_path": "/w/a.txt", "content": "x\x00y"}, os.path.realpath, "Write"))
+
+        for kind in (OSError, ValueError):
+            def unavailable(path):
+                raise kind("fixture resolver unavailable")
+
+            for path, refused in (("/h/seal/child/../x", True), ("/w/a", False)):
+                with self.subTest(error=kind.__name__, path=path):
+                    match = checked({"path": path}, unavailable)
+                    if refused:
+                        self.assert_denied(match, self.SEAL)
+                    else:
+                        self.assertIsNone(match)
+
+    def test_refused_folder_shell_option_value(self):
+        roles = dict(refused_folders=(self.SEAL, self.KEYS), refused_folder_exceptions=(self.OWN,))
+        for command, folder in (
+            ("fixture --key=/h/.adt/projects/P1/keys/S2/k.key", self.KEYS),
+            ("fixture --file=/h/seal/x", self.SEAL),
+            ("fixture -F field=@/h/seal/x", self.SEAL),
+            ("fixture @/h/seal/x", self.SEAL),
+            ("fixture --key=" + self.OWN + "/k.key", None),
+            ("fixture --file=/h/sealed/x", None),
+            ("fixture field=label=/h/seal/x", None),
+        ):
+            with self.subTest(command=command):
+                match = self.classify("Bash", {"command": command}, cwd="/w", **roles)
+                if folder is not None:
+                    self.assert_denied(match, folder)
+                else:
+                    self.assertIsNone(match)
