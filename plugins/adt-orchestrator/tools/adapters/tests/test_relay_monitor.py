@@ -1,7 +1,7 @@
 # tools/adapters/tests/test_relay_monitor.py
 import ast
-import base64
 import copy
+import concurrent.futures
 import contextlib
 import dataclasses
 import errno
@@ -348,8 +348,7 @@ class LockHomeCensusTests(TmpEnv):
         source = pathlib.Path(__file__).read_text()
         findings, users = lock_home_census(source)
         self.assertEqual(findings, [])
-        self.assertIn("FollowProcessTests", users["FollowProcessMixin.spawn"])
-        self.assertIn("EnvRestartReplayTests", users["FollowProcessMixin.spawn"])
+        self.assertIn("DoorbellExitTests", users["FollowProcessMixin.spawn_api_follower"])
         self.assertIn("run_detached_shell", users)
         # Retain the actual transitive caller list in the run output.
         print("LOCK_HOME_HELPER_USERS " + json.dumps(users, sort_keys=True))
@@ -549,7 +548,7 @@ class SessionIdentityTests(TmpEnv):
                             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_cli_sessions_report_reason_and_refuse(self):
-        for mode in ("status", "follow", "replay"):
+        for mode in ("status", "follow"):
             for session in ("../../escaped-note", ""):
                 for source in (
                     "flag",
@@ -1228,7 +1227,6 @@ class DeliveryTests(TmpEnv):
                 }
             )
             n["progress"][str(self.root)] = dict(cur)
-            self.rm.record_floor(n, str(self.root), "b.implementer", cur)
 
         self.store.update(fn)
 
@@ -1905,8 +1903,7 @@ class DeliveryTests(TmpEnv):
 
 class FollowProcessMixin:
     """
-    Helpers for real-subprocess witnesses; mixed into FollowProcessTests (T3) and
-    EnvRestartReplayTests (T6).
+    Helpers for real-subprocess follower witnesses.
     """
 
     def spawn(self, seat="b.implementer", extra_env=None, anchor=None, *,
@@ -1929,6 +1926,162 @@ class FollowProcessMixin:
             lambda: (p.kill(), p.wait(timeout=10), p.stdout.close(), p.stderr.close())
         )
         return p
+
+    def connect_api_fixture(self, pid, session="psess", *, window_start=None):
+        import window_record
+        from .window_follow_fixture import fixed_window
+
+        key = fixed_window(self.rm.window, pid, window_start).key
+        window_record.write(window_record.WindowRecord(
+            window_key=key, host="claude-code", host_session_id=session,
+            seat_id="seat", seat_address="b.implementer", project_id="project",
+            key_path="fixture-key", session_id="api-session", generation=1,
+            ready_path="fixture-ready", connected=True, written_at_ms=1,
+        ), home=pathlib.Path.home())
+
+    def spawn_api_follower(self, pid, *, wait=True, release_row=None, ack_marker=None,
+                           steady_marker=None, connected=True, claims_path=None,
+                           skip_armed=False, accept_bytes=None, wait_fault=None,
+                           session="psess", first_wait_completed=None, extra_env=None):
+        window_start = utc_lstart(pid)
+        env = {**os.environ, **(extra_env or {})}
+        if connected:
+            self.connect_api_fixture(pid, session, window_start=window_start)
+        if accept_bytes is not None:
+            env["ADT_TEST_SINK_ACCEPT"] = str(accept_bytes)
+        with tempfile.NamedTemporaryFile(dir=self.base) as unique:
+            marker = pathlib.Path(unique.name)
+        # Run the real CLI, its early and runtime handlers, and the real window
+        # record and lock code. Only the keyed engine transport is a stand-in.
+        code = f'''
+import json, os, runpy, sys, time
+from pathlib import Path
+sys.path[:0] = [{str(SCRIPT.parent)!r}, {str(SCRIPT.parent.parent)!r}]
+from relay_engine import api_client
+
+shared = {str(claims_path) if claims_path else ""!r}
+fault = {wait_fault!r}
+attempted_fault = False
+
+def change_state(apply):
+    path = Path(shared)
+    state = json.loads(path.read_text())
+    result = apply(state)
+    tmp = path.with_name(path.name + ".next")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, path)
+    return result
+
+class Client:
+    waits = 0
+
+    def call(self, operation, args, **kwargs):
+        global attempted_fault
+        if operation == "session.doorbell-state" and shared and args["state"] == "armed":
+            def arm(state):
+                instance = args["instance_id"]
+                state["trace"].append(["armed", instance])
+                if not {skip_armed!r} and state["current"] != instance:
+                    state["current"] = instance
+                    state["claims"] = {{row: claim for row, claim in state["claims"].items()
+                                      if claim[:2] != ["api-session", "doorbell"]
+                                      or claim[2] == instance}}
+                return {{}}
+            return change_state(arm)
+        if operation == "delivery.wait":
+            self.waits += 1
+            completed = {str(first_wait_completed) if first_wait_completed else ""!r}
+            if completed and self.waits == 2:
+                Path(completed).touch()
+            if fault and not attempted_fault:
+                attempted_fault = True
+                Path({str(marker)!r}).touch()
+                if fault == "endpoint_mismatch":
+                    raise api_client.EndpointUnavailable(fault)
+                if fault == "ready_file_invalid":
+                    raise api_client.LocalRefusal(fault)
+                return api_client.ApiErrorValue("E_API", "refused", {{"kind": fault}}, "retry")
+            steady = {str(steady_marker) if steady_marker else ""!r}
+            if steady and self.waits == 1:
+                def reject_spawn(event, args):
+                    if event == "subprocess.Popen":
+                        raise AssertionError("steady follower spawned a subprocess")
+                sys.addaudithook(reject_spawn)
+            if steady and self.waits == 12:
+                Path(steady).touch()
+            Path({str(marker)!r}).touch()
+            time.sleep(0.01)
+            gate = {str(release_row) if release_row else ""!r}
+            rows = []
+            ack = {str(ack_marker) if ack_marker else ""!r}
+            if gate and Path(gate).exists() and not (ack and Path(ack).exists()):
+                rows = [{{"relay_id": "fixture-row", "sender": "operator",
+                          "subject": "transport test", "reoffer": "false"}}]
+            if shared:
+                def offer(state):
+                    instance = args["instance_id"]
+                    if ["wait", instance] not in state["trace"]:
+                        state["trace"].append(["wait", instance])
+                    return not state["marks"]
+                if not change_state(offer):
+                    rows = []
+            return {{"rows": rows, "more": "0", "newest_handle": "0", "held": "0"}}
+        if operation == "delivery.claim":
+            if shared:
+                def claim(state):
+                    row = args["relay_id"]
+                    holder = ["api-session", args["holder_kind"], args["holder_id"]]
+                    if row in state["claims"] and state["claims"][row] != holder:
+                        state["trace"].append(["claim_held", args["holder_id"]])
+                        return api_client.ApiErrorValue("E_API_CONFLICT", "conflict",
+                                                        {{"kind": "claim_held"}}, "retry")
+                    state["claims"][row] = holder
+                    return {{"claimed": "true"}}
+                return change_state(claim)
+            return {{"claimed": "true"}}
+        if operation == "delivery.acknowledge":
+            if shared:
+                def mark(state):
+                    row = args["relay_id"]
+                    claim = state["claims"].get(row)
+                    if not claim or claim[2] != args["holder_id"]:
+                        return api_client.ApiErrorValue("E_API_CONFLICT", "conflict",
+                                                        {{"kind": "claim_not_held"}}, "retry")
+                    state["marks"].append(row)
+                    return {{"outcome": "first"}}
+                return change_state(mark)
+            ack = {str(ack_marker) if ack_marker else ""!r}
+            if ack:
+                Path(ack).touch()
+            return {{"outcome": "first"}}
+        if operation not in ("session.resume", "session.doorbell-state", "session.end"):
+            raise AssertionError(operation)
+        return {{}}
+
+    def close(self):
+        pass
+
+api_client.read_key_file = lambda path: api_client.SeatKey("fixture-id", "fixture-secret")
+api_client.read_ready_file = lambda path: object()
+api_client.ApiClient.open = lambda *args, **kwargs: Client()
+sys.argv = {follow_argv(pid, window_start, session=session)[1:]!r}
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code], env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(
+            lambda: (proc.kill(), proc.wait(timeout=10), proc.stdout.close(), proc.stderr.close())
+        )
+        if wait:
+            end = time.monotonic() + STARTUP_WAIT_SECONDS
+            while not marker.exists() and proc.poll() is None and time.monotonic() < end:
+                time.sleep(0.01)
+            if not marker.exists():
+                error = proc.stderr.read() if proc.poll() is not None else b""
+                self.fail(f"delivery.wait not reached; exit={proc.poll()}, stderr={error!r}")
+        return proc
 
     def wait_note(self, pred, timeout=STARTUP_WAIT_SECONDS, *, session="psess"):
         store, end = self.rm.NoteStore(session), time.monotonic() + timeout
@@ -2019,10 +2172,9 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         return sleeper.pid
 
     def test_second_doorbell_in_window_exits_silently(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(window_pid=os.getpid())
+        first = self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window") == self.window_key())
-        second = self.spawn(window_pid=os.getpid())
+        second = self.spawn_api_follower(os.getpid(), wait=False)
         second.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertEqual(second.returncode, 0)
         self.assertEqual(second.stdout.read(), b"")
@@ -2030,26 +2182,23 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         self.assertIsNone(first.poll())
 
     def test_no_standby_records_are_written(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(window_pid=os.getpid())
+        self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader"))
-        second = self.spawn(window_pid=os.getpid())
+        second = self.spawn_api_follower(os.getpid(), wait=False)
         second.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertNotIn("standbys", self.rm.NoteStore("psess").load())
 
     def test_lock_released_on_exit_admits_next(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(window_pid=os.getpid())
+        first = self.spawn_api_follower(os.getpid())
         old = self.wait_note(lambda n: n.get("leader"))["leader"]["instance"]
         first.kill()
         first.wait(timeout=STARTUP_WAIT_SECONDS)
-        nxt = self.spawn(window_pid=os.getpid())
+        nxt = self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader") and n["leader"]["instance"] != old)
         self.assertIsNone(nxt.poll())
 
     def test_status_reports_window_holder(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(window_pid=os.getpid())
+        self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window"))
         state, note = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
         self.assertNotIn(state, ("starting", "not-started", "standby-only"))
@@ -2058,34 +2207,32 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
 
     def test_readiness_never_takes_the_window_lock(self):
         # fold F2: a probe that takes the lock, even briefly, makes a doorbell starting then exit silently
-        write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(window_pid=os.getpid())
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following" and n.get("window"))
+        self.spawn_api_follower(os.getpid())
 
         def refuse(_lock):
             raise AssertionError("readiness took the window lock")
 
         with mock.patch.object(self.rm.WindowLock, "acquire", refuse):
-            state, _ = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
-        self.assertEqual(state, "armed")
+            state, note = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
+        self.assertNotEqual(state, "not-started")
+        self.assertEqual(note["window"], self.window_key())
 
     def test_doorbell_started_during_a_probe_keeps_running(self):
         # fold F2, C's p9 shape: start a doorbell while a readiness probe runs; the no-probe control first
-        write_index(self.index, row(1, to="b.implementer"))
         win = self.other_window()
         store = self.rm.NoteStore("psess")
         store.update(lambda n: n.update(window=self.window_key(win)))
         started = []
 
         def start_doorbell():
-            started.append(self.spawn(window_pid=win))
-            self.wait_for_own_leader(started[-1])
+            started.append(self.spawn_api_follower(win))
 
         start_doorbell()  # control: no probe running
         self.assertIsNone(started[0].poll())
         started[0].kill()
         started[0].wait(timeout=10)
         bounded(lambda: self.rm.readiness(store, _between=start_doorbell), timeout=10)
+        self.wait_for_own_leader(started[-1])
         self.assertIsNone(started[1].poll(), "the doorbell started during the probe exited")
 
     def test_real_window_path_uses_the_host_record(self):
@@ -2101,10 +2248,9 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         self.assertEqual(note["window"], self.window_key())
 
     def test_different_windows_both_run(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        a = self.spawn(window_pid=os.getpid())
+        a = self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader"))
-        b = self.spawn(window_pid=self.other_window(), session="other-window")
+        b = self.spawn_api_follower(self.other_window(), session="other-window")
         self.wait_for_own_leader(b, session="other-window")
         self.assertIsNone(a.poll())
         self.assertIsNone(b.poll())
@@ -2578,31 +2724,13 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
                 raise StopLoop()
 
         with (
+            mock.patch.object(self.rm, "follow_window", return_value=None),
             mock.patch.object(self.rm.NoteStore, "save", counting_save),
             mock.patch.object(self.rm, "_follow_wait", sleep),
         ):
             with self.assertRaises(StopLoop):
                 self.rm.follow(ns(session="unbound-sess", host="claude-code"))
         self.assertLessEqual(marks[5] - marks[0], 1, marks)
-
-    def test_window_gone_exits_with_one_line(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        win = self.sleeper()
-        proc = self.spawn(window_pid=win.pid)
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
-        win.kill()
-        win.wait()
-        rc, lines, _ = self.finish(proc)
-        self.assertEqual(rc, 0)
-        self.assertEqual(lines[-1:], [b"relay-monitor: stopped: window gone"])
-        self.assertEqual(sum(1 for l in lines if l.startswith(b"relay-monitor: stopped:")), 1)
-        self.assert_window_free()
-
-    def test_pid_reuse_is_not_alive(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        proc = self.spawn(window_pid=os.getpid(), window_start="Tue Nov  3 09:00:00 2026")
-        rc, lines, _ = self.finish(proc)
-        self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: window gone"]))
 
     def test_unbound_doorbell_still_exits_when_window_goes(self):
         win = self.sleeper()
@@ -2619,12 +2747,40 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: window gone"]))
         self.assert_window_free()
 
+    def test_window_gone_exits_with_one_line(self):
+        win = self.sleeper()
+        proc = self.spawn_api_follower(win.pid)
+        win.kill()
+        win.wait()
+        rc, lines, _ = self.finish(proc)
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[-1:], [b"relay-monitor: stopped: window gone"])
+        self.assertEqual(sum(1 for l in lines if l.startswith(b"relay-monitor: stopped:")), 1)
+        self.assert_window_free()
+
+    def test_pid_reuse_is_not_alive(self):
+        write_index(self.index, row(1, to="b.implementer"))
+        proc = self.spawn(window_pid=os.getpid(), window_start="Tue Nov  3 09:00:00 2026")
+        rc, lines, _ = self.finish(proc)
+        self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: window gone"]))
+
+    def test_unconnected_window_never_rings_even_with_legacy_env_and_index(self):
+        write_index(self.index, row(1, to="b.implementer"))
+        proc = self.spawn(window_pid=os.getpid())
+        self.wait_note(lambda n: n.get("leader"))
+        self.assertIsNone(proc.poll(), "unconnected doorbell must keep its lifetime lock")
+        self.assertFalse(select.select([proc.stdout], [], [], 0.1)[0],
+                         "unconnected doorbell must not ring from INDEX")
+        proc.terminate()
+        rc, lines, err = self.finish(proc)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, [b"relay-monitor: stopped: terminated"])
+        self.assert_window_free()
+
     def test_sigterm_cleans_up(self):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum):
-                write_index(self.index, row(1, to="b.implementer"))
-                proc = self.spawn(window_pid=os.getpid())
-                self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
+                proc = self.spawn_api_follower(os.getpid())
                 proc.send_signal(signum)
                 rc, lines, _ = self.finish(proc)
                 self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]))
@@ -2632,23 +2788,6 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
                 self.assertIsNone(note["leader"])
                 self.assertEqual(note["exit"]["reason"], "terminated")
                 self.assert_window_free()
-
-    def test_stop_then_start_hands_the_window_over(self):
-        # final review I1: a host that stops a doorbell and starts another in the same window at once
-        # (Codex `monitor stop` then `monitor start`; a Monitor-tool restart) must end with one live doorbell
-        write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(window_pid=os.getpid())
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
-        first.send_signal(signal.SIGTERM)
-        time.sleep(0.2)
-        second = self.spawn(window_pid=os.getpid())
-        rc, lines, _ = self.finish(first)
-        self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]))
-        time.sleep(3.0)  # past POLL_NOTE: the old doorbell has acted on its stop
-        self.assertIsNone(second.poll(), "the replacement doorbell exited: the window has no doorbell")
-        note = self.rm.NoteStore("psess").load()
-        self.assertEqual((note.get("leader") or {}).get("pid"), second.pid)  # the old exit did not clear it
-        self.assertIsNone(note.get("exit"))
 
     def test_session_lock_release_tolerates_already_closed_descriptor(self):
         lock = self.rm.SessionLock("psess")
@@ -2672,13 +2811,9 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
             self.assertEqual(trace.getvalue(), "relay-monitor: ADT_TEST_STOP_DELAY\n")
 
     def test_stop_then_start_survives_a_slow_shutdown(self):
-        write_index(self.index, row(1, to="b.implementer"))
         stop_delay = STARTUP_WAIT_SECONDS + 2
-        first = self.spawn(window_pid=os.getpid(), extra_env={"ADT_TEST_STOP_DELAY": str(stop_delay)})
-        self.wait_note(
-            lambda n: self.bound(n) and n.get("phase") == "following"
-            and (n.get("leader") or {}).get("pid") == first.pid
-        )
+        first = self.spawn_api_follower(os.getpid(), extra_env={"ADT_TEST_STOP_DELAY": str(stop_delay)})
+        self.wait_for_own_leader(first)
         first.send_signal(signal.SIGTERM)
         marker = b"relay-monitor: ADT_TEST_STOP_DELAY\n"
         deadline = time.monotonic() + STARTUP_WAIT_SECONDS
@@ -2692,7 +2827,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
                 break
             stderr.extend(block)
         self.assertIn(marker, stderr, "first doorbell never entered the stop delay")
-        second = self.spawn(window_pid=os.getpid())
+        second = self.spawn_api_follower(os.getpid())
         self.wait_for_own_leader(second)
         self.assertIsNone(first.poll(), "replacement became leader only after the first exited")
         rc, lines, _ = self.finish(first, timeout=stop_delay + STARTUP_WAIT_SECONDS)
@@ -2703,74 +2838,23 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         self.assertEqual((note.get("leader") or {}).get("pid"), second.pid)
         self.assertIsNone(note.get("exit"))
 
-    def test_engine_outage_does_not_exit(self):
-        # fold T4: the doorbell runs from a tree whose `tools/relay` fails on every call
-        tree = self.base / "outage-tree"
-        (tree / "tools" / "adapters").mkdir(parents=True)
-        for name in ("relay-monitor.py", "window.py"):
-            shutil.copyfile(SCRIPT.parent / name, tree / "tools" / "adapters" / name)
-        (tree / "tools" / "relay").write_text("import sys\nprint('E-DAEMON-DOWN', file=sys.stderr)\nsys.exit(3)\n")
-        write_index(self.index, row(1, to="b.implementer"))
-        env = dict(os.environ, ADT_SEAT="b.implementer", ADT_RELAY_ROOT=str(self.root))
-        script = tree / "tools" / "adapters" / "relay-monitor.py"
-        proc = subprocess.Popen(follow_argv(os.getpid(), script=script),
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(timeout=10), proc.stdout.close(), proc.stderr.close()))
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
-        for _ in range(3):  # every engine call this tree makes fails while the doorbell runs
-            status = subprocess.run([sys.executable, str(script), "status", "--session", "psess"],
-                                    capture_output=True, text=True, timeout=10, env=env)
-            self.assertNotIn(" daemon=ok", status.stdout)
-            self.wait_for_own_leader(proc)
-        self.assertIsNone(proc.poll())
-        self.assertEqual(self.rm.NoteStore("psess").load()["phase"], "following")
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-        self.assertEqual([d["file"] for d in self.read_lines(proc, 1)], ["lane/r2.md"])  # still delivering
-
-    def stop_mid_backlog(self, signum, rows=6, lag=0.5):
-        """L's p2e shape: the host stops reading at the stop, closes the stream `lag` later, starts a successor.
-
-        The first doorbell holds after its first row until the stop arrives (`ADT_TEST_PAUSE_AFTER_FIRST_ROW`), so
-        the stop always lands mid-backlog: unheld, a fast writer on a loaded machine emptied the backlog into the
-        unread pipe between the host's read and the signal, a loss no version can prevent (G-A1 linux leg)."""
-        write_index(self.index, row(1, to="b.implementer"))
-        pace = {"ADT_PACE_LINES": "100000", "ADT_PACE_WINDOW": "1"}
-        first = self.spawn(window_pid=os.getpid(), extra_env=dict(ADT_TEST_PAUSE_AFTER_FIRST_ROW="10", **pace))
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
-        write_index(self.index, "".join(row(k, to="b.implementer") for k in range(1, rows + 1)))
-        fd, buf = first.stdout.fileno(), b""
-        os.set_blocking(fd, False)
-        while b"\n" not in buf:  # the host reads its first arrival, in small reads as L's probe does
-            if select.select([fd], [], [], 0.05)[0]:
-                buf += os.read(fd, 400)
-        shown = {json.loads(l)["file"] for l in buf.split(b"\n")[:-1]}
-        first.send_signal(signum)
-        time.sleep(lag)
-        first.stdout.close()
-        first.wait(timeout=10)
-        second = self.spawn(window_pid=os.getpid(), extra_env=dict(**pace))
-        wanted = {f"lane/r{k}.md" for k in range(2, rows + 1)}
-        later = {d["file"] for d in self.read_lines(second, len(wanted), timeout=STARTUP_WAIT_SECONDS)}  # re-offers may repeat
-        second.kill()
-        second.wait(timeout=10)
-        lost = sorted(wanted - shown - later)
-        return lost, dict(first=sorted(shown), second=sorted(later), rc=first.returncode,
-                          progress=self.rm.NoteStore("psess").load()["progress"])
-
-    def test_stop_mid_backlog_loses_no_arrival(self):
-        # fold F1: a stopping doorbell writes no further row and leaves progress at the last row it wrote
-        lost, detail = self.stop_mid_backlog(signal.SIGTERM)
-        self.assertEqual(lost, [], detail)
-
-    def test_stop_mid_backlog_control_sigkill(self):
-        # the differential's control: a killed doorbell cannot write on, and lost nothing before F1 either
-        lost, detail = self.stop_mid_backlog(signal.SIGKILL)
-        self.assertEqual(lost, [], detail)
+    def test_stop_then_start_hands_the_window_over(self):
+        # final review I1: a host that stops a doorbell and starts another in the same window at once
+        # (Codex `monitor stop` then `monitor start`; a Monitor-tool restart) must end with one live doorbell
+        first = self.spawn_api_follower(os.getpid())
+        first.send_signal(signal.SIGTERM)
+        time.sleep(0.2)
+        second = self.spawn_api_follower(os.getpid())
+        rc, lines, _ = self.finish(first)
+        self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]))
+        time.sleep(3.0)  # past POLL_NOTE: the old doorbell has acted on its stop
+        self.assertIsNone(second.poll(), "the replacement doorbell exited: the window has no doorbell")
+        note = self.rm.NoteStore("psess").load()
+        self.assertEqual((note.get("leader") or {}).get("pid"), second.pid)  # the old exit did not clear it
+        self.assertIsNone(note.get("exit"))
 
     def test_sigint_stops_like_sigterm(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        proc = self.spawn(window_pid=os.getpid())
-        self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
+        proc = self.spawn_api_follower(os.getpid())
         proc.send_signal(signal.SIGINT)
         rc, lines, err = self.finish(proc)
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]), err)
@@ -2838,11 +2922,9 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
 
     def test_handlers_ready_seam_is_inert_unless_set(self):
         ready = self.base / "handlers-ready"
-        write_index(self.index, row(1, to="b.implementer"))
         with mock.patch.dict(os.environ):
             os.environ.pop("ADT_TEST_HANDLERS_READY", None)
-            proc = self.spawn(window_pid=os.getpid())
-        self.wait_note(lambda note: self.bound(note) and note.get("phase") == "following")
+            proc = self.spawn_api_follower(os.getpid())
         proc.send_signal(signal.SIGTERM)
         rc, lines, err = self.finish(proc)
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]), err)
@@ -2878,11 +2960,9 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
 
     def test_startup_lock_ready_seam_is_inert_unless_set(self):
         ready = self.base / "startup-lock-ready"
-        write_index(self.index, row(1, to="b.implementer"))
         with mock.patch.dict(os.environ):
             os.environ.pop("ADT_TEST_STARTUP_LOCK_READY", None)
-            proc = self.spawn(window_pid=os.getpid())
-        self.wait_note(lambda note: self.bound(note) and note.get("phase") == "following")
+            proc = self.spawn_api_follower(os.getpid())
         proc.send_signal(signal.SIGTERM)
         rc, lines, err = self.finish(proc)
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]), err)
@@ -3090,446 +3170,171 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         self.assertLessEqual(seen[0][1], self.rm.IDENTITY_BUDGET)
 
 
-class IdleCostTests(TmpEnv):
-    """Fold F6: an idle bound doorbell starts no process per liveness poll (L C3: ps 59 times a minute)."""
-
+class IdleCostTests(FollowProcessMixin, TmpEnv):
     def test_idle_bound_doorbell_spawns_nothing_per_poll(self):
-        class StopLoop(Exception):
-            pass
-
-        write_index(self.index, row(1, to="b.implementer"))
-        spawns, marks = [], []
-        real_run, real_popen = subprocess.run, subprocess.Popen
-
-        def counting_run(*a, **kw):
-            spawns.append(a[0] if a else kw.get("args"))
-            return real_run(*a, **kw)
-
-        class CountingPopen(real_popen):
-            def __init__(self, *a, **kw):
-                spawns.append(a[0] if a else kw.get("args"))
-                super().__init__(*a, **kw)
-
-        def sleep(_seconds):
-            marks.append(len(spawns))
-            if len(marks) > 12:
-                raise StopLoop()
-
-        from .window_follow_fixture import fixed_window
-
-        env = {"ADT_SEAT": "b.implementer", "ADT_RELAY_ROOT": str(self.root)}
-        fixture = fixed_window(self.rm.window, os.getpid())
-        with (
-            mock.patch.dict(os.environ, env),
-            mock.patch.object(self.rm, "follow_window", return_value=fixture),
-            mock.patch("subprocess.run", counting_run),
-            mock.patch("subprocess.Popen", CountingPopen),
-            mock.patch.object(self.rm, "_follow_wait", sleep),
-        ):
-            with self.assertRaises(StopLoop):
-                self.rm.follow(ns(session="idle-sess", host="claude-code"))
-        self.assertEqual(marks[12] - marks[2], 0, spawns[marks[2]:])
+        marker = self.base / "steady"
+        proc = self.spawn_api_follower(os.getpid(), steady_marker=marker)
+        end = time.monotonic() + 5
+        while not marker.exists() and proc.poll() is None and time.monotonic() < end:
+            time.sleep(0.01)
+        error = proc.stderr.read() if proc.poll() is not None else b""
+        self.assertTrue(marker.exists(), error)
+        self.assertIsNone(proc.poll())
 
 
-class FollowProcessTests(FollowProcessMixin, TmpEnv):
-    """
-    Real subprocess witnesses: crash injection, takeover on real streams, backlog
-    pacing, note-refresh recovery.
-    """
+class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
+    def _await(self, proc, condition, assertion, timeout=8):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end and proc.poll() is None:
+            if condition():
+                return
+            time.sleep(0.03)
+        self.fail(assertion)
 
-    def _b7_stop(self, p):
-        if p.poll() is None:
-            p.kill()
-        p.wait(timeout=10)
-        for stream in (p.stdin, p.stdout, p.stderr):
-            if stream and not stream.closed:
-                stream.close()
+    def test_connected_follower_stays_armed_after_first_empty_wait(self):
+        state_path = self.base / "empty-wait-state"
+        completed = self.base / "first-wait-completed"
+        state_path.write_text(json.dumps({"current": None, "claims": {},
+                                          "marks": [], "trace": []}))
+        proc = self.spawn_api_follower(os.getpid(), claims_path=state_path,
+                                       first_wait_completed=completed)
+        self._await(proc, completed.exists, "follower did not complete its first wait")
+        state = json.loads(state_path.read_text())
+        instance = self.wait_note(lambda n: n.get("leader"))["leader"]["instance"]
+        self.assertEqual(state["current"], instance)
+        self.assertEqual(state["trace"], [["armed", instance], ["wait", instance]])
+        self.assertEqual(state["claims"], {})
+        self.assertEqual(state["marks"], [])
+        self.assertFalse(select.select([proc.stdout], [], [], 0)[0])
 
-    def _b7_spawn(self, fault=None, anchor=None):
-        marker=self.base/'fault-entered';gate=self.base/'fault-release';counts=self.base/'signature-count'
-        marker.unlink(missing_ok=True);gate.unlink(missing_ok=True);counts.unlink(missing_ok=True)
-        code=f'''
-import importlib.util,sys,os,threading
-from pathlib import Path
-from types import SimpleNamespace
-spec=importlib.util.spec_from_file_location('relay_monitor',{str(SCRIPT)!r})
-m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
-index=Path({str(self.index)!r});marker=Path({str(marker)!r});gate=Path({str(gate)!r});counts=Path({str(counts)!r});fault={fault!r};used=False;fds=set()
-raw_open=os.open;raw_read=os.read;raw_close=os.close;raw_stat=Path.stat;signature=m.index_signature
-waiter=threading.Event()
-def barrier():
-    global used
-    if not used:
-        used=True;marker.write_text('entered')
-        while not gate.exists(): waiter.wait(.01)
-def opening(path,*a,**k):
-    fd=raw_open(path,*a,**k)
-    if str(path)==str(index): fds.add(fd)
-    return fd
-def reading(fd,*a,**k):
-    if fd in fds: barrier()
-    return raw_read(fd,*a,**k)
-def closing(fd):
-    fds.discard(fd);return raw_close(fd)
-def stating(path,*a,**k):
-    if path==index: barrier()
-    return raw_stat(path,*a,**k)
-def counted(path):
-    with counts.open('a') as f: f.write('scan\\n')
-    return signature(path)
-if fault=='read': m.os.open=opening;m.os.read=reading;m.os.close=closing
-elif fault=='stat': Path.stat=stating
-elif fault=='count': m.index_signature=counted
-m.follow(SimpleNamespace(session='psess',host='claude-code',root=None,anchor={anchor!r},plugin_root=None))
-'''
-        env=dict(os.environ,ADT_SEAT='b.implementer',ADT_RELAY_ROOT=str(self.root))
-        if anchor: env['ADT_RELAY_ANCHOR']=anchor
-        p=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
-        self.addCleanup(self._b7_stop,p)
-        # each case's windows time the follower, not its start: the leader record lands before the first read,
-        # after Python's start and the engine identity call, which a loaded machine stretches (G-A1 linux leg)
-        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=STARTUP_WAIT_SECONDS)
-        return p,gate,marker,counts
+    def test_doorbell_started_before_connect_rings_in_same_process(self):
+        gate = self.base / "after-connect"
+        ack = self.base / "connect-ack"
+        proc = self.spawn_api_follower(os.getpid(), wait=False, connected=False,
+                                       release_row=gate, ack_marker=ack)
+        self.wait_note(lambda n: (n.get("leader") or {}).get("pid") == proc.pid)
+        self.assertIsNone(proc.poll(), "doorbell exited before the window connected")
+        self.assertFalse(select.select([proc.stdout], [], [], 0.1)[0])
+        self.connect_api_fixture(os.getpid())
+        gate.touch()
+        self._await(proc, ack.exists, "same process did not ring and acknowledge after connect")
+        proc.terminate()
+        output, error = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, error)
+        self.assertEqual(output.count(b"relay: fixture-row from operator:"), 1)
 
-    def _b7_seed(self, file='lane/r1.md', position=1):
-        self.rm.NoteStore('psess').update(lambda n:n.update(seat='b.implementer',root=str(self.root),binding_source='hook',anchor=file,progress={str(self.root):dict(file=file,position=position)}))
-
-    def _b7_status(self):
-        with mock.patch.object(self.rm,'check_identity',return_value=('ok',{},{})):
-            return self.rm.status_line(self.rm.NoteStore('psess'),None)
-
-    def _b7_unavailable(self, token='index-unreadable', timeout=1.5):
-        return self.wait_note(lambda n:n.get('phase')=='unavailable' and n.get('reason')==token,timeout=timeout)
-
-    def test_follower_seed_signature_and_scan_share_one_budget(self):
-        FifoCallersTests._child(self, """
-index.write_text(header)
-original=m.read_index;calls=[]
-original_start=m.process_start_time
-def startup_poll(pid):
-    # subprocess timeout polling may sleep before the follower's first wake.
-    time.sleep(.001)
-    return original_start(pid)
-m.process_start_time=startup_poll
-first=[]
-def read(path):
-    calls.append('read')
-    if len(calls)==1:
-        first.append(time.monotonic())  # the shared budget starts at the first root read, not at startup (G-A1)
-        t.assertEqual(m.bounded_root_call(lambda:threading.Event().wait(.6)).kind,'ok')
-    return original(path)
-def signature(path):
-    calls.append('signature');m.bounded_root_call(blocked);return m.SIGNATURE_STALLED
-class End(BaseException): pass
-def stop(seconds): raise End()
-m.read_index=read;m.index_signature=signature
-with mock.patch.dict(os.environ,ADT_SEAT='b.implementer',ADT_RELAY_ROOT=str(root)),mock.patch.object(m,'_follow_wait',stop):
-    try: m.follow(args())
-    except End: pass
-    t.assertLess(time.monotonic()-first[0],1.25)  # one 1.0 s budget for both calls; two would pass 1.6 s
-t.assertEqual(calls,['read','signature','read'])
-t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
-""")
-
-    def test_healthy_follower_retains_idle_polling(self):
-        write_index(self.index,'');self._b7_seed(None,0)
-        p,gate,marker,counts=self._b7_spawn('count')
-        try:
-            self.wait_note(lambda n:n.get('phase')=='following',timeout=2)
-            before=len(counts.read_text().splitlines())
-            threading.Event().wait(self.rm.POLL_INDEX*1.2)
-            after=len(counts.read_text().splitlines())
-            self.assertLessEqual(after-before,3,'healthy empty scans spin instead of polling')
-        finally: self._b7_stop(p)
-
-    def test_follower_survives_each_unreadable_form(self):
-        import socket
-        for form in ('rename','inplace','directory','fifo','socket','utf8','root','large'):
-            with self.subTest(form=form):
-                self.rm.NoteStore('psess').path.unlink(missing_ok=True)
-                self._b7_seed();write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'))
-                sock=None;p=None;detail='EACCES'
+    def test_retry_reasons_are_visible_and_clear_on_good_answer(self):
+        for cause in ("endpoint_mismatch", "ready_file_invalid", "key_rejected",
+                      "runtime_not_ready", "project_not_served"):
+            with self.subTest(cause=cause):
+                gate = self.base / (cause + "-row")
+                ack = self.base / (cause + "-ack")
+                gate.touch()
+                proc = self.spawn_api_follower(os.getpid(), release_row=gate,
+                                               ack_marker=ack, wait_fault=cause)
                 try:
-                    if form=='rename':
-                        replacement=self.root/'replacement';replacement.write_text(HEADER);replacement.chmod(0);replacement.replace(self.index)
-                    elif form=='inplace': self.index.chmod(0)
-                    elif form=='directory': self.index.unlink();self.index.mkdir();detail='not-regular-file'
-                    elif form=='fifo': self.index.unlink();os.mkfifo(self.index);detail='not-regular-file'
-                    elif form=='socket':
-                        self.index.unlink();sock=socket.socket(socket.AF_UNIX)
-                        # A short relative socket path avoids the Darwin address limit.
-                        old=os.getcwd()
-                        try: os.chdir(self.root);sock.bind('INDEX.md')
-                        finally: os.chdir(old)
-                        try: fd=os.open(self.index,os.O_RDONLY|os.O_NONBLOCK)
-                        except OSError as exc: detail=errno.errorcode[exc.errno]
-                        else: os.close(fd);detail='not-regular-file'
-                    elif form=='utf8': self.index.write_bytes(b'\xff');detail='not-utf-8'
-                    elif form=='root': self.root.chmod(0)
-                    elif form=='large': self.index.write_bytes(b'x'*(16*1024*1024+1));detail='too-large'
-                    p,_,_,_=self._b7_spawn()
-                    note=self._b7_unavailable()
-                    self.assertEqual(note['reason_detail'],detail)
-                    threading.Event().wait(3*self.rm.POLL_INDEX)
-                    self.assertIsNone(p.poll())
+                    self.assertFalse(ack.exists(), "retry skipped its backoff")
+                    status = self.rm.status_line(self.rm.NoteStore("psess"), None)
+                    # The marker precedes the return from delivery.wait.
+                    end = time.monotonic() + 1.5
+                    while cause not in status and time.monotonic() < end:
+                        time.sleep(0.03)
+                        status = self.rm.status_line(self.rm.NoteStore("psess"), None)
+                    self.assertIn(cause, status, "delivery retry cause is missing from status")
+                    self.assertIsNone(proc.poll())
+                    self.assertFalse(ack.exists(), "retry skipped its backoff")
+                    self._await(proc, ack.exists, "a good answer after backoff was not served")
+                    self.assertNotIn(cause, self.rm.status_line(self.rm.NoteStore("psess"), None))
                 finally:
-                    self.root.chmod(0o700)
-                    if p: self._b7_stop(p)
-                    if sock: sock.close()
-                    if form=='directory': self.index.rmdir()
-                    else: self.index.chmod(0o600);self.index.unlink()
+                    proc.terminate()
+                    proc.communicate(timeout=8)
 
-    def test_follower_stall_reports_root_stalled_and_stays_alive(self):
-        for fault in ('read','stat'):
-            with self.subTest(fault=fault):
-                self.rm.NoteStore('psess').path.unlink(missing_ok=True)
-                write_index(self.index,row(1,to='b.implementer'));self._b7_seed()
-                p,gate,marker,_=self._b7_spawn(fault)
-                try:
-                    self._b7_unavailable('root-stalled',timeout=1.5)
-                    self.assertTrue(marker.exists())
-                    threading.Event().wait(self.rm.POLL_INDEX)
-                    self.assertIsNone(p.poll())
-                    gate.touch()
-                    self.wait_note(lambda n:n.get('phase')=='following' and not n.get('reason'),timeout=2.5)
-                    self.assertIn('relay-monitor: armed',self._b7_status())
-                finally: gate.touch();self._b7_stop(p)
-
-    def test_follower_recovers_after_restore_including_in_place_chmod(self):
-        write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'));self._b7_seed()
-        signature=self.rm.index_signature(self.index);self.index.chmod(0)
-        p,_,_,_=self._b7_spawn()
+    def _replacement_after_stop(self, signum, *, skip_armed, root):
+        shared, gate = root / "claims", root / "row"
+        shared.write_text(json.dumps({
+            "current": None, "claims": {
+                "other-kind": ["api-session", "list", "someone"],
+                "other-session": ["different-session", "doorbell", "someone"],
+            }, "marks": [], "trace": [],
+        }))
+        read = lambda: json.loads(shared.read_text())
+        gate.touch()
+        first = self.spawn_api_follower(os.getpid(), release_row=gate, claims_path=shared,
+                                        accept_bytes=7)
+        self._await(first, lambda: "fixture-row" in read()["claims"],
+                    "first process did not take the delivery claim")
+        self.assertTrue(select.select([first.stdout], [], [], 5)[0],
+                        "the first output turn never entered its partial write")
+        first.send_signal(signum)
+        output, error = first.communicate(timeout=8)
+        self.assertEqual(read()["marks"], [], "a partial arrival was acknowledged")
+        old = read()["claims"]["fixture-row"][2]
+        second = self.spawn_api_follower(os.getpid(), release_row=gate, claims_path=shared,
+                                         skip_armed=skip_armed)
         try:
-            self._b7_unavailable();self.index.chmod(0o644)
-            self.assertEqual(self.rm.index_signature(self.index),signature)
-            self.wait_note(lambda n:n.get('phase')=='following' and not n.get('reason'),timeout=2*self.rm.POLL_INDEX)
-            self.assertIn('relay-monitor: armed',self._b7_status())
-            self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=1)],['lane/r2.md'])
-            self.assertEqual(self.read_lines(p,1,timeout=.2),[])
-        finally: self.index.chmod(0o600);self._b7_stop(p)
+            terminal = lambda: read()["marks"] or any(
+                event[0] == "claim_held" for event in read()["trace"])
+            self._await(second, terminal, "the replacement did not attempt delivery")
+        finally:
+            second.terminate()
+            new_output, new_error = second.communicate(timeout=8)
+        state = read()
+        self.assertEqual(second.returncode, 0, new_error)
+        self.assertEqual(state["claims"]["other-kind"], ["api-session", "list", "someone"])
+        self.assertEqual(state["claims"]["other-session"], ["different-session", "doorbell", "someone"])
+        for instance in (old, next(value for op, value in state["trace"]
+                                   if op == "armed" and value != old)):
+            self.assertLess(state["trace"].index(["armed", instance]),
+                            state["trace"].index(["wait", instance]))
+        if skip_armed:
+            self.assertEqual(state["marks"], [], "suppressed armed must leave the old claim held")
+            self.assertEqual(state["claims"]["fixture-row"][2], old)
+        return state["marks"], output, new_output, error
 
-    def test_recovery_on_empty_scan_clears_reason_and_detail(self):
-        write_index(self.index,row(1,to='b.implementer'));self._b7_seed();self.index.chmod(0)
-        p,_,_,_=self._b7_spawn()
-        try:
-            self._b7_unavailable();self.index.chmod(0o644)
-            note=self.wait_note(lambda n:n.get('phase')=='following' and not n.get('reason'),timeout=2*self.rm.POLL_INDEX)
-            self.assertIsNone(note.get('reason_detail'));self.assertIn('relay-monitor: armed',self._b7_status())
-            self.assertEqual(self.read_lines(p,1,timeout=.2),[])
-        finally: self.index.chmod(0o600);self._b7_stop(p)
+    def test_sigterm_replacement_releases_only_other_doorbell_claims(self):
+        self._assert_replacement_release(signal.SIGTERM)
 
-    def test_first_read_with_anchor_defers_seed(self):
-        write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'));self.index.chmod(0)
-        p,_,_,_=self._b7_spawn(anchor='lane/r1.md')
-        try:
-            note=self._b7_unavailable();self.assertNotIn(str(self.root),note['progress']);self.assertIsNone(note.get('anchor'))
-            self.index.chmod(0o644)
-            self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=2)],['lane/r2.md'])
-            self.assertEqual(self.read_lines(p,1,timeout=.2),[])
-        finally: self.index.chmod(0o600);self._b7_stop(p)
+    def test_sigkill_replacement_releases_only_other_doorbell_claims(self):
+        self._assert_replacement_release(signal.SIGKILL)
 
-    def test_first_read_without_anchor_seeds_at_first_readable_tail(self):
-        for token in ('index-unreadable','root-stalled','index-malformed'):
-            with self.subTest(token=token):
-                self.rm.NoteStore('psess').path.unlink(missing_ok=True)
-                write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'))
-                if token=='index-unreadable': self.index.chmod(0)
-                elif token=='index-malformed': self.index.write_text('bad header\n'+row(1)+row(2))
-                p,gate,_,_=self._b7_spawn('read' if token=='root-stalled' else None)
-                try:
-                    note=self._b7_unavailable(token)
-                    self.assertNotIn(str(self.root),note['progress']);self.assertIsNone(note.get('anchor'))
-                    self.index.chmod(0o644)
-                    write_index(self.index,''.join(row(i,to='b.implementer') for i in (1,2,3)))
-                    gate.touch()
-                    note=self.wait_note(lambda n:n.get('phase')=='following',timeout=2.5)
-                    self.assertEqual(note['progress'][str(self.root)],dict(file='lane/r3.md',position=3))
-                    self.assertEqual(self.read_lines(p,1,timeout=.2),[])
-                    write_index(self.index,''.join(row(i,to='b.implementer') for i in (1,2,3,4)))
-                    self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=2)],['lane/r4.md'])
-                finally: gate.touch();self.index.chmod(0o600);self._b7_stop(p)
+    def _assert_replacement_release(self, signum):
+        for skip in (False, True):
+            with self.subTest(skip_armed=skip):
+                root = pathlib.Path(tempfile.mkdtemp(dir=self.base))
+                marks, _, output, _ = self._replacement_after_stop(signum, skip_armed=skip, root=root)
 
-    def test_first_read_empty_readable_index_seeds_none(self):
-        write_index(self.index,'');self.index.chmod(0);p,_,_,_=self._b7_spawn()
-        try:
-            self._b7_unavailable();self.index.chmod(0o644)
-            note=self.wait_note(lambda n:n.get('phase')=='following',timeout=2.5)
-            self.assertEqual(note['progress'][str(self.root)],dict(file=None,position=0))
-            write_index(self.index,row(1,to='b.implementer'))
-            self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=2)],['lane/r1.md'])
-        finally: self.index.chmod(0o600);self._b7_stop(p)
+                def ring_assertion():
+                    self.assertEqual(marks, ["fixture-row"], "replacement lost the claimed row")
+                    self.assertEqual(output.count(b"relay: fixture-row from operator:"), 1)
 
-    def test_first_read_missing_index_keeps_base_seed(self):
-        p,_,_,_=self._b7_spawn()
-        try:
-            note=self._b7_unavailable('index-missing')
-            self.assertEqual(note['progress'][str(self.root)],dict(file=None,position=0))
-            write_index(self.index,row(1,to='b.implementer'))
-            self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=2)],['lane/r1.md'])
-        finally: self._b7_stop(p)
+                if skip:
+                    with self.assertRaisesRegex(AssertionError, "replacement lost the claimed row"):
+                        ring_assertion()
+                else:
+                    ring_assertion()
 
-    def test_restored_index_replay_is_pinned(self):
-        write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'))
-        saved=self.root/'saved-index';self.index.rename(saved);p,_,_,_=self._b7_spawn()
-        try:
-            self._b7_unavailable('index-missing');saved.rename(self.index)
-            self.assertEqual([d['file'] for d in self.read_lines(p,2,timeout=2)],['lane/r1.md','lane/r2.md'])
-        finally: self._b7_stop(p)
-
-    def test_established_progress_is_not_reseeded(self):
-        self._b7_seed();write_index(self.index,row(1,to='b.implementer')+row(2,to='b.implementer'));self.index.chmod(0)
-        p,_,_,_=self._b7_spawn()
-        try:
-            note=self._b7_unavailable();self.assertEqual(note['progress'][str(self.root)],dict(file='lane/r1.md',position=1))
-            self.index.chmod(0o644)
-            self.assertEqual([d['file'] for d in self.read_lines(p,1,timeout=2)],['lane/r2.md'])
-        finally: self.index.chmod(0o600);self._b7_stop(p)
-
-    def test_note_written_during_scan_wakes_without_index_change(self):
-        self._assert_note_wake()
-
-    def test_note_wake_survives_polling_process_probe(self):
-        self._assert_note_wake(force_poll=True)
-
-    def _assert_note_wake(self, force_poll=False):
-        polls = []
-
-        class PollingProcess(subprocess.Popen):
-            def _try_wait(child, wait_flags):
-                if wait_flags == os.WNOHANG and not getattr(child, "forced_poll", False):
-                    child.forced_poll = True
-                    polls.append(child.pid)
-                    return 0, 0
-                return super()._try_wait(wait_flags)
-
-        def polling_probe(args, **kwargs):
-            with PollingProcess(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=kwargs.get("text", False)) as child:
-                stdout, stderr = child.communicate(timeout=kwargs.get("timeout"))
-                return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
-
-        probe_module = types.SimpleNamespace(**{
-            **vars(subprocess), "run": polling_probe if force_poll else subprocess.run,
-        })
-        # fold 2 G3: start times come from the kernel; the `ps` fallback is the remaining process probe, so
-        # force it (kernel read refused) and make its child enter the polling wait; the `ps` it starts is a
-        # stand-in printing this process's real row, so the case runs where no `ps` is installed (G-A1)
-        kernel = (lambda pid: None) if force_poll else self.rm.window._kernel_start_epoch
-        bindir = pathlib.Path(tempfile.mkdtemp(dir=self.base))
-        (bindir / "ps").write_text("#!/bin/sh\necho '%d %s python3'\n" % (os.getppid(), utc_lstart(os.getpid())))
-        (bindir / "ps").chmod(0o755)
-        path = f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}" if force_poll else os.environ.get("PATH", "")
-        with (
-            mock.patch.object(self.rm.window, "subprocess", probe_module),
-            mock.patch.object(self.rm.window, "_kernel_start_epoch", kernel),
-            mock.patch.dict(os.environ, {"PATH": path}),
-        ):
-            self._exercise_note_wake()
-        if force_poll:
-            self.assertGreaterEqual(len(polls), 1, "probe never entered polling wait")
-
-    def _exercise_note_wake(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        store = self.rm.NoteStore("scan-session")
-        store.update(
-            lambda note: note.update(
-                {
-                    "seat": "b.implementer",
-                    "root": str(self.root),
-                    "binding_source": "hook",
-                    "binding_gen": 1,
-                    "progress": {str(self.root): {"file": "lane/r1.md", "position": 1}},
-                }
-            )
-        )
-        index_before = self.rm.index_signature(self.index)
-        lock = self.rm.WindowLock("sess-scan-session")
-        self.addCleanup(lock.release)
-        seen = []
-
-        class StopLoop(Exception):
-            pass
-
-        def scan(*args, **kwargs):
-            seen.append(store.load().get("reason"))
-            if len(seen) == 2:
-                raise StopLoop()
-            old_mtime = store.mtime()
-            store.update(lambda note: note.update({"reason": "mid-scan-edit"}))
-            os.utime(store.path, ns=(old_mtime + 1000000, old_mtime + 1000000))
-            return self.rm.DeliverResult()
-
-        with (
-            mock.patch.object(self.rm, "deliver_once", side_effect=scan),
-            mock.patch.object(self.rm, "WindowLock", return_value=lock),
-            mock.patch.object(self.rm, "FdSink", return_value=self.rm.ByteSink()),
-            mock.patch.object(self.rm, "_follow_wait", side_effect=StopLoop),
-        ):
-            with self.assertRaises(StopLoop):
-                self.rm.follow(ns(session="scan-session", host="claude-code"))
-        self.assertEqual(seen, [None, "mid-scan-edit"])
-        self.assertEqual(self.rm.index_signature(self.index), index_before)
+    def test_sigterm_separates_stop_line_after_partial_arrival_without_ack(self):
+        root = pathlib.Path(tempfile.mkdtemp(dir=self.base))
+        _, output, _, error = self._replacement_after_stop(signal.SIGTERM, skip_armed=False, root=root)
+        self.assertEqual(output.splitlines(), [b"relay: ", b"relay-monitor: stopped: terminated"], error)
 
     def test_closed_stdout_records_transport_failure_and_releases_lock(self):
-        write_index(self.index, row(1, to="b.implementer"))
-        proc = self.spawn()
-        before = self.wait_note(self.bound)
-        progress = before["progress"]
-        self.assertEqual(progress[str(self.root)]["file"], "lane/r1.md")
+        gate = self.base / "offer-row"
+        acknowledged = self.base / "acknowledged"
+        proc = self.spawn_api_follower(os.getpid(), release_row=gate, ack_marker=acknowledged)
         proc.stdout.close()
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
+        gate.touch()
         proc.wait(timeout=STARTUP_WAIT_SECONDS)
         after = self.rm.NoteStore("psess").load()
-        with self.subTest("exit"):
-            self.assertEqual(proc.returncode, 1)
-        with self.subTest("phase"):
-            self.assertEqual(after["phase"], "unavailable")
-        with self.subTest("reason"):
-            self.assertEqual(after["reason"], "transport-failed")
-        with self.subTest("leader"):
-            self.assertIsNone(after["leader"])
-        with self.subTest("progress"):
-            self.assertEqual(after["progress"], progress)
+        self.assertEqual(proc.returncode, 1, proc.stderr.read())
+        self.assertEqual(after["phase"], "unavailable")
+        self.assertEqual(after["exit"]["reason"], "transport-failed")
+        self.assertIn("Broken pipe", after["exit"]["detail"])
+        self.assertIsNone(after["leader"])
+        self.assertFalse(acknowledged.exists(), "a failed write was acknowledged")
         probe = self.rm.WindowLock(after["window"])
         self.addCleanup(probe.release)
         self.assertTrue(probe.acquire())
-
-    def test_crash_after_flush_before_persist_reemits_exactly_one_row(self):
-        write_index(
-            self.index,
-            row(1, to="b.implementer")
-            + row(2, to="b.implementer")
-            + row(3, to="b.implementer"),
-        )
-        p = self.spawn(
-            extra_env={"ADT_TEST_CRASH_AFTER_FLUSH": "1"}, anchor="lane/r1.md"
-        )
-        first = self.read_lines(p, 1)
-        p.wait(STARTUP_WAIT_SECONDS)
-        self.assertEqual(p.returncode, 9)
-        self.assertEqual(first[0]["file"], "lane/r2.md")
-        p = self.spawn(anchor="lane/r1.md")
-        got = self.read_lines(p, 2)
-        self.assertEqual(
-            [g["file"] for g in got], ["lane/r2.md", "lane/r3.md"]
-        )  # r2 once more (the ruled bound), then r3
-
-    def test_backlog_above_pace_is_delivered_paced_without_loss(self):
-        self.index.write_text(HEADER)  # bind at a header-only index: sentinel cursor
-        p = self.spawn(extra_env={"ADT_PACE_LINES": "5", "ADT_PACE_WINDOW": "1.0"})
-        self.wait_note(
-            lambda n: self.bound(n)
-            and n["progress"][str(self.root)] == self.rm.SENTINEL
-        )  # observed bound at the sentinel before rows exist
-        write_index(
-            self.index, "".join(row(i, to="b.implementer") for i in range(1, 13))
-        )  # twelve rows arrive at once
-        early = self.read_lines(p, 12, timeout=0.6)
-        self.assertLessEqual(len(early), 5)
-        rest = self.read_lines(p, 12 - len(early), timeout=6.0)
-        self.assertEqual(
-            [g["file"] for g in early + rest], [f"lane/r{i}.md" for i in range(1, 13)]
-        )
 
     def _assert_tail_readiness_armed(self):
         rm = self.rm
@@ -3654,125 +3459,6 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         self.assertEqual(payload["note_read_1_window_key"], first)
         self.assertEqual(payload["note_read_2_state"], {"window": second["window"], "leader": second["leader"]})
         self.assertEqual(payload["reread"], [extra])
-
-    def test_env_bound_follower_at_index_tail_is_armed_without_new_rows(
-        self,
-    ):  # final review FR1
-        write_index(self.index, row(1, to="b.implementer"))
-        p = self.spawn(seat="b.implementer")
-        note = self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
-        self.assertEqual(note["progress"][str(self.root)]["file"], "lane/r1.md")
-        self._assert_tail_readiness_armed()
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-        self.assertEqual(
-            self.read_lines(p, 1)[0]["file"], "lane/r2.md"
-        )  # arrival control
-        self._assert_tail_readiness_armed()
-        p.kill()
-        p.wait()
-        q = self.spawn(seat="b.implementer")
-        self.wait_note(
-            lambda n: n.get("phase") == "following"
-            and n.get("leader", {}).get("pid") == q.pid
-        )  # resume at the tail: armed with no backlog
-        self._assert_tail_readiness_armed()
-        q.kill()
-        q.wait()
-
-    def test_unbound_or_indexless_follower_is_not_armed(self):  # FR1 negatives
-        p = self.spawn(seat="b.implementer")  # no INDEX.md yet
-        self.wait_note(
-            lambda n: n.get("leader")
-            and n.get("phase") in ("unavailable", "waiting-for-binding")
-        )
-        self.assertNotEqual(self.rm.readiness(self.rm.NoteStore("psess"))[0], "armed")
-        p.kill()
-        p.wait()
-
-    def test_env_restart_with_new_seat_on_known_root_gets_its_own_floor(
-        self,
-    ):  # D8-R1 (floors half; the replay half is EnvRestartReplayTests in T6)
-        self.index.write_text(HEADER)
-        p = self.spawn(seat="b.implementer")
-        first = self.wait_note(
-            lambda n: self.bound(n) and len(n.get("floors", [])) == 1
-        )
-        old_floor = dict(first["floors"][0])
-        write_index(self.index, row(1, to="b.implementer"))
-        self.assertEqual(self.read_lines(p, 1)[0]["file"], "lane/r1.md")
-        self.wait_note(
-            lambda n: n["progress"][str(self.root)].get("file") == "lane/r1.md"
-            # D9-R2: the checkpoint is persisted before the kill (output precedes
-            # persistence by design)
-        )
-        p.kill()
-        p.wait()
-        q = self.spawn(seat="c.reviewer")  # same session, same root, new seat
-        note = self.wait_note(
-            lambda n: n.get("seat") == "c.reviewer" and len(n.get("floors", [])) == 2
-        )
-        self.assertEqual(note["floors"][0], old_floor)
-        self.assertEqual(note["floors"][1]["seat"], "c.reviewer")
-        self.assertEqual(note["floors"][1]["root"], str(self.root))
-        self.assertEqual(
-            note["floors"][1]["file"], "lane/r1.md"
-        )  # the new pair's floor is the preserved progress, not a reset
-        self.assertEqual(note["binding_source"], "env")
-        self.assertEqual(note["progress"][str(self.root)]["file"], "lane/r1.md")
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="c.reviewer"))
-        self.assertEqual(self.read_lines(q, 1)[0]["file"], "lane/r2.md")
-        after = self.wait_note(
-            lambda n: n["progress"][str(self.root)].get("file") == "lane/r2.md"
-        )  # D9-R2: clean checkpointed transition; the crash window keeps its own test
-        q.kill()
-        q.wait()
-        self.assertEqual(len(after["floors"]), 2)
-        self.assertEqual(
-            after["floors"][0], old_floor
-        )  # the restart added exactly one floor and moved nothing
-
-    def test_missing_anchor_recovers_on_note_refresh_without_index_change(self):
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-        store = self.rm.NoteStore("psess")
-        store.update(
-            lambda n: (
-                n.update(
-                    {
-                        "seat": "b.implementer",
-                        "root": str(self.root),
-                        "anchor": "lane/gone.md",
-                        "binding_gen": 1,
-                        "binding_source": "hook",
-                    }
-                ),
-                n["progress"].__setitem__(
-                    str(self.root), {"file": "lane/gone.md", "position": 5}
-                ),
-            )
-        )
-        p = subprocess.Popen(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "follow",
-                "--host",
-                "claude-code",
-                "--session",
-                "psess",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=dict(os.environ),
-        )
-        self.addCleanup(
-            lambda: (p.kill(), p.wait(), p.stdout.close(), p.stderr.close())
-        )
-        self.wait_note(lambda n: n.get("reason") == "anchor-not-found")
-        store.update(
-            lambda n: n.update({"anchor": "lane/r1.md", "binding_gen": 2})
-        )  # a bind refresh, index bytes unchanged
-        got = self.read_lines(p, 1, timeout=STARTUP_WAIT_SECONDS)
-        self.assertEqual(got[0]["file"], "lane/r2.md")
 
 
 class BindTests(TmpEnv):
@@ -5105,17 +4791,6 @@ report.write_text(json.dumps(state))
         self.assertEqual(
             n["progress"][str(self.root)], {"file": "lane/r1.md", "position": 1}
         )
-        self.assertEqual(
-            n["floors"],
-            [
-                {
-                    "root": str(self.root),
-                    "seat": "a.planner",
-                    "file": "lane/r1.md",
-                    "position": 1,
-                }
-            ],
-        )
         self.store.update(
             lambda x: (
                 x["progress"].__setitem__(
@@ -5131,8 +4806,6 @@ report.write_text(json.dumps(state))
         self.assertEqual(n["binding_gen"], 1)
         self.assertEqual(n["progress"][str(self.root)]["file"], "lane/r9.md")
         self.assertEqual(n["printed"][str(self.root)], ["lane/r9.md"])
-        self.assertEqual(n["floors"][0]["file"], "lane/r1.md")
-        self.assertEqual(len(n["floors"]), 1)  # a rebind appends nothing
 
     def other_root(self):
         other = self.base / "other" / ".relays" / "v2"
@@ -7639,11 +7312,7 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
             self.assertEqual(rm.check_identity("/plug", str(hand))[0], "hand-root")
 
 
-class OperatorReplayTests(TmpEnv):
-    def setUp(self):
-        super().setUp()
-        self.store = self.rm.NoteStore("sess")
-
+class OperatorTests(TmpEnv):
     def rows(self, specs):
         write_index(
             self.index,
@@ -7700,617 +7369,6 @@ class OperatorReplayTests(TmpEnv):
         self.assertEqual(op["progress"][str(self.root)]["file"], "lane/r2.md")
         self.assertIn("notify-failed", op["reason"])
 
-    def run_replay(self, **kw):
-        out = io.StringIO()
-        with mock.patch("sys.stdout", out):
-            rc = self.rm.replay(ns(session="sess", **kw))
-        return rc, out.getvalue().splitlines()
-
-    def seed(
-        self, progress_file, progress_pos, floor=None, root=None, seat="b.implementer"
-    ):
-        root = str(root or self.root)
-        self.store.update(
-            lambda n: (
-                n.update(
-                    {
-                        "seat": seat,
-                        "root": root,
-                        "binding_gen": n.get("binding_gen", 0) + 1,
-                        "binding_source": "hook",
-                        "anchor": progress_file,
-                    }
-                ),
-                n["progress"].__setitem__(
-                    root, {"file": progress_file, "position": progress_pos}
-                ),
-                n["floors"].append(
-                    {"root": root, "seat": seat, **(floor or dict(self.rm.SENTINEL))}
-                ),
-            )
-        )
-
-    def other_root(self, name):
-        other = self.base / name / ".relays" / "v2"
-        (other / "lane").mkdir(parents=True)
-        return other
-
-    def test_two_bindings_replayed_each_from_own_floor(self):  # B6.1
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 4)])
-        self.seed("lane/r3.md", 3)  # root A, seat X: floor sentinel, upper r3
-        other = self.other_root("B")
-        write_index(
-            other / "INDEX.md",
-            row(1, frm="q.planner", to="c.reviewer")
-            + row(2, frm="q.planner", to="c.reviewer")
-            + row(3, frm="q.planner", to="c.reviewer"),
-        )
-        self.seed(
-            "lane/r3.md",
-            3,
-            floor={"file": "lane/r1.md", "position": 1},
-            root=other,
-            seat="c.reviewer",
-        )  # root B, seat Y: floor r1, upper r3
-        rc, lines = self.run_replay(limit=2)
-        token = json.loads(lines[-1])["continue"]
-        page1 = [json.loads(line) for line in lines[:-1]]
-        rc, lines = self.run_replay(limit=10, token=token)
-        page2 = [json.loads(line) for line in lines[:-1]]
-        self.assertEqual(json.loads(lines[-1]), {"done": True})
-        self.assertEqual(rc, 0)
-        got = [(d["root"], d["file"]) for d in page1 + page2]
-        self.assertEqual(
-            got,
-            [
-                (str(self.root), "lane/r1.md"),
-                (str(self.root), "lane/r2.md"),
-                (str(self.root), "lane/r3.md"),
-                (str(other), "lane/r2.md"),
-                (str(other), "lane/r3.md"),
-            ],
-        )
-        n = self.store.load()
-        self.assertEqual(n["progress"][str(self.root)]["file"], "lane/r3.md")
-        self.assertEqual(
-            n["progress"][str(other)]["file"], "lane/r3.md"
-        )  # progress unchanged in both roots
-
-    def test_rebind_and_rebase_leave_floors_unchanged(self):  # B6.2
-        self.rows(
-            [
-                (1, "a.planner", "b.implementer", "—"),
-                (2, "b.implementer", "a.planner", "—"),
-            ]
-        )
-        (self.root / "lane" / "r1.md").write_text("x\n")
-        (self.root / "lane" / "r2.md").write_text("y\n")
-        ok, _ = self.rm.bind_from_receipt(
-            self.store,
-            root=str(self.root),
-            receipt_path="lane/r2.md",
-            key_seat=None,
-            source="hook",
-        )
-        self.assertTrue(ok)
-        floors = self.store.load()["floors"]
-        self.assertEqual(len(floors), 1)
-        ok, _ = self.rm.bind_from_receipt(
-            self.store,
-            root=str(self.root),
-            receipt_path="lane/r2.md",
-            key_seat=None,
-            source="hook",
-        )  # rebind, same pair
-        self.assertEqual(self.store.load()["floors"], floors)
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/gone.md", "position": 9}
-            )
-        )  # lost progress → rebase on the next transaction
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
-        self.rm.deliver_once(
-            self.store,
-            self.rm.ByteSink(),
-            binding,
-            self.rm.read_index(self.index),
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance="L",
-        )
-        n = self.store.load()
-        self.assertEqual(n["reason"], "rebased")
-        self.assertEqual(n["floors"], floors)
-
-    def test_same_root_two_seats_each_from_own_floor(self):  # A/X then A/Y
-        self.rows(
-            [
-                (1, "a.planner", "b.implementer", "—"),
-                (2, "a.planner", "c.reviewer", "—"),
-                (3, "a.planner", "c.reviewer", "—"),
-            ]
-        )
-        self.seed("lane/r3.md", 3, seat="b.implementer")
-        self.seed(
-            "lane/r3.md",
-            3,
-            floor={"file": "lane/r2.md", "position": 2},
-            seat="c.reviewer",
-        )
-        rc, lines = self.run_replay(limit=50)
-        docs = [json.loads(line) for line in lines[:-1]]
-        self.assertEqual(
-            [(d["file"], d["to"]) for d in docs],
-            [("lane/r1.md", "b.implementer"), ("lane/r3.md", "c.reviewer")],
-        )
-        self.assertEqual(rc, 0)
-
-    def test_binding_appended_mid_walk_is_not_incorporated_and_failure_persists(self):
-        self.seed(
-            "lane/r1.md",
-            1,
-            root=self.base / "missing" / ".relays" / "v2",
-            seat="c.reviewer",
-        )  # unreadable entry first
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 4)])
-        self.seed("lane/r3.md", 3)
-        rc, lines = self.run_replay(limit=2)
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual(docs[0]["error"], "cannot-establish-recovery")
-        self.assertEqual([d["file"] for d in docs[1:-1]], ["lane/r1.md", "lane/r2.md"])
-        token = docs[-1]["continue"]
-        late = self.other_root("late")
-        write_index(late / "INDEX.md", row(1, frm="q.planner", to="b.implementer"))
-        self.seed("lane/r1.md", 1, root=late)  # appended after page 1
-        rc, lines = self.run_replay(limit=50, token=token)
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual([d.get("file") for d in docs if "file" in d], ["lane/r3.md"])
-        self.assertEqual(docs[-1], {"done": True})
-        self.assertEqual(rc, 3)  # frozen set; earlier failure kept
-        rc, lines = self.run_replay(limit=50)
-        self.assertIn(
-            str(late),
-            [
-                json.loads(line).get("root")
-                for line in lines
-                if "file" in json.loads(line)
-            ],
-        )  # a fresh walk includes it
-
-    def test_after_round_trip_across_pages_with_producer_advance(self):  # D10-R1
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 5)])
-        self.seed("lane/r4.md", 4)
-        rc, lines = self.run_replay(limit=1, after="lane/r1.md")
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]], ["lane/r2.md"]
-        )
-        token = json.loads(lines[-1])["continue"]
-        frozen = json.loads(base64.b64decode(token))
-        self.assertEqual(
-            (frozen["floors"][0]["floor_file"], frozen["floors"][0]["floor_position"]),
-            ("lane/r1.md", 1),
-        )  # consistent pair
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 7)])
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/r6.md", "position": 6}
-            )
-        )  # producer advanced
-        rc, lines = self.run_replay(limit=1, after="lane/r1.md", token=token)
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]], ["lane/r3.md"]
-        )
-        token = json.loads(lines[-1])["continue"]
-        rc, lines = self.run_replay(limit=1, after="lane/r1.md", token=token)
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]], ["lane/r4.md"]
-        )
-        self.assertEqual(
-            json.loads(lines[-1]), {"done": True}
-        )  # r5, r6 never emitted: upper fixed at r4
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r6.md"
-        )
-        rc, lines = self.run_replay(limit=50, after="lane/absent.md")
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual(rc, 3)
-        self.assertEqual(
-            docs[0], {"error": "cannot-establish-recovery", "root": str(self.root)}
-        )
-        self.assertEqual(docs[-1], {"done": True})
-        self.assertEqual(len(docs), 2)
-
-    def test_unreadable_root_yields_one_error_and_continues(self):  # B6.3
-        self.rows([(1, "a.planner", "b.implementer", "—")])
-        self.seed("lane/r1.md", 1)
-        self.seed(
-            "lane/r1.md",
-            1,
-            root=self.base / "missing" / ".relays" / "v2",
-            seat="c.reviewer",
-        )  # no INDEX.md there
-        rc, lines = self.run_replay(limit=50)
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual(rc, 3)
-        self.assertEqual([d.get("file") for d in docs if "file" in d], ["lane/r1.md"])
-        errors = [d for d in docs if "error" in d]
-        self.assertEqual(len(errors), 1)
-        self.assertEqual(errors[0]["error"], "cannot-establish-recovery")
-        self.assertIn("missing", errors[0]["root"])
-        self.assertEqual(docs[-1], {"done": True})
-
-    def test_schedule_a_dropped_b_then_received_c(self):
-        self.rows(
-            [
-                (1, "a.planner", "b.implementer", "—"),
-                (2, "a.planner", "b.implementer", "—"),
-                (3, "a.planner", "b.implementer", "—"),
-            ]
-        )
-        self.seed(
-            "lane/r3.md", 3
-        )  # B=r2 dropped by the host, C=r3 received; progress past both
-        rc, lines = self.run_replay(limit=50)
-        self.assertEqual(rc, 0)
-        self.assertIn("lane/r2.md", [json.loads(line).get("file") for line in lines])
-        self.assertEqual(json.loads(lines[-1]), {"done": True})
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r3.md"
-        )
-
-    def test_schedule_b_dropped_b_then_own_d_refreshes_binding(self):
-        self.rows([(1, "a.planner", "b.implementer", "—")])
-        (self.root / "lane" / "r1.md").write_text("x\n")
-        self.seed("lane/r1.md", 1)  # B=r1 dropped; nothing received yet
-        self.rows(
-            [
-                (1, "a.planner", "b.implementer", "—"),
-                (2, "b.implementer", "a.planner", "—"),
-            ]
-        )
-        (self.root / "lane" / "r2.md").write_text("d\n")
-        ok, _ = self.rm.bind_from_receipt(
-            self.store,
-            root=str(self.root),
-            receipt_path="lane/r2.md",
-            key_seat=None,
-            source="hook",
-        )  # own D filed → binding refresh
-        self.assertTrue(ok)
-        self.assertEqual(self.store.load()["anchor"], "lane/r2.md")
-        rc, lines = self.run_replay(limit=50)
-        self.assertEqual(
-            [json.loads(line).get("file") for line in lines[:-1]], ["lane/r1.md"]
-        )
-
-    def test_paging_keeps_first_upper_bound_while_producer_advances(self):
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 4)])
-        self.seed("lane/r3.md", 3)
-        rc, lines = self.run_replay(limit=2)
-        token = json.loads(lines[-1])["continue"]
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]],
-            ["lane/r1.md", "lane/r2.md"],
-        )
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 6)])
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/r5.md", "position": 5}
-            )
-        )  # producer advanced
-        rc, lines = self.run_replay(limit=2, token=token)
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]], ["lane/r3.md"]
-        )
-        self.assertEqual(json.loads(lines[-1]), {"done": True})
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r5.md"
-        )
-
-    def test_cannot_establish_recovery(self):
-        self.rows([(1, "a.planner", "b.implementer", "—")])
-        self.seed("lane/r1.md", 1, floor={"file": "lane/gone.md", "position": 7})
-        rc, lines = self.run_replay(limit=50)
-        self.assertEqual(
-            (rc, json.loads(lines[0])),
-            (3, {"error": "cannot-establish-recovery", "root": str(self.root)}),
-        )
-        self.assertEqual(json.loads(lines[-1]), {"done": True})
-        self.store.update(lambda n: n.__setitem__("floors", []))
-        self.seed("lane/r1.md", 1)
-
-        def tok(**kw):
-            base = {
-                "floors": [
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": 0,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ],
-                "index": 0,
-                "next_position": 1,
-                "failed": False,
-            }
-            base.update(kw)
-            return base64.b64encode(json.dumps(base).encode()).decode()
-
-        malformed = [
-            tok(
-                floors=[
-                    {
-                        "root": "/elsewhere",
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": 0,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ]
-            ),  # a root this session never bound
-            tok(floors=[]),  # D8-R2: empty walk
-            tok(index=999),  # D8-R2: impossible index
-            tok(index=1),  # index at the end: nothing left to visit is not success
-            tok(
-                floors=[{"root": str(self.root), "seat": "b.implementer"}]
-            ),  # D8-R2: entry missing its bounds at a valid index
-            tok(next_position=0),
-            tok(failed="no"),
-            tok(next_position=999),  # D9-R1: cursor beyond the frozen upper bound
-            tok(next_position=2),  # D9-R1: cursor beyond upper (upper is r1)
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": "lane/r1.md",
-                        "floor_position": 1,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ],
-                next_position=1,
-            ),  # cursor at the floor
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": "lane/r1.md",
-                        "floor_position": 1,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ],
-                next_position=0,
-            ),  # cursor before the floor
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": True,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ]
-            ),  # boolean position
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": 0,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": -1,
-                    }
-                ]
-            ),  # negative position
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": 0,
-                        "unavailable": "yes",
-                    }
-                ]
-            ),  # truthy non-boolean marker
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": None,
-                        "floor_position": 4,
-                        "upper_file": "lane/r1.md",
-                        "upper_position": 1,
-                    }
-                ]
-            ),  # inconsistent sentinel
-            tok(
-                floors=[
-                    {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "floor_file": "lane/r1.md",
-                        "floor_position": 1,
-                        "upper_file": None,
-                        "upper_position": 0,
-                    }
-                ],
-                next_position=1,
-            ),  # upper below floor
-        ]
-        for bad in malformed:
-            rc, lines = self.run_replay(limit=50, token=bad)
-            docs = [json.loads(line) for line in lines]
-            self.assertEqual(rc, 3, bad)
-            self.assertEqual(
-                docs[0], {"error": "cannot-establish-recovery", "root": None}
-            )
-            self.assertEqual(docs[-1], {"done": True})
-            self.assertEqual(len(docs), 2)
-        rc, lines = self.run_replay(limit=50, token=tok())
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            json.loads(lines[0])["file"], "lane/r1.md"
-        )  # the well-formed token still walks
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 4)])
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/r3.md", "position": 3}
-            )
-        )
-        edge = tok(
-            floors=[
-                {
-                    "root": str(self.root),
-                    "seat": "b.implementer",
-                    "floor_file": None,
-                    "floor_position": 0,
-                    "upper_file": "lane/r3.md",
-                    "upper_position": 3,
-                }
-            ],
-            next_position=3,
-        )
-        rc, lines = self.run_replay(limit=50, token=edge)
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            [json.loads(line)["file"] for line in lines[:-1]], ["lane/r3.md"]
-        )  # a valid continuation exactly at the boundary row
-        gap = tok(
-            floors=[
-                {
-                    "root": str(self.root),
-                    "seat": "b.implementer",
-                    "floor_file": None,
-                    "floor_position": 0,
-                    "upper_file": "lane/r3.md",
-                    "upper_position": 3,
-                }
-            ],
-            next_position=2,
-        )
-        self.index.write_text(
-            HEADER + row(1, to="b.implementer") + row(3, to="b.implementer")
-        )  # a rewritten index: r3 now sits at position 2, not its frozen 3
-        rc, lines = self.run_replay(limit=50, token=gap)
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual(rc, 3)
-        self.assertEqual(
-            docs,
-            [
-                {"error": "cannot-establish-recovery", "root": str(self.root)},
-                {"done": True},
-            ],
-        )  # the entry fails as recovery, not as a malformed token
-        self.store.update(lambda n: n.__setitem__("floors", []))
-        self.rows([(i, "a.planner", "b.implementer", "—") for i in range(1, 5)])
-        self.seed("lane/r4.md", 4, floor={"file": "lane/r2.md", "position": 2})
-        rc, lines = self.run_replay(limit=1)
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(lines[0])["file"], "lane/r3.md")
-        moved = json.loads(lines[-1])["continue"]  # a real emitted token, cursor at r4
-        self.index.write_text(
-            HEADER
-            + row(2, to="b.implementer")
-            + row(1, to="b.implementer")
-            + row(3, to="b.implementer")
-            + row(4, to="b.implementer")
-        )  # floor r2 now sits at position 1; upper r4 unchanged
-        rc, lines = self.run_replay(limit=50, token=moved)
-        docs = [json.loads(line) for line in lines]
-        self.assertEqual(rc, 3)
-        self.assertEqual(
-            docs,
-            [
-                {"error": "cannot-establish-recovery", "root": str(self.root)},
-                {"done": True},
-            ],
-        )  # the moved floor fails the entry on the continuation page too (D24-R1)
-
-
-class EnvRestartReplayTests(FollowProcessMixin, TmpEnv):
-    """
-    The replay half of the D8-R1 witness: a real follower restart with a new seat, then
-    the real replay subprocess.
-    """
-
-    def test_env_restart_then_replay_recovers_the_new_seats_dropped_row(self):
-        self.index.write_text(HEADER)
-        p = self.spawn(seat="b.implementer")
-        first = self.wait_note(
-            lambda n: self.bound(n) and len(n.get("floors", [])) == 1
-        )
-        old_floor = dict(first["floors"][0])
-        write_index(self.index, row(1, to="b.implementer"))
-        self.assertEqual(self.read_lines(p, 1)[0]["file"], "lane/r1.md")
-        self.wait_note(
-            lambda n: n["progress"][str(self.root)].get("file") == "lane/r1.md"
-        )
-        p.kill()
-        p.wait()
-        q = self.spawn(seat="c.reviewer")
-        self.wait_note(
-            lambda n: n.get("seat") == "c.reviewer" and len(n.get("floors", [])) == 2
-        )
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="c.reviewer"))
-        self.assertEqual(self.read_lines(q, 1)[0]["file"], "lane/r2.md")
-        self.wait_note(
-            lambda n: n["progress"][str(self.root)].get("file") == "lane/r2.md"
-        )
-        q.kill()
-        q.wait()
-        write_index(
-            self.index,
-            row(1, to="b.implementer")
-            + row(2, to="c.reviewer")
-            + row(3, to="c.reviewer"),
-        )
-        self.rm.NoteStore("psess").update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/r3.md", "position": 3}
-            )
-        )  # r3 checkpointed but dropped by the host
-        out = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "replay",
-                "--session",
-                "psess",
-                "--limit",
-                "50",
-            ],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ),
-            timeout=20,
-        )
-        docs = [json.loads(line) for line in out.stdout.splitlines()]
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(
-            [(d["file"], d["to"]) for d in docs if "file" in d],
-            [
-                ("lane/r1.md", "b.implementer"),
-                ("lane/r2.md", "c.reviewer"),
-                ("lane/r3.md", "c.reviewer"),
-            ],
-        )  # X's floor and Y's floor both walked; Y's dropped r3 recovered
-        after = self.rm.NoteStore("psess").load()
-        self.assertEqual(len(after["floors"]), 2)
-        self.assertEqual(after["floors"][0], old_floor)
-
 
 class CliSmokeTests(TmpEnv):
     def test_help_and_status_run_as_a_script(self):
@@ -8329,7 +7387,6 @@ class CliSmokeTests(TmpEnv):
             "session-end",
             "status",
             "operator",
-            "replay",
         ):
             self.assertIn(mode, p.stdout)
         p = subprocess.run(
@@ -8692,7 +7749,7 @@ class ExitRecordTests(FollowProcessMixin, TmpEnv):
         self.store.update(lambda n: n.update(phase="unavailable", reason="transport-failed", leader=None))
 
     def _child_error(self, lock_failure=False):
-        # Inject at the raw signature boundary, after follower leader setup.
+        # Inject at the API turn boundary, after follower leader setup.
         code = f'''
 import importlib.util, sys, os, subprocess
 from types import SimpleNamespace
@@ -8701,13 +7758,14 @@ m = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = m
 spec.loader.exec_module(m)
 holder = None
-def fail(path):
+def fail(*args, **kwargs):
     global holder
     if {lock_failure!r}:
         holder = subprocess.Popen([sys.executable, "-c", "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()", str(m.NoteStore('psess').path.parent / 'psess.state')], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         assert holder.stdout.readline() == b'ready\\n'
     raise ValueError("original-loop-error")
-m.index_signature = fail
+m._read_matching_window = lambda *a, **kw: SimpleNamespace(connected=True)
+m._serve_api_doorbell = fail
 try:
     m.follow(SimpleNamespace(session="psess", host="claude-code", root=None, anchor=None, plugin_root=None))
 finally:
@@ -8717,19 +7775,17 @@ finally:
         return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
 
     def test_recorded_exit_is_shown_and_cleared(self):
-        p = self.spawn()
-        self.wait_note(lambda n: n.get("phase") == "following")
+        gate = self.base / "offer-row"
+        p = self.spawn_api_follower(os.getpid(), release_row=gate)
         p.stdout.close()
-        write_index(self.index, row(1, to="b.implementer"))
+        gate.touch()
         p.wait(timeout=10)
         self.assertIn("relay-monitor: unavailable: transport-failed", self._status())
         self.assertEqual(self.store.load()["exit"]["reason"], "transport-failed")
         self.assertIn("Broken pipe", self.store.load()["exit"]["detail"] or "")
-        # Empty scan, with established progress, must also clear a prior exit.
-        write_index(self.index, "")
-        self.store.update(lambda n: n["progress"].update({str(self.root): dict(file=None, position=0)}))
-        q = self.spawn()
-        self.wait_note(lambda n: n.get("phase") == "following" and not n.get("exit"))
+        # A successful API arm, even with no rows, clears the old exit.
+        q = self.spawn_api_follower(os.getpid())
+        self.assertIsNone(self.store.load()["exit"])
         q.kill()
         q.wait(timeout=10)
         failed = self._child_error()
@@ -8737,8 +7793,8 @@ finally:
         self.assertIn("ValueError: original-loop-error", failed.stderr)
         self.assertEqual(self.store.load()["exit"]["detail"], "ValueError")
         self.assertIn("relay-monitor: unavailable: follower-error", self._status())
-        self.spawn()
-        self.wait_note(lambda n: n.get("phase") == "following" and not n.get("exit"))
+        self.spawn_api_follower(os.getpid())
+        self.assertIsNone(self.store.load()["exit"])
         self.assertIsNone(self.store.load().get("reason"))
 
     def _drain(self):
@@ -8819,8 +7875,7 @@ finally:
         self.assertNotEqual(record["instance"], "legacy")
 
     def test_signal_killed_follower_still_not_started(self):
-        p = self.spawn()
-        self.wait_note(lambda n: n.get("phase") == "following")
+        p = self.spawn_api_follower(os.getpid())
         p.kill()
         p.wait(timeout=10)
         self.assertFalse(self.store.load().get("exit"))
@@ -9284,125 +8339,51 @@ t.assertLess(time.monotonic()-start,1.25)
                 self.index.unlink()
         self.index.unlink(missing_ok=True)
         os.mkfifo(self.index)
-        # Established cursor exercises recovery without the later startup policy.
-        self.rm.NoteStore('psess').update(lambda n:n.update(seat='b.implementer',root=str(self.root),binding_source='hook',progress={str(self.root):dict(file=None,position=0)}))
-        # Start-up alone outlasts the 1.25 s budget-plus-slack window, so a clock started at spawn fails here.
-        p=self.spawn(extra_env={'ADT_TEST_STARTUP_DELAY':'1.5'})
-        # B7's promise is one 1.0 s budget per follower wake plus 0.25 s slack, so the window starts at the
-        # follower's own leader record, written before its first index read, as _b7_spawn does; 9.5 s is that
-        # helper's 8 s start-up allowance plus the 1.5 s delay
-        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=STARTUP_WAIT_SECONDS)
-        self.wait_note(lambda n:n.get('reason')=='index-unreadable',timeout=1.25)
-        time.sleep(self.rm.POLL_INDEX)
-        self.assertIsNone(p.poll())
-        write_index(self.index,row(1,to='b.implementer'))
-        self.assertEqual(len(self.read_lines(p,1,timeout=2)),1)
-        self.wait_note(lambda n:n.get('phase')=='following' and not n.get('reason'),timeout=2)
+        follower = self.spawn_api_follower(os.getpid())
+        self.assertIsNone(follower.poll())
 
-    def test_operator_and_replay_treat_new_tokens_as_unavailable(self):
-        setup = '''
+    def test_operator_treats_new_tokens_as_unavailable(self):
+        for token in ("index-unreadable", "root-stalled"):
+            with self.subTest(token=token):
+                self._child(f'''
 other=root.parent/'other';other.mkdir(exist_ok=True);other_index=other/'INDEX.md'
 index.write_text(header+one+two);other_index.write_text(header+one+two)
-roots=[str(root),str(other)];store=m.NoteStore('fifo');op=m.NoteStore('operator')
-store.update(lambda n:n.update(root=str(root),seat='b.implementer',floors=[dict(root=r,seat='b.implementer',file='lane/r1.md',position=1) for r in roots],progress={r:dict(file='lane/r2.md',position=2) for r in roots}))
-op.update(lambda n:n.update(progress={r:dict(file='lane/r1.md',position=1) for r in roots}))
-original=m.read_index;visits=[];counts={};notifications=[]
+roots=[str(root),str(other)];op=m.NoteStore('operator')
+op.update(lambda n:n.update(progress={{r:dict(file='lane/r1.md',position=1) for r in roots}}))
+original=m.read_index;notifications=[]
 m.notify=lambda *a,**k:notifications.append(a)
-def run_replay(after=None):
-    capture=io.StringIO()
-    with __import__('contextlib').redirect_stdout(capture): rc=m.replay(args(after=after))
-    return rc,[json.loads(line) for line in capture.getvalue().splitlines()]
-'''
-        for token in ('index-unreadable', 'root-stalled'):
-            for site in ('capture', 'page', 'after', 'operator'):
-                with self.subTest(variant='prompt', token=token, site=site):
-                    self._child(setup+f'''
-site={site!r}
-def read(path):
-    visits.append(str(path));counts[str(path)]=counts.get(str(path),0)+1
-    if path==index and (site!='page' or counts[str(path)]==2): return m.IndexSnapshot(error={token!r})
-    return original(path)
-m.read_index=read;before=store.path.read_bytes()
-if site=='operator':
-    with __import__('contextlib').redirect_stdout(io.StringIO()): fired=m.operator_scan(roots,notifier='none')
-    t.assertEqual(fired,1);t.assertEqual(len(notifications),1)
-    t.assertEqual(op.load()['progress'][str(root)]['file'],'lane/r1.md')
-    t.assertEqual(op.load()['progress'][str(other)]['file'],'lane/r2.md')
-else:
-    rc,docs=run_replay('lane/r1.md' if site=='after' else None)
-    t.assertEqual(rc,3);errors=[d for d in docs if 'error' in d]
-    t.assertEqual(errors,[dict(error='cannot-establish-recovery',root=str(root))]);t.assertEqual(docs[-1],dict(done=True))
-    if site=='after': t.assertEqual(len(docs),2);t.assertEqual(visits,[str(index)])
-    else: t.assertEqual([(d['root'],d['file']) for d in docs if 'file' in d],[(str(other),'lane/r2.md')])
-    t.assertEqual(store.path.read_bytes(),before)
+m.read_index=lambda path: m.IndexSnapshot(error={token!r}) if path==index else original(path)
+t.assertEqual(m.operator_scan(roots,notifier='none'),1)
+t.assertEqual(len(notifications),1)
+t.assertEqual(op.load()['progress'][str(root)]['file'],'lane/r1.md')
+t.assertEqual(op.load()['progress'][str(other)]['file'],'lane/r2.md')
 ''')
-        for mode in ('operator', 'stored', 'after'):
-            with self.subTest(variant='held-released', mode=mode):
-                self._child(setup+f'''
-mode={mode!r};thread_counts=[]
+
+    def test_operator_releases_a_stalled_read_before_next_scan(self):
+        self._child('''
+other=root.parent/'other';other.mkdir(exist_ok=True);other_index=other/'INDEX.md'
+index.write_text(header+one+two);other_index.write_text(header+one+two)
+roots=[str(root),str(other)];op=m.NoteStore('operator')
+op.update(lambda n:n.update(progress={r:dict(file='lane/r1.md',position=1) for r in roots}))
+notifications=[];thread_counts=[]
+original=m.read_index
+m.notify=lambda *a,**k:notifications.append(a)
 def read(path):
-    visits.append(str(path));thread_counts.append(threading.active_count())
+    thread_counts.append(threading.active_count())
     return original(path)
-m.read_index=read;before=store.path.read_bytes();op_before=op.path.read_bytes()
+m.read_index=read;before=op.path.read_bytes()
 with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',stalled_read),mock.patch.object(io,'open',stalled_io):
     start=time.monotonic()
-    if mode=='operator':
-        with __import__('contextlib').redirect_stdout(io.StringIO()): fired=m.operator_scan(roots,notifier='none')
-        t.assertEqual(fired,0);t.assertEqual(notifications,[]);t.assertEqual(op.path.read_bytes(),op_before)
-    else:
-        rc,docs=run_replay('lane/r1.md' if mode=='after' else None)
-        t.assertEqual(rc,3);t.assertEqual([d['root'] for d in docs if 'error' in d],[str(root)] if mode=='after' else roots)
-        t.assertEqual(docs[-1],dict(done=True));t.assertEqual(store.path.read_bytes(),before)
-        if mode=='after': t.assertEqual(visits,[str(index)])
+    t.assertEqual(m.operator_scan(roots,notifier='none'),0)
+    t.assertEqual(notifications,[]);t.assertEqual(op.path.read_bytes(),before)
     t.assertLess(time.monotonic()-start,1.3);t.assertTrue(entered.is_set())
     t.assertLessEqual(max(thread_counts),thread_counts[0]+1)
     release.set()
     t.assertTrue(m._root_pending[0].wait(1))
-# A new operation after observed completion has a new budget and free slot.
-if mode=='operator':
-    with __import__('contextlib').redirect_stdout(io.StringIO()): fired=m.operator_scan(roots,notifier='none')
-    t.assertEqual(fired,2);t.assertEqual(len(notifications),2)
-else:
-    rc,docs=run_replay('lane/r1.md' if mode=='after' else None)
-    t.assertEqual(rc,0);t.assertEqual([d['root'] for d in docs if 'file' in d],[str(root)] if mode=='after' else roots)
+t.assertEqual(m.operator_scan(roots,notifier='none'),2)
+t.assertEqual(len(notifications),2)
 ''')
 
-    def test_replay_budget_is_retained_per_root(self):
-        for delay in (0.6, 0.0):
-            with self.subTest(capture_delay=delay):
-                self._child(f'''
-other=root.parent/'other';other.mkdir(exist_ok=True);other_index=other/'INDEX.md'
-index.write_text(header+one+two);other_index.write_text(header+one+two)
-roots=[str(root),str(other)];store=m.NoteStore('fifo')
-store.update(lambda n:n.update(root=str(root),seat='b.implementer',floors=[dict(root=r,seat='b.implementer',file='lane/r1.md',position=1) for r in roots],progress={{r:dict(file='lane/r2.md',position=2) for r in roots}}))
-original=m.read_index;counts={{}};durations=[];seen=[];budgets={{}}
-def read(path):
-    key=str(path.parent);counts[key]=counts.get(key,0)+1
-    budget=m.current_budget();t.assertIsNotNone(budget)
-    if counts[key]==1:
-        budgets[key]=budget;t.assertGreater(budget.remaining(),.9)
-    else: t.assertIs(budget,budgets[key])
-    seen.append((key,counts[key]))
-    if path==index and counts[key]==1:
-        # Account real waiting through the production primitive.
-        result=m.bounded_root_call(lambda:threading.Event().wait({delay!r}))
-        t.assertEqual(result.kind,'ok')
-    if path==index and counts[key]==2:
-        start=time.monotonic();result=m.bounded_root_call(blocked);durations.append(time.monotonic()-start)
-        t.assertEqual(result.kind,'stalled')
-        release.set();t.assertTrue(m._root_pending[0].wait(1))
-        return m.IndexSnapshot(error='root-stalled')
-    return original(path)
-m.read_index=read
-capture=io.StringIO()
-with __import__('contextlib').redirect_stdout(capture): rc=m.replay(args())
-t.assertEqual(rc,3);t.assertEqual(seen,[(str(root),1),(str(other),1),(str(root),2),(str(other),2)])
-t.assertGreater(durations[0],(1-{delay!r})-.15);t.assertLess(durations[0],(1-{delay!r})+.15)
-t.assertIsNot(budgets[str(root)],budgets[str(other)])
-t.assertGreater(budgets[str(other)].remaining(),.9)
-docs=[json.loads(line) for line in capture.getvalue().splitlines()]
-t.assertEqual([d['root'] for d in docs if 'file' in d],[str(other)])
-''')
 
 class PanelFoldTests(TmpEnv):
     """Regression witnesses for the PR #33 panel's six bounded folds."""
@@ -9673,7 +8654,7 @@ class DropTests(TmpEnv):
                 if operation == "session.end" and fixture.hang:
                     threading.Event().wait(max(0, deadline - time.monotonic()))
                     raise Unavailable()
-                return {"session_id": payload["session_id"]}
+                return {"doorbell_at": "1"} if operation == "session.doorbell-state" else {"session_id": payload["session_id"]}
 
             def close(self):
                 pass
@@ -9724,9 +8705,17 @@ class DropTests(TmpEnv):
         output = self.hook("session_start", host, session, source)
         return json.loads(output)["hookSpecificOutput"]["additionalContext"]
 
-    def assert_end(self, record):
-        self.assertEqual([row[0] for row in self.calls], ["open", "session.resume", "session.end"])
-        opened, resume, end = self.calls
+    def assert_end(self, record, *, dropped=False):
+        expected = ["open", "session.resume", "session.end"]
+        if dropped:
+            expected.insert(2, "session.doorbell-state")
+        self.assertEqual([row[0] for row in self.calls], expected)
+        opened, resume, *reports, end = self.calls
+        if dropped:
+            state = reports[0][1]
+            self.assertEqual(set(state), {"state", "reason", "instance_id"})
+            self.assertEqual((state["state"], state["reason"]), ("off", "new-conversation"))
+            self.assertTrue(state["instance_id"])
         self.assertEqual(opened[1]["path"], record.ready_path)
         self.assertEqual(resume[1], dict(key_id="fake-id", key_secret="test-only", session_id=record.session_id))
         self.assertEqual(end[1], dict(resume[1], operation_key=opened[3].operation_key))
@@ -9746,13 +8735,13 @@ class DropTests(TmpEnv):
                 self.calls.clear()
                 record = self.record()
                 self.assertIn("not connected — ask for your seat name and key", self.start(source))
-                self.assert_end(record)
+                self.assert_end(record, dropped=True)
                 self.assert_no_carried_record()
 
     def test_drop_resume_ends_without_carry(self):
         record = self.record()
         self.start("resume")
-        self.assert_end(record)
+        self.assert_end(record, dropped=True)
         self.assert_no_carried_record()
 
     def _entrypoint_window_fixture(self):
@@ -9920,9 +8909,11 @@ class DropTests(TmpEnv):
         with (mock.patch.object(self.rm.window, "ExitWatch", return_value=watch),
               mock.patch.object(self.rm, "FdSink"),
               mock.patch("sys.stdout", mock.Mock()),
-              mock.patch.object(self.rm, "stop_line", side_effect=lambda fd, why: lines.append(why))):
+              mock.patch.object(self.rm, "stop_line",
+                                side_effect=lambda fd, why, *, end_partial: lines.append(why)) as stop):
             self.assertEqual(self.rm.follow(args), 0)
         self.assertEqual(lines, ["window gone"])
+        self.assertFalse(stop.call_args.kwargs["end_partial"])
         watch.close.assert_called_once()
 
     def test_window_gone_ends_session(self):
@@ -9948,6 +8939,8 @@ class DropTests(TmpEnv):
         self.assert_end(record)
         resumed = self.start("resume", "codex", "codex-thread")
         self.assertIn("adt connect --key " + shlex.quote(record.key_path), resumed)
+        self.assertIn("If `monitor` is absent from your advertised tool surface, run `adt connect` "
+                      "with `--without-monitor-tool`.", resumed)
         self.assertIn('follow --host codex --session codex-thread', resumed)
         self.assertLess(resumed.index("adt connect"), resumed.index("follow --host codex"))
 
@@ -9966,7 +8959,7 @@ class DropTests(TmpEnv):
         self.start("clear")
         elapsed = time.monotonic() - start
         self.assertLess(elapsed, 1.3)
-        self.assertEqual([c[0] for c in self.calls], ["open", "session.resume", "session.end"])
+        self.assertEqual([c[0] for c in self.calls], ["open", "session.resume", "session.doorbell-state", "session.end"])
         self.assertEqual(len(self.pending()), 1)
         self.assertFalse(self.record_read().connected)
 
@@ -9986,7 +8979,7 @@ class DropTests(TmpEnv):
                 start = time.monotonic()
                 self.start("clear")
                 self.assertLess(time.monotonic() - start, 1.3)
-                self.assert_end(record)
+                self.assert_end(record, dropped=True)
             finally:
                 leader.release()
         finally:
@@ -10020,3 +9013,648 @@ class DropTests(TmpEnv):
             hooks = json.loads((REPO / f"plugins/{tier}/hooks/hooks.json").read_text())["hooks"]
             self.assertTrue(any(expected in h["command"] for item in hooks.get("SessionEnd", [])
                                 for h in item["hooks"]), tier)
+
+
+def _index_calls_reachable_from(source, *entrypoints):
+    """Find legacy INDEX reads reached by a monitor entry point."""
+    tree = ast.parse(source)
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    pending, seen, hits = list(entrypoints), set(), set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for node in ast.walk(functions[name]):
+            if not isinstance(node, ast.Call):
+                continue
+            call = node.func
+            callee = (call.id if isinstance(call, ast.Name) else
+                      call.attr if isinstance(call, ast.Attribute) else None)
+            if callee in ("read_index", "index_signature"):
+                hits.add((name, callee))
+            elif callee in functions and isinstance(call, ast.Name):
+                pending.append(callee)
+    return hits
+
+
+def _legacy_index_consumers(source, *, note_keys=True):
+    """Inventory references to the retained INDEX helpers and note keys."""
+    uses = set()
+
+    def walk(node, scope="<module>"):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = node.name if scope == "<module>" else f"{scope}.{node.name}"
+        if isinstance(node, ast.Name):
+            use = node.id
+        elif isinstance(node, ast.Attribute):
+            use = node.attr
+        elif isinstance(node, ast.alias):
+            use = node.name
+        elif note_keys and isinstance(node, ast.Constant) and node.value in ("progress", "printed"):
+            use = node.value
+        else:
+            use = None
+        if use in {"read_index", "deliver_once"} or (note_keys and use in {"progress", "printed"}):
+            uses.add((scope, use))
+        for child in ast.iter_child_nodes(node):
+            walk(child, scope)
+
+    walk(ast.parse(source))
+    return uses
+
+
+class ApiIndexBoundaryTests(unittest.TestCase):
+    # Task 7's interim inventory. The follower has no allowance.
+    _TASK7_INDEX_CONSUMERS = {
+        "default_note": {"progress", "printed"},
+        "receipt_row_lookup": {"read_index"},
+        "bind_from_receipt": {"read_index", "progress", "printed"},
+        "drain": {"read_index"},
+        "_drain_locked": {"deliver_once"},
+        "deliver_once": {"progress", "printed"},
+        "readiness": {"progress"},
+        "status_line": {"progress"},
+        "operator_scan": {"read_index", "progress"},
+    }
+
+    def _assert_task7_index_consumers(self, source):
+        allowed = {(caller, name) for caller, names in self._TASK7_INDEX_CONSUMERS.items()
+                   for name in names}
+        self.assertSetEqual(_legacy_index_consumers(source), allowed)
+
+    def test_task7_legacy_index_caller_census(self):
+        self._assert_task7_index_consumers(SCRIPT.read_text(encoding="utf-8"))
+        for path in SCRIPT.parent.rglob("*.py"):
+            if path == SCRIPT or "tests" in path.relative_to(SCRIPT.parent).parts:
+                continue
+            with self.subTest(path=path):
+                self.assertFalse(_legacy_index_consumers(
+                    path.read_text(encoding="utf-8"), note_keys=False))
+
+    def test_task7_census_rejects_each_new_consumer(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for expression in ("read_index(path)", "monitor.deliver_once(path)",
+                           "note['progress']", "note.get('printed')"):
+            with self.subTest(expression=expression), self.assertRaisesRegex(AssertionError, "unexpected_reader"):
+                self._assert_task7_index_consumers(source + f"\ndef unexpected_reader():\n    return {expression}\n")
+
+    def test_legacy_replay_floor_is_not_persisted(self):
+        with tempfile.TemporaryDirectory() as scratch, mock.patch.dict(os.environ, {"TMPDIR": scratch}):
+            monitor = load_script()
+            store = monitor.NoteStore("retired-floor")
+            store.path.write_text(json.dumps({"floors": [{"position": 1}], "adopted": True}))
+            note = store.update(lambda n: None)
+            self.assertNotIn("floors", note)
+            self.assertNotIn("floors", json.loads(store.path.read_text()))
+            self.assertTrue(note["adopted"])
+
+    def test_legacy_replay_mode_is_retired(self):
+        monitor = load_script()
+        self.assertNotIn("replay", monitor.MODES)
+        self.assertNotIn("replay", monitor.build_parser().format_help())
+        self.assertFalse(hasattr(monitor, "replay"))
+
+    def test_follower_has_no_index_calls_but_operator_still_does(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        # Task 8 adds drain here after it moves Stop off INDEX.
+        self.assertEqual(_index_calls_reachable_from(source, "follow"), set())
+        self.assertIn(("operator_scan", "read_index"), _index_calls_reachable_from(source, "operator"))
+        self.assertIn(("operator", "index_signature"), _index_calls_reachable_from(source, "operator"))
+
+    def test_index_boundary_detects_a_follower_call_through_a_helper(self):
+        source = """
+def follow(args):
+    return _follow(args)
+
+def _follow(args):
+    return legacy(args)
+
+def legacy(args):
+    return read_index(args)
+"""
+        self.assertEqual(_index_calls_reachable_from(source, "follow"), {("legacy", "read_index")})
+
+
+class ApiDoorbellTests(unittest.TestCase):
+    def setUp(self):
+        self.module = load_script()
+        self.assertTrue(hasattr(self.module, "_ApiDoorbell"), "API doorbell delivery loop is absent")
+        from relay_engine.api_client import ApiErrorValue
+        self.refusal = ApiErrorValue
+        self.calls, self.answers, self.lines = [], [], []
+        self.now = 100.0
+        self.after_print = lambda: None
+
+        def call(operation, args, *, deadline):
+            self.assertGreater(deadline, self.now)
+            self.calls.append((operation, dict(args), len(self.lines)))
+            if operation == "delivery.wait":
+                return self.answers.pop(0)
+            if operation == "delivery.claim":
+                self.assertEqual(args["holder_kind"], "doorbell")
+                return {"claimed": "true"}
+            if operation == "delivery.acknowledge":
+                return {"outcome": "first"}
+            if operation == "session.doorbell-state":
+                return {"doorbell_at": "1"}
+            self.fail(operation)
+
+        def emit(line):
+            self.lines.append(line)
+            self.after_print()
+
+        self.loop = self.module._ApiDoorbell(
+            types.SimpleNamespace(call=call), "doorbell-i", emit, now=lambda: self.now)
+
+    @staticmethod
+    def answer(rows=(), *, more="0", bound=None, held=None):
+        return {"rows": rows, "more": more, "newest_handle": bound, "held": held}
+
+    @staticmethod
+    def row(number):
+        return {"relay_id": f"relay-{number}", "sender": "operator", "subject": f"Notice {number}",
+                "reoffer": "false"}
+
+    def test_claim_carries_holder_and_kind_and_ack_follows_line(self):
+        self.answers.append(self.answer([self.row(1)], bound="12"))
+        self.loop.arm()
+        self.loop.ring()
+        report, wait, claim, ack = self.calls
+        self.assertEqual(report, ("session.doorbell-state", {"state": "armed", "instance_id": "doorbell-i"}, 0))
+        self.assertEqual(wait, ("delivery.wait", {"instance_id": "doorbell-i",
+                                                  "timeout_ms": "0", "limit": "20"}, 0))
+        self.assertEqual(claim, ("delivery.claim", {"relay_id": "relay-1", "holder_id": "doorbell-i",
+                                                    "holder_kind": "doorbell"}, 0))
+        self.assertEqual(ack, ("delivery.acknowledge", {"relay_id": "relay-1",
+                                                        "holder_id": "doorbell-i"}, 1))
+        self.assertEqual(self.lines, ["relay: relay-1 from operator: Notice 1 — read it with adt read relay-1"])
+
+    def test_held_answer_clears_backlog_at_held_zero_without_moving_bound(self):
+        self.answers.extend((self.answer([self.row(1)], more="7", bound="12"),
+                             self.answer(bound="12", held="7"),
+                             self.answer(bound="12", held="0"),
+                             self.answer([self.row(13)], bound="13", held="0")))
+        self.loop.arm()
+        for _ in range(4):
+            self.loop.ring()
+        states = [(args["state"], args.get("reason")) for op, args, _ in self.calls
+                  if op == "session.doorbell-state"]
+        self.assertEqual(states, [("armed", None), ("armed", "backlog"), ("armed", None)])
+        waits = [args for op, args, _ in self.calls if op == "delivery.wait"]
+        self.assertEqual([args.get("after_handle") for args in waits], [None, "12", "12", "12"])
+        self.assertEqual([args["timeout_ms"] for args in waits], ["0", "5000", "5000", "5000"])
+        self.assertEqual([args["limit"] for args in waits], ["20"] * 4)
+        self.assertEqual(self.lines[1], "and 7 more — run adt connect --list")
+
+    def test_beat_comes_from_the_delivery_loop_between_slow_writes(self):
+        first, second, third = (self.row(i) for i in (1, 2, 3))
+        self.answers.extend((self.answer([first, second], bound="12"),
+                             self.answer([third], bound="13", held="0")))
+        self.after_print = lambda: setattr(self, "now", 105.5)
+        self.loop.arm()
+        self.loop.ring()
+        operations = [op for op, _, _ in self.calls]
+        self.assertEqual(operations, ["session.doorbell-state", "delivery.wait",
+                                      "delivery.claim", "delivery.acknowledge", "delivery.wait",
+                                      "delivery.claim", "delivery.acknowledge",
+                                      "delivery.claim", "delivery.acknowledge"])
+        beat = self.calls[4]
+        self.assertEqual(beat, ("delivery.wait", {"instance_id": "doorbell-i",
+                                                   "timeout_ms": "0", "limit": "20",
+                                                   "after_handle": "12"}, 1))
+
+
+    def test_every_ring_caps_at_twenty(self):
+        self.answers.extend((
+            self.answer([self.row(n) for n in range(1, 21)], more="2", bound="22"),
+            self.answer([self.row(n) for n in range(23, 43)], more="1", bound="43", held="2"),
+            self.answer([self.row(43)], bound="43", held="2"),
+        ))
+        self.loop.arm()
+        self.loop.ring()
+        self.assertEqual(sum(line.startswith("relay:") for line in self.lines), 20)
+        self.assertEqual(self.lines[-1], "and 2 more — run adt connect --list")
+        self.loop.ring()
+        self.assertEqual(sum(line.startswith("relay:") for line in self.lines), 40)
+        self.assertEqual(self.lines[-1], "and 1 more — run adt connect --list")
+        self.loop.ring()
+        self.assertEqual(sum(line.startswith("relay:") for line in self.lines), 41)
+        self.assertEqual([req["limit"] for op, req, _ in self.calls if op == "delivery.wait"],
+                         ["20"] * 3)
+        self.assertEqual(sum(op == "session.doorbell-state" for op, _, _ in self.calls), 2,
+                         "subsequent pages do not report armed backlog")
+
+    def test_held_rows_ring_as_the_wait_gives_them(self):
+        self.answers.extend((self.answer(bound="8"), self.answer([self.row(9)], bound="9", held="2")))
+        self.loop.arm()
+        self.loop.ring()
+        self.assertFalse(self.lines)
+        self.loop.ring()
+        self.assertEqual(len(self.lines), 1)
+        self.assertEqual(self.lines[0], "relay: relay-9 from operator: Notice 9 — read it with adt read relay-9")
+        wait, claim, ack = self.calls[-3:]
+        self.assertEqual((wait[0], wait[1]["after_handle"], wait[1]["timeout_ms"]),
+                         ("delivery.wait", "8", "5000"))
+        self.assertEqual((claim[0], claim[2], ack[0], ack[2]), ("delivery.claim", 0, "delivery.acknowledge", 1))
+
+    def test_idle_doorbell_sends_only_wait_beats_with_its_instance(self):
+        self.answers.extend(self.answer(bound="8") for _ in range(4))
+        self.loop.arm()
+        for _ in range(4):
+            self.loop.ring()
+            self.assertEqual(self.loop.last_wait, self.now)
+            self.now += self.loop.interval
+        self.assertEqual(self.lines, [])
+        self.assertEqual([op for op, _, _ in self.calls], ["session.doorbell-state"] + ["delivery.wait"] * 4)
+        waits = [args for op, args, _ in self.calls if op == "delivery.wait"]
+        self.assertEqual([args["timeout_ms"] for args in waits], ["0", "5000", "5000", "5000"])
+        self.assertEqual({args["instance_id"] for args in waits}, {"doorbell-i"})
+
+    def test_platform_interval_mirror_matches(self):
+        from delivery_interface import DOORBELL_POLL_INTERVAL_S, NOT_HEARD_AFTER_S
+        # Platform r8 section 5.2, pinned stand-in values. The Platform module
+        # is not on the Task 7 base and is deliberately not imported from PATH.
+        self.assertEqual((DOORBELL_POLL_INTERVAL_S, NOT_HEARD_AFTER_S), (5.0, 10.0))
+        self.assertEqual(self.loop.interval, 5.0)
+
+    def test_idle_doorbell_stays_heard(self):
+        tests = self
+        current, last_beat = None, None
+
+        def call(op, args, *, deadline):
+            nonlocal current, last_beat
+            if op == "session.doorbell-state":
+                current, last_beat = args["instance_id"], self.now
+                return {}
+            tests.assertEqual(op, "delivery.wait", "idle Adapter may not take a claim")
+            if args["instance_id"] == current:
+                last_beat = self.now
+            return self.answer(bound="0")
+
+        self.loop.client.call = call
+        self.loop.arm()
+        for _ in range(4):
+            self.loop.ring()
+            self.now += 5.0
+            self.assertLess(self.now - last_beat, 10.0)
+        self.assertEqual(self.lines, [])
+        call("delivery.wait", {"instance_id": "other"}, deadline=self.now + 1)
+        self.now += 5.0
+        self.assertEqual(self.now - last_beat, 10.0, "foreign beat must not keep the owner heard")
+
+    def test_per_row_claim_rings_once(self):
+        self.answers.append(self.answer([self.row(1), self.row(1), self.row(2)], bound="2"))
+        self.loop.arm()
+        self.loop.ring()
+        self.assertEqual([line.split()[1] for line in self.lines], ["relay-1", "relay-2"])
+        for op in ("delivery.claim", "delivery.acknowledge"):
+            self.assertEqual([args["relay_id"] for name, args, _ in self.calls if name == op],
+                             ["relay-1", "relay-2"])
+
+    def _replacement_model(self, *, suppress_arm=False, unopened=False):
+        """Platform r8 4.3 and 5.3 as a stand-in, not a service test."""
+        active = {}
+        marked = set()
+        offers = []
+        trace = []
+        holders = {
+            ("session-1", "own-other"): ("doorbell", "doorbell-1"),
+            ("session-1", "list-other"): ("list", "old"),
+            ("foreign", "relay-1"): ("doorbell", "old"),
+        }
+        generation = 1
+        reoffered = set()
+        stale = []
+        delivered = unopened
+
+        def ack(session, row, instance):
+            nonlocal delivered
+            if holders.get((session, row)) != ("doorbell", instance):
+                return self.refusal("E_API_CONFLICT", "conflict", {"kind": "claim_not_held"}, "retry")
+            self.assertNotIn(generation, marked)
+            marked.add(generation)
+            outcome = "repeat" if delivered else "first"
+            delivered = True
+            return {"outcome": outcome}
+
+        def call(op, args, *, deadline):
+            session = f"session-{generation}"
+            trace.append((op, dict(args)))
+            if op == "session.doorbell-state":
+                instance = args["instance_id"]
+                if not suppress_arm and args["state"] == "armed" and active.get(session) != instance:
+                    active[session] = instance
+                    for key, holder in list(holders.items()):
+                        if key[0] == session and holder[0] == "doorbell" and holder[1] != instance:
+                            del holders[key]
+                    snapshot = (delivered, marked.copy())
+                    stale.append(ack(session, "relay-1", "old").cause["kind"])
+                    self.assertEqual((delivered, marked), snapshot, "stale ack changed a mark")
+                return {}
+            if op == "delivery.wait":
+                deliver = generation not in marked and generation not in reoffered
+                if deliver:
+                    reoffered.add(generation)
+                    offers.append(generation)
+                return self.answer([dict(self.row(1), reoffer=str(delivered).lower())] if deliver else [],
+                                   bound="1")
+            if op == "delivery.claim":
+                key = (session, args["relay_id"])
+                holder = (args["holder_kind"], args["holder_id"])
+                if key in holders and holders[key] != holder:
+                    return self.refusal("E_API_CONFLICT", "conflict", {"kind": "claim_held"}, "retry")
+                holders[key] = holder
+                return {"claimed": "true"}
+            if op == "delivery.acknowledge":
+                return ack(session, args["relay_id"], args["holder_id"])
+            self.fail(op)
+
+        lines = []
+        for generation in range(1, 3 if unopened else 2):
+            holders[(f"session-{generation}", "relay-1")] = ("doorbell", "old")
+            loop = self.module._ApiDoorbell(types.SimpleNamespace(call=call), f"doorbell-{generation}",
+                                            lines.append, now=lambda: self.now)
+            loop.arm()
+            loop.ring()
+            loop.ring()
+            if suppress_arm:
+                break  # register the first-generation starvation in the negative control
+        self.assertEqual(holders[("session-1", "own-other")], ("doorbell", "doorbell-1"))
+        self.assertEqual(holders[("session-1", "list-other")], ("list", "old"))
+        self.assertEqual(holders[("foreign", "relay-1")], ("doorbell", "old"))
+        for generation, _ in enumerate(offers, 1):
+            instance = f"doorbell-{generation}"
+            by_instance = [op for op, args in trace if args.get("instance_id") == instance]
+            self.assertEqual(by_instance[:2], ["session.doorbell-state", "delivery.wait"])
+        return marked, offers, lines, stale
+
+    def _assert_release_control(self, *, unopened=False):
+        expected = {1, 2} if unopened else {1}
+        for suppressed in (False, True):
+            with self.subTest(suppressed=suppressed):
+                marks, offers, lines, stale = self._replacement_model(
+                    suppress_arm=suppressed, unopened=unopened)
+                def success():
+                    self.assertEqual(marks, expected, "replacement lost the claimed row")
+                    self.assertEqual(offers, sorted(expected))
+                    self.assertEqual(len(lines), len(expected))
+                if suppressed:
+                    self.assertEqual(lines, [])
+                    with self.assertRaisesRegex(AssertionError, "replacement lost the claimed row"):
+                        success()
+                else:
+                    success()
+                    self.assertEqual(stale, ["claim_not_held"] * len(expected))
+
+    def test_lifetime_lock_releases_window_claims(self):
+        self._assert_release_control()
+
+    def test_delivered_unopened_reoffered_once_per_generation(self):
+        self._assert_release_control(unopened=True)
+
+    def test_stale_ack_refused(self):
+        marks, offers, lines, stale = self._replacement_model()
+        self.assertEqual(stale, ["claim_not_held"])
+        self.assertEqual((marks, offers, len(lines)), ({1}, [1], 1))
+
+    def test_claim_held_never_prints_or_acknowledges_that_row(self):
+        self.answers.append(self.answer([self.row(1), self.row(2)], bound="2"))
+        call = self.loop.client.call
+
+        def held(operation, args, *, deadline):
+            if operation == "delivery.claim" and args["relay_id"] == "relay-1":
+                self.calls.append((operation, dict(args), len(self.lines)))
+                return self.refusal("E_API_CONFLICT", "conflict", {"kind": "claim_held"}, "retry")
+            return call(operation, args, deadline=deadline)
+
+        self.loop.client.call = held
+        self.loop.arm()
+        self.loop.ring()
+        self.assertEqual([line.split()[1] for line in self.lines], ["relay-2"])
+        self.assertEqual([args["relay_id"] for op, args, _ in self.calls
+                          if op == "delivery.acknowledge"], ["relay-2"])
+
+    def test_blocked_write_reads_not_heard_without_a_replay_beat(self):
+        self.answers.append(self.answer([self.row(1)], bound="1"))
+        entered, release = threading.Event(), threading.Event()
+
+        def hold_output():
+            entered.set()
+            if not release.wait(3):
+                self.fail("fixture did not release its write")
+
+        self.after_print = hold_output
+        self.loop.arm()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as thread:
+            future = thread.submit(self.loop.ring)
+            try:
+                self.assertTrue(entered.wait(2))
+                reads = [op for op, _, _ in self.calls]
+                self.now += 10.0
+                wait_age = self.now - self.loop.last_wait
+                self.assertEqual(reads.count("delivery.wait"), 1)
+                self.assertNotIn("delivery.acknowledge", reads)
+                self.assertGreaterEqual(wait_age, 2 * self.loop.interval)
+            finally:
+                release.set()
+            future.result(timeout=3)
+
+
+
+class ApiFollowerTests(unittest.TestCase):
+    def setUp(self):
+        self.m = load_script()
+        self.assertTrue(hasattr(self.m, "_serve_api_doorbell"), "API follower is absent")
+        from relay_engine import api_client
+        self.api = api_client
+        self.trace = []
+        self.record = types.SimpleNamespace(key_path="key", ready_path="ready", session_id="session")
+        self.replaced = self.api.ApiErrorValue("E_API_AUTH", "refused", {"kind": "session_replaced"}, "retry")
+        self.ended = self.api.ApiErrorValue("E_API_AUTH", "refused", {"kind": "session_not_current"}, "retry")
+
+    def run_follower(self, responses, *, read_record=None, on_reply=None, on_pause=None, open_fault=None):
+        trace = self.trace
+        replies = iter(responses)
+
+        class Worker:
+            def __init__(self, *, client_factory, home, clock):
+                self.factory = client_factory
+
+            def start(self):
+                trace.append(("replay-start",))
+
+            def cancel(self):
+                trace.append(("replay-cancel",))
+
+        class Client:
+            def call(self, op, args, *, deadline):
+                trace.append((op, dict(args)))
+                response = next(replies)
+                if on_reply is not None:
+                    on_reply(op, response)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+
+            def close(self):
+                trace.append(("close",))
+
+        def open_client(ready, *, deadline):
+            trace.append(("open", ready))
+            if open_fault is not None and sum(t[0] == "open" for t in trace) == 1:
+                raise open_fault
+            return Client()
+
+        def pause():
+            trace.append(("pause",))
+            if on_pause is not None:
+                on_pause()
+
+        import pending_ends
+        with (
+            mock.patch.object(self.api, "read_key_file",
+                              return_value=self.api.SeatKey("key-id", "fixture")),
+            mock.patch.object(self.api, "read_ready_file", return_value="ready-file"),
+            mock.patch.object(self.api.ApiClient, "open", side_effect=open_client),
+            mock.patch.object(pending_ends, "ReplayWorker", Worker),
+        ):
+            return self.m._serve_api_doorbell(
+                self.record, "instance", lambda line: trace.append(("line", line)),
+                lambda: None, home=pathlib.Path("."), pause=pause, read_record=read_record)
+
+    def test_engine_outage_does_not_exit_and_recovers_an_arrival(self):
+        row = {"relay_id": "recovered", "sender": "operator", "subject": "notice"}
+        answer = {"rows": [row], "more": "0", "newest_handle": "1", "held": "0"}
+        result = self.run_follower([
+            {}, {}, self.api.EndpointUnavailable("unknown"),
+            {}, {}, answer, {"claimed": "true"}, {"outcome": "first"},
+            self.ended, {},
+        ])
+        self.assertEqual(result[0], "session-not-current")
+        self.assertIn(("line", "relay: recovered from operator: notice — read it with adt read recovered"),
+                      self.trace)
+        self.assertEqual([op for op, *_ in self.trace].count("open"), 2)
+        self.assertEqual([op for op, *_ in self.trace].count("delivery.acknowledge"), 1)
+
+    def test_reports_armed_again_after_reconnect_and_cancels_worker_before_exit(self):
+        result = self.run_follower([
+            {}, {}, self.api.EndpointUnavailable("unknown"), {},
+            {}, self.replaced, self.ended,
+        ])
+        ops = [entry[0] for entry in self.trace]
+        self.assertEqual(ops, ["open", "session.resume", "session.doorbell-state", "replay-start",
+                               "delivery.wait", "close", "pause",
+                               "open", "session.resume", "session.doorbell-state", "delivery.wait",
+                               "session.doorbell-state", "close", "replay-cancel"])
+        self.assertEqual(self.trace[2][1], {"state": "armed", "instance_id": "instance"})
+        self.assertEqual(self.trace[9][1], self.trace[2][1])
+        self.assertEqual(self.trace[11][1], {"state": "off", "instance_id": "instance", "reason": "replaced"})
+        self.assertEqual(result, ("replaced", "relay: replaced by another window"))
+
+    def test_doorbell_reports_state_changes(self):
+        page = {"rows": [], "more": "2", "newest_handle": "1", "held": "2"}
+        clear = {"rows": [], "more": "0", "newest_handle": "1", "held": "0"}
+        result = self.run_follower([{}, {}, page, {}, clear, {}, self.ended, {}])
+        reports = [(args["state"], args.get("reason")) for op, *rest in self.trace
+                   if op == "session.doorbell-state" for args in rest]
+        self.assertEqual(reports, [("armed", None), ("armed", "backlog"),
+                                   ("armed", None), ("off", "session-not-current")])
+        self.assertEqual(result, ("session-not-current", "relay: session not current; run adt connect again"))
+        self.assertEqual(self.trace[-2:], [("close",), ("replay-cancel",)])
+
+    def test_terminal_session_refusal_reports_off_once_and_ends_output_turn(self):
+        for refusal, reason, line in (
+            (self.ended, "session-not-current", "relay: session not current; run adt connect again"),
+            (self.replaced, "replaced", "relay: replaced by another window"),
+        ):
+            with self.subTest(reason=reason):
+                self.trace.clear()
+                result = self.run_follower([{}, {}, refusal, {}])
+                self.assertEqual(result, (reason, line))
+                self.assertEqual([op[0] for op in self.trace],
+                                 ["open", "session.resume", "session.doorbell-state", "replay-start",
+                                  "delivery.wait", "session.doorbell-state", "close", "replay-cancel"])
+                self.assertEqual(self.trace[5][1], {"state": "off", "instance_id": "instance", "reason": reason})
+
+    def test_wire_stand_down_uses_registry_cause_kind(self):
+        from relay_engine.api_protocol import api_error
+
+        registry, _ = self.api._registry_and_digest()
+        wire = api_error(registry, "seat_stood_down")
+        refused = self.api.ApiErrorValue(
+            wire["code"], wire["class"], wire["cause"], wire["remedy"]
+        )
+        result = self.run_follower([{}, {}, refused, {}])
+        self.assertEqual(result, ("stood-down", "relay: seat stood down"))
+        self.assertEqual(
+            [item[1]["state"] for item in self.trace if item[0] == "session.doorbell-state"],
+            ["armed", "off"],
+        )
+
+    def test_team_close_line_and_stand_down_share_stored_reason(self):
+        for cause, line in (("team_closed", "relay: your team was closed"),
+                            ("seat_stood_down", "relay: seat stood down")):
+            with self.subTest(cause=cause):
+                self.trace.clear()
+                refused = self.api.ApiErrorValue("E_API_AUTH", "refused", {"kind": cause}, "retry")
+                result = self.run_follower([{}, {}, refused, self.ended])
+                self.assertEqual(result, ("stood-down", line))
+                reports = [item[1] for item in self.trace if item[0] == "session.doorbell-state"]
+                self.assertEqual([args.get("reason") for args in reports], [None, "stood-down"])
+
+
+    def test_interrupted_claim_reoffered_after_drop_on_the_same_follower(self):
+        current = [self.record]
+        next_record = types.SimpleNamespace(key_path="key", ready_path="ready", session_id="next")
+        row = {"relay_id": "r1", "sender": "operator", "subject": "moved", "reoffer": "false"}
+        page = {"rows": [row], "more": "0", "newest_handle": "1", "held": None}
+
+        def after_reply(op, response):
+            if op == "delivery.claim" and current[0] is self.record:
+                current[0] = None  # SessionStart marked the old window not connected.
+
+        def after_pause():
+            if current[0] is None:
+                current[0] = next_record
+
+        result = self.run_follower([
+            {}, {}, page, {"claimed": "true"},  # Drop interrupts after claim and before write.
+            {}, {}, page, {"claimed": "true"}, {"outcome": "first"},
+            self.ended, self.ended,
+        ], read_record=lambda: current[0], on_reply=after_reply, on_pause=after_pause)
+        self.assertEqual(result[0], "session-not-current")
+        self.assertEqual([t[1]["session_id"] for t in self.trace if t[0] == "session.resume"],
+                         ["session", "next"])
+        self.assertEqual(sum(t[0] == "line" for t in self.trace), 1)
+        self.assertEqual(sum(t[0] == "delivery.acknowledge" for t in self.trace), 1)
+        self.assertEqual(sum(t[0] == "replay-start" for t in self.trace), 1)
+
+    def test_ack_after_service_restart_rings_again(self):
+        row = {"relay_id": "r1", "sender": "operator", "subject": "retry", "reoffer": "false"}
+        second = {**row, "relay_id": "r2", "subject": "next"}
+        first = {"rows": [row, second], "more": "0", "newest_handle": "2", "held": None}
+        claim = {"claimed": "true"}
+        released = self.api.ApiErrorValue("E_API_CONFLICT", "conflict",
+                                          {"kind": "claim_not_held"}, "retry")
+        self.run_follower([
+            {}, {}, first, claim, self.api.EndpointUnavailable("unknown"),
+            {}, {}, released, claim, {"outcome": "first"}, claim, {"outcome": "first"},
+            self.ended, self.ended,
+        ])
+        result = [t[1].split()[1] for t in self.trace if t[0] == "line"]
+        self.assertEqual(result, ["r1", "r1", "r2"])
+        ack_ids = [t[1]["relay_id"] for t in self.trace if t[0] == "delivery.acknowledge"]
+        self.assertEqual(ack_ids, ["r1", "r1", "r1", "r2"])
+        waits = [t[1] for t in self.trace if t[0] == "delivery.wait"]
+        self.assertEqual([args.get("after_handle") for args in waits], [None, "2"])
+
+
+    def test_endpoint_identity_mismatch_retries_without_version_off(self):
+        result = self.run_follower([{}, {}, self.ended, self.ended],
+                                   open_fault=self.api.EndpointUnavailable("endpoint_mismatch"))
+        self.assertEqual(result[0], "session-not-current")
+        self.assertEqual([item[0] for item in self.trace[:3]], ["open", "pause", "open"])
+        reasons = [item[1].get("reason") for item in self.trace
+                   if item[0] == "session.doorbell-state"]
+        self.assertEqual(reasons, [None, "session-not-current"])

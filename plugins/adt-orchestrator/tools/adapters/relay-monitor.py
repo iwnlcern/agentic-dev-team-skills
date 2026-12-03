@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """relay-monitor: kit-side relay auto-delivery adapter (DD-v295-b2 r7).
 
-Modes: follow, bind, drain, session-start, session-end, status, operator, replay.
-Reads the run's rendered INDEX.md; session teardown uses the engine API.
+Modes: follow, bind, drain, session-start, session-end, status, operator.
+The follower uses the engine API. Legacy bind, drain and operator still read INDEX.md.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ if __name__ == "__main__" and _os.environ.get("ADT_TEST_IMPORT_DELAY"):
     _time.sleep(float(_os.environ["ADT_TEST_IMPORT_DELAY"]))  # test-only: stands in for slow imports (G4)
 
 import argparse
-import base64
 import contextlib
 import contextvars
 import errno
@@ -47,6 +46,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
@@ -160,7 +160,6 @@ def default_note() -> dict:
         "reason_detail": None,
         "exit": None,
         "progress": {},
-        "floors": [],
         "printed": {},
         "frame": None,
         "client_identity": None,
@@ -185,6 +184,7 @@ def set_reason(note: dict, reason: str | None, detail: str | None = None) -> Non
 def record_exit(note: dict, *, reason: str, detail: str | None, instance: str) -> None:
     # Only follow originates an exit; this bypasses legacy-reason inference.
     note["exit"] = dict(reason=reason, detail=detail, at=now_stamp(), instance=instance)
+    note.pop("delivery_retry", None)
     note.update(phase="unavailable", reason=reason, reason_detail=None, leader=None)
 
 
@@ -248,6 +248,7 @@ class NoteStore:
             note.update(json.loads(self.path.read_text(encoding="utf-8")))
         except (FileNotFoundError, ValueError):
             pass
+        note.pop("floors", None)  # The retired INDEX replay mode was its only reader.
         note["session"] = self.session
         return note
 
@@ -553,10 +554,11 @@ def record_own_exit(note: dict, *, reason: str, instance: str) -> None:
         record_exit(note, reason=reason, detail=None, instance=instance)
 
 
-def stop_line(fd: int, reason: str) -> None:
+def stop_line(fd: int, reason: str, *, end_partial: bool = False) -> None:
     """The doorbell's one exit line on its stdout (the host shows it in the conversation)."""
+    prefix = "\n" if end_partial else ""
     with contextlib.suppress(OSError):
-        os.write(fd, f"relay-monitor: stopped: {reason}\n".encode("ascii"))
+        os.write(fd, f"{prefix}relay-monitor: stopped: {reason}\n".encode("ascii"))
 
 
 def session_window_key(session: str) -> str:
@@ -977,25 +979,6 @@ def resolve_binding(note: dict, environ, args) -> Binding | None:
             note.get("binding_source") or "hook",
         )
     return None
-
-
-def record_floor(note: dict, root: str, seat: str, cursor: dict) -> None:
-    """
-    Append the (root, seat) floor once; never move, reorder, or remove it (erratum-1
-    amendment B).
-    """
-    seat = canonical(seat)
-    if not any(
-        f["root"] == root and f["seat"] == seat for f in note.setdefault("floors", [])
-    ):
-        note["floors"].append(
-            {
-                "root": root,
-                "seat": seat,
-                "file": cursor.get("file"),
-                "position": int(cursor.get("position", 0)),
-            }
-        )
 
 
 def frame_identity(
@@ -1560,6 +1543,248 @@ def _stopped_at_startup(leader: "WindowLock | None") -> int:
     return 0
 
 
+class _DeliveryRefused(Exception):
+    def __init__(self, value):
+        self.value = value
+        self.reason = value.cause.get("kind")
+        super().__init__(self.reason)
+
+
+@dataclass
+class _DeliveryPage:
+    answer: dict
+    first: bool
+    offset: int = 0
+    awaiting_ack: bool = False
+    overflow_emitted: bool = False
+
+
+class _ApiDoorbell:
+    """This instance owns both the service beat and the output turn."""
+
+    def __init__(self, client, instance_id, emit, *, now=time.monotonic, can_deliver=lambda: True,
+                 on_wait=lambda: None):
+        from delivery_interface import DOORBELL_POLL_INTERVAL_S
+
+        self.client, self.instance_id, self.emit = client, instance_id, emit
+        self.now, self.interval = now, DOORBELL_POLL_INTERVAL_S
+        self.can_deliver = can_deliver
+        self.on_wait = on_wait
+        self.first = True
+        self.after_handle = None
+        self.backlog = False
+        self.last_wait = None
+        self.pages: deque[_DeliveryPage] = deque()
+        self.attempted: set[str] = set()
+
+    def _call(self, operation, args, *, timeout=5.0, skip=()):
+        value = self.client.call(operation, args, deadline=self.now() + timeout)
+        if isinstance(value, _session_api().ApiErrorValue):
+            if value.cause.get("kind") in skip:
+                return None
+            raise _DeliveryRefused(value)
+        return value
+
+    def report(self, state, reason=None):
+        args = {"state": state, "instance_id": self.instance_id}
+        if reason is not None:
+            args["reason"] = reason
+        return self._call("session.doorbell-state", args)
+
+    def arm(self):
+        self.report("armed", "backlog" if self.backlog else None)
+
+    def _check_current(self):
+        if not self.can_deliver():
+            raise _DoorbellStopped()
+
+    def _wait(self, timeout):
+        self._check_current()
+        args = {"instance_id": self.instance_id, "limit": "20",
+                "timeout_ms": str(int(timeout * 1000))}
+        if self.after_handle is not None:
+            args["after_handle"] = self.after_handle
+        self.last_wait = self.now()
+        # Leave time to receive a reply after the server's full long poll.
+        answer = self._call("delivery.wait", args, timeout=max(5.0, timeout + 1.0))
+        self.on_wait()
+        return answer
+
+    def _read_page(self, timeout):
+        first = self.first
+        answer = self._wait(timeout)
+        if first:
+            self.first = False
+            self.after_handle = answer["newest_handle"]
+        self.pages.append(_DeliveryPage(answer, first))
+
+    def _acknowledge(self, args):
+        self._call("delivery.acknowledge", args, skip=("not_a_recipient",))
+
+    def _ring_row(self, row, page):
+        from delivery_lines import arrival_line
+
+        self._check_current()
+        args = {"relay_id": row["relay_id"], "holder_id": self.instance_id}
+        if page.awaiting_ack:
+            try:
+                self._acknowledge(args)
+            except _DeliveryRefused as error:
+                if error.reason != "claim_not_held":
+                    raise
+                # The service lost this claim, not the fixed first-read
+                # bound. The in-flight row can be reclaimed under this
+                # session without replaying the initial backlog.
+                page.awaiting_ack = False
+            else:
+                return
+        self._check_current()
+        if self._call("delivery.claim", {**args, "holder_kind": "doorbell"},
+                      skip=("claim_held",)) is None:
+            return
+        self.emit(arrival_line(row))
+        page.awaiting_ack = True
+        self._acknowledge(args)
+
+    def ring(self):
+        from delivery_lines import overflow_line
+
+        if not self.pages:
+            self.attempted.clear()
+            self._read_page(0 if self.first else self.interval)
+
+        while self.pages:
+            page = self.pages[0]
+            if self.backlog and page.answer["held"] == "0":
+                self._check_current()
+                self.report("armed")
+                self.backlog = False
+            rows = page.answer["rows"]
+            while page.offset < len(rows):
+                row = rows[page.offset]
+                relay_id = row["relay_id"]
+                if relay_id not in self.attempted:
+                    if self.now() - self.last_wait >= self.interval:
+                        self._read_page(0)
+                    self._ring_row(row, page)
+                    self.attempted.add(relay_id)
+                page.offset += 1
+                page.awaiting_ack = False
+            more = int(page.answer["more"])
+            if more > 0:
+                if not page.overflow_emitted:
+                    self.emit(overflow_line(more))
+                    page.overflow_emitted = True
+                if page.first:
+                    self._check_current()
+                    self.report("armed", "backlog")
+                    self.backlog = True
+            self.pages.popleft()
+
+
+class _DoorbellStopped(Exception):
+    """A local stop reached the same output turn before its write finished."""
+
+
+_DELIVERY_EXITS = {
+    "session_replaced": ("replaced", "relay: replaced by another window"),
+    "key_replaced": ("replaced", "relay: seat key was replaced"),
+    "session_not_current": ("session-not-current", "relay: session not current; run adt connect again"),
+    "seat_stood_down": ("stood-down", "relay: seat stood down"),
+    "team_closed": ("stood-down", "relay: your team was closed"),
+}
+
+
+def _serve_api_doorbell(
+    record, instance_id, emit, stop_reason, *, home, pause, read_record=None, on_armed=None,
+    on_retry=None,
+):
+    import pending_ends
+
+    api = _session_api()
+    worker = pending_ends.ReplayWorker(client_factory=api.ApiClient.open, home=home, clock=time)
+    worker_started = False
+    initial = record
+    current_record = read_record if read_record is not None else lambda: initial
+
+    def current():
+        return stop_reason() is None and current_record() == record
+
+    def emit_current(line):
+        if not current():
+            raise _DoorbellStopped()
+        emit(line)
+
+    retry_reason = None
+
+    def update_retry(reason):
+        nonlocal retry_reason
+        if on_retry is not None and reason != retry_reason and on_retry(reason):
+            retry_reason = reason
+
+    def new_loop():
+        return _ApiDoorbell(None, instance_id, emit_current, can_deliver=current,
+                            on_wait=lambda: update_retry(None))
+
+    loop = new_loop()
+    try:
+        while stop_reason() is None:
+            candidate = current_record()
+            if candidate is None:
+                pause()
+                continue
+            if candidate != record:
+                record = candidate
+                loop = new_loop()
+            client = None
+            try:
+                key = api.read_key_file(record.key_path)
+                ready = api.read_ready_file(record.ready_path)
+                client = api.ApiClient.open(ready, deadline=time.monotonic() + 5.0)
+                loop.client = client
+                loop._call("session.resume", {
+                    "key_id": key.key_id, "key_secret": key.key_secret,
+                    "session_id": record.session_id,
+                })
+                if current():
+                    loop.arm()
+                    if on_armed is not None:
+                        on_armed()
+                    if not worker_started:
+                        worker.start()
+                        worker_started = True
+                    while current():
+                        loop.ring()
+            except _DeliveryRefused as error:
+                if current() and (exit_info := _DELIVERY_EXITS.get(error.reason)):
+                    with contextlib.suppress(_DeliveryRefused, api.EndpointUnavailable, api.LocalRefusal):
+                        loop.report("off", exit_info[0])
+                    return exit_info
+                if current() and error.reason in {"key_rejected", "runtime_not_ready", "project_not_served"}:
+                    update_retry(error.reason)
+            except api.EndpointUnavailable as error:
+                if current():
+                    update_retry(error.outcome)
+            except api.LocalRefusal as error:
+                if current():
+                    update_retry(error.kind)
+            except _DoorbellStopped:
+                pass
+            finally:
+                if client is not None:
+                    if stop_reason() == "window-gone":
+                        with contextlib.suppress(_DeliveryRefused, api.EndpointUnavailable, api.LocalRefusal):
+                            loop.report("off", "window-gone")
+                    client.close()
+            if stop_reason() is None:
+                pause()
+        reason = stop_reason()
+        return reason, "relay: window gone" if reason == "window-gone" else None
+    finally:
+        if worker_started:
+            worker.cancel()
+
+
 def _follow(args, session: str) -> int:
     host = decide_host(args, None, os.environ)
     if _STOP_SIGNAL:
@@ -1603,6 +1828,7 @@ def _follow(args, session: str) -> int:
     store.update(
         lambda n: (
             n.pop("standbys", None),
+            n.pop("delivery_retry", None),
             set_reason(n, None) if n.get("reason") == "window-identity-unreadable" else None,
             n.update({
                 "leader": me,
@@ -1613,177 +1839,104 @@ def _follow(args, session: str) -> int:
             }),
         )
     )  # a new leader's stream starts at byte zero
-    with store.state_lock():
-        sweep_owner_files(store)  # eventual cleanup of unreferenced owner files (P5-R1)
-    sink, pacer = FdSink(sys.stdout.fileno()), Pacer()
-    last_sig = last_note = None
-    last_error = None
-    pending = True
-    backoff_until = 0.0
+    def stop_reason():
+        if _STOP_SIGNAL:
+            return "terminated"
+        if watch is not None and watch.gone():
+            return "window-gone"
+        return None
+
+    def pause():
+        end = time.monotonic() + BACKOFF
+        while stop_reason() is None and (remaining := end - time.monotonic()) > 0:
+            _follow_wait(min(0.1, remaining))
+
+    sink = FdSink(sys.stdout.fileno())
+    partial_write = False
+
+    def emit(line):
+        nonlocal partial_write
+        frame = (line + "\n").encode("utf-8")
+        offset = 0
+        # A blocked host gets no beat from a different thread. The service
+        # derives not-heard while this turn waits for the output to finish.
+        while offset < len(frame):
+            if stop_reason() is not None:
+                raise _DoorbellStopped()
+            written = sink.write(frame[offset:])
+            if not written:
+                sink.wait_writable(0.1)
+            offset += written
+            partial_write = 0 < offset < len(frame)
+        sink.flush()
+
     try:
-        while True:
-            stop = "terminated" if _STOP_SIGNAL else "window gone" if watch is not None and watch.gone() else None
-            if stop:
-                if stop == "terminated":
-                    _test_stop_delay()
-                if stop == "window gone" and isinstance(win, window.Window):
-                    _finish_window_session(win.key, "claude-code", end=time.monotonic() + STATUS_BUDGET)
-                store.update(
-                    lambda n: record_own_exit(n, reason=stop.replace(" ", "-"), instance=me["instance"]),
-                    timeout=2.0,
-                )
-                leader.release()
-                stop_line(sys.stdout.fileno(), stop)
-                return 0
-            with root_budget():
-                note = store.load()
-                binding = resolve_binding(note, os.environ, args)
-                if binding is None:
-                    if note.get("phase") != "waiting-for-binding":
-                        store.update(lambda n: n.update({"phase": "waiting-for-binding"}))
-                    _follow_wait(POLL_NOTE)
-                    continue
-                if binding.source == "env":
-                    if (
-                        binding.root not in note["progress"]
-                    ):  # per-root progress initialization (once per root)
-                        snap = read_index(Path(binding.root) / "INDEX.md")
-                        if snap.error in INDEX_UNAVAILABLE and (binding.anchor or snap.error != "index-missing"):
-                            last_error = snap.error
-                            store.update(lambda n: (n.update(phase="unavailable"), set_reason(n, snap.error, snap.detail)))
-                            _follow_wait(POLL_INDEX)
-                            continue
-                        anchor = (
-                            binding.anchor
-                            if binding.anchor
-                            else (snap.rows[-1].cells["file"] if snap.rows else None)
-                        )
-                        pos = next(
-                            (r.position for r in snap.rows if r.cells["file"] == anchor), 0
-                        )
-                        cur = {"file": anchor, "position": pos}
-                        store.update(
-                            lambda n: (
-                                n["progress"].__setitem__(binding.root, dict(cur)),
-                                n.update({"anchor": anchor}),
-                            )
-                        )
-                        note = store.load()
-                        pending = True
-                    env_seat = canonical(
-                        binding.seat
-                    )  # per-pair floor and binding metadata (once per pair; D8-R1)
-                    has_floor = any(
-                        f["root"] == binding.root and f["seat"] == env_seat
-                        for f in note.get("floors", [])
-                    )
-                    if (
-                        not has_floor
-                        or canonical(note.get("seat")) != env_seat
-                        or note.get("root") != binding.root
-                        or note.get("binding_source") != "env"
-                    ):
-                        cur = dict(
-                            note["progress"][binding.root]
-                            # existing progress is preserved; the new pair's floor is the
-                            # current cursor
-                        )
-                        store.update(
-                            lambda n: (
-                                record_floor(n, binding.root, binding.seat, cur),
-                                n.update(
-                                    {
-                                        "seat": binding.seat,
-                                        "root": binding.root,
-                                        "binding_source": "env",
-                                        "anchor": binding.anchor or n.get("anchor"),
-                                    }
-                                ),
-                            )
-                        )
-                        note = store.load()
-                        pending = True
-                sig, nsig = index_signature(Path(binding.root) / "INDEX.md"), store.mtime()
-                wake = (
-                    pending
-                    or last_error in INDEX_UNAVAILABLE
-                    or sig is SIGNATURE_STALLED
-                    or sig != last_sig
-                    or nsig != last_note
-                    or bool(note.get("frame"))
-                    or (backoff_until and time.monotonic() >= backoff_until)
-                )
-                if not wake:
-                    _follow_wait(min(POLL_INDEX, max(0.05, pacer.wait_time() or POLL_INDEX)))
-                    continue
-                if time.monotonic() < backoff_until:
-                    _follow_wait(min(POLL_INDEX, backoff_until - time.monotonic()))
-                    continue
-                if _STOP_SIGNAL:
-                    continue  # a stopping doorbell delivers nothing; the loop top records the exit
-                last_sig, last_note, backoff_until, pending = sig, nsig, 0.0, False
-                snap = read_index(Path(binding.root) / "INDEX.md")
-                last_error = snap.error
-                result = deliver_once(
-                    store,
-                    sink,
-                    binding,
-                    snap,
-                    end=time.monotonic() + FOLLOW_OUTPUT_DEADLINE,
-                    leader_instance=me["instance"],
-                    pacer=pacer,
-                    stop=lambda: bool(_STOP_SIGNAL),
-                )
-                with store.state_lock():
-                    recovered = store.load()
-                    if (
-                        recovered.get("phase") == "following"
-                        and (recovered.get("leader") or {}).get("instance") == me["instance"]
-                        and (recovered.get("exit") or recovered.get("reason") in FOLLOWER_EXIT | INDEX_UNAVAILABLE)
-                    ):
-                        clear_exit(recovered)
-                        store.save(recovered)
-                if result.aborted == "paced":
-                    pending = True
-                    _follow_wait(min(POLL_INDEX, pacer.wait_time()))
-                elif result.aborted == "output-stalled":
-                    pending = True
-                    sink.wait_writable(
-                        BACKOFF
-                    )  # wait for the sink outside the lock, then retry the same frame
-                elif result.aborted in (
-                    "binding-changed",
-                    "progress-moved",
-                    "snapshot-order",
-                    "lock-timeout",
-                    "frame-busy",
-                    "deadline",
-                ):
-                    pending = True
-                    _follow_wait(0.1)
-                elif result.halted:
-                    _follow_wait(POLL_INDEX)
-    except TransportFailed as exc:
+        reason, exit_line = stop_reason(), None
+        if reason is None:
+            home = Path.home()
+
+            def connected_record():
+                record = _read_matching_window(window_key, host, home=home)
+                return record if record is not None and record.connected else None
+
+            def delivery_retry(retry):
+                def update(note):
+                    if (note.get("leader") or {}).get("instance") != me["instance"]:
+                        return
+                    if retry is None:
+                        note.pop("delivery_retry", None)
+                    else:
+                        note["delivery_retry"] = retry
+                try:
+                    store.update(update, timeout=WRITE_BUDGET)
+                except LockTimeout:
+                    return False
+                return True
+
+            def clear_previous_exit():
+                def update(note):
+                    # A successor may already have taken the window and its note.
+                    if (note.get("leader") or {}).get("instance") == me["instance"]:
+                        clear_exit(note)
+                with contextlib.suppress(LockTimeout):
+                    store.update(update, timeout=WRITE_BUDGET)
+
+            reason, exit_line = _serve_api_doorbell(
+                connected_record(), me["instance"], emit, stop_reason, home=home, pause=pause,
+                read_record=connected_record, on_armed=clear_previous_exit, on_retry=delivery_retry)
+        if reason == "terminated":
+            _test_stop_delay()
+        if reason == "window-gone" and isinstance(win, window.Window):
+            _finish_window_session(win.key, "claude-code", end=time.monotonic() + STATUS_BUDGET)
+        store.update(lambda n: record_own_exit(n, reason=reason, instance=me["instance"]), timeout=2.0)
+        leader.release()
+        if reason in ("terminated", "window-gone"):
+            stop_line(sys.stdout.fileno(), reason.replace("-", " "), end_partial=partial_write)
+        elif exit_line is not None:
+            print(exit_line, flush=True)
+        return 0
+    except (TransportFailed, BrokenPipeError) as exc:
         store.update(
             lambda n: record_exit(n, reason="transport-failed", detail=str(exc), instance=me["instance"])
         )
-        leader.release()
         print(f"relay-monitor: transport failed: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
+        def record_failure(note):
+            if (note.get("leader") or {}).get("instance") == me["instance"]:
+                record_exit(note, reason="follower-error", detail=type(exc).__name__, instance=me["instance"])
         try:
-            store.update(lambda n: record_exit(n, reason="follower-error", detail=type(exc).__name__, instance=me["instance"]), timeout=2.0)
+            store.update(record_failure, timeout=2.0)
         except Exception as failure:
-            print(f"relay-monitor: follower error: {type(exc).__name__} (not recorded: {type(failure).__name__})", file=sys.stderr)
+            print(f"relay-monitor: follower error: {type(exc).__name__} (not recorded: {type(failure).__name__})",
+                  file=sys.stderr)
         else:
             print(f"relay-monitor: follower error: {type(exc).__name__}", file=sys.stderr)
-        finally:
-            leader.release()
         raise
     finally:
+        leader.release()
         if watch is not None:
             watch.close()
-
 
 MODES["follow"] = follow
 
@@ -2330,7 +2483,6 @@ def bind_from_receipt(
             n["progress"][root] = dict(cursor)
             # A follower retains ownership of its partially written frame.
             n["printed"][root] = []
-        record_floor(n, root, seat, cursor)
         _remember_call(n, call)
         store.save(n)
     return True, "bound"
@@ -2770,6 +2922,7 @@ def status_line(store: NoteStore, plugin_root: str | None, *, end: float | None 
         f"daemon={daemon_txt} "
         f"{'engine=no-answer ' if ident == 'no-answer' else ''}"
         f"updated={note.get('updated') or '-'}{pending_cells}"
+        f"{' delivery-retry=' + note['delivery_retry'] if note.get('delivery_retry') else ''}"
         f"{' miss=' + miss if miss else ''}"
         f"{' last-bind=' + last_bind if last_bind else ''}"
         f"{' identity=mismatch' if ident == 'version-mismatch' else ''}"
@@ -2889,7 +3042,7 @@ def _read_matching_window(window_key, host, *, home, session=None):
     return record
 
 
-def _send_window_end(record, pending, *, end):
+def _send_window_end(record, pending, *, end, drop=False):
     def deadline():
         now = time.monotonic()
         return min(now + 5, end) if now < end else None
@@ -2908,15 +3061,21 @@ def _send_window_end(record, pending, *, end):
         if bound is None:
             return "kept"
         with contextlib.closing(api.ApiClient.open(ready, deadline=bound)) as client:
-            for op, args in (
-                ("session.resume", credentials),
-                ("session.end", {**credentials, "operation_key": pending.operation_key}),
-            ):
+            calls = [("session.resume", credentials)]
+            if drop:
+                calls.append(("session.doorbell-state", {
+                    "state": "off", "reason": "new-conversation", "instance_id": pending.operation_key,
+                }))
+            calls.append(("session.end", {**credentials, "operation_key": pending.operation_key}))
+            for op, args in calls:
                 bound = deadline()
                 if bound is None:
                     return "kept"
                 result = client.call(op, args, deadline=bound)
                 if isinstance(result, api.ApiErrorValue):
+                    if op == "session.doorbell-state":
+                        # A report is not an end and proves neither outcome.
+                        continue
                     kind = result.cause.get("kind")
                     if kind in ("session_not_current", "seat_stood_down"):
                         return "deleted"
@@ -2926,7 +3085,7 @@ def _send_window_end(record, pending, *, end):
     return "deleted"
 
 
-def _finish_window_session(window_key, host, *, end, session=None, refuse_session=None) -> bool:
+def _finish_window_session(window_key, host, *, end, session=None, refuse_session=None, drop=False) -> bool:
     from dataclasses import replace
 
     import pending_ends
@@ -2964,7 +3123,7 @@ def _finish_window_session(window_key, host, *, end, session=None, refuse_sessio
         with store_lock.held(store_lock.PENDING_ENDS, home=home, deadline=service_end):
             if not pending_ends.replace_if(claimed, stamped, home=home):
                 return True
-        outcome = _send_window_end(record, stamped, end=service_end)
+        outcome = _send_window_end(record, stamped, end=service_end, drop=drop)
         if outcome != "kept":
             new = None if outcome == "deleted" else replace(
                 stamped, credential_failed=True, next_eligible_ms=stamp + 3600000)
@@ -3015,7 +3174,7 @@ def session_start(args) -> int:
         if host == "claude-code" and source in ("clear", "fork", "resume"):
             resolved = bounded_root_call(lambda: follow_window(host, session))
             if resolved.kind == "ok" and isinstance(resolved.value, window.Window):
-                dropped = _finish_window_session(resolved.value.key, host, end=end, refuse_session=session)
+                dropped = _finish_window_session(resolved.value.key, host, end=end, refuse_session=session, drop=True)
         lines = [status_line(store, plugin_root, end=end)]
         if dropped:
             lines.append("not connected — ask for your seat name and key")
@@ -3035,6 +3194,8 @@ def session_start(args) -> int:
                 record = _read_matching_window("cx-" + session, host, home=Path.home(), session=session)
                 if record is not None and not record.connected:
                     lines.append("not connected — run adt connect --key " + shlex.quote(record.key_path))
+                    lines.append("If `monitor` is absent from your advertised tool surface, run `adt connect` "
+                                 "with `--without-monitor-tool`.")
             lines.append(
                 FALLBACK_OVERRIDE_TEXT
                 if override
@@ -3145,257 +3306,7 @@ def operator(args) -> int:
         time.sleep(POLL_INDEX)
 
 
-def _replay_error(root: str) -> None:
-    print(json.dumps({"error": "cannot-establish-recovery", "root": root}))
-
-
-def replay(args) -> int:
-    session = resolve_session(args)
-    if not valid_session_id(session):
-        print("relay-monitor: invalid-session-id", file=sys.stderr)
-        return 2
-    budgets: dict[str, RootBudget] = {}
-
-    def read_root(root: str) -> IndexSnapshot:
-        if root not in budgets:
-            budgets[root] = RootBudget()
-        with use_budget(budgets[root]):
-            return read_index(Path(root) / "INDEX.md")
-
-    note = NoteStore(session).load()
-    floors = list(note.get("floors") or [])
-    if args.after:  # single-binding optimization: the current binding only
-        root, seat = note.get("root"), note.get("seat")
-        if not root or not seat:
-            print(json.dumps({"error": "unbound"}))
-            return 3
-        snap0 = read_root(root)
-        hit = (
-            None
-            if snap0.error in INDEX_UNAVAILABLE
-            else next((r for r in snap0.rows if r.cells["file"] == args.after), None)
-        )
-        if hit is None:
-            _replay_error(root)
-            print(json.dumps({"done": True}))
-            return 3  # the --after row must exist; its position is frozen here (D10-R1)
-        floors = [
-            {"root": root, "seat": seat, "file": args.after, "position": hit.position}
-        ]
-    if not floors:
-        print(json.dumps({"error": "unbound"}))
-        return 3
-    known = {(f["root"], canonical(f["seat"])) for f in floors}
-    if args.token:
-        try:
-            tok = json.loads(base64.b64decode(args.token).decode("utf-8"))
-            plan, index, next_pos, carried_failed = (
-                tok["floors"],
-                tok["index"],
-                tok["next_position"],
-                tok["failed"],
-            )
-            if (
-                not isinstance(plan, list)
-                or not plan
-                or not isinstance(index, int)
-                or not isinstance(next_pos, int)
-                or not isinstance(carried_failed, bool)
-            ):
-                raise ValueError("token shape")
-            if (
-                not (0 <= index < len(plan))
-                or type(next_pos) is not int
-                or next_pos < 1
-            ):
-                raise ValueError(
-                    "token bounds"
-                    # an index at or past the end can only claim a walk it never made
-                    # (D8-R2)
-                )
-
-            def _pos(v):  # strict: booleans are not positions (D9-R1)
-                return type(v) is int and v >= 0
-
-            def _cell(v):
-                return v is None or (isinstance(v, str) and v != "")
-
-            for f in plan:
-                if (f["root"], canonical(f["seat"])) not in known:
-                    raise ValueError("unknown root")
-                if (
-                    not _pos(f.get("floor_position"))
-                    or not _cell(f.get("floor_file"))
-                    or ((f["floor_file"] is None) != (f["floor_position"] == 0))
-                ):
-                    raise ValueError(
-                        "floor fields"
-                    )  # the sentinel is exactly (None, 0)
-                unavailable = f.get("unavailable", False)
-                if type(unavailable) is not bool:
-                    raise ValueError("unavailable marker")
-                if unavailable:
-                    if (
-                        f.get("upper_file") is not None
-                        or f.get("upper_position") is not None
-                    ):
-                        raise ValueError("unavailable bounds")
-                elif (
-                    not _pos(f.get("upper_position"))
-                    or not _cell(f.get("upper_file"))
-                    or ((f["upper_file"] is None) != (f["upper_position"] == 0))
-                    or f["upper_position"] < f["floor_position"]
-                ):
-                    raise ValueError("upper fields")
-            cur = plan[index]
-            if cur.get("unavailable") or not (
-                cur["floor_position"] < next_pos <= cur["upper_position"]
-            ):
-                raise ValueError(
-                    "cursor outside the frozen interval"
-                    # a token this implementation emits always points inside the
-                    # interval
-                    # (D9-R1)
-                )
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError, AttributeError):
-            print(json.dumps({"error": "cannot-establish-recovery", "root": None}))
-            print(json.dumps({"done": True}))
-            return 3
-    else:
-        plan, index, next_pos, carried_failed = [], 0, None, False
-        for f in floors:  # fix every root's upper bound at the first call
-            snap = read_root(f["root"])
-            upper = note["progress"].get(f["root"])
-            if snap.error in INDEX_UNAVAILABLE:
-                plan.append(
-                    {
-                        "root": f["root"],
-                        "seat": f["seat"],
-                        "upper_file": None,
-                        "upper_position": None,
-                        "floor_file": f["file"],
-                        "floor_position": f["position"],
-                        "unavailable": True,
-                    }
-                )
-                continue
-            if upper is None:
-                upper = (
-                    {
-                        "file": snap.rows[-1].cells["file"],
-                        "position": snap.rows[-1].position,
-                    }
-                    if snap.rows
-                    else dict(SENTINEL)
-                )
-            plan.append(
-                {
-                    "root": f["root"],
-                    "seat": f["seat"],
-                    "upper_file": upper["file"],
-                    "upper_position": upper["position"],
-                    "floor_file": f["file"],
-                    "floor_position": f["position"],
-                }
-            )
-    emitted, failed = (
-        0,
-        carried_failed,
-    )  # an earlier page's failure survives the walk (delta review)
-    while index < len(plan):
-        entry = plan[index]
-        root, seat = entry["root"], canonical(entry["seat"])
-        snap = read_root(root)
-        if entry.get("unavailable") or snap.error in INDEX_UNAVAILABLE:
-            _replay_error(root)
-            failed = True
-            index += 1
-            next_pos = None
-            continue
-        start_cur = (
-            {"file": entry["floor_file"], "position": entry["floor_position"]}
-            if entry["floor_file"] is not None
-            else dict(SENTINEL)
-        )
-        s_ = locate(
-            snap,
-            start_cur,
-            # every visit, continuation pages included: the floor row must sit at its
-            # frozen
-            # position
-        )
-        if s_ is None or (
-            s_ >= 0 and snap.rows[s_].position != entry["floor_position"]
-        ):
-            _replay_error(root)
-            failed = True
-            index += 1
-            next_pos = None
-            continue
-        if next_pos is None:
-            next_pos = (snap.rows[s_].position + 1) if s_ >= 0 else 1
-        u = (
-            locate(
-                snap, {"file": entry["upper_file"], "position": entry["upper_position"]}
-            )
-            if entry["upper_file"] is not None
-            else -1
-        )
-        if (
-            u is None or (u >= 0 and snap.rows[u].position != entry["upper_position"])
-            # the upper row must sit at its frozen position; positions are dense, so
-            # every
-            # cursor at or below it names a row
-        ):
-            _replay_error(root)
-            failed = True
-            index += 1
-            next_pos = None
-            continue
-        upper_pos = snap.rows[u].position if u >= 0 else 0
-        for row_ in snap.rows:
-            if row_.position < next_pos or row_.position > upper_pos:
-                continue
-            if emitted >= args.limit:
-                token = base64.b64encode(
-                    json.dumps(
-                        {
-                            "floors": [
-                                {
-                                    k: v
-                                    for k, v in e.items()
-                                    if k
-                                    in (
-                                        "root",
-                                        "seat",
-                                        "upper_file",
-                                        "upper_position",
-                                        "floor_file",
-                                        "floor_position",
-                                        "unavailable",
-                                    )
-                                }
-                                for e in plan
-                            ],
-                            "index": index,
-                            "next_position": row_.position,
-                            "failed": failed,
-                        }
-                    ).encode()
-                ).decode()
-                print(json.dumps({"continue": token}))
-                return 0
-            if names_seat(row_, seat) and not is_own(row_, seat):
-                sys.stdout.write(row_to_line(row_, root))
-                emitted += 1
-        index += 1
-        next_pos = None
-    print(json.dumps({"done": True}))
-    return 3 if failed else 0
-
-
 MODES["operator"] = operator
-MODES["replay"] = replay
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3424,10 +3335,6 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("osascript", "terminal-notifier", "none"),
         default="osascript",
     )
-    p = sub.add_parser("replay", parents=[common])
-    p.add_argument("--after")
-    p.add_argument("--limit", type=int, default=50)
-    p.add_argument("--continue", dest="token")
     return parser
 
 

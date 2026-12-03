@@ -25,7 +25,8 @@ MACOS_START_MISMATCH = (
 BUSY = "adt connect: another connect is running on this machine; run this again when it has finished"
 WRITE_FAILED = "adt connect: the seat record for this window could not be written"
 RESTORE_FAILED = "adt connect: the seat record for this window could not be put back; run adt connect again"
-STAGE_B = "doorbell: none yet for {seat} — this build signs the window in but does not ring its relays"
+NO_MONITOR = ("doorbell: unavailable — this host has no monitor tool; relays reach you "
+              "at your turn end and when the operator pastes a pointer")
 
 
 SEAT_CHANGED_LINES = {
@@ -96,7 +97,44 @@ def _restore(tx):
     return True
 
 
+def _optional_call_deadline(service_end, clock):
+    launched = clock.monotonic()
+    bound = min(launched + 1.0, service_end - 1.0)
+    return bound if bound > launched else None
+
+
+def _report_no_monitor(client, service_end, clock):
+    instance_id = str(uuid.uuid4())
+    bound = _optional_call_deadline(service_end, clock)
+    if bound is None:
+        return True
+    try:
+        client.call("session.doorbell-state", {
+            "state": "unavailable", "reason": "monitor-tool", "instance_id": instance_id,
+        }, deadline=bound)
+    except EndpointUnavailable as error:
+        # An unknown outcome can close the bound connection. Do not retry the report.
+        return error.outcome != "unknown"
+    except LocalRefusal:
+        pass
+    return True
+
+
+def _count_deliverable(client, service_end, clock):
+    bound = _optional_call_deadline(service_end, clock)
+    if bound is None:
+        return None
+    try:
+        answer = client.call("delivery.list", {"claim": "false", "limit": "1"}, deadline=bound)
+    except (EndpointUnavailable, LocalRefusal):
+        return None
+    if isinstance(answer, ApiErrorValue):
+        return None
+    return len(answer["rows"]) + int(answer["more"])
+
+
 def run_connect(args, environ, *, open_client, home, clock=time):
+    without_monitor_tool = getattr(args, "without_monitor_tool", False)
     connect_end = clock.monotonic() + CONNECT_DEADLINE_S
     service_end = connect_end - 2.5
 
@@ -198,25 +236,41 @@ def run_connect(args, environ, *, open_client, home, clock=time):
                             return _error(RESTORE_FAILED)
                         return _error("adt connect: this window is not connected")
 
+                    report_connection_usable = True
+
                     def compensate(normal, switched):
                         nonlocal rollback_needed
-                        if switching:
-                            credentials = dict(key_id=key.key_id, key_secret=key.key_secret,
-                                               session_id=answer["session_id"])
-                            return _error(switched[_end(client, credentials, deadline)])
+                        credentials = dict(key_id=key.key_id, key_secret=key.key_secret,
+                                           session_id=answer["session_id"])
+                        recovery = None
                         try:
                             bound = deadline()
-                        except EndpointUnavailable:
-                            restored = restore_before_image()
-                            outcome = ("not_established", "done" if restored else "failed")
-                        else:
-                            outcome = end_and_restore(client, key, answer, tx, operation_key=str(uuid.uuid4()),
+                            ending = client
+                            if not report_connection_usable:
+                                recovery = open_client(ready, deadline=bound)
+                                resumed = recovery.call("session.resume", credentials, deadline=bound)
+                                if isinstance(resumed, ApiErrorValue):
+                                    raise EndpointUnavailable("not_performed")
+                                ending = recovery
+                            if switching:
+                                return _error(switched[_end(ending, credentials, lambda: bound)])
+                            outcome = end_and_restore(ending, key, answer, tx, operation_key=str(uuid.uuid4()),
                                                       deadline=bound)
                             rollback_needed = False
+                        except (EndpointUnavailable, LocalRefusal):
+                            if switching:
+                                return _error(switched["not_established"])
+                            restored = restore_before_image()
+                            outcome = ("not_established", "done" if restored else "failed")
+                        finally:
+                            if recovery is not None:
+                                recovery.close()
                         return _error(normal[outcome])
 
                     if not identity_matches(identified, answer):
                         return compensate(SEAT_CHANGED_LINES, SWITCH_SEAT_CHANGED_LINES)
+                    if without_monitor_tool:
+                        report_connection_usable = _report_no_monitor(client, service_end, clock)
                     try:
                         lock_end = service_end
                         if clock is not time:
@@ -256,7 +310,13 @@ def run_connect(args, environ, *, open_client, home, clock=time):
                 return _error(WRITE_FAILED)
             raise
 
-    # The window is committed. Replay and connection cleanup cannot change its result.
+    # Count only on the original bound connection. Post-commit work cannot change the result.
+    count = None
+    if report_connection_usable:
+        try:
+            count = _count_deliverable(client, service_end, clock)
+        except Exception:
+            pass
     try:
         share = min(2.0, connect_end - 0.5 - clock.monotonic())
         if share > 0:
@@ -273,8 +333,11 @@ def run_connect(args, environ, *, open_client, home, clock=time):
         except Exception:
             pass
     seat, project = identified["seat_address"], identified["project_id"]
-    print(f"connected as {seat} in {project}")
-    print(STAGE_B.format(seat=seat))
+    count_cell = "deliverable now unknown" if count is None else f"{count} deliverable now"
+    doorbell_cell = "doorbell unavailable" if without_monitor_tool else "doorbell starts with the host's monitor"
+    print(f"connected as {seat} in {project}: {count_cell}; {doorbell_cell}")
+    if without_monitor_tool:
+        print(NO_MONITOR)
     return 0
 
 
@@ -283,6 +346,8 @@ def run_list(args, environ, *, open_client, home, clock=time):
 
 
 def _command(args):
+    if args.list and args.without_monitor_tool:
+        return _error("adt connect: --without-monitor-tool requires --key")
     run = run_list if args.list else run_connect
     return run(args, os.environ, open_client=ApiClient.open, home=Path.home())
 
@@ -293,6 +358,7 @@ def _build(commands):
     choice.add_argument("--key")
     choice.add_argument("--list", action="store_true")
     parser.add_argument("--switch", action="store_true")
+    parser.add_argument("--without-monitor-tool", action="store_true")
     parser.set_defaults(handler=_command)
 
 
