@@ -157,6 +157,26 @@ def _darwin_start(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def _linux_boot_id() -> UUID | None:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return UUID(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def linux_partial_start_ticks(pid: int) -> int | None:
+    """Return local start ticks only when the Linux boot ID cannot be read."""
+    if pid <= 0 or not os.path.isdir("/proc/self") or _linux_boot_id() is not None:
+        return None
+    try:
+        ticks = _linux_start_ticks(pid)
+        return ticks if ticks >= 0 else None
+    except (OSError, ValueError, IndexError):
+        # Without stat, procps cannot supply an independent start observation.
+        return None
+
+
 def process_start_id(pid: int) -> str | None:
     """Read local kernel start identity without converting Linux ticks to wall time."""
     if pid <= 0:
@@ -164,9 +184,8 @@ def process_start_id(pid: int) -> str | None:
     if os.path.isdir("/proc/self"):
         try:
             ticks = _linux_start_ticks(pid)
-            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
-                boot = UUID(handle.read().strip())
-            return f"linux:{boot}:{ticks}" if ticks >= 0 else None
+            boot = _linux_boot_id()
+            return f"linux:{boot}:{ticks}" if boot is not None and ticks >= 0 else None
         except (OSError, ValueError, IndexError):
             return None
     start = _darwin_start(pid)

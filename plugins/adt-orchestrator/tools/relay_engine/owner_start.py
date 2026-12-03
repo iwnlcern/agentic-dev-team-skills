@@ -1,5 +1,5 @@
 """Cold operator proof for one selected Store and one native direct child."""
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
@@ -33,9 +33,10 @@ _clock_ns = time.monotonic_ns
 
 
 class StartupRefused(ValueError):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, *, detail: Mapping[str, object] | None = None):
         super().__init__(reason)
         self.reason = reason
+        self.detail = detail
 
 
 class NativeIdentity(NamedTuple):
@@ -826,6 +827,16 @@ def _owner_stop():
         yield stop
 
 
+def _retirement_detail(branch, status, stop, now, exited_at=None):
+    return {
+        'branch': branch,
+        'child_exit_status': 'running' if status is None else status,
+        'seconds_since_exit': None if exited_at is None else now - exited_at,
+        'seconds_since_forwarded_stop': None if stop.forwarded_at is None else now - stop.forwarded_at,
+        'stop_requested': stop.signum is not None,
+    }
+
+
 def _collect_retirement(child, retirement, stop):
     status = None
     exited_at = None
@@ -837,9 +848,12 @@ def _collect_retirement(child, retirement, stop):
         now = time.monotonic()
         if status is not None and exited_at is None:
             exited_at = now
-        if ((exited_at is not None and now >= exited_at + _IO_SECONDS)
-                or (stop.forwarded_at is not None and now >= stop.forwarded_at + 6)):
-            raise StartupRefused('retirement-incomplete')
+        if exited_at is not None and now >= exited_at + _IO_SECONDS:
+            raise StartupRefused('retirement-incomplete', detail=_retirement_detail(
+                'receipt-eof-timeout', status, stop, now, exited_at))
+        if stop.forwarded_at is not None and now >= stop.forwarded_at + 6:
+            raise StartupRefused('retirement-incomplete', detail=_retirement_detail(
+                'forwarded-stop-timeout', status, stop, now, exited_at))
         if eof:
             time.sleep(0.05)
         elif select.select([retirement], [], [], 0.05)[0]:
@@ -847,9 +861,14 @@ def _collect_retirement(child, retirement, stop):
             data.extend(part)
             eof = not part
             if len(data) > store_layout._IDLE_RECEIPT_LIMIT:
-                raise StartupRefused('retirement-incomplete')
-    if status != 0 or not data:
-        raise StartupRefused('retirement-incomplete')
+                raise StartupRefused('retirement-incomplete', detail=_retirement_detail(
+                    'receipt-oversize', status, stop, now, exited_at))
+    if status != 0:
+        raise StartupRefused('retirement-incomplete', detail=_retirement_detail(
+            'child-nonzero-exit', status, stop, now, exited_at))
+    if not data:
+        raise StartupRefused('retirement-incomplete', detail=_retirement_detail(
+            'receipt-empty', status, stop, now, exited_at))
     return bytes(data)
 
 
@@ -907,9 +926,19 @@ def _run_child(attempt, frame, idle, launch, stop):
                 witness = read_child_epoch(peer, child, deadline=deadline, idle=idle, check=check_starting)
             return _collect_retirement(child, retirement.fileno(), stop), witness
         except (OSError, ValueError, store_layout.LayoutFault) as error:
-            if child.poll() is None:
+            status = child.poll()
+            inner = error if isinstance(error, StartupRefused) else None
+            if inner is not None and inner.detail is not None:
+                detail = inner.detail
+            else:
+                now = time.monotonic()
+                detail = _retirement_detail('start-path-error', status, stop, now)
+                detail['error_type'] = type(error).__name__
+                if inner is not None:
+                    detail['inner_reason'] = inner.reason
+            if status is None:
                 _reap_failed_start(child, stop)
-            raise StartupRefused('retirement-incomplete') from error
+            raise StartupRefused('retirement-incomplete', detail=detail) from error
 
 
 def run_owner(root, project, *, initialize, project_name, bridge_port, authorize,
