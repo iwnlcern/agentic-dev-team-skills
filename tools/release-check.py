@@ -1561,7 +1561,7 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
         if args.command == "batch":
             import release_check_batch
             # Dynamic test loaders need not register this module in sys.modules.
-            release = argparse.Namespace(_pin_validator=lambda env: _pin_validator(env, child_env=env),
+            release = argparse.Namespace(_pin_validator=_pin_validator,
                                          _docker_binary=_docker_binary,
                                          stopped=STOP.is_set, steps=step_table, uncovered=uncovered,
                                          selected_steps=_selected_steps, exclusions=exclusions)

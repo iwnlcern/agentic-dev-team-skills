@@ -42,6 +42,9 @@ Run the release runner's own tests (they need Docker):
 For an admitted batch, invoke `python3 -B tools/release-check.py batch STAGE --file MANIFEST.json --out OUT` from its dedicated linked worktree.
 Use the same manifest and evidence path for every stage, and keep `OUT` under the operator's home and outside the worktree.
 Run `assembly`, `admission`, `mac`, `entry` and `full` in that order.
+Admission finds Claude Code using the caller's `CLAUDE_BIN` or `PATH` and records the resolved executable for subsequent stages.
+The macOS discovery and single-module entry runs require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
+If an interrupt or low disk space stops `full`, the driver gives the full runner time to stop its own steps and labelled container before escalating.
 The separate `native` stage needs the sealed assembly and a grant for the configured host.
 Run `report` after all six stage receipts pass.
 The operator claims and releases test hosts through the existing relay process, outside this command.

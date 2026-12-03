@@ -18,6 +18,9 @@ class Refusal(ValueError):
     """The batch cannot proceed with the supplied input or observed state."""
 
 
+# Allow the full runner to finish its 30 s Docker stop and 120 s host
+# allowance before terminating the process that owns teardown.
+FULL_TERMINATE_GRACE = 160
 MAC_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 OID = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -191,9 +194,9 @@ def replay_records(out):
     return rows
 
 
-def validator_env(release, environ):
+def validator_env(release, environ, *, lookup=None):
     run_env = dict(environ)
-    validator, version = release._pin_validator(run_env)
+    validator, version = release._pin_validator(run_env if lookup is None else lookup, child_env=run_env)
     require(bool(validator and version), "no Claude Code validator resolves for the generator fixture")
     run_env["CLAUDE_BIN"] = validator
     return run_env
@@ -242,10 +245,10 @@ class Space:
         self._check(marker, self.floor, stop)
 
 
-def terminate(proc):
+def terminate(proc, *, grace=20):
     if proc.poll() is not None:
         return
-    for sig, timeout in ((signal.SIGTERM, 20), (signal.SIGKILL, None)):
+    for sig, timeout in ((signal.SIGTERM, grace), (signal.SIGKILL, None)):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
@@ -265,7 +268,8 @@ class Runner:
         self.monitor = monitor
         self.stopped = stopped or (lambda: False)
 
-    def run(self, argv, directory, *, env=None, check=True, cwd=None, cleanup=None, stdin=None, observe=None):
+    def run(self, argv, directory, *, env=None, check=True, cwd=None, cleanup=None, stdin=None, observe=None,
+            terminate_grace=20):
         if not isinstance(argv, (list, tuple)) or not argv:
             raise TypeError("steps require nonempty argument lists")
         argv = [os.fspath(arg) for arg in argv]
@@ -294,12 +298,13 @@ class Runner:
                                     if observe:
                                         observe()
                                     if self.space:
-                                        self.space.active(lambda: terminate(proc), directory.name)
+                                        self.space.active(lambda: terminate(proc, grace=terminate_grace),
+                                                          directory.name)
                             require(not self.stopped(), "batch interrupted")
                             if observe:
                                 observe()
                         except BaseException:
-                            terminate(proc)
+                            terminate(proc, grace=terminate_grace)
                             code = proc.returncode
                             if cleanup:
                                 cleanup()
@@ -425,10 +430,16 @@ def native_leg(transport, expected, baseline_dir, baseline, tip, tree, bundle, r
 
 
 def result_summary(result):
-    body = result.stdout + b"\n" + result.stderr
-    counts = re.findall(rb"^Ran (\d+) tests? in ", body, re.M)
-    count = int(counts[0]) if len(counts) == 1 else None
-    return count, result.returncode == 0 and count and re.search(rb"^OK$", body, re.M) is not None
+    # unittest writes its report to stderr. stdout belongs to the tests and may
+    # contain arbitrary "OK" lines even when the runner reports a skip.
+    lines = result.stderr.splitlines()
+    for i in range(len(lines) - 1, 0, -1):
+        match = re.fullmatch(rb"Ran (\d+) tests? in \S+s", lines[i])
+        if match and lines[i - 1] == b"-" * 70:
+            count = int(match[1])
+            status = [line for line in lines[i + 1:] if line.strip()]
+            return count, result.returncode == 0 and count > 0 and status == [b"OK"]
+    return None, False
 
 
 def squash_diff(raw):
@@ -460,7 +471,8 @@ class Batch:
         self.release, self.repo, self.output = release, repo.resolve(), output.resolve()
         self.config = parse(config)
         self.diff = self.config["differences"]
-        self.environ = {**environ, "PATH": MAC_PATH, "PYTHONPATH": "tools",
+        self.caller_env = dict(environ)
+        self.environ = {**self.caller_env, "PATH": MAC_PATH, "PYTHONPATH": "tools",
                         "PYTHONDONTWRITEBYTECODE": "1", "PYTHONWARNINGS": "error::ResourceWarning",
                         "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"}
         self.fingerprint = hashlib.sha256(json.dumps(self.config, separators=(",", ":")).encode()).hexdigest()
@@ -600,9 +612,9 @@ class Batch:
 
     def admission(self):
         tip, tree = self.expect_tip()
-        env = validator_env(self.release, self.environ)
+        env = validator_env(self.release, self.environ, lookup=self.caller_env)
         path = env["CLAUDE_BIN"]
-        version = self.runner.run([path, "--version"], self.dest / "validator").stdout.decode().strip()
+        version = self.runner.run([path, "--version"], self.dest / "validator", env=env).stdout.decode().strip()
         docker = self.release._docker_binary(self.environ)
         image = self.config["image"]
         recipe = self.repo / "tools/release-check.Dockerfile"
@@ -839,7 +851,7 @@ class Batch:
                 write_json(records / "argv.json", [str(arg) for arg in argv])
                 receipt["started_at"] = now()
                 run = self.runner.run(argv, records / "runner", env={**env, "TMPDIR": scratch},
-                                      check=False, observe=observed_red)
+                                      check=False, observe=observed_red, terminate_grace=FULL_TERMINATE_GRACE)
                 receipt.update(ended_at=now(), exit=run.returncode)
                 result = read_json(self.dest / "release-check.json")
                 receipt["release_summary"] = result
@@ -918,7 +930,7 @@ class Batch:
         stages = {key: digest(self.output / key / ("NATIVE-SHA256SUMS" if key == "native" else "SHA256SUMS"))
                   for key in (*DEPENDS["report"], "run")}
         write_json(self.dest / "summary.json", {"status": "pass", "tip": tip, "tree": tree,
-                   "assembly": read_json(self.output / "assembly" / "tip.json"),
+                   "assembly": {"base": self.config["base"], "tip": tip, "tree": tree},
                    "entry": read_json(self.output / "entry" / "summary.json"),
                    "mac": read_json(self.output / "mac-checks" / "summary.json"),
                    "full": read_json(self.output / "run" / "summary.json"),
