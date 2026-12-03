@@ -329,7 +329,7 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
     def test_retirement_details_start_path_error(self):
         error = self._start_path_refusal(failure=OSError('path and environment must not print'))
         self._assert_retirement_detail(error, branch='start-path-error', status=19,
-                                       since_exit=0.0, error_type='OSError')
+                                       since_exit=None, error_type='OSError')
 
     def test_retirement_details_keep_inner_startup_stopped_reason(self):
         error = self._start_path_refusal(stopped=True)

@@ -932,8 +932,7 @@ def _run_child(attempt, frame, idle, launch, stop):
                 detail = inner.detail
             else:
                 now = time.monotonic()
-                detail = _retirement_detail('start-path-error', status, stop, now,
-                                            now if status is not None else None)
+                detail = _retirement_detail('start-path-error', status, stop, now)
                 detail['error_type'] = type(error).__name__
                 if inner is not None:
                     detail['inner_reason'] = inner.reason

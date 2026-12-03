@@ -11264,7 +11264,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/owner_start.py",
-    "sha256": "9621773af50f7e41362b1b9a1322f08035058683b31b53938a3744b10ed3ced3",
+    "sha256": "76f4c25bba0ddde1ea0004272057a60a64cb2527ba08b1dd893415096519e0f9",
     "source": "tools/relay_engine/owner_start.py"
   },
   {
@@ -22616,7 +22616,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/owner_start.py",
-    "sha256": "9621773af50f7e41362b1b9a1322f08035058683b31b53938a3744b10ed3ced3",
+    "sha256": "76f4c25bba0ddde1ea0004272057a60a64cb2527ba08b1dd893415096519e0f9",
     "source": "tools/relay_engine/owner_start.py"
   },
   {
@@ -33872,7 +33872,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/owner_start.py",
-    "sha256": "9621773af50f7e41362b1b9a1322f08035058683b31b53938a3744b10ed3ced3",
+    "sha256": "76f4c25bba0ddde1ea0004272057a60a64cb2527ba08b1dd893415096519e0f9",
     "source": "tools/relay_engine/owner_start.py"
   },
   {
