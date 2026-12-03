@@ -395,6 +395,32 @@ def valid_window_key(key) -> bool:
     return isinstance(key, str) and WINDOW_KEY.fullmatch(key) is not None and ".." not in key
 
 
+class SessionLock:
+    """Lifetime exclusion interoperable with the installed 2.9.7 leader lock."""
+
+    def __init__(self, session: str):
+        self._path = note_dir() / f"{session}.leader"
+        self._fd = None
+
+    def acquire(self) -> bool:
+        fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return True
+
+    def release(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            os.close(fd)
+
+
 class WindowLock:
     """The window's lifetime lock: the doorbell that holds it is the window's only doorbell (DD § 4.2).
 
@@ -480,6 +506,7 @@ class WindowLock:
 
 _STOP_SIGNAL: list[int] = []
 _STOP_RELEASE: list["WindowLock"] = []
+_STOP_WAKE: tuple[int, int] | None = None
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)  # SIGINT stops as SIGTERM does (fold F7)
 
 
@@ -493,6 +520,18 @@ def _request_stop(signum, _frame) -> None:
     _STOP_SIGNAL.append(signum)
     for lock in _STOP_RELEASE:
         lock.release()
+    if _STOP_WAKE is not None:
+        with contextlib.suppress(OSError):
+            os.write(_STOP_WAKE[1], b"!")
+
+
+def _follow_wait(delay: float):
+    if _STOP_SIGNAL:
+        return
+    if _STOP_WAKE is None:
+        time.sleep(delay)
+    else:
+        select.select([_STOP_WAKE[0]], [], [], delay)
 
 
 def record_own_exit(note: dict, *, reason: str, instance: str) -> None:
@@ -513,28 +552,16 @@ def session_window_key(session: str) -> str:
     return "sess-" + session
 
 
-def follow_window(host: str, session: str, environ=None) -> window.Window | None:
-    """The window this doorbell process runs in (DD § 4.1).
-
-    Test seam (test-only): `ADT_WINDOW_PID` and `ADT_WINDOW_START` (a UTC `ps` lstart) together name
-    the Claude Code window directly; neither is read unless both are set.
-    """
-    environ = os.environ if environ is None else environ
+def follow_window(host: str, session: str, environ=None) -> window.Window | window.Unresolved | None:
+    """The window of this monitor, derived from its own ancestry on Claude Code."""
     if host == "codex":
-        thread = environ.get("CODEX_THREAD_ID") or session
+        env = os.environ if environ is None else environ
+        thread = env.get("CODEX_THREAD_ID") or session
         return window.Window("codex", "cx-" + thread, None, None, thread, "thread")
-    seam_pid, seam_start = environ.get("ADT_WINDOW_PID"), environ.get("ADT_WINDOW_START")
-    if seam_pid and seam_start:
-        try:
-            return window._claude_window(int(seam_pid), seam_start, "test-seam")
-        except ValueError:
-            return None
-    claude_env = {k: v for k, v in environ.items() if k != "CODEX_THREAD_ID"}
-    claude_env["ADT_HOST"] = "claude-code"
     try:
-        return window.window_identity(claude_env, os.getpid())
-    except Exception:
-        return None
+        return window.window_identity({"ADT_HOST": "claude-code"}, os.getpid(), home=Path.home())
+    except (OSError, ValueError):
+        return window.Unresolved("identity-unreadable")
 
 
 class FdSink:
@@ -1476,6 +1503,7 @@ def index_signature(path: Path):
 
 
 def follow(args) -> int:
+    global _STOP_WAKE
     session = resolve_session(args)
     if not valid_session_id(session):
         print("relay-monitor: invalid-session-id", file=sys.stderr)
@@ -1486,12 +1514,29 @@ def follow(args) -> int:
     if threading.current_thread() is threading.main_thread():
         for signum in STOP_SIGNALS:  # before the lock and the leader record (fold F7)
             previous[signum] = signal.signal(signum, _request_stop)
+    session_lock = None
     try:
+        session_lock = SessionLock(session)
+        if not session_lock.acquire():
+            return 0
+        if previous:
+            _STOP_WAKE = os.pipe()
+            os.set_blocking(_STOP_WAKE[1], False)
         return _follow(args, session)
     finally:
-        _STOP_RELEASE.clear()
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
+        try:
+            for lock in _STOP_RELEASE:
+                lock.release()
+        finally:
+            _STOP_RELEASE.clear()
+            if session_lock is not None:
+                session_lock.release()
+            wake, _STOP_WAKE = _STOP_WAKE, None
+            if wake is not None:
+                for fd in wake:
+                    os.close(fd)
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
 
 def _stopped_at_startup(leader: "WindowLock | None") -> int:
@@ -1503,9 +1548,18 @@ def _stopped_at_startup(leader: "WindowLock | None") -> int:
 
 def _follow(args, session: str) -> int:
     host = decide_host(args, None, os.environ)
+    if _STOP_SIGNAL:
+        return _stopped_at_startup(None)
     win = follow_window(host, session)
-    window_key = win.key if win is not None else session_window_key(session)
-    store, leader = NoteStore(session), WindowLock(window_key)
+    store = NoteStore(session)
+    if isinstance(win, window.Unresolved):
+        store.update(lambda n: (
+            n.update(phase="unavailable", window=None, leader=None, exit=None),
+            set_reason(n, "window-identity-unreadable", win.reason),
+        ))
+        return 0
+    window_key = win.key if isinstance(win, window.Window) else session_window_key(session)
+    leader = WindowLock(window_key)
     if _STOP_SIGNAL:
         return _stopped_at_startup(None)
     if not leader.acquire():
@@ -1528,20 +1582,22 @@ def _follow(args, session: str) -> int:
     if _STOP_SIGNAL or not leader.stamp(me["instance"], me["pid"], me["start_time"], start_id=me.get("start_id")):
         return _stopped_at_startup(leader)  # stopped before any leader record was written
     watch = (
-        window.ExitWatch(win.pid, win.proc_start_utc)
-        if win is not None and win.host == "claude-code" and win.pid is not None
+        window.ExitWatch(win.pid, win.start_id if os.path.isdir("/proc/self") else win.proc_start_utc)
+        if isinstance(win, window.Window) and win.host == "claude-code" and win.pid is not None
         else None
     )  # window liveness without a process per poll (fold F6)
     store.update(
-        lambda n: (n.pop("standbys", None), n.update(
-            {
+        lambda n: (
+            n.pop("standbys", None),
+            set_reason(n, None) if n.get("reason") == "window-identity-unreadable" else None,
+            n.update({
                 "leader": me,
                 "window": window_key,
                 "host": host if host in ("claude-code", "codex") else n.get("host"),
                 "phase": "waiting-for-binding",
                 "frame": None,
-            }
-        ))
+            }),
+        )
     )  # a new leader's stream starts at byte zero
     with store.state_lock():
         sweep_owner_files(store)  # eventual cleanup of unreferenced owner files (P5-R1)
@@ -1554,7 +1610,7 @@ def _follow(args, session: str) -> int:
         while True:
             stop = "terminated" if _STOP_SIGNAL else "window gone" if watch is not None and watch.gone() else None
             if stop:
-                if stop == "window gone" and win is not None:
+                if stop == "window gone" and isinstance(win, window.Window):
                     _finish_window_session(win.key, "claude-code", end=time.monotonic() + STATUS_BUDGET)
                 store.update(
                     lambda n: record_own_exit(n, reason=stop.replace(" ", "-"), instance=me["instance"]),
@@ -1569,7 +1625,7 @@ def _follow(args, session: str) -> int:
                 if binding is None:
                     if note.get("phase") != "waiting-for-binding":
                         store.update(lambda n: n.update({"phase": "waiting-for-binding"}))
-                    time.sleep(POLL_NOTE)
+                    _follow_wait(POLL_NOTE)
                     continue
                 if binding.source == "env":
                     if (
@@ -1579,7 +1635,7 @@ def _follow(args, session: str) -> int:
                         if snap.error in INDEX_UNAVAILABLE and (binding.anchor or snap.error != "index-missing"):
                             last_error = snap.error
                             store.update(lambda n: (n.update(phase="unavailable"), set_reason(n, snap.error, snap.detail)))
-                            time.sleep(POLL_INDEX)
+                            _follow_wait(POLL_INDEX)
                             continue
                         anchor = (
                             binding.anchor
@@ -1642,10 +1698,10 @@ def _follow(args, session: str) -> int:
                     or (backoff_until and time.monotonic() >= backoff_until)
                 )
                 if not wake:
-                    time.sleep(min(POLL_INDEX, max(0.05, pacer.wait_time() or POLL_INDEX)))
+                    _follow_wait(min(POLL_INDEX, max(0.05, pacer.wait_time() or POLL_INDEX)))
                     continue
                 if time.monotonic() < backoff_until:
-                    time.sleep(min(POLL_INDEX, backoff_until - time.monotonic()))
+                    _follow_wait(min(POLL_INDEX, backoff_until - time.monotonic()))
                     continue
                 if _STOP_SIGNAL:
                     continue  # a stopping doorbell delivers nothing; the loop top records the exit
@@ -1673,7 +1729,7 @@ def _follow(args, session: str) -> int:
                         store.save(recovered)
                 if result.aborted == "paced":
                     pending = True
-                    time.sleep(min(POLL_INDEX, pacer.wait_time()))
+                    _follow_wait(min(POLL_INDEX, pacer.wait_time()))
                 elif result.aborted == "output-stalled":
                     pending = True
                     sink.wait_writable(
@@ -1688,9 +1744,9 @@ def _follow(args, session: str) -> int:
                     "deadline",
                 ):
                     pending = True
-                    time.sleep(0.1)
+                    _follow_wait(0.1)
                 elif result.halted:
-                    time.sleep(POLL_INDEX)
+                    _follow_wait(POLL_INDEX)
     except TransportFailed as exc:
         store.update(
             lambda n: record_exit(n, reason="transport-failed", detail=str(exc), instance=me["instance"])
@@ -2574,7 +2630,9 @@ def readiness(store: NoteStore, _between=None, *, ps_timeout: float = 5.0):
     held = process is not None and process_liveness(process, ps_timeout) != PROC_DEAD
     if not held:
         return (
-            "unavailable" if note.get("leader") is None and note.get("exit") else "not-started"
+            "unavailable" if note.get("leader") is None and (
+                note.get("exit") or note.get("reason") == "window-identity-unreadable"
+            ) else "not-started"
         ), note
     leader = note.get("leader")
     if not leader or leader.get("instance") != stamp["instance"]:
@@ -2852,7 +2910,7 @@ def _send_window_end(record, pending, *, end):
     return "deleted"
 
 
-def _finish_window_session(window_key, host, *, end, session=None) -> bool:
+def _finish_window_session(window_key, host, *, end, session=None, refuse_session=None) -> bool:
     from dataclasses import replace
 
     import pending_ends
@@ -2861,7 +2919,7 @@ def _finish_window_session(window_key, host, *, end, session=None) -> bool:
 
     home = Path.home()
     record = _read_matching_window(window_key, host, home=home, session=session)
-    if record is None or not record.connected:
+    if record is None or not record.connected or record.host_session_id == refuse_session:
         return False
     stamp = int(time.time() * 1000)
     service_end = end - SESSION_CLOSE_RESERVE
@@ -2940,8 +2998,8 @@ def session_start(args) -> int:
         dropped = False
         if host == "claude-code" and source in ("clear", "fork", "resume"):
             resolved = bounded_root_call(lambda: follow_window(host, session))
-            if resolved.kind == "ok" and resolved.value is not None:
-                dropped = _finish_window_session(resolved.value.key, host, end=end)
+            if resolved.kind == "ok" and isinstance(resolved.value, window.Window):
+                dropped = _finish_window_session(resolved.value.key, host, end=end, refuse_session=session)
         lines = [status_line(store, plugin_root, end=end)]
         if dropped:
             lines.append("not connected — ask for your seat name and key")

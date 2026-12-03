@@ -45,7 +45,8 @@ class WindowTestCase(unittest.TestCase):
         path.write_text(raw)
 
     def identity(self, table, pid, environ=None):
-        return window.window_identity(environ or {}, pid, sessions_dir=self.sessions, process_table=table)
+        return window.window_identity(environ or {}, pid, sessions_dir=self.sessions,
+                                      home=self.sessions, process_table=table)
 
 
 class HostTests(unittest.TestCase):
@@ -96,12 +97,19 @@ class HostRecordTests(WindowTestCase):
         self.record(14, proc_start=UTC_START)
         self.assertEqual(self.identity(Table(self.CHAIN), 10).source, "host-record")
         local_only = {pid: (pp, name, LOCAL_START) for pid, (pp, name, _) in self.CHAIN.items()}
-        self.assertNotEqual(self.identity(Table(local_only), 10).source, "host-record")
+        self.record(16, proc_start=LOCAL_START)  # a matching outer record is not a fallback
+        w = self.identity(Table(local_only), 10)
+        self.assertIsInstance(w, window.Unresolved)
+        self.assertEqual(w.reason, "start-mismatch")
+        self.assertFalse(hasattr(w, "key"), "a UTC mismatch must not choose an outer key")
 
     def test_reused_pid_record_is_ignored(self):
         self.record(14, proc_start=OTHER_START)
+        self.record(16)
         w = self.identity(Table(self.CHAIN), 10)
-        self.assertNotEqual(w.source, "host-record")
+        self.assertIsInstance(w, window.Unresolved)
+        self.assertEqual(w.reason, "start-mismatch")
+        self.assertFalse(hasattr(w, "key"), "a reused pid must not choose an outer key")
         self.record(14, proc_start=UTC_START)  # negative control
         self.assertEqual(self.identity(Table(self.CHAIN), 10).pid, 14)
 
@@ -146,7 +154,7 @@ class ExitWatchTests(unittest.TestCase):
         return p
 
     def start_of(self, pid):
-        return window.process_start(pid)
+        return (window.process_start_id(pid) if os.path.isdir("/proc/self") else window.process_start(pid))
 
     def test_exit_is_seen(self):
         p = self.sleeper()
@@ -163,7 +171,11 @@ class ExitWatchTests(unittest.TestCase):
 
     def test_reused_pid_is_gone_at_once(self):
         p = self.sleeper()
-        watch = window.ExitWatch(p.pid, "Tue Nov  3 09:00:00 2026")
+        wrong = (
+            "linux:1085065a-8cfd-4cb7-8527-38e8fa759cfd:1"
+            if os.path.isdir("/proc/self") else "Tue Nov  3 09:00:00 2026"
+        )
+        watch = window.ExitWatch(p.pid, wrong)
         self.addCleanup(watch.close)
         self.assertTrue(watch.gone())
 
@@ -206,7 +218,11 @@ class ProcessStartTests(unittest.TestCase):
         with mock.patch("subprocess.run", lambda *a, **k: spawned.append(a) or real_run(*a, **k)):
             row = window.process_row(os.getpid())
         self.assertIsNotNone(row)
-        ppid, name, start = row
+        if isinstance(row, window.LinuxProcessRow):
+            ppid, name, start = row.ppid, row.name, row.lstart
+            self.assertEqual(row.start_id, window.process_start_id(os.getpid()))
+        else:
+            ppid, name, start = row
         self.assertEqual(ppid, os.getppid())
         self.assertTrue(name)
         self.assertEqual(window.lstart_epoch(start), window.lstart_epoch(window.process_start(os.getpid())))

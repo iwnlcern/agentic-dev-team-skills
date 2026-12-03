@@ -16,8 +16,8 @@ def window_session(
     home: Path,
     sessions_dir: Path | None = None,
 ) -> WindowSession | None:
-    identity = window.window_identity(environ, pid, sessions_dir=sessions_dir)
-    if identity is None:
+    identity = window.window_identity(environ, pid, sessions_dir=sessions_dir, home=home)
+    if not isinstance(identity, window.Window):
         return None
     record = window_record.read(identity.key, home=home)
     if record is None or not record.connected:
