@@ -22,6 +22,7 @@ PRIVATE_DESCRIPTOR_SITES = frozenset({
     ('api_service', '_write_private_frame', 'write', 'fd'),
     ('api_service', '_publish_locator', 'fdopen', 'fd'),
     ('api_operator_bridge', '_publish', 'fdopen', 'descriptor'),
+    ('api_writer', '_write_stop_record', 'fdopen', 'fd'),
     ('owner_start', '_read_receipt', 'fdopen', 'fd'),
     ('owner_start', '_stage_receipt', 'fdopen', 'fd'),
     ('owner_start', '_run_child', 'fdopen', 'idle_read'),
@@ -427,6 +428,7 @@ class TestGate(unittest.TestCase):
             ('api_service', '_write_private_frame', 'write', 'fd'),
             ('api_service', '_publish_locator', 'fdopen', 'fd'),
             ('api_operator_bridge', '_publish', 'fdopen', 'descriptor'),
+            ('api_writer', '_write_stop_record', 'fdopen', 'fd'),
             ('owner_start', '_read_receipt', 'fdopen', 'fd'),
             ('owner_start', '_stage_receipt', 'fdopen', 'fd'),
             ('owner_start', '_run_child', 'fdopen', 'idle_read'),
@@ -452,6 +454,10 @@ class TestGate(unittest.TestCase):
             ("store_steps", "_marker_inventory", "os.fdopen(fd, 'rb')", []),
             ("store_steps", "_marker_inventory", "os.fdopen(1, 'rb')", ["raw os sink"]),
             ("store_steps", "another_function", "os.fdopen(fd, 'rb')", ["raw os sink"]),
+            ("api_writer", "_write_stop_record", "os.fdopen(fd, 'w')", []),
+            ("api_writer", "_write_stop_record", "os.fdopen(1, 'w')", ["raw os sink"]),
+            ("api_writer", "another_function", "os.fdopen(fd, 'w')", ["raw os sink"]),
+            ("probe", "_write_stop_record", "os.fdopen(fd, 'w')", ["raw os sink"]),
         )
         with tempfile.TemporaryDirectory() as temporary:
             for module, function, call, violations in cases:

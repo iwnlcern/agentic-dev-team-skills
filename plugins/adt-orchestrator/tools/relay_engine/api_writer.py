@@ -106,24 +106,41 @@ def _write_stop_record(path: Path, record: StopRecord) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def stop_record_lines(record: StopRecord) -> tuple[str, ...]:
-    """Render one header and one line per item, preserving uncertain outcomes."""
-    labels = {
-        'not_committed': 'not committed',
-        'not_yet_known': 'outcome is read at the next start',
-        'read_left_running': 'read left running',
+def _stop_record_text(value: str) -> str:
+    return value.replace('\r', r'\r').replace('\n', r'\n')
+
+
+def _stop_record_header_fields(record: StopRecord) -> dict[str, str]:
+    return {
+        'runtime_instance_id': _stop_record_text(record.runtime_instance_id),
+        'written_at': _stop_record_text(record.written_at),
     }
 
-    def one_line(value: str) -> str:
-        return value.replace('\r', r'\r').replace('\n', r'\n')
 
-    lines = [f'Writer stop {record.runtime_instance_id} at {record.written_at}']
+def _stop_record_item_fields(item: AbandonedWork) -> dict[str, str]:
+    return {
+        'kind': item.kind,
+        'form': item.form,
+        'job_id': _stop_record_text(item.job_id),
+        'projects': _stop_record_text(', '.join(item.project_ids) or '-'),
+        'files': _stop_record_text(', '.join(item.files) or '-'),
+        'outcome': item.outcome,
+    }
+
+
+def stop_record_lines(record: StopRecord) -> tuple[str, ...]:
+    """Render one header and one line per item, preserving uncertain outcomes."""
+    header = strings.render('store-stop-record-header', **_stop_record_header_fields(record))
+    items = (strings.render('store-stop-record-item', **_stop_record_item_fields(item))
+             for item in record.abandoned)
+    return (header, *items)
+
+
+def emit_stop_record_lines(record: StopRecord) -> None:
+    """Emit the same record lines, in order, flushing each to stderr."""
+    strings.emit('stderr', 'store-stop-record-header', **_stop_record_header_fields(record))
     for item in record.abandoned:
-        projects = ', '.join(item.project_ids) or '-'
-        files = ', '.join(item.files) or '-'
-        lines.append(f'{item.kind} {item.form} {item.job_id} '
-                     f'projects={projects} files={files}: {labels[item.outcome]}')
-    return tuple(one_line(line) for line in lines)
+        strings.emit('stderr', 'store-stop-record-item', **_stop_record_item_fields(item))
 
 
 def _sender_in_transaction(conn: sqlite3.Connection) -> bool:
@@ -2952,13 +2969,12 @@ class StoreWriter:
             self._close_complete = True
 
 
-def _command_exit_unsettled(answer, render_answer):
+def _command_exit_unsettled(answer, emit_answer: Callable[[str], None]):
     def emit():
         try:
-            line = (render_answer(answer) + '\n').encode()
             # The daemon cannot hold up the bounded exit, even on a full
-            # pipe. Never alter the parent's shared file status flags.
-            os.write(1, line)
+            # pipe. The caller owns the keyed answer and its emission.
+            emit_answer(answer)
         except BaseException:
             pass
 
@@ -2974,7 +2990,7 @@ def _command_exit_unsettled(answer, render_answer):
 def record_lifecycle_act(
         root, *, kind: Literal['production', 'isolated'], runtime_instance_id: str,
         act: Literal['stop', 'start'], scope: Literal['store', 'project'],
-        project_id: str | None, by: str, render_answer: Callable[[str], str],
+        project_id: str | None, by: str, emit_answer: Callable[[str], None],
         ) -> Literal['stopped', 'already_stopped', 'not_recorded', 'started',
                      'not_stopped', 'still_stopped', 'not_known']:
     """Record an offline lifecycle act under the caller's existing Store lock."""
@@ -3039,4 +3055,4 @@ def record_lifecycle_act(
             except BaseException:
                 settled = False
             if not settled:
-                _command_exit_unsettled(answer, render_answer)
+                _command_exit_unsettled(answer, emit_answer)

@@ -495,6 +495,8 @@ INVENTORY.update({
     'store-migration-undo-advice': 'You can undo this move with adt store migrate undo {job} until its first v3 write.',
     'store-jobs-busy': 'Another job is starting; try again.',
     'store-job-lock-error': "The store's job lock could not be taken ({error}). Nothing changed.",
+    'store-stop-record-header': 'Writer stop {runtime_instance_id} at {written_at}',
+    'store-stop-record-item': '{kind} {form} {job_id} projects={projects} files={files}: {outcome}',
     'store-restore-open': ('Job {job}: this job is not finished: restart the engine to finish it, '
                            'or abandon it if it has stopped for you.'),
     'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
@@ -528,6 +530,31 @@ for _key in tuple(INVENTORY):
 for _pair in (('store-migration-report-line', 'line'), ('store-prompt', 'prompt')):
     _VALIDATORS[_pair] = lambda value: value == '' or _is_show_text(value)
 
+_STOP_RECORD_OUTCOMES = {
+    'not_committed': 'not committed',
+    'not_yet_known': 'outcome is read at the next start',
+    'read_left_running': 'read left running',
+}
+
+
+def _is_stop_record_field(value):
+    # Stop-record fields escape CR and LF before rendering. Preserve all
+    # other characters and empty fields as in the existing record format.
+    return isinstance(value, str) and '\r' not in value and '\n' not in value
+
+
+for _key, _fields in (
+        ('store-stop-record-header', ('runtime_instance_id', 'written_at')),
+        ('store-stop-record-item', ('job_id', 'projects', 'files'))):
+    for _field in _fields:
+        _VALIDATORS[(_key, _field)] = _is_stop_record_field
+_VALIDATORS[('store-stop-record-item', 'kind')] = (
+    lambda value: isinstance(value, str) and value in {'job', 'stop_void', 'read'})
+_VALIDATORS[('store-stop-record-item', 'form')] = (
+    lambda value: isinstance(value, str) and value in {'worker', 'declared', 'callee', 'read'})
+_VALIDATORS[('store-stop-record-item', 'outcome')] = (
+    lambda value: isinstance(value, str) and value in _STOP_RECORD_OUTCOMES)
+
 
 def render(key, /, **params):
     if key not in INVENTORY:
@@ -539,6 +566,8 @@ def render(key, /, **params):
         validator = _VALIDATORS.get((key, field))
         if validator is None or not validator(params[field]):
             raise ValueError("invalid inventory parameter")
+    if key == 'store-stop-record-item':
+        params['outcome'] = _STOP_RECORD_OUTCOMES[params['outcome']]
     return INVENTORY[key].format(**params)
 
 

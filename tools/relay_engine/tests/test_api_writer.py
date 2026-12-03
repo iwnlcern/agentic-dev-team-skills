@@ -1540,7 +1540,7 @@ class ProjectWriterFixture(unittest.TestCase):
 
 class CommandLifecycleTests(ProjectWriterFixture):
     def test_record_lifecycle_act_answers(self):
-        render = mock.Mock(side_effect=AssertionError('renderer is only for hard exit'))
+        emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
             lock_dir = Path(home) / '.adt'
             lock_dir.mkdir()
@@ -1550,7 +1550,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                     return api_writer.record_lifecycle_act(
                         self.root, kind='isolated', runtime_instance_id='command-lifecycle',
                         act=action, scope=scope, project_id=project, by=self.principal,
-                        render_answer=render)
+                        emit_answer=emit)
                 finally:
                     lock_path = lock_dir / 'jobs.lock'
                     if lock_path.exists():
@@ -1571,7 +1571,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                 act('stop', project=P)
             self.assertEqual(act('stop', scope='project', project=P), 'stopped')
             self.assertEqual(act('start', scope='project', project=P), 'started')
-            render.assert_not_called()
+            emit.assert_not_called()
 
     def test_record_lifecycle_act_readback_and_cleanup(self):
         path = store_layout.catalogue_path(self.root)
@@ -1584,7 +1584,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                 return value
             return early_commit
 
-        render = mock.Mock(side_effect=AssertionError('renderer is only for hard exit'))
+        emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
             lock_dir = Path(home) / '.adt'
             lock_dir.mkdir()
@@ -1595,7 +1595,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                     return api_writer.record_lifecycle_act(
                         self.root, kind='isolated', runtime_instance_id='command-readback',
                         act=action, scope='store', project_id=project,
-                        by=self.principal, render_answer=render)
+                        by=self.principal, emit_answer=emit)
                 finally:
                     with (lock_dir / 'jobs.lock').open('rb') as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1623,7 +1623,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                 act('stop')
             self.assertEqual(error.exception.reason, 'catalogue_unopenable')
             self.assertFalse(path.exists())
-            render.assert_not_called()
+            emit.assert_not_called()
 
     def test_record_lifecycle_act_stuck_worker_exits(self):
         script = '''
@@ -1632,13 +1632,14 @@ from pathlib import Path
 import sys
 import threading
 
-from relay_engine import api_writer
+from relay_engine import api_writer, strings
 
 api_writer.StoreWriter._close_files = lambda self: threading.Event().wait()
 api_writer.record_lifecycle_act(
     Path(sys.argv[1]), kind='isolated', runtime_instance_id='s21-hard-exit',
     act='stop', scope='project', project_id=sys.argv[2], by='operator',
-    render_answer=lambda answer: 'operator answer ' + answer)
+    emit_answer=lambda answer: strings.emit('stdout', 'adt-read-field',
+                                             key='subject', value=answer))
 os._exit(99)
 '''
         for full_pipe, project in ((False, P), (True, Q)):
@@ -1662,12 +1663,13 @@ os._exit(99)
                         os.set_blocking(write_fd, True)
                         run = subprocess.run(argv, env=env, stdout=write_fd,
                                              stderr=subprocess.PIPE, timeout=3)
+                        self.assertTrue(os.get_blocking(write_fd))
                     finally:
                         os.close(write_fd)
                         os.close(read_fd)
                 else:
                     run = subprocess.run(argv, env=env, capture_output=True, timeout=3)
-                    self.assertEqual(run.stdout, b'operator answer stopped\n')
+                    self.assertEqual(run.stdout, b'subject: stopped\n', run.stderr)
                 self.assertEqual(run.returncode, 75, run.stderr)
                 with (lock_dir / 'jobs.lock').open('rb') as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1689,6 +1691,32 @@ os._exit(99)
         self.assertNotIn('not committed', unknown)
         for line in (header, known, unknown):
             self.assertNotIn(chr(10), line)
+
+    def test_stop_record_lines_keyed(self):
+        record = api_writer.StopRecord('fixture\rinstance', '2026-12-01T02:00:00+00:00\n', (
+            api_writer.AbandonedWork('job', 'worker', 'j\r\n1', (P, Q),
+                                     ('one.sqlite', 'two\n.sqlite'), 'not_committed'),
+            api_writer.AbandonedWork('job', 'declared', 'j2', (), (), 'not_committed'),
+            api_writer.AbandonedWork('job', 'callee', 'j3', (Q,),
+                                     ('three.sqlite',), 'not_yet_known'),
+            api_writer.AbandonedWork('read', 'read', 'r1', (), (), 'read_left_running'),
+        ))
+        expected = (
+            r'Writer stop fixture\rinstance at 2026-12-01T02:00:00+00:00\n',
+            rf'job worker j\r\n1 projects={P}, {Q} files=one.sqlite, two\n.sqlite: not committed',
+            'job declared j2 projects=- files=-: not committed',
+            f'job callee j3 projects={Q} files=three.sqlite: outcome is read at the next start',
+            'read read r1 projects=- files=-: read left running',
+        )
+        self.assertEqual(api_writer.stop_record_lines(record), expected)
+        with StringIO() as stderr, redirect_stderr(stderr), \
+                mock.patch.object(stderr, 'flush', wraps=stderr.flush) as flush:
+            self.assertIsNone(api_writer.emit_stop_record_lines(record))
+            self.assertEqual(stderr.getvalue(), '\n'.join(expected) + '\n')
+            self.assertEqual(flush.call_count, len(expected))
+        with self.assertRaises(ValueError):
+            strings.render('store-stop-record-item', kind='job', form='worker',
+                           job_id='j4', projects='-', files='-', outcome='unknown')
 
 
 class StopRecordTests(ProjectWriterFixture):
