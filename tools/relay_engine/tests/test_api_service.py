@@ -1526,10 +1526,12 @@ raise SystemExit(service.stop())
         for case in ('short', 'oversized', 'expired'):
             with self.subTest(receipt=case):
                 reader, writer = os.pipe()
+                expired_done = threading.Event() if case == 'expired' else None
                 def supply():
                     with os.fdopen(writer, 'wb') as pipe:
-                        if case == 'expired':
-                            time.sleep(2.2)
+                        if expired_done is not None:
+                            if not expired_done.wait(10):
+                                raise AssertionError('expired receipt writer did not receive start completion')
                         else:
                             size = 1 if case == 'short' else store_layout._IDLE_RECEIPT_LIMIT + 1
                             pipe.write(b'{' * size)
@@ -1538,8 +1540,12 @@ raise SystemExit(service.stop())
                     service = self.m.ApiService(str(self.root), clock=lambda: 1, idle_fd=reader)
                     with patch.object(store_layout.sqlite3, 'connect') as opens:
                         reason = 'idle-receipt-expired' if case == 'expired' else 'idle-receipt-invalid'
-                        with self.assertRaisesRegex(store_layout.LayoutFault, reason):
-                            service.start()
+                        try:
+                            with self.assertRaisesRegex(store_layout.LayoutFault, reason):
+                                service.start()
+                        finally:
+                            if expired_done is not None:
+                                expired_done.set()
                         opens.assert_not_called()
                     producer.result(timeout=3)
                 self.assertIsNone(service.ready_path)
