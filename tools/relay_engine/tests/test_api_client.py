@@ -124,6 +124,38 @@ class ClientTests(unittest.TestCase):
                 self.c.read_key_file(str(path))
             connect.assert_not_called()
 
+    def test_discover_returns_validated_reply(self):
+        ready, requests, _ = self.scripted()
+        registry, digest = self.c._registry_and_digest()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.connect(ready.socket)
+            reply = self.c.ApiClient(peer, registry, digest)._discover(
+                ready, deadline=time.monotonic() + 3)
+        self.assertIsNotNone(reply, 'discovery validated the reply but did not return it')
+        self.assertEqual(reply['store_id'], ready.store_id)
+        self.assertEqual(reply['store_kind'], 'isolated')
+        self.assertEqual(reply['build_id'], ready.build_id)
+        self.assertEqual(reply['schema_digest'], ready.schema_digest)
+        self.assertEqual([request['op'] for request in requests], ['protocol.connect'])
+
+    def test_discover_existing_callers_unchanged(self):
+        from relay_engine import lifecycle_paths
+
+        wrong, requests, _ = self.scripted(change=lambda reply: {**reply, 'store_id': 'wrong-store'})
+        with self.assertRaises(self.c.EndpointUnavailable) as failed:
+            self.c.ApiClient.open(wrong).close()
+        self.assertEqual(failed.exception.outcome, 'endpoint_mismatch')
+        self.assertEqual([request['op'] for request in requests], ['protocol.connect'])
+        ready = self.c.read_ready_file(self.service.ready_path)
+        client = self.c.ApiClient.open(ready)
+        self.addCleanup(client.close)
+        self.assertIsInstance(client, self.c.ApiClient)
+        target = lifecycle_paths._read_live_locator(self.root.resolve(), keep_client=True)
+        try:
+            self.assertEqual(Path(target.ready_path), Path(ready.path))
+        finally:
+            target.client.close()
+
     def test_secret_never_in_repr_or_errors(self):
         key = self.key(); secret = key.key_secret
         text = repr(key) + str(key)

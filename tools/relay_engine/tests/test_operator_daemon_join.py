@@ -2281,6 +2281,255 @@ def foreground_fixture_main():
         raise SystemExit(adt_cli.main(argv, groups=(adt['_engine_owner_group'](),)))
 
 
+class IsolatedParentTests(unittest.TestCase):
+    def setUp(self):
+        from relay_engine import owner_start
+
+        self.parent = owner_start
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='iso-', dir='/tmp'))).resolve()
+        self.root = self.base / 'store'
+        self.receipts = self.base / '.adt-owner' / 'receipts'
+        self.receipts.parent.mkdir(mode=0o700)
+        self.receipts.mkdir(mode=0o700)
+        self.home = self.base / 'home'
+        self.home.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), TMPDIR=str(self.base), XDG_RUNTIME_DIR=''))
+        self.children = []
+        self.ready = []
+
+    def launch(self, argv, **kwargs):
+        self.assertEqual(argv, ['engine', 'serve', '--store-root', str(self.root)])
+        self.assertNotIn('ADT_PRIVATE_START_SOCKET', kwargs['env'])
+        self.assertEqual(len(kwargs['pass_fds']), 2)
+        tool = Path(api_client.__file__).resolve().parents[1] / 'adt'
+        return self.track(subprocess.Popen([sys.executable, str(tool), *argv], **kwargs))
+
+    def track(self, child):
+        self.children.append(child)
+        self.addCleanup(self.reap, child)
+        return child
+
+    @staticmethod
+    def reap(child):
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+        if child.stdout is not None:
+            child.stdout.close()
+
+    def stop_when_ready(self, line):
+        if Path(line).name != 'ready.json':
+            return
+        ready = api_client.read_ready_file(line)
+        self.ready.append(ready)
+        self.children[-1].send_signal(signal.SIGTERM)
+
+    def run_parent(self, *, initialize=True, launch=None, show=None):
+        return self.parent.run_isolated(
+            self.root, P, initialize=initialize, project_name='Selected' if initialize else None,
+            launch=self.launch if launch is None else launch,
+            show=self.stop_when_ready if show is None else show)
+
+    def receipt_path(self):
+        return self.receipts / self.parent._receipt_name(self.root, P)
+
+    def test_first_start_births_serves_and_retains(self):
+        self.assertEqual(self.run_parent(), 0)
+        self.assertEqual(self.children[-1].returncode, 0)
+        self.assertEqual(len(self.ready), 1)
+        first, proof = store_layout._decode_idle_receipt(self.receipt_path().read_bytes())
+        self.assertEqual((first.project, proof.kind), (P, 'retirement'))
+        self.assertEqual(self.run_parent(initialize=False), 0)
+        self.assertEqual(self.children[-1].returncode, 0)
+        self.assertEqual(len(self.ready), 2)
+        second, proof = store_layout._decode_idle_receipt(self.receipt_path().read_bytes())
+        self.assertEqual((second.root, second.lock, second.store, second.project),
+                         (first.root, first.lock, first.store, first.project))
+        self.assertEqual(proof.kind, 'retirement')
+        self.assertNotEqual(self.ready[0].pid, self.ready[1].pid)
+
+    def test_witness_comes_from_the_live_child(self):
+        from dataclasses import replace
+        from uuid import UUID
+
+        seen = []
+        retain = self.parent._retain_isolated_retirement
+
+        def capture(selection, frame, witness):
+            seen.append((selection, frame, witness))
+            retain(selection, frame, witness)
+
+        replies = []
+        discover = api_client.ApiClient._discover
+
+        def handshake(client, *args, **kwargs):
+            reply = discover(client, *args, **kwargs)
+            replies.append(reply)
+            return reply
+
+        with (patch.object(self.parent, '_retain_isolated_retirement', side_effect=capture),
+              patch.object(api_client.ApiClient, '_discover', handshake)):
+            self.assertEqual(self.run_parent(), 0)
+        [(selection, frame, witness)] = seen
+        [reply] = replies
+        owner = witness.owner
+        self.assertEqual(owner.epoch, str(UUID(hex=reply['runtime_instance_id'])))
+        self.assertEqual(owner.runtime, str(Path(self.ready[0].path).parent))
+        self.assertEqual((owner.notifier, owner.pid), ('off', self.children[-1].pid))
+        path = self.receipt_path()
+        before, identity = path.read_bytes(), path.stat()
+        idle, proof = store_layout._decode_idle_receipt(frame)
+        mismatches = {'epoch': str(uuid4()), 'pid': owner.pid + 1, 'birth': 'other birth',
+                      'boot': 'other boot', 'runtime': str(self.base), 'notifier': 'configured'}
+        with patch.object(store_layout.IncumbentGuard, 'acquire',
+                          side_effect=AssertionError('mismatch reached the guard')):
+            for key, value in mismatches.items():
+                with self.subTest(key=key):
+                    evidence = json.loads(proof.evidence)
+                    evidence['arm']['owner'][key] = value
+                    altered = replace(proof, evidence=store_layout._canonical_frame(evidence))
+                    changed = store_layout._encode_idle_receipt(
+                        replace(idle, disposition=altered.summary()), altered)
+                    with self.assertRaisesRegex(self.parent.StartupRefused, '^retirement-unproved$'):
+                        retain(selection, changed, witness)
+            altered = replace(proof, project=str(uuid4()))
+            changed = store_layout._encode_idle_receipt(
+                replace(idle, project=altered.project, disposition=altered.summary()), altered)
+            with self.assertRaisesRegex(self.parent.StartupRefused, '^retirement-unproved$'):
+                retain(selection, changed, witness)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(os.path.samestat(path.stat(), identity))
+
+    def test_witness_refusals_before_any_retirement(self):
+        from dataclasses import replace
+
+        read = api_client.read_ready_file
+        discover = api_client.ApiClient._discover
+        native_read = self.parent.NativeIdentity.read
+        original_stat = os.stat
+
+        def socket_stat(field, value):
+            def changed(path, *args, **kwargs):
+                info = original_stat(path, *args, **kwargs)
+                if path == 'api.sock' and kwargs.get('dir_fd') is not None:
+                    values = list(info)
+                    values[field] = value
+                    return os.stat_result(values)
+                return info
+            return patch.object(os, 'stat', side_effect=changed)
+
+        native_count = 0
+
+        def wrong_birth(pid):
+            nonlocal native_count
+            native = native_read(pid)
+            native_count += 1
+            if native_count == 2:
+                return native._replace(birth='other birth')
+            return native
+
+        cases = {
+            'regular api.sock': socket_stat(0, stat.S_IFREG | 0o600),
+            'foreign api.sock': socket_stat(4, os.geteuid() + 1),
+            'wrong peer pid': patch.object(self.parent, '_peer', return_value=os.getpid()),
+            'wrong peer birth': patch.object(self.parent.NativeIdentity, 'read', side_effect=wrong_birth),
+        }
+        for field, value in {'pid': os.getpid(), 'store_id': str(uuid4()),
+                             'socket': str(self.base / 'other.sock'), 'build_id': '0' * 64,
+                             'schema_digest': '0' * 64}.items():
+            cases['ready ' + field] = patch.object(
+                api_client, 'read_ready_file',
+                side_effect=lambda file, key=field, item=value: replace(read(file), **{key: item}))
+        for field, value in {'store_kind': 'production', 'store_id': str(uuid4()),
+                             'build_id': '0' * 64, 'schema_digest': '0' * 64}.items():
+            def changed_reply(client, *args, key=field, item=value, **kwargs):
+                return {**discover(client, *args, **kwargs), key: item}
+            cases['handshake ' + field] = patch.object(api_client.ApiClient, '_discover', changed_reply)
+        for index, (label, change) in enumerate(cases.items()):
+            with self.subTest(label=label):
+                self.root = self.base / f'store-{index}'
+                self.assertEqual(self.run_parent(), 0)
+                path = self.receipt_path()
+                before, identity = path.read_bytes(), path.stat()
+                ready_count = len(self.ready)
+                with change, self.assertRaises(self.parent.StartupRefused) as failed:
+                    self.run_parent(initialize=False)
+                self.assertEqual(failed.exception.reason, 'retirement-unproved')
+                self.assertEqual(self.children[-1].returncode, failed.exception.detail['child_exit_status'])
+                returned = failed.exception.detail['retirement_bytes']
+                self.assertEqual(store_layout._decode_idle_receipt(returned)[1].kind, 'retirement')
+                self.assertNotIn('witness', failed.exception.detail)
+                self.assertEqual(len(self.ready), ready_count)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertTrue(os.path.samestat(path.stat(), identity))
+
+    def test_other_active_route_refuses_before_launch(self):
+        from contextlib import closing
+
+        self.assertEqual(self.run_parent(), 0)
+        other = str(uuid4())
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, other, 'Other', 1)
+            store_layout.activate_project(conn, other)
+        path = self.receipt_path()
+        before, identity = path.read_bytes(), path.stat()
+        launches = len(self.children)
+        with self.assertRaisesRegex(self.parent.StartupRefused, '^startup_project_routes$') as failed:
+            self.run_parent(initialize=False)
+        self.assertEqual(set(failed.exception.detail['active_projects']), {P, other})
+        self.assertEqual(len(self.children), launches)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(os.path.samestat(path.stat(), identity))
+
+    def fixture_launch(self, *, stdout='', retirement=b'', status=0):
+        def launch(argv, **kwargs):
+            program = ('import os,sys;'
+                       'os.read(int(os.environ["ADT_PRIVATE_IDLE_FD"]),65537);'
+                       'os.write(int(os.environ["ADT_PRIVATE_RETIREMENT_FD"]),bytes.fromhex(sys.argv[1]));'
+                       'sys.stdout.write(sys.argv[2]);'
+                       'sys.exit(int(sys.argv[3]))')
+            return self.track(subprocess.Popen(
+                [sys.executable, '-c', program, retirement.hex(), stdout, str(status)], **kwargs))
+        return launch
+
+    def assert_retained_failure(self, launch, reason, returned):
+        self.assertEqual(self.run_parent(), 0)
+        path = self.receipt_path()
+        before = path.read_bytes()
+        identity = path.stat()
+        ready_count = len(self.ready)
+        with self.assertRaises(self.parent.StartupRefused) as failed:
+            self.run_parent(initialize=False, launch=launch)
+        self.assertEqual(failed.exception.reason, reason)
+        self.assertEqual(failed.exception.detail['retirement_bytes'], returned)
+        self.assertIsNotNone(self.children[-1].returncode)
+        self.assertEqual(failed.exception.detail['child_exit_status'], self.children[-1].returncode)
+        self.assertEqual(len(self.ready), ready_count)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(os.path.samestat(path.stat(), identity))
+
+    def test_no_witness_with_returned_bytes(self):
+        self.assert_retained_failure(self.fixture_launch(retirement=b'fixture retirement'),
+                                     'retirement-unproved', b'fixture retirement')
+
+    def test_bad_runtime_folder_keeps_returned_bytes(self):
+        runtime = self.base / 'not-private'
+        runtime.mkdir(mode=0o755)
+        runtime.chmod(0o755)
+        self.assert_retained_failure(
+            self.fixture_launch(stdout=str(runtime / 'ready.json') + '\n', retirement=b'bad folder'),
+            'retirement-unproved', b'bad folder')
+
+    def test_no_retirement_returned(self):
+        self.assert_retained_failure(self.fixture_launch(), 'retirement-incomplete', b'')
+
+    def test_bounded_failure_keeps_evidence(self):
+        start = time.monotonic()
+        self.assert_retained_failure(self.fixture_launch(retirement=b'partial evidence', status=7),
+                                     'retirement-unproved', b'partial evidence')
+        self.assertLess(time.monotonic() - start, 15)
+
+
 class ForegroundOwnerTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()

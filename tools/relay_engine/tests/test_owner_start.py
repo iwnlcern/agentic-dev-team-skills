@@ -520,6 +520,51 @@ class OwnerStartTests(unittest.TestCase):
                     child.kill()
                     child.communicate(timeout=5)
 
+    def test_production_path_unchanged(self):
+        attempt = self.authorize()
+        launch = Mock()
+        authorize = Mock()
+        with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+            self.startup.run_owner(self.base / 'isolated', PROJECT, initialize=True,
+                                   project_name='Example', bridge_port=None, authorize=authorize,
+                                   launch=launch, show=Mock())
+        authorize.assert_not_called()
+        launch.assert_not_called()
+
+        # No existing, valid attempt may mean no launch, even with an inert launcher.
+        with self.assertRaises((AttributeError, self.startup.StartupRefused)):
+            self.startup._run_child(SimpleNamespace(selection=self.selection), b'frame', None,
+                                    launch, self.startup._OwnerStop())
+        self.assertEqual(launch.call_count, 0)
+
+        @contextmanager
+        def offer(listener, child, used, **kwargs):
+            self.assertIs(used, attempt)
+            yield object()
+
+        child = Mock()
+        child.poll.return_value = 1
+        def launch_inert(command, *, pass_fds, **kwargs):
+            reader = os.dup(pass_fds[0])
+            self.addCleanup(os.close, reader)
+            return child
+
+        launch.side_effect = launch_inert
+        idle = object()
+        with (patch.object(self.startup, '_clock_ns', return_value=ISSUED),
+              patch.object(self.startup, 'offer_child_start', offer),
+              patch.object(self.startup, 'read_child_epoch',
+                           side_effect=self.startup.StartupRefused('startup_witness')) as epoch,
+              patch.object(self.startup, '_collect_retirement') as collect):
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^retirement-incomplete$') as exc:
+                self.startup._run_child(attempt, b'frame', idle, launch, self.startup._OwnerStop())
+        launch.assert_called_once()
+        self.assertIn('ADT_PRIVATE_START_SOCKET', launch.call_args.kwargs['env'])
+        epoch.assert_called_once()
+        self.assertIs(epoch.call_args.kwargs['idle'], idle)
+        collect.assert_not_called()
+        self.assertEqual(exc.exception.detail['inner_reason'], 'startup_witness')
+
     def test_isolated_existing_leaf_maps_to_startup_selection(self):
         with tempfile.TemporaryDirectory() as scratch:
             workspace = Path(scratch).resolve()
