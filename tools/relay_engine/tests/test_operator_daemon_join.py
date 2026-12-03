@@ -2301,6 +2301,9 @@ class IsolatedParentTests(unittest.TestCase):
         self.assertEqual(argv, ['engine', 'serve', '--store-root', str(self.root)])
         self.assertNotIn('ADT_PRIVATE_START_SOCKET', kwargs['env'])
         self.assertEqual(len(kwargs['pass_fds']), 2)
+        self.assertIs(type(kwargs['stdout']), int)
+        self.assertNotIn(kwargs['stdout'], kwargs['pass_fds'])
+        self.assertTrue(stat.S_ISFIFO(os.fstat(kwargs['stdout']).st_mode))
         tool = Path(api_client.__file__).resolve().parents[1] / 'adt'
         return self.track(subprocess.Popen([sys.executable, str(tool), *argv], **kwargs))
 
@@ -2347,6 +2350,28 @@ class IsolatedParentTests(unittest.TestCase):
                          (first.root, first.lock, first.store, first.project))
         self.assertEqual(proof.kind, 'retirement')
         self.assertNotEqual(self.ready[0].pid, self.ready[1].pid)
+
+    def test_ready_descriptors_close_when_launch_refuses(self):
+        pipe = os.pipe
+        opened = []
+
+        def observe_pipe():
+            pair = pipe()
+            opened.append(pair)
+            return pair
+
+        def refuse(_argv, **kwargs):
+            self.assertEqual(len(opened), 3)
+            self.assertEqual(kwargs['stdout'], opened[-1][1])
+            raise OSError('fixture launch refused')
+
+        with patch.object(os, 'pipe', side_effect=observe_pipe):
+            with self.assertRaisesRegex(OSError, 'fixture launch refused'):
+                self.run_parent(launch=refuse)
+        for pair in opened:
+            for fd in pair:
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
 
     def test_witness_comes_from_the_live_child(self):
         from dataclasses import replace

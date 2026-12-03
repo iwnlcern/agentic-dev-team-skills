@@ -14,7 +14,6 @@ import signal
 import socket
 import sqlite3
 import stat
-import subprocess
 import tempfile
 from threading import Lock
 import time
@@ -1250,9 +1249,12 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
                            ADT_PRIVATE_RETIREMENT_FD=str(retire_write))
         environment.pop('ADT_PRIVATE_START_SOCKET', None)
         stop.require_running()
-        child = launch(['engine', 'serve', '--store-root', str(selection.root)], env=environment,
-                       stdout=subprocess.PIPE, pass_fds=(idle_read, retire_write), start_new_session=True)
-        pipes.callback(child.stdout.close)
+        with ExitStack() as ready_writer:
+            ready_read, ready_write = os.pipe()
+            ready_writer.callback(os.close, ready_write)
+            pipes.callback(os.close, ready_read)
+            child = launch(['engine', 'serve', '--store-root', str(selection.root)], env=environment,
+                           stdout=ready_write, pass_fds=(idle_read, retire_write), start_new_session=True)
 
         def reap_if_running():
             if child.poll() is None:
@@ -1271,7 +1273,7 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
                 api_service._write_private_frame(os.dup(idle_write), frame, deadline)
             finally:
                 idle_output.close()
-            path = _isolated_ready_path(child.stdout.fileno(), child, stop, deadline)
+            path = _isolated_ready_path(ready_read, child, stop, deadline)
             observations['ready_path'] = str(path)
             witness = _observe_isolated(child, native, idle, path, deadline)
             observations['witness'] = witness
