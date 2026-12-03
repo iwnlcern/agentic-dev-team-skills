@@ -52,6 +52,7 @@ class LinuxProcessRow:
 @dataclass(frozen=True)
 class Unresolved:
     reason: Literal["identity-unreadable", "start-mismatch"]
+    system: Literal["linux", "macos"] | None = None
 
 
 def resolve_host(environ: Mapping[str, str]) -> Literal["claude-code", "codex"]:
@@ -330,7 +331,8 @@ def window_identity(
         existing = window_record.read(candidate.key, home=home)
         if existing is not None and existing.host == candidate.host:
             return candidate
-        return Unresolved("start-mismatch")
+        system = "linux" if isinstance(row, LinuxProcessRow) else "macos"
+        return Unresolved("start-mismatch", system)
     first_shell = next((i for i, (_, name, _, _) in enumerate(chain) if _is_shell(name)), None)
     if first_shell is None:
         return None

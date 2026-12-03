@@ -45,7 +45,8 @@ class WindowTestCase(unittest.TestCase):
         path.write_text(raw)
 
     def identity(self, table, pid, environ=None):
-        return window.window_identity(environ or {}, pid, sessions_dir=self.sessions, process_table=table)
+        return window.window_identity(environ or {}, pid, sessions_dir=self.sessions,
+                                      home=self.sessions, process_table=table)
 
 
 class HostTests(unittest.TestCase):
@@ -97,8 +98,7 @@ class HostRecordTests(WindowTestCase):
         self.assertEqual(self.identity(Table(self.CHAIN), 10).source, "host-record")
         local_only = {pid: (pp, name, LOCAL_START) for pid, (pp, name, _) in self.CHAIN.items()}
         self.record(16, proc_start=LOCAL_START)  # a matching outer record is not a fallback
-        with mock.patch.object(pathlib.Path, "home", return_value=self.sessions):
-            w = self.identity(Table(local_only), 10)
+        w = self.identity(Table(local_only), 10)
         self.assertIsInstance(w, window.Unresolved)
         self.assertEqual(w.reason, "start-mismatch")
         self.assertFalse(hasattr(w, "key"), "a UTC mismatch must not choose an outer key")
@@ -106,8 +106,7 @@ class HostRecordTests(WindowTestCase):
     def test_reused_pid_record_is_ignored(self):
         self.record(14, proc_start=OTHER_START)
         self.record(16)
-        with mock.patch.object(pathlib.Path, "home", return_value=self.sessions):
-            w = self.identity(Table(self.CHAIN), 10)
+        w = self.identity(Table(self.CHAIN), 10)
         self.assertIsInstance(w, window.Unresolved)
         self.assertEqual(w.reason, "start-mismatch")
         self.assertFalse(hasattr(w, "key"), "a reused pid must not choose an outer key")

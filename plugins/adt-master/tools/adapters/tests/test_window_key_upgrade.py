@@ -75,9 +75,9 @@ class HostKeyTests(unittest.TestCase):
     def identity(self, **extra):
         return window.window_identity(ENV, 10, sessions_dir=self.sessions, **extra)
 
-    def write(self, key, *, home=None, seat="seat"):
+    def write(self, key, *, home=None, seat="seat", host="claude-code"):
         record = window_record.WindowRecord(
-            key, "claude-code", "window-key-test", seat, "fixture.implementer", "project",
+            key, host, "window-key-test", seat, "fixture.implementer", "project",
             "/" + seat + ".key", "session-" + seat, 1, "/" + seat + ".ready", True, 1,
         )
         window_record.write(record, home=home or self.home)
@@ -204,6 +204,44 @@ class HostKeyTests(unittest.TestCase):
                              "the exact inner record must keep the walk from selecting the outer key")
             result = self.resolved()
             self.assertEqual(getattr(result, "key_path", None), record.key_path)
+
+    def test_macos_mismatched_start_uses_only_caller_home(self):
+        with self.macos_rule4():
+            key = f"cc-12-{window.lstart_epoch(BEFORE)}"
+            self.write(key, home=Path.home(), seat="other-home")
+            found = self.identity(home=self.other)
+            self.assertEqual(getattr(found, "reason", None), "start-mismatch")
+            self.assertFalse(hasattr(found, "key"))
+            self.assertIsNone(self.resolved(home=self.other))
+
+    def test_macos_mismatched_start_refuses_another_host_at_exact_key(self):
+        with self.macos_rule4():
+            key = f"cc-12-{window.lstart_epoch(BEFORE)}"
+            self.write(key, home=self.other, host="codex")
+            found = self.identity(home=self.other)
+            self.assertEqual(getattr(found, "reason", None), "start-mismatch")
+            self.assertFalse(hasattr(found, "key"))
+            self.assertIsNone(self.resolved(home=self.other))
+
+    def test_connect_uses_mismatch_row_system_not_a_second_proc_probe(self):
+        with self.macos_rule4():
+            macos = self.identity()
+        self.record(12)
+        with self.proc():
+            self.clock += 7
+            linux = self.identity()
+        macos_message = ("adt connect: this window's start time no longer matches its Claude Code record; "
+                         "restart this Claude Code session, then run adt connect")
+        for identity, probe_result, message in ((macos, True, macos_message), (linux, False, REFUSAL)):
+            with (
+                self.subTest(opposite_proc_probe=probe_result),
+                mock.patch.object(window, "window_identity", return_value=identity),
+                mock.patch.object(connect.os.path, "isdir", return_value=probe_result) as probe,
+            ):
+                rc, output = self.connect_refusal()
+                self.assertEqual(output, message)
+                self.assertNotEqual(rc, 0)
+                probe.assert_not_called()
 
     def test_macos_same_second_keeps_identical_key(self):
         with self.macos_rule4(inner_start=BEFORE.replace("Nov ", "Nov  ")):

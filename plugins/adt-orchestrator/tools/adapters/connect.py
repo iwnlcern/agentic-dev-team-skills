@@ -114,7 +114,7 @@ def run_connect(args, environ, *, open_client, home, clock=time):
         return _error(D1 if host == "codex" else "adt connect: this Claude Code gives no session id (CLAUDE_CODE_SESSION_ID); connect is not possible from it")
     identity = window.window_identity(environ, os.getpid(), home=home)
     if isinstance(identity, window.Unresolved) and identity.reason == "start-mismatch":
-        return _error(LINUX_START_MISMATCH if os.path.isdir("/proc/self") else MACOS_START_MISMATCH)
+        return _error(LINUX_START_MISMATCH if identity.system == "linux" else MACOS_START_MISMATCH)
     if not isinstance(identity, window.Window):
         return _error("adt connect: this window could not be identified")
     supplied = args.key

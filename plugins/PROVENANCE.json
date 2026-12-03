@@ -404,7 +404,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/connect.py",
-    "sha256": "6793645542c2d934d8ddfc2dc7c833bdc82ad475a27918c28655402874638c01",
+    "sha256": "a53af7d5c04e0c6ba63639ef2c92d3d069bd8f52b370eac1624dc6c961a499b2",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -650,13 +650,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window.py",
-    "sha256": "716b7768af1f26ce75dfc70a2a0962be8cfa930a4286bf278a77570ca20f4992",
+    "sha256": "bcb7821e4e9cd2974ff52e5611ea47e0fd2a76c992c06a0e6b42f4b325dcc83f",
     "source": "tools/adapters/tests/test_window.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "d84272ebe113bd6263ee7e4ade156fe4f13021f2f666881d3109f85fd668ac64",
+    "sha256": "913c417e18c2ed623f5349e9cc1a086009ecb2225688660a86c29aa84de8d771",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -674,7 +674,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/window.py",
-    "sha256": "7165412d478c4df7fd8cd13770bf48e5cb2d182b1e76be36847720c22218f154",
+    "sha256": "03a9501054df2f3d59683501d1c708235615bd6b68a5135d4dcd659359a61384",
     "source": "tools/adapters/window.py"
   },
   {
@@ -11768,7 +11768,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/connect.py",
-    "sha256": "6793645542c2d934d8ddfc2dc7c833bdc82ad475a27918c28655402874638c01",
+    "sha256": "a53af7d5c04e0c6ba63639ef2c92d3d069bd8f52b370eac1624dc6c961a499b2",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -12014,13 +12014,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window.py",
-    "sha256": "716b7768af1f26ce75dfc70a2a0962be8cfa930a4286bf278a77570ca20f4992",
+    "sha256": "bcb7821e4e9cd2974ff52e5611ea47e0fd2a76c992c06a0e6b42f4b325dcc83f",
     "source": "tools/adapters/tests/test_window.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "d84272ebe113bd6263ee7e4ade156fe4f13021f2f666881d3109f85fd668ac64",
+    "sha256": "913c417e18c2ed623f5349e9cc1a086009ecb2225688660a86c29aa84de8d771",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -12038,7 +12038,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/window.py",
-    "sha256": "7165412d478c4df7fd8cd13770bf48e5cb2d182b1e76be36847720c22218f154",
+    "sha256": "03a9501054df2f3d59683501d1c708235615bd6b68a5135d4dcd659359a61384",
     "source": "tools/adapters/window.py"
   },
   {
@@ -23036,7 +23036,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/connect.py",
-    "sha256": "6793645542c2d934d8ddfc2dc7c833bdc82ad475a27918c28655402874638c01",
+    "sha256": "a53af7d5c04e0c6ba63639ef2c92d3d069bd8f52b370eac1624dc6c961a499b2",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -23282,13 +23282,13 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window.py",
-    "sha256": "716b7768af1f26ce75dfc70a2a0962be8cfa930a4286bf278a77570ca20f4992",
+    "sha256": "bcb7821e4e9cd2974ff52e5611ea47e0fd2a76c992c06a0e6b42f4b325dcc83f",
     "source": "tools/adapters/tests/test_window.py"
   },
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "d84272ebe113bd6263ee7e4ade156fe4f13021f2f666881d3109f85fd668ac64",
+    "sha256": "913c417e18c2ed623f5349e9cc1a086009ecb2225688660a86c29aa84de8d771",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -23306,7 +23306,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/window.py",
-    "sha256": "7165412d478c4df7fd8cd13770bf48e5cb2d182b1e76be36847720c22218f154",
+    "sha256": "03a9501054df2f3d59683501d1c708235615bd6b68a5135d4dcd659359a61384",
     "source": "tools/adapters/window.py"
   },
   {
