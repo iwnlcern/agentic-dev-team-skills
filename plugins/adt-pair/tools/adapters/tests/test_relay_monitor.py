@@ -9720,15 +9720,23 @@ class DropTests(TmpEnv):
         return own.key, other, record, env
 
     def test_shipped_entrypoint_ignores_obsolete_window_inputs_before_session_start_close(self):
-        _, _, record, env = self._entrypoint_window_fixture()
+        from dataclasses import replace
+
+        key, _, record, env = self._entrypoint_window_fixture()
+        own = replace(record, window_key=key, host_session_id="old-conversation", session_id="old-session")
+        self.records.write(own, home=self.home)
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "session-start", "--host", "claude-code", "--session", "psess"],
             input=json.dumps({"source": "clear", "session_id": "psess"}), text=True,
             capture_output=True, env=env, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records.read(key, home=self.home), replace(own, connected=False),
+                         "SessionStart must end the old session under its own key")
         self.assertEqual(self.records.read(record.window_key, home=self.home), record)
-        self.assertEqual(self.pending(), [])
+        pending = self.pending()
+        self.assertEqual([(item.host_session_id, item.session_id) for item in pending],
+                         [(own.host_session_id, own.session_id)])
 
     def test_shipped_entrypoint_ignores_obsolete_window_inputs_before_window_gone_close(self):
         key, other, record, env = self._entrypoint_window_fixture()

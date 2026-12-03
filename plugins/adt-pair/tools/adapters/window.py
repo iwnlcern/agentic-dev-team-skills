@@ -351,8 +351,9 @@ def window_identity(
 class ExitWatch:
     """Notices that a window process has exited, without starting a process per poll (fold F6).
 
-    One start-time read at construction (`process_start`) tells a reused pid from the window itself; after that the
-    kernel reports the exit: a kqueue `NOTE_EXIT` registration (macOS, BSD) or a pidfd (Linux), each tied
+    One start-time read at construction tells a reused pid from the window itself: Linux reads the stable
+    start with `process_start_id`, and macOS reads the formatted start with `process_start`.
+    The kernel reports the exit: a kqueue `NOTE_EXIT` registration (macOS, BSD) or a pidfd (Linux), each tied
     to the process, not to its number.  Where neither exists, a signal-0 probe reads the pid, which cannot
     see a reuse after construction.  Uncertainty reads alive, as the doorbell's liveness always has.
     """

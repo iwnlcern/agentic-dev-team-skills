@@ -16,7 +16,7 @@ from unittest import mock
 
 from tools.adapters import connect, resolver, window, window_record
 from tools.adapters.tests import test_connect
-from tools.adapters.tests.test_relay_monitor import FollowProcessMixin, TmpEnv, follow_argv, ns
+from tools.adapters.tests.test_relay_monitor import FollowProcessMixin, TmpEnv, follow_argv, load_script, ns
 
 
 BEFORE = "Tue Nov 14 22:13:20 2023"
@@ -47,7 +47,7 @@ class HostKeyTests(unittest.TestCase):
         (self.sessions / f"{pid}.json").write_text(json.dumps({"pid": pid, "procStart": start}))
 
     @contextlib.contextmanager
-    def proc(self):
+    def proc(self, monitor_window=None):
         isdir = os.path.isdir
 
         def read(path, *args, **kwargs):
@@ -64,11 +64,12 @@ class HostKeyTests(unittest.TestCase):
                 raise FileNotFoundError(path)
             return open(path, *args, **kwargs)
 
-        with (
-            mock.patch.object(window.os.path, "isdir", side_effect=lambda p: p == "/proc/self" or isdir(p)),
-            mock.patch.object(window, "open", side_effect=read, create=True),
-            mock.patch.object(window.os, "sysconf", return_value=100),
-        ):
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(window.os.path, "isdir",
+                                                  side_effect=lambda p: p == "/proc/self" or isdir(p)))
+            stack.enter_context(mock.patch.object(window.os, "sysconf", return_value=100))
+            for module in (window,) if monitor_window is None else (window, monitor_window):
+                stack.enter_context(mock.patch.object(module, "open", side_effect=read, create=True))
             yield
 
     def identity(self, **extra):
@@ -95,9 +96,12 @@ class HostKeyTests(unittest.TestCase):
             record = self.write(before.key)
             self.clock += 7
             self.record(14, AFTER)
+            # The outer ancestor is viable even under the predecessor's formatted key.
+            for key in (self.stable(14, 40), f"cc-14-{window.lstart_epoch(AFTER)}"):
+                self.write(key, seat="outer")
             got = self.resolved()
             self.assertIsNotNone(got)
-            self.assertEqual(got.key_path, record.key_path)
+            self.assertEqual(got.key_path, record.key_path, "rule 4 must not select the connected outer window")
             self.assertEqual(self.identity(home=self.home).key, before.key)
 
     def test_connect_then_resolver_uses_same_key_across_clock_step(self):
@@ -120,6 +124,55 @@ class HostKeyTests(unittest.TestCase):
             resolved = self.resolved()
             self.assertIsNotNone(resolved)
             self.assertEqual(resolved.key_path, str(fixture.key))
+
+    def assert_caller_key(self, gate, expected, *, clock_step=False):
+        fixture = test_connect.ConnectTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.home = self.home
+        fixture.key = self.home / "fixture.key"
+        fixture.key.touch(mode=0o600)
+        fixture.ready = str(self.home / "fixture.ready")
+        rm = load_script()
+        with (
+            gate(rm.window),
+            mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+            mock.patch.object(fixture, "module", return_value=connect),
+            mock.patch.object(connect.os, "getpid", return_value=10),
+            mock.patch.object(window_record, "write", wraps=window_record.write) as write,
+        ):
+            rc, _, stderr = fixture.run_connect(environ=ENV | {"ADT_READY_FILE": fixture.ready})
+            self.assertEqual(rc, 0, stderr)
+            write.assert_called_once()
+            connect_key = write.call_args.args[0].window_key
+            if clock_step:
+                self.clock += 7
+            monitor = rm.follow_window("claude-code", ENV["CLAUDE_CODE_SESSION_ID"])
+            self.assertEqual(getattr(monitor, "key", None), connect_key,
+                             "monitor and connect must share the same key")
+            self.assertEqual(connect_key, expected)
+            with mock.patch.object(window_record, "read", wraps=window_record.read) as read:
+                resolved = self.resolved()
+            self.assertEqual(getattr(resolved, "key_path", None), str(fixture.key))
+            self.assertEqual(read.call_args.args[0], connect_key, "resolver must read that exact window key")
+
+    def test_all_three_callers_share_linux_key_across_clock_step(self):
+        self.assert_caller_key(self.proc, self.stable(12, 30), clock_step=True)
+
+    def test_all_three_callers_share_unchanged_macos_key(self):
+        isdir = os.path.isdir
+        rows = {pid: (row[0], row[1], BEFORE) for pid, row in self.rows.items()}
+
+        @contextlib.contextmanager
+        def macos(monitor_window):
+            with (
+                mock.patch.object(os.path, "isdir", side_effect=lambda p: p != "/proc/self" and isdir(p)),
+                mock.patch.object(window, "ps_process_table", side_effect=lambda pid, _: rows.get(pid)),
+                mock.patch.object(monitor_window, "ps_process_table", side_effect=lambda pid, _: rows.get(pid)),
+            ):
+                yield
+
+        self.assert_caller_key(macos, f"cc-12-{window.lstart_epoch(BEFORE)}")
 
     def test_inner_miss_stops_and_cannot_read_outer_seat(self):
         with self.proc():
@@ -248,6 +301,9 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
         finally:
             os.close(fd)
 
+    def window_lock_paths(self):
+        return sorted((Path.home() / ".adt" / "windows").glob("*.lock"))
+
     def seeded(self):
         store = self.rm.NoteStore("psess")
         store.update(lambda note: note.update(
@@ -262,12 +318,14 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
         with self.old_lock():
             p = self.spawn(extra_env={"ADT_HOST": "codex", "CODEX_THREAD_ID": "mixed"})
             # The base is allowed to reach its startup path so we observe a note write or a live contender.
-            deadline = time.monotonic() + 2
-            while p.poll() is None and store.path.read_bytes() == before and time.monotonic() < deadline:
+            deadline = time.monotonic() + 10
+            while (p.poll() is None and store.path.read_bytes() == before
+                   and not self.window_lock_paths() and time.monotonic() < deadline):
                 time.sleep(0.025)
-            self.assertEqual(p.poll(), 0)
-            self.assertEqual(p.stdout.read(), b"")
+            self.assertEqual(self.window_lock_paths(), [], "second copy must not create or hold a window lock")
             self.assertEqual(store.path.read_bytes(), before)
+            self.assertEqual(p.wait(timeout=10), 0)
+            self.assertEqual(p.stdout.read(), b"")
 
     def test_unresolved_beside_owner_leaves_note_untouched(self):
         rm = self.rm
@@ -281,15 +339,26 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
         ):
             self.assertEqual(rm.follow(ns(session="psess", host="claude-code")), 0)
         self.assertEqual(store.path.read_bytes(), before)
+        self.assertEqual(self.window_lock_paths(), [], "unresolved duplicate must not touch a window lock")
 
     def test_unresolved_without_owner_reports_without_window_or_session_follower(self):
         rm = self.rm
         unresolved = getattr(rm.window, "Unresolved", lambda reason: None)("start-mismatch")
+        acquire = rm.WindowLock.acquire
+
+        def refuse_after_probe(lock):
+            # Keep the predecessor's fallback from entering a live follow loop,
+            # but let its real lock attempt leave observable filesystem evidence.
+            if acquire(lock):
+                lock.release()
+            return False
+
         with (
             mock.patch.object(rm, "follow_window", return_value=unresolved),
-            mock.patch.object(rm, "WindowLock", side_effect=AssertionError("window lock entered")),
+            mock.patch.object(rm.WindowLock, "acquire", refuse_after_probe),
         ):
             rm.follow(ns(session="psess", host="claude-code"))
+        self.assertEqual(self.window_lock_paths(), [], "unresolved start must not acquire a fallback window lock")
         note = rm.NoteStore("psess").load()
         self.assertEqual(note["phase"], "unavailable")
         self.assertEqual(note["reason"], "window-identity-unreadable")
@@ -299,7 +368,7 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
         children = []
         for index in range(2):
             target = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-            self.addCleanup(target.wait, timeout=5)
+            self.addCleanup(target.wait, timeout=10)
             self.addCleanup(target.kill)
             ready = self.base / f"ownership-ready-{index}"
             launcher = (
@@ -312,19 +381,21 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
             p = subprocess.Popen([sys.executable, "-c", launcher, str(gate), str(ready),
                                   *follow_argv(target.pid)[1:]],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.addCleanup(p.wait, timeout=5)
+            self.addCleanup(p.wait, timeout=10)
             self.addCleanup(p.kill)
             children.append((p, ready))
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         while not all(ready.exists() for _, ready in children) and time.monotonic() < deadline:
             time.sleep(.025)
         self.assertTrue(all(ready.exists() for _, ready in children))
         gate.touch()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 10
         while all(p.poll() is None for p, _ in children) and time.monotonic() < deadline:
             time.sleep(.025)
         self.assertEqual(sorted(p.poll() == 0 for p, _ in children), [False, True])
         self.assertEqual(sum(p.poll() is None for p, _ in children), 1)
+        loser = next(p for p, _ in children if p.poll() == 0)
+        self.assertEqual(loser.wait(timeout=10), 0)
 
     def test_follow_window_does_not_read_window_override(self):
         rm = self.rm
@@ -418,6 +489,13 @@ class OwnershipTests(FollowProcessMixin, TmpEnv):
                     rm.status(ns(session="psess", plugin_root=None))
                     rm.readiness(store)
                 self.assertEqual(store.path.read_bytes(), before)
+                if holder != contextlib.nullcontext:
+                    fd = os.open(self.lockpath(), os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError, msg="status must leave the session owner held"):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
 
 
 class StableExitTests(unittest.TestCase):

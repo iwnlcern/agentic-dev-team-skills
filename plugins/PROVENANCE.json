@@ -608,7 +608,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "19b4a0a70fda3f5734df7ef895028bf122f59ac26a7cae4d14fad5ac5d1ce488",
+    "sha256": "1a74dc002f690e47e52407f632bd3c80c8eab3f66ddebb9687b2325438a0dbe1",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -656,7 +656,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "28c9c385fe37b91372ad04271bb2005cf839a9947679b3c0931d5811ad103035",
+    "sha256": "66acf0e61fd0a518c76069d1cdf4e99db8bfa9ba3db7fc67e6cd2dfc2f9a39b8",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -674,7 +674,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/window.py",
-    "sha256": "1055d504546581beaa3f5abef456113316940a1b921987a0f54e91c37d6acdb9",
+    "sha256": "19dbde5fd058844794be4706f87d63e33e6bbc51eea79cc7aa8038d7047926d9",
     "source": "tools/adapters/window.py"
   },
   {
@@ -11972,7 +11972,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "19b4a0a70fda3f5734df7ef895028bf122f59ac26a7cae4d14fad5ac5d1ce488",
+    "sha256": "1a74dc002f690e47e52407f632bd3c80c8eab3f66ddebb9687b2325438a0dbe1",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -12020,7 +12020,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "28c9c385fe37b91372ad04271bb2005cf839a9947679b3c0931d5811ad103035",
+    "sha256": "66acf0e61fd0a518c76069d1cdf4e99db8bfa9ba3db7fc67e6cd2dfc2f9a39b8",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -12038,7 +12038,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/window.py",
-    "sha256": "1055d504546581beaa3f5abef456113316940a1b921987a0f54e91c37d6acdb9",
+    "sha256": "19dbde5fd058844794be4706f87d63e33e6bbc51eea79cc7aa8038d7047926d9",
     "source": "tools/adapters/window.py"
   },
   {
@@ -23240,7 +23240,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "19b4a0a70fda3f5734df7ef895028bf122f59ac26a7cae4d14fad5ac5d1ce488",
+    "sha256": "1a74dc002f690e47e52407f632bd3c80c8eab3f66ddebb9687b2325438a0dbe1",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -23288,7 +23288,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_window_key_upgrade.py",
-    "sha256": "28c9c385fe37b91372ad04271bb2005cf839a9947679b3c0931d5811ad103035",
+    "sha256": "66acf0e61fd0a518c76069d1cdf4e99db8bfa9ba3db7fc67e6cd2dfc2f9a39b8",
     "source": "tools/adapters/tests/test_window_key_upgrade.py"
   },
   {
@@ -23306,7 +23306,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/window.py",
-    "sha256": "1055d504546581beaa3f5abef456113316940a1b921987a0f54e91c37d6acdb9",
+    "sha256": "19dbde5fd058844794be4706f87d63e33e6bbc51eea79cc7aa8038d7047926d9",
     "source": "tools/adapters/window.py"
   },
   {
