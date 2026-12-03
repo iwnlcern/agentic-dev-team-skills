@@ -104,8 +104,10 @@ def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSe
                 or len(os.fsencode(root)) > 1024 or not str(root).isprintable()
                 or root.resolve() != root or type(initialize) is not bool):
             raise StartupRefused('startup_selection')
-        for prod in (production, production.resolve()):
-            if root == prod or root in prod.parents or prod in root.parents:
+        production_paths = (production, production.resolve())
+        for prod in production_paths:
+            if (root.parent == prod.parent or root == prod
+                    or root in prod.parents or prod in root.parents):
                 raise StartupRefused('startup_selection')
         store_layout._canonical_id(project)
         if (initialize and not store_layout._bounded_text(project_name)
@@ -115,7 +117,9 @@ def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSe
         try:
             workspace = os.fstat(fd)
             if (workspace.st_uid != os.geteuid() or stat.S_IMODE(workspace.st_mode) != 0o700
-                    or not os.path.samestat(workspace, root.parent.lstat())):
+                    or not os.path.samestat(workspace, root.parent.lstat())
+                    or any(os.path.samestat(workspace, prod.parent.stat())
+                           for prod in production_paths)):
                 raise StartupRefused('startup_selection')
             try:
                 leaf = os.stat(root.name, dir_fd=fd, follow_symlinks=False)

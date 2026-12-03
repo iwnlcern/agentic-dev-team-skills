@@ -63,6 +63,9 @@ def main(argv=None):
                                        env=environment, text=True, timeout=10).strip()
         if head != args.head:
             raise ValueError('candidate differs from the granted head')
+        if subprocess.check_output(['git', '-C', str(candidate), 'status', '--porcelain',
+                                    '--untracked-files=all'], env=environment, timeout=10):
+            raise ValueError('candidate working tree is not clean')
 
         owner = workspace / '.adt-owner'
         receipts = owner / 'receipts'
@@ -84,8 +87,8 @@ def main(argv=None):
             private = {name: env[name] for name in _PRIVATE_FDS}
             if tuple(int(private[name]) for name in _PRIVATE_FDS) != pass_fds:
                 raise ValueError('unexpected private launch descriptors')
-            child_env.update(private, TMPDIR=scratch, PYTHONDONTWRITEBYTECODE='1')
-            child_argv = [str(python), str(candidate / 'tools' / 'adt'), *command]
+            child_env.update(private, TMPDIR=scratch)
+            child_argv = [str(python), '-s', '-E', '-B', str(candidate / 'tools' / 'adt'), *command]
             print(json.dumps({'launch_argv': child_argv, 'private_descriptors': list(_PRIVATE_FDS)},
                              sort_keys=True), file=sys.stderr, flush=True)
             return subprocess.Popen(child_argv, cwd=candidate, env=child_env, pass_fds=pass_fds, stdout=stdout,
