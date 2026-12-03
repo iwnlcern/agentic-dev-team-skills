@@ -1812,8 +1812,8 @@ class StoreWriter:
             uncertain = request.committing or request.kind == 'callee'
             fault = 'stop_commit_unknown' if uncertain else 'stop_unwritten'
             request.result = JobOutcome(False, None, uncertain, fault)
-            forms = {'job': 'worker', 'join_submit': 'worker', 'declared': 'declared',
-                     'transfer': 'declared', 'callee': 'callee'}
+            forms = {'job': 'worker', 'join_submit': 'worker', 'hold_release': 'worker',
+                     'declared': 'declared', 'transfer': 'declared', 'callee': 'callee'}
             if self._abandoned_job is None and request.kind in forms:
                 labels = set(request.bindings)
                 if request.project_id is not None:
@@ -2956,12 +2956,9 @@ def _command_exit_unsettled(answer, render_answer):
     def emit():
         try:
             line = (render_answer(answer) + '\n').encode()
-            was_blocking = os.get_blocking(1)
-            try:
-                os.set_blocking(1, False)
-                os.write(1, line)
-            finally:
-                os.set_blocking(1, was_blocking)
+            # The daemon cannot hold up the bounded exit, even on a full
+            # pipe. Never alter the parent's shared file status flags.
+            os.write(1, line)
         except BaseException:
             pass
 

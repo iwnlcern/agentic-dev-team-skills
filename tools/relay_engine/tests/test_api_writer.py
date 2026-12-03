@@ -3989,6 +3989,37 @@ class HoldReleaseTests(GuardedWriterFixture):
         with closing(sqlite3.connect(self.ledger.as_uri() + '?mode=ro', uri=True)) as conn:
             return restore_cancel.held(conn, Q)
 
+    def test_stop_records_cutoff_hold_release_as_worker(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def paused(conn):
+            outcome = self.release(conn)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the turn')
+            return outcome
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.writer.submit_hold_release, Q, self.job(paused))
+            try:
+                self.assertTrue(entered.wait(2))
+                now = time.monotonic()
+                attempt = SimpleNamespace(active=now, work=now + 2, diagnostic=now + 3)
+                self.writer.bind_service_owner(
+                    None, SimpleNamespace(attempt=attempt, admission_closed=True))
+                self.assertTrue(self.writer.fence_for_stop(attempt))
+                self.assertEqual(pending.result(1),
+                                 api_writer.JobOutcome(False, None, False, 'stop_unwritten'))
+            finally:
+                release.set()
+        self.assertTrue(self.writer.settle_service_stop(attempt))
+        report = self.writer.stop_report(attempt)
+        self.assertEqual(len(report.abandoned), 1)
+        item, = report.abandoned
+        self.assertEqual((item.kind, item.form, item.project_ids, item.files, item.outcome),
+                         ('job', 'worker', (Q,), (str(self.ledger),), 'not_committed'))
+        self.assertEqual(api_writer.read_stop_records(self.root), (report.record,))
+
     def test_committed_release_rejoins(self):
         entered = threading.Event()
 
