@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+import time
+
+_GIT_LAUNCH_STARTED = time.monotonic()
+
 import argparse
 import base64
 from collections.abc import Callable, Mapping, Sequence
@@ -14,7 +18,6 @@ import socket
 import stat
 import subprocess
 import sys
-import time
 import threading
 import uuid
 
@@ -853,7 +856,7 @@ if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         _, _, configured, gate_fd, channel_fd, epoch = sys.argv
         raise SystemExit(_custodian(int(gate_fd), int(channel_fd), epoch, configured))
-    from adapters.authority_hooks import HOOK_GROUP
+    from adapters.authority_hooks import HOOK_GROUP, git_hook_group
     from adapters.connect import CONNECT_GROUP
     from adapters.hooks_cli import HOOKS_GROUP
     from adapters.resolver import adapter_resolver
@@ -864,8 +867,9 @@ if __name__ == '__main__':
     from relay_engine.seat_cli import seat_group
     from relay_engine.store_cli import store_group
 
+    hooks = git_hook_group(_GIT_LAUNCH_STARTED) if sys.argv[1:2] == ["hook"] else HOOK_GROUP
     raise SystemExit(main(sys.argv[1:], groups=(console_group(), operator_group(), _engine_owner_group(),
-                                               SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP, HOOKS_GROUP, HOOK_GROUP,
+                                               SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP, HOOKS_GROUP, hooks,
                                                seat_group(resolver=adapter_resolver, confirm=confirm_with_service),
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service),

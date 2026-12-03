@@ -368,7 +368,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/authority_hooks.py",
-    "sha256": "894554279da442a799ff919c185b605196727c7019caae4b1f7c6ccfccc71d55",
+    "sha256": "eeb77c04e8bd7673931f1157346eabad2b7c62ba528389218e05d74db1e73f64",
     "source": "tools/adapters/authority_hooks.py"
   },
   {
@@ -590,7 +590,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_authority_hooks.py",
-    "sha256": "1818071e1b4a7a331dfa32107231b75661cf523f09064c9690fd5951f7d9944e",
+    "sha256": "f8a2b108d45202836add1d1173331b99867933fe1f882dd7ce90e969bcb383f0",
     "source": "tools/adapters/tests/test_authority_hooks.py"
   },
   {
@@ -722,7 +722,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adt",
-    "sha256": "2494e7130b1a1b69e8fa8ff469e08b3e668579637265ebbb7ac513344bc964ed",
+    "sha256": "5795c627b1913abda8c2aadc257b6dd39ee56624f9343e35242fa1f7ad542e36",
     "source": "tools/adt"
   },
   {
@@ -11882,7 +11882,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/authority_hooks.py",
-    "sha256": "894554279da442a799ff919c185b605196727c7019caae4b1f7c6ccfccc71d55",
+    "sha256": "eeb77c04e8bd7673931f1157346eabad2b7c62ba528389218e05d74db1e73f64",
     "source": "tools/adapters/authority_hooks.py"
   },
   {
@@ -12104,7 +12104,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_authority_hooks.py",
-    "sha256": "1818071e1b4a7a331dfa32107231b75661cf523f09064c9690fd5951f7d9944e",
+    "sha256": "f8a2b108d45202836add1d1173331b99867933fe1f882dd7ce90e969bcb383f0",
     "source": "tools/adapters/tests/test_authority_hooks.py"
   },
   {
@@ -12236,7 +12236,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adt",
-    "sha256": "2494e7130b1a1b69e8fa8ff469e08b3e668579637265ebbb7ac513344bc964ed",
+    "sha256": "5795c627b1913abda8c2aadc257b6dd39ee56624f9343e35242fa1f7ad542e36",
     "source": "tools/adt"
   },
   {
@@ -23300,7 +23300,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/authority_hooks.py",
-    "sha256": "894554279da442a799ff919c185b605196727c7019caae4b1f7c6ccfccc71d55",
+    "sha256": "eeb77c04e8bd7673931f1157346eabad2b7c62ba528389218e05d74db1e73f64",
     "source": "tools/adapters/authority_hooks.py"
   },
   {
@@ -23522,7 +23522,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_authority_hooks.py",
-    "sha256": "1818071e1b4a7a331dfa32107231b75661cf523f09064c9690fd5951f7d9944e",
+    "sha256": "f8a2b108d45202836add1d1173331b99867933fe1f882dd7ce90e969bcb383f0",
     "source": "tools/adapters/tests/test_authority_hooks.py"
   },
   {
@@ -23654,7 +23654,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adt",
-    "sha256": "2494e7130b1a1b69e8fa8ff469e08b3e668579637265ebbb7ac513344bc964ed",
+    "sha256": "5795c627b1913abda8c2aadc257b6dd39ee56624f9343e35242fa1f7ad542e36",
     "source": "tools/adt"
   },
   {
