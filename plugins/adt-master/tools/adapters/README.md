@@ -270,17 +270,24 @@ Status fields also escape terminal controls and non-ASCII characters.
 ### One doorbell per window
 
 A window is the agent process the seat runs in.
-On Claude Code it is the nearest ancestor process with a host record `~/.claude/sessions/<pid>.json` whose `pid` and `procStart` match that process; the record is an undocumented Claude Code internal (measured on 2.1.318), so when no record matches, the window is the first non-shell ancestor above the nearest run of shells.
-On Codex the window is `CODEX_THREAD_ID`.
+On Claude Code the window is discovered from the caller's ancestry and its Claude Code host records, `~/.claude/sessions/<pid>.json`.
+The structural fallback uses the first non-shell ancestor above the nearest run of shells when there is no host-record candidate.
+On Linux the key is `cc-<pid>-l<ticks>-<boot-id>`, using kernel start ticks rather than a wall-clock start.
+An already-connected Linux window survives a clock step by its exact stable key, never by an old Linux key.
+On Linux, if the system clock changes after a Claude Code session starts and before it connects, `adt connect` asks you to restart that session; restart it, then run `adt connect`.
+After installing 3.0, restart each running Claude Code session on macOS and Linux so every window runs the new doorbell.
+On Linux, then run `adt connect` once in each session.
+On macOS a valid key remains `cc-<pid>-<seconds>`, and on Codex the window remains `CODEX_THREAD_ID`.
 `ADT_HOST` names the host; otherwise `CODEX_THREAD_ID` selects Codex, because a Codex environment can inherit `CLAUDE_CODE_SESSION_ID`.
-A doorbell that cannot determine its window keys on its session, as before.
-Each doorbell takes the window's lock without waiting; a second doorbell in the same window, such as another tier's plugin monitor, exits 0 with no output and leaves no record, so there are no standbys.
+A doorbell with no candidate keys on its session, but one with an unresolved candidate records `window-identity-unreadable` and does not start.
+Every doorbell acquires the 2.9.7-compatible per-session `<session>.leader` lock without waiting before it attempts the window lock.
+An extra doorbell that cannot acquire either lock exits 0 with no output and leaves the current owner alone.
 `window=` in the status line names the window key, and `doorbell=` names the running doorbell's own kit version and the first eight hex digits of its `relay-monitor.py` sha256, taken from the doorbell's record rather than from the process running `status`.
 
 ### Doorbell exits
 
 A doorbell exits when its Claude Code window is gone (the window's process has exited, or its pid now names a process with another start time) or when it receives SIGTERM, SIGHUP or SIGINT, including during its own startup.
-Each exit prints exactly one line on stdout, `relay-monitor: stopped: window gone` or `relay-monitor: stopped: terminated`, records the exit in the note, frees the window lock and exits 0.
+Each exit prints exactly one line on stdout, `relay-monitor: stopped: window gone` or `relay-monitor: stopped: terminated`, records the exit in the note, frees the window lock before the session lock, and exits 0.
 A stopping doorbell writes no further arrival, and an arrival it wrote after the stop request is offered again by the next doorbell, so a stop loses no arrival and can repeat one.
 The window's exit is reported by the kernel (kqueue on macOS, a pidfd on Linux), so an idle doorbell starts no process to check it; the window's start time is read once, from the kernel, when the doorbell starts.
 Python's own startup and the compilation of the whole doorbell script come before its stop handlers are installed.
@@ -291,9 +298,10 @@ An engine outage is not an exit: the doorbell keeps polling.
 ### Bounded status
 
 `status` and SessionStart make every read under one 1.3 s deadline, with the engine's identity checks under a shared 1.0 s part of it, so both return well within 2 s on a wedged engine, a hung `ps` or a busy note; an engine check that runs out of its share shows `daemon=-` with `engine=no-answer` and a remedy naming the direct command.
-Neither takes the window lock or waits on the note's lock: the note is read whole without it, and a write that cannot get it within 0.1 s is skipped.
+Neither opens, takes or tests the session lock, takes the window lock, or waits on the note's lock: the note is read whole without it, and a write that cannot get it within 0.1 s is skipped.
 Process start times come from the kernel (`proc_pidinfo` on macOS, `/proc` on Linux), so these paths start no `ps` where the kernel answers.
 On Linux the window lookup also reads each ancestor's parent and name from `/proc`, so a host without `ps` still finds its window; macOS reads them from `ps`.
+Status can show a window as not started while a 2.9.7 doorbell is still running in it; that doorbell ends when the window ends.
 The answer is cached in the note for 60 s per root and plugin root; a `no-answer` result is never cached.
 
 ### Host token logs

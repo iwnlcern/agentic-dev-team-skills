@@ -14,6 +14,10 @@ from .sign_in import end_and_restore, identity_matches, render_client_fault, ren
 
 CONNECT_DEADLINE_S = 30.0
 D1 = "adt connect: this Codex gives no session id (CODEX_SESSION_ID); connect is not possible from it"
+START_MISMATCH = (
+    "adt connect: this window's start time no longer matches its Claude Code record, "
+    "which happens after the system clock changes; restart this Claude Code session, then run adt connect"
+)
 BUSY = "adt connect: another connect is running on this machine; run this again when it has finished"
 WRITE_FAILED = "adt connect: the seat record for this window could not be written"
 RESTORE_FAILED = "adt connect: the seat record for this window could not be put back; run adt connect again"
@@ -104,8 +108,10 @@ def run_connect(args, environ, *, open_client, home, clock=time):
     host_session_id = environ.get(session_var)
     if not host_session_id:
         return _error(D1 if host == "codex" else "adt connect: this Claude Code gives no session id (CLAUDE_CODE_SESSION_ID); connect is not possible from it")
-    identity = window.window_identity(environ, os.getpid(), sessions_dir=home / ".claude" / "sessions")
-    if identity is None:
+    identity = window.window_identity(environ, os.getpid(), home=home)
+    if isinstance(identity, window.Unresolved) and identity.reason == "start-mismatch":
+        return _error(START_MISMATCH)
+    if not isinstance(identity, window.Window):
         return _error("adt connect: this window could not be identified")
     supplied = args.key
     operation_key = str(uuid.uuid4())

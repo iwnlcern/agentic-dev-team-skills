@@ -27,6 +27,14 @@ from typing import Mapping
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "relay-monitor.py"
+WINDOW_FIXTURE = HERE / "window_follow_fixture.py"
+
+
+def follow_argv(pid=None, start=None, *, session="psess", script=SCRIPT):
+    base = [sys.executable, str(script)]
+    if pid is not None:
+        base = [sys.executable, str(WINDOW_FIXTURE), str(script), str(pid), start or ""]
+    return [*base, "follow", "--host", "claude-code", "--session", session]
 REPO = HERE.parent.parent.parent
 
 
@@ -1900,7 +1908,8 @@ class FollowProcessMixin:
     EnvRestartReplayTests (T6).
     """
 
-    def spawn(self, seat="b.implementer", extra_env=None, anchor=None):
+    def spawn(self, seat="b.implementer", extra_env=None, anchor=None, *,
+              window_pid=None, window_start=None, session="psess"):
         env = dict(
             os.environ,
             ADT_SEAT=seat,
@@ -1910,15 +1919,7 @@ class FollowProcessMixin:
         if anchor:
             env["ADT_RELAY_ANCHOR"] = anchor
         p = subprocess.Popen(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "follow",
-                "--host",
-                "claude-code",
-                "--session",
-                "psess",
-            ],
+            follow_argv(window_pid, window_start, session=session),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -2001,13 +2002,10 @@ def bounded(fn, timeout=5.0):
 class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
     """One doorbell per window (DD-v3-adapter § 4.2, A4; plan Task 2)."""
 
-    def window_env(self, pid=None):
-        pid = pid or os.getpid()
-        return {"ADT_WINDOW_PID": str(pid), "ADT_WINDOW_START": utc_lstart(pid)}
-
     def window_key(self, pid=None):
-        pid = pid or os.getpid()
-        return "cc-%d-%d" % (pid, self.rm.window.lstart_epoch(utc_lstart(pid)))
+        from .window_follow_fixture import fixed_window
+
+        return fixed_window(self.rm.window, pid or os.getpid()).key
 
     def other_window(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -2016,9 +2014,9 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
 
     def test_second_doorbell_in_window_exits_silently(self):
         write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(extra_env=self.window_env())
+        first = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window") == self.window_key())
-        second = self.spawn(extra_env=self.window_env())
+        second = self.spawn(window_pid=os.getpid())
         second.wait(timeout=8)
         self.assertEqual(second.returncode, 0)
         self.assertEqual(second.stdout.read(), b"")
@@ -2027,25 +2025,25 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
 
     def test_no_standby_records_are_written(self):
         write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(extra_env=self.window_env())
+        self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader"))
-        second = self.spawn(extra_env=self.window_env())
+        second = self.spawn(window_pid=os.getpid())
         second.wait(timeout=8)
         self.assertNotIn("standbys", self.rm.NoteStore("psess").load())
 
     def test_lock_released_on_exit_admits_next(self):
         write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(extra_env=self.window_env())
+        first = self.spawn(window_pid=os.getpid())
         old = self.wait_note(lambda n: n.get("leader"))["leader"]["instance"]
         first.kill()
         first.wait(timeout=8)
-        nxt = self.spawn(extra_env=self.window_env())
+        nxt = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader") and n["leader"]["instance"] != old)
         self.assertIsNone(nxt.poll())
 
     def test_status_reports_window_holder(self):
         write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(extra_env=self.window_env())
+        self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window"))
         state, note = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
         self.assertNotIn(state, ("starting", "not-started", "standby-only"))
@@ -2055,7 +2053,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
     def test_readiness_never_takes_the_window_lock(self):
         # fold F2: a probe that takes the lock, even briefly, makes a doorbell starting then exit silently
         write_index(self.index, row(1, to="b.implementer"))
-        self.spawn(extra_env=self.window_env())
+        self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following" and n.get("window"))
 
         def refuse(_lock):
@@ -2069,13 +2067,12 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         # fold F2, C's p9 shape: start a doorbell while a readiness probe runs; the no-probe control first
         write_index(self.index, row(1, to="b.implementer"))
         win = self.other_window()
-        env = self.window_env(win)
         store = self.rm.NoteStore("psess")
-        store.update(lambda n: n.update(window="cc-%d-%d" % (win, self.rm.window.lstart_epoch(utc_lstart(win)))))
+        store.update(lambda n: n.update(window=self.window_key(win)))
         started = []
 
         def start_doorbell():
-            started.append(self.spawn(extra_env=env))
+            started.append(self.spawn(window_pid=win))
             time.sleep(1.5)  # long enough for a doorbell that lost the lock to have exited
 
         start_doorbell()  # control: no probe running
@@ -2095,13 +2092,13 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         write_index(self.index, row(1, to="b.implementer"))
         self.spawn(extra_env={"HOME": str(home)})
         note = self.wait_note(lambda n: n.get("leader") and n.get("window"))
-        self.assertEqual(note["window"], "cc-%d-%d" % (os.getpid(), self.rm.window.lstart_epoch(start)))
+        self.assertEqual(note["window"], self.window_key())
 
     def test_different_windows_both_run(self):
         write_index(self.index, row(1, to="b.implementer"))
-        a = self.spawn(extra_env=self.window_env())
+        a = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader"))
-        b = self.spawn(extra_env=self.window_env(self.other_window()))
+        b = self.spawn(window_pid=self.other_window(), session="other-window")
         time.sleep(2.0)
         self.assertIsNone(a.poll())
         self.assertIsNone(b.poll())
@@ -2467,9 +2464,6 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         if self._testMethodName not in source_only:
             super().setUp()
 
-    def seam(self, pid, start=None):
-        return {"ADT_WINDOW_PID": str(pid), "ADT_WINDOW_START": start or utc_lstart(pid)}
-
     def sleeper(self):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
@@ -2484,14 +2478,15 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         lock_ready = self.base / "startup-lock-ready"
         self.assertFalse(ready.exists(), "early readiness marker must be fresh")
         self.assertFalse(lock_ready.exists(), "acquired-lock readiness marker must be fresh")
-        seam = self.seam(os.getpid())
-        key = "cc-%d-%d" % (os.getpid(), self.rm.window.lstart_epoch(seam["ADT_WINDOW_START"]))
+        from .window_follow_fixture import fixed_window
+
+        key = fixed_window(self.rm.window, os.getpid()).key
         lock = self.rm.WindowLock(key)._path
         started = time.monotonic()
-        extra = dict(seam, ADT_TEST_HANDLERS_READY=str(ready), **{hold: "2.0"})
+        extra = dict(ADT_TEST_HANDLERS_READY=str(ready), **{hold: "2.0"})
         if hold == "ADT_TEST_STARTUP_DELAY":
             extra["ADT_TEST_STARTUP_LOCK_READY"] = str(lock_ready)
-        proc = self.spawn(extra_env=extra)
+        proc = self.spawn(window_pid=os.getpid(), extra_env=extra)
         self.wait_startup_state(proc, ready.exists, "handlers-ready file", missing_at=lock.exists)
         return proc, lock, started
 
@@ -2578,7 +2573,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
 
         with (
             mock.patch.object(self.rm.NoteStore, "save", counting_save),
-            mock.patch.object(self.rm, "time", types.SimpleNamespace(**{**vars(time), "sleep": sleep})),
+            mock.patch.object(self.rm, "_follow_wait", sleep),
         ):
             with self.assertRaises(StopLoop):
                 self.rm.follow(ns(session="unbound-sess", host="claude-code"))
@@ -2587,7 +2582,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
     def test_window_gone_exits_with_one_line(self):
         write_index(self.index, row(1, to="b.implementer"))
         win = self.sleeper()
-        proc = self.spawn(extra_env=self.seam(win.pid))
+        proc = self.spawn(window_pid=win.pid)
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         win.kill()
         win.wait()
@@ -2599,16 +2594,15 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
 
     def test_pid_reuse_is_not_alive(self):
         write_index(self.index, row(1, to="b.implementer"))
-        proc = self.spawn(extra_env=self.seam(os.getpid(), "Tue Nov  3 09:00:00 2026"))
+        proc = self.spawn(window_pid=os.getpid(), window_start="Tue Nov  3 09:00:00 2026")
         rc, lines, _ = self.finish(proc)
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: window gone"]))
 
     def test_unbound_doorbell_still_exits_when_window_goes(self):
         win = self.sleeper()
         env = {k: v for k, v in os.environ.items() if k not in ("ADT_SEAT", "ADT_RELAY_ROOT")}
-        env.update(self.seam(win.pid))
         proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "follow", "--host", "claude-code", "--session", "psess"],
+            follow_argv(win.pid),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         )
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(), proc.stdout.close(), proc.stderr.close()))
@@ -2623,7 +2617,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum):
                 write_index(self.index, row(1, to="b.implementer"))
-                proc = self.spawn(extra_env=self.seam(os.getpid()))
+                proc = self.spawn(window_pid=os.getpid())
                 self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
                 proc.send_signal(signum)
                 rc, lines, _ = self.finish(proc)
@@ -2637,11 +2631,11 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         # final review I1: a host that stops a doorbell and starts another in the same window at once
         # (Codex `monitor stop` then `monitor start`; a Monitor-tool restart) must end with one live doorbell
         write_index(self.index, row(1, to="b.implementer"))
-        first = self.spawn(extra_env=self.seam(os.getpid()))
+        first = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         first.send_signal(signal.SIGTERM)
         time.sleep(0.2)
-        second = self.spawn(extra_env=self.seam(os.getpid()))
+        second = self.spawn(window_pid=os.getpid())
         rc, lines, _ = self.finish(first)
         self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]))
         time.sleep(3.0)  # past POLL_NOTE: the old doorbell has acted on its stop
@@ -2658,9 +2652,9 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
             shutil.copyfile(SCRIPT.parent / name, tree / "tools" / "adapters" / name)
         (tree / "tools" / "relay").write_text("import sys\nprint('E-DAEMON-DOWN', file=sys.stderr)\nsys.exit(3)\n")
         write_index(self.index, row(1, to="b.implementer"))
-        env = dict(os.environ, ADT_SEAT="b.implementer", ADT_RELAY_ROOT=str(self.root), **self.seam(os.getpid()))
+        env = dict(os.environ, ADT_SEAT="b.implementer", ADT_RELAY_ROOT=str(self.root))
         script = tree / "tools" / "adapters" / "relay-monitor.py"
-        proc = subprocess.Popen([sys.executable, str(script), "follow", "--host", "claude-code", "--session", "psess"],
+        proc = subprocess.Popen(follow_argv(os.getpid(), script=script),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait(timeout=10), proc.stdout.close(), proc.stderr.close()))
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
@@ -2682,7 +2676,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         unread pipe between the host's read and the signal, a loss no version can prevent (G-A1 linux leg)."""
         write_index(self.index, row(1, to="b.implementer"))
         pace = {"ADT_PACE_LINES": "100000", "ADT_PACE_WINDOW": "1"}
-        first = self.spawn(extra_env=dict(self.seam(os.getpid()), ADT_TEST_PAUSE_AFTER_FIRST_ROW="10", **pace))
+        first = self.spawn(window_pid=os.getpid(), extra_env=dict(ADT_TEST_PAUSE_AFTER_FIRST_ROW="10", **pace))
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         write_index(self.index, "".join(row(k, to="b.implementer") for k in range(1, rows + 1)))
         fd, buf = first.stdout.fileno(), b""
@@ -2695,7 +2689,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         time.sleep(lag)
         first.stdout.close()
         first.wait(timeout=10)
-        second = self.spawn(extra_env=dict(self.seam(os.getpid()), **pace))
+        second = self.spawn(window_pid=os.getpid(), extra_env=dict(**pace))
         wanted = {f"lane/r{k}.md" for k in range(2, rows + 1)}
         later = {d["file"] for d in self.read_lines(second, len(wanted), timeout=6.0)}  # re-offers may repeat
         second.kill()
@@ -2716,7 +2710,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
 
     def test_sigint_stops_like_sigterm(self):
         write_index(self.index, row(1, to="b.implementer"))
-        proc = self.spawn(extra_env=self.seam(os.getpid()))
+        proc = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: self.bound(n) and n.get("phase") == "following")
         proc.send_signal(signal.SIGINT)
         rc, lines, err = self.finish(proc)
@@ -2788,7 +2782,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         write_index(self.index, row(1, to="b.implementer"))
         with mock.patch.dict(os.environ):
             os.environ.pop("ADT_TEST_HANDLERS_READY", None)
-            proc = self.spawn(extra_env=self.seam(os.getpid()))
+            proc = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda note: self.bound(note) and note.get("phase") == "following")
         proc.send_signal(signal.SIGTERM)
         rc, lines, err = self.finish(proc)
@@ -2796,7 +2790,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         self.assertFalse(ready.exists(), "unset readiness instrumentation wrote a file")
         self.assertIsNone(self.rm.NoteStore("psess").load().get("leader"))
         ready.write_text("existing marker")
-        proc = self.spawn(extra_env=dict(self.seam(os.getpid()), ADT_TEST_HANDLERS_READY=str(ready)))
+        proc = self.spawn(window_pid=os.getpid(), extra_env=dict(ADT_TEST_HANDLERS_READY=str(ready)))
         try:
             rc, _, err = self.finish(proc, timeout=5)
         except subprocess.TimeoutExpired:
@@ -2828,7 +2822,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         write_index(self.index, row(1, to="b.implementer"))
         with mock.patch.dict(os.environ):
             os.environ.pop("ADT_TEST_STARTUP_LOCK_READY", None)
-            proc = self.spawn(extra_env=self.seam(os.getpid()))
+            proc = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda note: self.bound(note) and note.get("phase") == "following")
         proc.send_signal(signal.SIGTERM)
         rc, lines, err = self.finish(proc)
@@ -2843,7 +2837,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
                 marker = runtime / ("ready" if case == "existing" else "missing/ready")
                 if case == "existing":
                     marker.write_text("existing marker")
-                proc = self.spawn(extra_env=dict(self.seam(os.getpid()), TMPDIR=str(runtime),
+                proc = self.spawn(window_pid=os.getpid(), extra_env=dict(TMPDIR=str(runtime),
                                                 ADT_TEST_STARTUP_LOCK_READY=str(marker)))
                 try:
                     rc, _, err = self.finish(proc, timeout=5)
@@ -3062,13 +3056,16 @@ class IdleCostTests(TmpEnv):
             if len(marks) > 12:
                 raise StopLoop()
 
-        env = {"ADT_SEAT": "b.implementer", "ADT_RELAY_ROOT": str(self.root),
-               "ADT_WINDOW_PID": str(os.getpid()), "ADT_WINDOW_START": utc_lstart(os.getpid())}
+        from .window_follow_fixture import fixed_window
+
+        env = {"ADT_SEAT": "b.implementer", "ADT_RELAY_ROOT": str(self.root)}
+        fixture = fixed_window(self.rm.window, os.getpid())
         with (
             mock.patch.dict(os.environ, env),
+            mock.patch.object(self.rm, "follow_window", return_value=fixture),
             mock.patch("subprocess.run", counting_run),
             mock.patch("subprocess.Popen", CountingPopen),
-            mock.patch.object(self.rm, "time", types.SimpleNamespace(**{**vars(time), "sleep": sleep})),
+            mock.patch.object(self.rm, "_follow_wait", sleep),
         ):
             with self.assertRaises(StopLoop):
                 self.rm.follow(ns(session="idle-sess", host="claude-code"))
@@ -3167,7 +3164,7 @@ def signature(path):
 class End(BaseException): pass
 def stop(seconds): raise End()
 m.read_index=read;m.index_signature=signature
-with mock.patch.dict(os.environ,ADT_SEAT='b.implementer',ADT_RELAY_ROOT=str(root)),mock.patch.object(m,'time',SimpleNamespace(**{**vars(time),'sleep':stop})):
+with mock.patch.dict(os.environ,ADT_SEAT='b.implementer',ADT_RELAY_ROOT=str(root)),mock.patch.object(m,'_follow_wait',stop):
     try: m.follow(args())
     except End: pass
     t.assertLess(time.monotonic()-first[0],1.25)  # one 1.0 s budget for both calls; two would pass 1.6 s
@@ -3407,9 +3404,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             mock.patch.object(self.rm, "deliver_once", side_effect=scan),
             mock.patch.object(self.rm, "WindowLock", return_value=lock),
             mock.patch.object(self.rm, "FdSink", return_value=self.rm.ByteSink()),
-            mock.patch.object(self.rm, "time", types.SimpleNamespace(**{
-                **vars(time), "sleep": mock.Mock(side_effect=StopLoop),
-            })),
+            mock.patch.object(self.rm, "_follow_wait", side_effect=StopLoop),
         ):
             with self.assertRaises(StopLoop):
                 self.rm.follow(ns(session="scan-session", host="claude-code"))
@@ -9701,6 +9696,82 @@ class DropTests(TmpEnv):
         self.assert_end(record)
         self.assert_no_carried_record()
 
+    def _entrypoint_window_fixture(self):
+        from .window_follow_fixture import fixed_window
+
+        own_pid = os.getpid()
+        own = fixed_window(self.rm.window, own_pid)
+        sessions = self.home / ".claude" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        (sessions / f"{own_pid}.json").write_text(
+            json.dumps({"pid": own_pid, "procStart": own.proc_start_utc}),
+        )
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.addCleanup(other.wait, timeout=5)
+        self.addCleanup(other.kill)
+        decoy = fixed_window(self.rm.window, other.pid)
+        record = self.records.WindowRecord(
+            decoy.key, "claude-code", "other-conversation",
+            "seat-id", "lane.implementer", "project-id", str(self.home / "no-key"),
+            "synthetic-session", 4, str(self.home / "no-endpoint"), True, 300,
+        )
+        self.records.write(record, home=self.home)
+        env = dict(os.environ, ADT_WINDOW_PID=str(other.pid), ADT_WINDOW_START=decoy.proc_start_utc)
+        return own.key, other, record, env
+
+    def test_shipped_entrypoint_ignores_obsolete_window_inputs_before_session_start_close(self):
+        _, _, record, env = self._entrypoint_window_fixture()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "session-start", "--host", "claude-code", "--session", "psess"],
+            input=json.dumps({"source": "clear", "session_id": "psess"}), text=True,
+            capture_output=True, env=env, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.records.read(record.window_key, home=self.home), record)
+        self.assertEqual(self.pending(), [])
+
+    def test_shipped_entrypoint_ignores_obsolete_window_inputs_before_window_gone_close(self):
+        key, other, record, env = self._entrypoint_window_fixture()
+        proc = subprocess.Popen(follow_argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=5), proc.stdout.close(), proc.stderr.close()))
+        store = self.rm.NoteStore("psess")
+        deadline = time.monotonic() + 8
+        while not store.load().get("leader") and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        sampled = store.load()
+        self.assertIsNotNone(sampled.get("leader"), sampled)
+        other.kill()
+        other.wait(timeout=5)
+        try:
+            proc.wait(timeout=0.6)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=8)
+        self.assertEqual(self.records.read(record.window_key, home=self.home), record)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(sampled.get("window"), key)
+
+    def test_claude_start_does_not_end_the_hooks_current_session(self):
+        for source in ("clear", "fork", "resume"):
+            with self.subTest(source=source):
+                self.calls.clear()
+                record = self.record()
+                self.start(source, session=record.host_session_id)
+                self.assertEqual(self.record_read(), record)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.pending(), [])
+
+    def test_claude_start_without_a_resolved_window_leaves_record_untouched(self):
+        unresolved = getattr(self.rm.window, "Unresolved", lambda reason: None)("identity-unreadable")
+        for found in (None, unresolved):
+            with self.subTest(found=found):
+                record = self.record()
+                with mock.patch.object(self.rm, "follow_window", return_value=found):
+                    self.start("clear")
+                self.assertEqual(self.record_read(), record)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.pending(), [])
+
     def test_drop_uses_the_registry_cause_kind(self):
         with mock.patch.object(sys, "path", [str(HERE.parent.parent), *sys.path]):
             from relay_engine.api_client import ApiErrorValue, _registry_and_digest
@@ -9774,8 +9845,8 @@ class DropTests(TmpEnv):
         self.assertEqual(attempts[1][1]["operation_key"], pending.operation_key)
         self.assertEqual(self.pending(), [])
 
-    def follower_exit(self):
-        args = types.SimpleNamespace(host="claude-code", session="old-conversation", plugin_root=None)
+    def follower_exit(self, session="old-conversation"):
+        args = types.SimpleNamespace(host="claude-code", session=session, plugin_root=None)
         lines = []
         watch = mock.Mock()
         watch.gone.return_value = True
@@ -9794,6 +9865,12 @@ class DropTests(TmpEnv):
         record = self.record("codex")
         self.calls.clear()
         self.assertEqual(self.hook("session_end", "codex", "codex-thread"), "")
+        self.assert_end(record)
+
+    def test_window_gone_ends_same_windows_reconnected_session(self):
+        record = self.record()
+        self.assertNotEqual(record.host_session_id, "before-reconnect")
+        self.follower_exit(session="before-reconnect")
         self.assert_end(record)
 
     def test_codex_resume_after_sessionend_names_connect(self):

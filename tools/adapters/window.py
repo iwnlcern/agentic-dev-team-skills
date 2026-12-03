@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable, Literal, Mapping
 from uuid import UUID
 
-ProcessTable = Callable[[int], "tuple[int, str, str] | None"]
+ProcessTable = Callable[[int], "LinuxProcessRow | tuple[int, str, str] | None"]
 
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh"})
 MAX_DEPTH = 64
@@ -38,6 +38,20 @@ class Window:
     proc_start_utc: str | None
     thread_id: str | None
     source: Literal["host-record", "host-record-unreadable", "structural", "thread"]
+    start_id: str | None = None
+
+
+@dataclass(frozen=True)
+class LinuxProcessRow:
+    ppid: int
+    name: str
+    lstart: str | None
+    start_id: str | None
+
+
+@dataclass(frozen=True)
+class Unresolved:
+    reason: Literal["identity-unreadable", "start-mismatch"]
 
 
 def resolve_host(environ: Mapping[str, str]) -> Literal["claude-code", "codex"]:
@@ -210,10 +224,8 @@ def process_start(pid: int, timeout: float = 5.0) -> str | None:
     return time.strftime(LSTART, time.gmtime(epoch))
 
 
-def process_row(pid: int, timeout: float = 5.0) -> tuple[int, str, str] | None:
-    """(ppid, command name, lstart in UTC) for one pid: from `/proc` on Linux, so a host without `ps` still finds
-    its window (G-A1 linux leg); elsewhere from `ps`, whose macOS command names the kernel's 16-byte name would
-    not match.  `/proc/<pid>/comm` is the name procps prints for `comm`, so both sources give the same row."""
+def process_row(pid: int, timeout: float = 5.0) -> LinuxProcessRow | tuple[int, str, str] | None:
+    """Read ancestry even if Linux wall-clock start time is unavailable."""
     if not os.path.isdir("/proc/self"):
         return ps_process_table(pid, timeout)
     if pid <= 0:
@@ -222,39 +234,62 @@ def process_row(pid: int, timeout: float = 5.0) -> tuple[int, str, str] | None:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as handle:
             stat = handle.read()
         name = stat[stat.index("(") + 1:stat.rindex(")")]
-        ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        fields = stat.rsplit(")", 1)[1].split()
+        ppid, ticks = int(fields[1]), int(fields[19])
     except (OSError, ValueError, IndexError):
         return None
-    epoch = _kernel_start_epoch(pid)
-    if epoch is None:
-        return None
-    return ppid, name, time.strftime(LSTART, time.gmtime(epoch))
+    start_id = process_start_id(pid)
+    if start_id is not None and start_id.rsplit(":", 1)[-1] != str(ticks):
+        # The second read sampled a different incarnation of this pid.
+        return LinuxProcessRow(ppid, name, None, None)
+    try:
+        with open("/proc/stat", encoding="utf-8") as handle:
+            btime = next(int(line.split()[1]) for line in handle if line.startswith("btime "))
+        lstart = time.strftime(LSTART, time.gmtime(btime + ticks // os.sysconf("SC_CLK_TCK")))
+    except (OSError, ValueError, IndexError, StopIteration, OverflowError):
+        lstart = None
+    return LinuxProcessRow(ppid, name, lstart, start_id)
 
 
 def _is_shell(name: str) -> bool:
     return os.path.basename(name).lstrip("-") in SHELLS
 
 
-def _ancestry(pid: int, process_table: ProcessTable) -> list[tuple[int, str, str]]:
-    """[(pid, command name, lstart UTC), …] from `pid` outward, stopping before pid 1."""
+def _ancestry(pid: int, process_table: ProcessTable):
+    """Walk from the caller while keeping each process's identity sample."""
     chain, seen = [], set()
     while pid > 1 and pid not in seen and len(chain) < MAX_DEPTH:
         seen.add(pid)
         row = process_table(pid)
         if row is None:
             break
-        ppid, name, lstart = row
-        chain.append((pid, name, lstart))
-        pid = ppid
+        if isinstance(row, LinuxProcessRow):
+            pp, name, lstart = row.ppid, row.name, row.lstart
+        else:
+            pp, name, lstart = row
+        chain.append((pid, name, lstart, row))
+        pid = pp
     return chain
 
 
-def _claude_window(pid: int, lstart: str, source: str) -> Window:
-    try:
-        key = "cc-%d-%d" % (pid, lstart_epoch(lstart))
-    except (ValueError, TypeError, AttributeError):
-        key = "cc-%d-unknown" % pid
-    return Window("claude-code", key, pid, " ".join(lstart.split()) if lstart else None, None, source)
+def _claude_window(pid, lstart, row, source) -> Window | Unresolved:
+    """Derive the only key used by connect, resolver and monitor."""
+    if isinstance(row, LinuxProcessRow):
+        if row.start_id is None:
+            return Unresolved("identity-unreadable")
+        _, boot, ticks = row.start_id.split(":")
+        key = f"cc-{pid}-l{ticks}-{boot}"
+        start_id = row.start_id
+    else:
+        try:
+            key = f"cc-{pid}-{lstart_epoch(lstart)}"
+        except (ValueError, TypeError, AttributeError):
+            return Unresolved("identity-unreadable")
+        start_id = None
+    return Window(
+        "claude-code", key, pid, " ".join(lstart.split()) if lstart else None,
+        None, source, start_id=start_id,
+    )
 
 
 def window_identity(
@@ -262,33 +297,54 @@ def window_identity(
     pid: int,
     *,
     sessions_dir: Path | None = None,
+    home: Path | None = None,
     process_table: ProcessTable = process_row,
-) -> Window | None:
-    """The window `pid` runs in, or `None` when it cannot be determined."""
+) -> Window | Unresolved | None:
+    """Resolve the caller's window, refusing to fall outward past an unresolved candidate."""
     if resolve_host(environ) == "codex":
         thread = environ.get("CODEX_THREAD_ID")
         if not thread:
             return None
         return Window("codex", "cx-" + thread, None, None, thread, "thread")
-    sessions = Path(sessions_dir) if sessions_dir is not None else Path.home() / ".claude" / "sessions"
+    home = Path(home) if home is not None else Path.home()
+    sessions = Path(sessions_dir) if sessions_dir is not None else home / ".claude" / "sessions"
     chain = _ancestry(pid, process_table)
-    for proc, _name, lstart in chain:
+    for proc, _name, lstart, row in chain:
         record = read_host_record(sessions / f"{proc}.json")
         if record is None:
             continue
         if record == "unreadable":
-            # K1: a record that exists marks a host process even when it cannot be read; walking on
-            # would reach an outer agent process (a nested `claude`) or the structural fallback.
-            return _claude_window(proc, lstart, "host-record-unreadable")
-        if record.get("pid") == proc and _same_instant(str(record.get("procStart", "")), lstart):
-            return _claude_window(proc, lstart, "host-record")
-        # a stale record for a reused pid: not this process
-    first_shell = next((i for i, (_, name, _) in enumerate(chain) if _is_shell(name)), None)
+            return _claude_window(proc, lstart, row, "host-record-unreadable")
+        if record.get("pid") != proc:
+            continue
+        if _same_instant(str(record.get("procStart", "")), lstart):
+            return _claude_window(proc, lstart, row, "host-record")
+        if isinstance(row, LinuxProcessRow):
+            candidate = _claude_window(proc, lstart, row, "host-record")
+            if isinstance(candidate, Unresolved):
+                return candidate
+            if __package__:
+                from . import window_record
+            else:
+                import window_record
+            existing = window_record.read(candidate.key, home=home)
+            if existing is not None and existing.host == candidate.host:
+                return candidate
+            return Unresolved("start-mismatch")
+        if not lstart:
+            return Unresolved("identity-unreadable")
+        # An unparseable macOS start is not evidence to walk past this host.
+        try:
+            lstart_epoch(lstart)
+        except (ValueError, TypeError, AttributeError):
+            return Unresolved("identity-unreadable")
+        # A macOS host record for a stale process retains the legacy behavior.
+    first_shell = next((i for i, (_, name, _, _) in enumerate(chain) if _is_shell(name)), None)
     if first_shell is None:
         return None
-    for proc, name, lstart in chain[first_shell:]:
+    for proc, name, lstart, row in chain[first_shell:]:
         if not _is_shell(name):
-            return _claude_window(proc, lstart, "structural")
+            return _claude_window(proc, lstart, row, "structural")
     return None
 
 
@@ -301,12 +357,16 @@ class ExitWatch:
     see a reuse after construction.  Uncertainty reads alive, as the doorbell's liveness always has.
     """
 
-    def __init__(self, pid: int, proc_start_utc: str | None, *, start_reader: Callable[[int], str | None] = process_start):
+    def __init__(self, pid: int, evidence: str | None, *, start_reader: Callable[[int], str | None] | None = None):
         self.pid = pid
         self._kq = None
         self._fd = None
         self._gone = False
-        observed = start_reader(pid)
+        if os.path.isdir("/proc/self"):
+            self._start_linux(evidence, start_reader or process_start_id)
+            return
+        proc_start_utc = evidence
+        observed = (start_reader or process_start)(pid)
         if observed is not None and proc_start_utc and not _within_a_second(observed, proc_start_utc):
             self._gone = True  # the pid now names another process: the window is gone
             return
@@ -320,11 +380,21 @@ class ExitWatch:
                     kq.close()
                     raise
                 self._kq = kq
-            elif hasattr(os, "pidfd_open"):
-                self._fd = os.pidfd_open(pid)
         except OSError as exc:
             if exc.errno == errno.ESRCH:
                 self._gone = True
+
+    def _start_linux(self, evidence, start_reader):
+        if hasattr(os, "pidfd_open"):
+            try:
+                self._fd = os.pidfd_open(self.pid)
+            except OSError as exc:
+                if exc.errno == errno.ESRCH:
+                    self._gone = True
+                    return
+        observed = start_reader(self.pid)
+        if observed is not None and evidence is not None and observed != evidence:
+            self._gone = True
 
     def gone(self) -> bool:
         if self._gone:
