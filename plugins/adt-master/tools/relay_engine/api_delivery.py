@@ -85,9 +85,12 @@ class DeliveryPort:
 class DeliveryService:
     store: StorePort
     clock: Callable[[], int]
+    delivery_store_id: str | None
 
     def scoped(self, binding: SeatBinding) -> DeliveryPort | None:
-        state = delivery_state.state_for(self.store.store_id())
+        if self.delivery_store_id is None:
+            return None
+        state = delivery_state.state_for(self.delivery_store_id)
         if state is None:
             return None
         return DeliveryPort(self.store, state, binding.project_id, self.clock)

@@ -20,7 +20,7 @@ class TestDelivery(unittest.TestCase):
     def setUp(self):
         admission.SubmitServiceTests.setUp(self)
         self.delivery = delivery_state.DeliveryState(lambda: next(self.tick), lambda _id: True)
-        store = self.writer.store_id()
+        store = self.context.delivery_store_id
         delivery_state.install_state(store, self.delivery)
         self.addCleanup(delivery_state.remove_state, store)
 
@@ -82,12 +82,14 @@ class TestDelivery(unittest.TestCase):
             parked.set()
             return real_wait(*args, **kwargs)
 
-        with patch.object(condition, "wait", side_effect=observed_wait):
+        with (patch.object(condition, "wait", side_effect=observed_wait),
+              patch.object(self.writer, "store_id", side_effect=AssertionError) as read_store_id):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 result = pool.submit(self.wait, timeout_ms="5000")
                 self.assertTrue(parked.wait(2), "wait never parked on its project")
                 receipt = self.admit(0)
                 page = self.success(result.result(timeout=1))
+            read_store_id.assert_not_called()
         self.assertEqual([row["relay_id"] for row in page["rows"]], [receipt["relay_id"]])
 
     def test_wait_beat_rules(self):

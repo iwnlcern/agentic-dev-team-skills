@@ -917,9 +917,9 @@ class ApiService:
                 build = api_platform.PlatformBuild(api_registry.compile_registry(
                     composition.definitions, composition.handlers, (errors.api_error_catalog(),)), composition)
             self.registry = build.registry
-            context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
-                                                  self._dispatch)
             delivery_store_id = result.port.store_id()
+            context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
+                                                  self._dispatch, delivery_store_id=delivery_store_id)
             with self._condition:
                 if self.is_stopping():
                     return None

@@ -54,7 +54,7 @@ def _platform_port(context):
         api_submit.SubmitService(context),
         api_relay_reads_service.RelayReadsService(context),
         api_settings_service.SettingsService(context),
-        api_delivery.DeliveryService(context.port, context.clock))
+        api_delivery.DeliveryService(context.port, context.clock, context.delivery_store_id))
 
 
 def platform_component(*, include_open_at: bool = False) -> api_compose.ApiComponent:
