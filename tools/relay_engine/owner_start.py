@@ -86,6 +86,63 @@ def _production_root():
     return root.parent.resolve() / root.name
 
 
+@dataclass(frozen=True)
+class IsolatedSelection:
+    root: Path
+    project: str
+    initialize: bool
+    project_name: str | None
+
+
+def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSelection:
+    try:
+        raw = os.fspath(root)
+        root = Path(raw)
+        production = _production_root()
+        if (not root.is_absolute() or raw != str(root) or not root.name
+                or len(os.fsencode(root)) > 1024 or not str(root).isprintable()
+                or root.resolve() != root or type(initialize) is not bool):
+            raise StartupRefused('startup_selection')
+        for prod in (production, production.resolve()):
+            if root == prod or root in prod.parents or prod in root.parents:
+                raise StartupRefused('startup_selection')
+        store_layout._canonical_id(project)
+        if (initialize and not store_layout._bounded_text(project_name)
+                or not initialize and project_name is not None):
+            raise StartupRefused('startup_selection')
+        fd = os.open(root.parent, store_layout._DIRECTORY)
+        try:
+            workspace = os.fstat(fd)
+            if (workspace.st_uid != os.geteuid() or stat.S_IMODE(workspace.st_mode) != 0o700
+                    or not os.path.samestat(workspace, root.parent.lstat())):
+                raise StartupRefused('startup_selection')
+            try:
+                leaf = os.stat(root.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not initialize:
+                    raise
+            else:
+                if initialize:
+                    raise StartupRefused('startup_selection')
+                identity = _selection_identity(root, False)
+                if identity != store_layout._inode(leaf):
+                    raise StartupRefused('startup_selection')
+                try:
+                    production_identity = store_layout._inode(production.stat())
+                except FileNotFoundError:
+                    pass
+                else:
+                    if identity == production_identity:
+                        raise StartupRefused('startup_selection')
+            if not os.path.samestat(workspace, root.parent.lstat()) or root.resolve() != root:
+                raise StartupRefused('startup_selection')
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, RuntimeError, TypeError, store_layout.LayoutFault) as error:
+        raise StartupRefused('startup_selection') from error
+    return IsolatedSelection(root, project, initialize, project_name)
+
+
 def _selection_identity(root: Path, initialize: bool):
     path = root.parent if initialize else root
     try:
@@ -693,9 +750,13 @@ def _require_receipt_settled(directory, name):
 def retain_owner_receipt(selection: StartSelection, frame: bytes, *, check_idle=None) -> None:
     _selection_args(selection)
     _selected_frame(selection, frame)
-    name = _receipt_name(selection.root, selection.project)
+    _retain_selected_receipt(selection.root, selection.project, frame, check_idle=check_idle)
+
+
+def _retain_selected_receipt(root, project, frame, *, check_idle):
+    name = _receipt_name(root, project)
     pending = name + '.pending'
-    with _receipt_directory(selection.root) as (directory, check):
+    with _receipt_directory(root) as (directory, check):
         candidate = backup = None
         try:
             _require_receipt_settled(directory, name)
@@ -796,6 +857,36 @@ def production_birth(selection, consume):
         proof = guard._retirement_proof(armed, b'guarded first birth settled')
         idle = guard.retire(armed, proof)
         return store_layout._encode_idle_receipt(idle, proof)
+
+
+def _isolated_birth(selection, store):
+    try:
+        guard, enrollment = store_layout.IncumbentGuard._create_new(
+            selection.root, store, selection.project, kind='isolated')
+    except FileExistsError as error:
+        raise StartupRefused('startup_selection') from error
+    with guard:
+        idle, _ = guard.enroll_new(enrollment)
+        native = NativeIdentity.current()
+        owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
+        armed = guard.arm(idle, owner)
+        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=time.time_ns() // 1_000_000)
+        proof = guard._retirement_proof(armed, b'guarded first birth settled')
+        idle = guard.retire(armed, proof)
+        return store_layout._encode_idle_receipt(idle, proof)
+
+
+def _isolated_restart(selection):
+    frame = _read_selected_receipt(selection.root, selection.project)
+    try:
+        idle, proof = store_layout._decode_idle_receipt(frame)
+        if (idle.root, idle.project) != (_selection_identity(selection.root, False), selection.project):
+            raise StartupRefused('receipt-unproved')
+        with store_layout.IncumbentGuard.acquire(selection.root, expected_lock=idle.lock) as guard:
+            guard.verify_idle(idle, proof)
+    except (OSError, ValueError, store_layout.LayoutFault) as error:
+        raise StartupRefused('receipt-unproved') from error
+    return frame, idle
 
 
 class _OwnerStop:

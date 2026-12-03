@@ -80,6 +80,63 @@ def child_main(path, pub, root, clock, wrong_parent):
 class OwnerStartupBoundaryTests(unittest.TestCase):
     BOOT = str(UUID(int=7))
 
+    def test_isolated_selection_refusals(self):
+        from relay_engine import owner_start, store_layout
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            production = base / 'production'
+            production.mkdir(mode=0o700)
+            workspace = base / 'workspace'
+            workspace.mkdir(mode=0o700)
+            foreign = base / 'foreign'
+            foreign.write_bytes(b'untouched')
+            before = foreign.stat()
+            open_workspace = base / 'shared'
+            open_workspace.mkdir()
+            open_workspace.chmod(0o755)
+            alias = workspace / 'alias'
+            alias.symlink_to(production, target_is_directory=True)
+            linked_parent = base / 'linked'
+            linked_parent.symlink_to(workspace, target_is_directory=True)
+            present = workspace / 'present'
+            present.mkdir(mode=0o700)
+            leaf = workspace / 'new'
+            cases = (
+                ('production', production, PROJECT, False, None),
+                ('resolved production', alias, PROJECT, False, None),
+                ('descendant of production', production / 'new', PROJECT, True, 'Example'),
+                ('ancestor of production', base, PROJECT, False, None),
+                ('nonprivate workspace', open_workspace / 'new', PROJECT, True, 'Example'),
+                ('relative root', Path('relative'), PROJECT, True, 'Example'),
+                ('dot-dot root', workspace / '..' / 'new', PROJECT, True, 'Example'),
+                ('linked parent', linked_parent / 'new', PROJECT, True, 'Example'),
+                ('noncanonical project', leaf, 'NOT-CANONICAL', True, 'Example'),
+                ('existing leaf', present, PROJECT, True, 'Example'),
+                ('missing project name', leaf, PROJECT, True, None),
+                ('unexpected project name', present, PROJECT, False, 'Example'),
+            )
+            with patch.object(store_layout, 'production_root', return_value=production):
+                for label, root, project, initialize, name in cases:
+                    with self.subTest(label=label):
+                        with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                            owner_start.isolated_selection(root, project, initialize=initialize, project_name=name)
+                        self.assertEqual(foreign.read_bytes(), b'untouched')
+                        self.assertTrue(os.path.samestat(before, foreign.stat()))
+                        self.assertFalse(leaf.exists())
+                with patch.object(owner_start.os, 'geteuid', return_value=workspace.stat().st_uid + 1):
+                    with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                        owner_start.isolated_selection(leaf, PROJECT, initialize=True, project_name='Example')
+                stat_path = Path.stat
+                with patch.object(Path, 'stat', autospec=True,
+                                  side_effect=lambda path, **kwargs: stat_path(
+                                      present if path == production else path, **kwargs)):
+                    with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                        owner_start.isolated_selection(present, PROJECT, initialize=False, project_name=None)
+                good = owner_start.isolated_selection(leaf, PROJECT, initialize=True, project_name='Example')
+                self.assertEqual((good.root, good.project, good.initialize, good.project_name),
+                                 (leaf, PROJECT, True, 'Example'))
+
     def test_darwin_boot_read_checks_length_and_call_failures(self):
         from relay_engine import lifecycle_paths, owner_start
 
@@ -462,6 +519,54 @@ class OwnerStartTests(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=5)
+
+    def test_isolated_existing_leaf_maps_to_startup_selection(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch).resolve()
+            (workspace / '.adt-owner' / 'receipts').mkdir(mode=0o700, parents=True)
+            (workspace / '.adt-owner').chmod(0o700)
+            root = workspace / 'selected'
+            selection = self.startup.isolated_selection(root, PROJECT, initialize=True, project_name='Example')
+            root.mkdir(mode=0o700)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup._isolated_birth(selection, STORE)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_isolated_restart_requires_its_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch).resolve()
+            receipts = workspace / '.adt-owner' / 'receipts'
+            receipts.mkdir(mode=0o700, parents=True)
+            receipts.parent.chmod(0o700)
+            root = workspace / 'selected'
+            root.mkdir(mode=0o700)
+            selection = self.startup.isolated_selection(root, PROJECT, initialize=False, project_name=None)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-missing$'):
+                self.startup._isolated_restart(selection)
+
+            other = workspace / 'other'
+            foreign = self.startup.isolated_selection(other, PROJECT, initialize=True, project_name='Other')
+            frame = self.startup._isolated_birth(foreign, STORE)
+            receipt_path = receipts / self.startup._receipt_name(root, PROJECT)
+            receipt_path.touch(mode=0o600)
+            receipt_path.write_bytes(frame)
+            before = receipt_path.stat()
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-unproved$'):
+                self.startup._isolated_restart(selection)
+            self.assertTrue(os.path.samestat(before, receipt_path.stat()))
+            self.assertEqual(receipt_path.read_bytes(), frame)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_receipt_core_keeps_production_checks(self):
+        other = replace(self.selection, root=self.base / 'isolated')
+        with (patch.object(self.startup, '_selected_frame',
+                           side_effect=AssertionError('receipt parsed before production selection')),
+              patch.object(self.startup, '_read_selected_receipt',
+                           side_effect=AssertionError('receipt read before production selection'))):
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup.read_owner_receipt(other)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup.retain_owner_receipt(other, b'fixture')
 
     def test_owner_bad_proof_has_no_mutation_or_spawn(self):
         consume, spawn = Mock(), Mock()
