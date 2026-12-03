@@ -22,6 +22,7 @@ import time
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
@@ -124,23 +125,33 @@ def _stop_record_item_fields(item: AbandonedWork) -> dict[str, str]:
         'job_id': _stop_record_text(item.job_id),
         'projects': _stop_record_text(', '.join(item.project_ids) or '-'),
         'files': _stop_record_text(', '.join(item.files) or '-'),
-        'outcome': item.outcome,
     }
+
+
+def _stop_record_item_line(item: AbandonedWork, write_line):
+    fields = _stop_record_item_fields(item)
+    if item.outcome == 'not_committed':
+        return write_line('store-stop-record-item-not-committed', **fields)
+    if item.outcome == 'not_yet_known':
+        return write_line('store-stop-record-item-not-yet-known', **fields)
+    if item.outcome == 'read_left_running':
+        return write_line('store-stop-record-item-read-left-running', **fields)
+    raise ValueError('unknown stop record outcome')
 
 
 def stop_record_lines(record: StopRecord) -> tuple[str, ...]:
     """Render one header and one line per item, preserving uncertain outcomes."""
     header = strings.render('store-stop-record-header', **_stop_record_header_fields(record))
-    items = (strings.render('store-stop-record-item', **_stop_record_item_fields(item))
-             for item in record.abandoned)
+    items = (_stop_record_item_line(item, strings.render) for item in record.abandoned)
     return (header, *items)
 
 
 def emit_stop_record_lines(record: StopRecord) -> None:
     """Emit the same record lines, in order, flushing each to stderr."""
     strings.emit('stderr', 'store-stop-record-header', **_stop_record_header_fields(record))
+    emit_line = partial(strings.emit, 'stderr')
     for item in record.abandoned:
-        strings.emit('stderr', 'store-stop-record-item', **_stop_record_item_fields(item))
+        _stop_record_item_line(item, emit_line)
 
 
 def _sender_in_transaction(conn: sqlite3.Connection) -> bool:

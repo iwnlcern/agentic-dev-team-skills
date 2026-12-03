@@ -1714,9 +1714,23 @@ os._exit(99)
             self.assertIsNone(api_writer.emit_stop_record_lines(record))
             self.assertEqual(stderr.getvalue(), '\n'.join(expected) + '\n')
             self.assertEqual(flush.call_count, len(expected))
-        with self.assertRaises(ValueError):
-            strings.render('store-stop-record-item', kind='job', form='worker',
-                           job_id='j4', projects='-', files='-', outcome='unknown')
+        for key, phrase in (
+                ('store-stop-record-item-not-committed', 'not committed'),
+                ('store-stop-record-item-not-yet-known', 'outcome is read at the next start'),
+                ('store-stop-record-item-read-left-running', 'read left running')):
+            with self.subTest(key=key):
+                self.assertIn(key, strings.INVENTORY)
+                self.assertTrue(strings.INVENTORY[key].endswith(': ' + phrase))
+                self.assertNotIn('{outcome}', strings.INVENTORY[key])
+        bad = api_writer.StopRecord(record.runtime_instance_id, record.written_at, (
+            api_writer.AbandonedWork('job', 'worker', 'j4', (), (), 'unknown'),
+        ))
+        with self.assertRaisesRegex(ValueError, 'unknown stop record outcome'):
+            api_writer.stop_record_lines(bad)
+        with StringIO() as stderr, redirect_stderr(stderr):
+            with self.assertRaisesRegex(ValueError, 'unknown stop record outcome'):
+                api_writer.emit_stop_record_lines(bad)
+            self.assertEqual(stderr.getvalue(), expected[0] + '\n')
 
 
 class StopRecordTests(ProjectWriterFixture):
