@@ -1,10 +1,14 @@
 """Exercise signed cold startup with a test signer and native process peers."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from dataclasses import replace
 import importlib
+import io
+import json
 import inspect
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import subprocess
@@ -230,6 +234,153 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
                 owner_start._run_child(attempt, b'frame', None, launch, stop)
         self.assertIs(refused.exception.__cause__, failure)
         reap.assert_called_once_with(child, stop)
+
+    def _assert_retirement_detail(self, error, *, branch, status, since_exit=None,
+                                  since_forward=None, requested=False, **extra):
+        self.assertEqual(str(error), 'retirement-incomplete')
+        self.assertEqual(error.reason, 'retirement-incomplete')
+        self.assertEqual(getattr(error, 'detail', None), {
+            'branch': branch,
+            'child_exit_status': status,
+            'seconds_since_exit': since_exit,
+            'seconds_since_forwarded_stop': since_forward,
+            'stop_requested': requested,
+            **extra,
+        })
+
+    def _retirement_collection_error(self, statuses, times, parts=(), *, stop=None):
+        from relay_engine import owner_start
+
+        child = Mock()
+        child.poll.side_effect = statuses
+        if stop is None:
+            stop = owner_start._OwnerStop()
+        with (patch.object(owner_start.time, 'monotonic', side_effect=times),
+              patch.object(owner_start.time, 'sleep'),
+              patch.object(owner_start.select, 'select', return_value=([23], [], [])),
+              patch.object(owner_start.os, 'read', side_effect=parts),
+              self.assertRaisesRegex(owner_start.StartupRefused, '^retirement-incomplete$') as refused):
+            owner_start._collect_retirement(child, 23, stop)
+        return refused.exception
+
+    def test_retirement_details_pipe_eof_timeout(self):
+        error = self._retirement_collection_error([0, 0], [2.0, 4.0], [b'partial'])
+        self._assert_retirement_detail(error, branch='receipt-eof-timeout', status=0,
+                                       since_exit=2.0)
+
+    def test_retirement_details_forwarded_stop_timeout(self):
+        from relay_engine import owner_start
+
+        stop = owner_start._OwnerStop()
+        stop.request()
+        stop.forwarded_at = 3.0
+        error = self._retirement_collection_error([None, None], [4.0, 9.0], [b''], stop=stop)
+        self._assert_retirement_detail(error, branch='forwarded-stop-timeout', status='running',
+                                       since_forward=6.0, requested=True)
+
+    def test_retirement_details_oversize_receipt(self):
+        from relay_engine import store_layout
+
+        error = self._retirement_collection_error([None], [1.0],
+                                                  [b'x' * (store_layout._IDLE_RECEIPT_LIMIT + 1)])
+        self._assert_retirement_detail(error, branch='receipt-oversize', status='running')
+
+    def test_retirement_details_nonzero_exit(self):
+        error = self._retirement_collection_error([19], [1.0], [b''])
+        self._assert_retirement_detail(error, branch='child-nonzero-exit', status=19,
+                                       since_exit=0.0)
+
+    def test_retirement_details_empty_receipt_after_success(self):
+        error = self._retirement_collection_error([0], [1.0], [b''])
+        self._assert_retirement_detail(error, branch='receipt-empty', status=0,
+                                       since_exit=0.0)
+
+    def _start_path_refusal(self, *, failure=None, stopped=False, collect_error=None):
+        from relay_engine import owner_start
+
+        attempt = SimpleNamespace(selection=SimpleNamespace(
+            root=Path('/test-store'), project=PROJECT, bridge_port=None),
+            spawn=lambda launch: launch())
+        child = Mock()
+        child.poll.return_value = None if stopped else 19
+        stop = owner_start._OwnerStop()
+
+        def launch(_command, *, pass_fds, **_options):
+            self.addCleanup(os.close, os.dup(pass_fds[0]))
+            if stopped:
+                stop.request()
+            return child
+
+        @contextmanager
+        def offer(*_args, **_options):
+            if failure is not None:
+                raise failure
+            yield object()
+
+        with (patch.object(owner_start.time, 'monotonic', return_value=7.0),
+              patch.object(owner_start, 'offer_child_start', side_effect=offer),
+              patch.object(owner_start, 'read_child_epoch', return_value=object()),
+              patch.object(owner_start, '_collect_retirement', side_effect=collect_error),
+              patch.object(owner_start, '_reap_failed_start'),
+              self.assertRaisesRegex(owner_start.StartupRefused, '^retirement-incomplete$') as refused):
+            owner_start._run_child(attempt, b'frame', None, launch, stop)
+        return refused.exception
+
+    def test_retirement_details_start_path_error(self):
+        error = self._start_path_refusal(failure=OSError('path and environment must not print'))
+        self._assert_retirement_detail(error, branch='start-path-error', status=19,
+                                       since_exit=0.0, error_type='OSError')
+
+    def test_retirement_details_keep_inner_startup_stopped_reason(self):
+        error = self._start_path_refusal(stopped=True)
+        self._assert_retirement_detail(error, branch='start-path-error', status='running',
+                                       since_forward=0.0, requested=True, error_type='StartupRefused',
+                                       inner_reason='startup-stopped')
+
+    def test_retirement_details_keep_innermost_collection_branch(self):
+        from relay_engine import owner_start
+
+        inner = owner_start.StartupRefused('retirement-incomplete')
+        inner.detail = {
+            'branch': 'receipt-eof-timeout',
+            'child_exit_status': 0,
+            'seconds_since_exit': 2.0,
+            'seconds_since_forwarded_stop': None,
+            'stop_requested': False,
+        }
+        error = self._start_path_refusal(collect_error=inner)
+        self.assertEqual(getattr(error, 'detail', None), inner.detail)
+        self.assertIs(error.__cause__, inner)
+
+    def test_retirement_details_cli_renders_one_line_only_for_retirement(self):
+        from relay_engine import owner_start
+
+        cli = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        args = SimpleNamespace(store_root='/test-store', project_id=PROJECT, initialize=False,
+                               project_name=None, bridge_port=None)
+        detail = {'branch': 'receipt-empty', 'child_exit_status': 0, 'seconds_since_exit': 0.0,
+                  'seconds_since_forwarded_stop': None, 'stop_requested': False}
+
+        def render(reason):
+            error = owner_start.StartupRefused(reason)
+            error.detail = detail
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (patch.object(owner_start, 'run_owner', side_effect=error),
+                  redirect_stdout(stdout), redirect_stderr(stderr)):
+                self.assertEqual(cli['_run_selected_owner'](args), 1)
+            self.assertEqual(stdout.getvalue(), '')
+            return stderr.getvalue().splitlines(keepends=True)
+
+        guidance = 'adt engine run: The original child’s stop could not be verified. Check the operator terminal.\n'
+        lines = render('retirement-incomplete')
+        self.assertEqual(lines[:1], [guidance])
+        self.assertEqual(len(lines), 2)
+        prefix = 'adt engine run: detail: '
+        self.assertTrue(lines[1].startswith(prefix))
+        self.assertEqual(json.loads(lines[1][len(prefix):]), detail)
+        self.assertEqual(render('startup-stopped'), [
+            'adt engine run: The selected Store could not be served (startup-stopped).\n',
+        ])
 
     def test_production_birth_capability_matches_provider_signature(self):
         from relay_engine.store_layout import IncumbentGuard

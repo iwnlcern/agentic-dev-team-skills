@@ -726,6 +726,8 @@ def _run_selected_owner(args):
         reason = getattr(error, 'reason', getattr(error, 'cause', 'owner-unavailable'))
         print('adt engine run: ' + guidance.get(reason, f'The selected Store could not be served ({reason}).'),
               file=sys.stderr)
+        if reason == 'retirement-incomplete' and isinstance(error, owner_start.StartupRefused) and error.detail is not None:
+            print('adt engine run: detail: ' + json.dumps(error.detail), file=sys.stderr)
         return 1
 
 
