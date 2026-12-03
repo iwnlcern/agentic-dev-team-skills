@@ -1,7 +1,12 @@
 """Closed lifecycle observations, ordinary status values, and held discovery."""
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
 import re
+import sqlite3
+import sys
+import time
 from typing import Literal
 
 from relay_engine.lifecycle_lock import HolderRecord
@@ -151,8 +156,11 @@ class EngineState:
             self.holder.__post_init__()
         _restore(self.restore_observation)
         # Required wire fields cannot turn into fabricated text or null values.
-        if self.state in ('running', 'not answering'):
+        if self.state == 'running':
             _require(_pid(self.pid), 'missing_answering_pid')
+        if self.state == 'not answering':
+            _require((self.pid is None) == (self.normal_ready_path is None),
+                     'unpaired_not_answering_identity')
         if self.state == 'stopped':
             _require(_text(self.stopped_since) and _text(self.stopped_by), 'missing_stop_text')
 
@@ -243,7 +251,8 @@ def state_json(state: EngineState) -> dict:
                    'name': record.holder, 'pid': str(record.pid)})
     return {
         'state': 'not_answering' if state.state == 'not answering' else state.state,
-        'pid': str(state.pid) if state.state in ('running', 'not answering') else None,
+        'pid': str(state.pid) if state.pid is not None and
+        state.state in ('running', 'not answering') else None,
         'held_causes': list(state.held_causes) if running and state.store_state == 'held' else [],
         'stopped_at': state.stopped_since if stopped else None,
         'stopped_by': state.stopped_by if stopped else None,
@@ -256,6 +265,10 @@ def state_json(state: EngineState) -> dict:
 
 def probe_held_diagnostic(root: str, *, deadline: float | None = None) -> HeldProbeOutcome:
     """Verify one held discovery reply on the socket derived for the selected root."""
+    return _probe_held_diagnostic(root, deadline=deadline)
+
+
+def _probe_held_diagnostic(root, *, deadline=None, socket_budget=None, verified_pid=None):
     from relay_engine.lifecycle_paths import HeldMetadataUnavailable, read_held_locator
 
     invalid = HeldProbeOutcome('invalid_unavailable')
@@ -267,7 +280,6 @@ def probe_held_diagnostic(root: str, *, deadline: float | None = None) -> HeldPr
         return HeldProbeOutcome('absent')
 
     from errno import ECONNREFUSED, ENOENT
-    from pathlib import Path
     from secrets import randbelow
     import socket
     from time import monotonic
@@ -304,7 +316,7 @@ def probe_held_diagnostic(root: str, *, deadline: float | None = None) -> HeldPr
         },
         'remedy': 'inspect_held_store',
     }
-    socket_deadline = monotonic() + 1.0
+    socket_deadline = monotonic() + 1.0 if socket_budget is None else socket_budget()
     if deadline is not None:
         socket_deadline = min(socket_deadline, deadline)
 
@@ -358,5 +370,291 @@ def probe_held_diagnostic(root: str, *, deadline: float | None = None) -> HeldPr
     except (OSError, api_wire.ApiFrameError, api_wire.StrictJsonError):
         return invalid
 
+    if verified_pid is not None:
+        verified_pid(locator.pid)
     return HeldProbeOutcome('verified', HeldDiagnosticObservation(
         instance, build, schema.digest, locator.held_causes))
+
+
+ProbeOutcome = Literal['answered', 'refused', 'timeout']
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeResult:
+    outcome: ProbeOutcome
+    status: Mapping | None
+    build_id: str | None
+
+
+def _running_fields(status, pid):
+    """Decode only the established seven-key running status contract."""
+    if (not isinstance(status, Mapping)
+            or set(status) != {'state', 'pid', 'held_causes', 'stopped_at', 'stopped_by', 'holder', 'projects'}
+            or status['state'] != 'running' or status['pid'] != str(pid)
+            or any(status[key] is not None for key in ('stopped_at', 'stopped_by', 'holder'))
+            or type(status['held_causes']) is not list or type(status['projects']) is not list):
+        raise ValueError('invalid_running_status')
+    causes = tuple(status['held_causes'])
+    if causes != tuple(cause for cause in _CAUSES if cause in causes):
+        raise ValueError('invalid_held_causes')
+    return causes, tuple(ProjectLine(**row) for row in status['projects'])
+
+
+def probe_ready_status(ready, *, deadline: float) -> ProbeResult:
+    """Read normal status over one connection without using the ready build as the answer."""
+    from errno import ECONNREFUSED, ENOENT
+    import socket
+    from relay_engine import api_definitions, api_platform, api_registry, api_wire, jcs
+
+    refused = ProbeResult('refused', None, None)
+    timeout = ProbeResult('timeout', None, None)
+    registry = api_platform.build_platform().registry
+    connected = False
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    def request(connection, request_id, op, args):
+        decoder = api_wire.ApiFrameDecoder()
+        frame = jcs.jcs_encode({'request_id': request_id, 'op': op, 'args': args})
+        connection.settimeout(remaining())
+        connection.sendall(len(frame).to_bytes(4, 'big') + frame)
+        while True:
+            connection.settimeout(remaining())
+            chunk = connection.recv(65536)
+            remaining()
+            if not chunk:
+                raise ValueError('missing_status_reply')
+            frames = decoder.feed(chunk)
+            if frames:
+                break
+        if len(frames) != 1:
+            raise ValueError('ambiguous_status_reply')
+        decoder.finish()
+        envelope = api_wire.strict_json_loads(frames[0])
+        if (type(envelope) is not dict or envelope.get('request_id') != request_id
+                or set(envelope) not in ({'request_id', 'result'}, {'request_id', 'error'})):
+            raise ValueError('invalid_status_reply')
+        return envelope.get('result')
+
+    try:
+        remaining()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(remaining())
+            connection.connect(ready.socket)
+            connected = True
+            answer = request(connection, '1', 'protocol.connect', {
+                'supported': {'min': '3.0', 'max': '3.0'},
+                'required_schema_digest': ready.schema_digest,
+            })
+            valid = api_registry.validate_type(registry, api_definitions.TypeRef('ConnectResult'), answer)
+            if (isinstance(valid, api_registry.ValidationFailure) or answer['protocol'] != '3.0'
+                    or answer['schema_digest'] != ready.schema_digest
+                    or answer['store_id'] != ready.store_id):
+                return refused
+            status = request(connection, '2', 'engine.status', {})
+            _running_fields(status, ready.pid)
+            return ProbeResult('answered', status, answer['build_id'])
+    except TimeoutError:
+        return timeout
+    except OSError as error:
+        return refused if connected or error.errno in (ENOENT, ECONNREFUSED) else timeout
+    except (ValueError, TypeError, api_wire.ApiFrameError, api_wire.StrictJsonError):
+        return refused
+
+
+def _ordinary(state, line, *, pid=None, path=None, build=None, store=None, causes=(),
+              holder=None, projects=(), since=None, by=None, why=None, restore=None):
+    return EngineState(state, build, pid, store, causes, since, holder, projects, (), (line,),
+                       by, 'normal', path, why, RestoreNotChecked() if restore is None else restore)
+
+
+def _busy(record, path):
+    if record is None:
+        line = ("The store is in use by a process the kit cannot name, so the engine's state cannot "
+                "be read now. Run adt engine status again in a few seconds.")
+    elif record.holder == 'engine':
+        line = (f'The engine is starting (process {record.pid}) and has not answered yet. '
+                'Run adt engine status again in a minute.')
+    else:
+        line = (f"The store is in use by {record.holder} (process {record.pid}), so the engine's "
+                "state cannot be read until it finishes. Run adt engine status again when it has finished.")
+    return _ordinary('busy', line, holder=record, path=path)
+
+
+def _unavailable(*, path=None, why='unavailable', restore=None, line=None):
+    if line is None:
+        line = 'The engine is down and its state could not be established. Run adt engine status again.'
+    return _ordinary('down', line, path=path, why=why, restore=restore)
+
+
+def _identity_line(root, fault):
+    reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
+    if reason == 'missing':
+        return f'No engine store at {root}.'
+    if reason == 'no-identity':
+        return (f'The engine store at {root} has no identity record, or an engine was starting while it '
+                'was read. Run this command again; if it says this again, the store is incomplete.')
+    if reason == 'E-SCHEMA-MISMATCH':
+        return (f'The engine store at {root} was made by a different version of the kit than this command, '
+                'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
+                'if it says this again, the store and this kit are different versions.')
+    if reason == 'E-SQLITE-VERSION':
+        return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
+    return f'The engine store at {root} could not be read ({reason}). Run this command again.'
+
+
+def _read_stops(root):
+    from uuid import uuid4
+    from relay_engine import api_writer, store_layout, store_steps
+    writer = api_writer.StoreWriter(root, runtime_instance_id=uuid4().hex)
+    try:
+        writer.start()
+        return writer.read_declared(store_steps.Declared(catalogue='read', ledgers={}),
+                                    lambda conns: store_layout.open_stops(conns['catalogue']))
+    finally:
+        if not writer.settle_private_io(time.monotonic() + 2.0):
+            os._exit(75)
+
+
+def _locked_observation(root, path, identity_ok, identity_fault):
+    from shlex import quote
+    from relay_engine import api_writer, errors, store_backup, store_layout
+
+    try:
+        unfinished = store_backup.unfinished_restore(root)
+    except store_backup.RestoreAmbiguous as error:
+        return _unavailable(path=path, why='restore_blocked',
+                            restore=RestoreAmbiguousObservation(error.job_ids),
+                            line=(f'Restores of store {root} (jobs {", ".join(error.job_ids)}) '
+                                  'stopped while replacing the store. Run this command again.'))
+    except Exception as error:
+        return _unavailable(
+            path=path, why='restore_blocked', restore=RestoreCheckFailed(type(error).__name__),
+            line=(f'The engine store at {root} could not be checked for an unfinished restore '
+                  f'({type(error).__name__}: {error}). Run this command again; if this line repeats, '
+                  'the store needs the operator.'))
+    if unfinished is not None:
+        return _unavailable(path=path, why='restore_blocked',
+                            restore=RestoreUnfinished(unfinished.recovery_job_id, unfinished.backup),
+                            line=(f'A restore of store {root} from {unfinished.backup} (job '
+                                  f'{unfinished.recovery_job_id}) stopped while replacing the store. '
+                                  f'Run adt store restore {quote(unfinished.backup)} --store-root '
+                                  f'{quote(root)} to finish it, then run this command again.'))
+    clear = RestoreClear()
+    if not identity_ok:
+        return _unavailable(path=path, why='identity_unavailable', restore=clear,
+                            line=_identity_line(root, identity_fault) if identity_fault is not None else None)
+    try:
+        rows = _read_stops(root)
+    except (api_writer.WriterUnavailable, api_writer.UndeclaredFile, store_layout.LayoutFault,
+            sqlite3.DatabaseError, errors.EngineError, OSError) as error:
+        return _unavailable(path=path, why='identity_unavailable', restore=clear,
+                            line=_identity_line(root, error.__cause__ or error))
+    row = next((row for row in rows if row.scope == 'store'), None)
+    if row is not None:
+        since = row.stopped_at
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00', since):
+            since = since[:-6] + 'Z'
+        return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: adt engine start',
+                         path=path, since=since, by=row.stopped_by, restore=clear)
+    return _ordinary('down', 'The engine is not running. Start it with: adt engine start',
+                     path=path, why='ordinary', restore=clear)
+
+
+def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> EngineObservation:
+    """Observe the root in held, ready, then lock/restore order.
+
+    Socket deadlines, including a caller's cap, are absolute monotonic times.
+    The observer's clock seam does not set or spend the transport budget.
+    """
+    from relay_engine import api_client, errors, lifecycle_paths, store_cli, store_layout
+
+    root = lifecycle_paths.canonical_locator_root(store_root)
+    socket_limit = None
+    verified_pid = None
+
+    def socket_deadline():
+        nonlocal socket_limit
+        if socket_limit is None:
+            socket_limit = time.monotonic() + 1.0
+            if deadline is not None:
+                socket_limit = min(socket_limit, deadline)
+        return socket_limit
+
+    def record_verified_pid(pid):
+        nonlocal verified_pid
+        verified_pid = pid
+
+    held = _probe_held_diagnostic(root, socket_budget=socket_deadline, verified_pid=record_verified_pid)
+    if held.kind == 'verified':
+        return DiagnosticEngineState(held.diagnostic, verified_pid, (
+            'The engine is held because the catalogue could not be opened.',
+            'Normal store identity, projects, workers and engine version are unavailable.',
+        ), RestoreNotChecked())
+    if held.kind not in ('absent', 'stale_safe'):
+        return _ordinary('not answering', 'The engine for the held store is not answering.')
+
+    def observe(*, lookup, retry_pointer=False):
+        path = None
+        identity_ok = False
+        identity_fault = None
+        if lookup:
+            try:
+                store_id = store_layout.read_store_id(root)
+            except (store_layout.LayoutFault, sqlite3.DatabaseError, errors.EngineError) as error:
+                identity_fault = error
+            else:
+                identity_ok = True
+                try:
+                    path = lifecycle_paths.ready_file_path(store_id, platform=sys.platform,
+                                                           environ=os.environ, home=os.path.expanduser('~'))
+                except (ValueError, OSError):
+                    return _unavailable()
+                try:
+                    ready = api_client.read_ready_file(path)
+                except api_client.LocalRefusal:
+                    pass
+                else:
+                    if ready.store_id == store_id and _pid(ready.pid):
+                        return _observe_ready(ready, path, probe, socket_deadline())
+
+        try:
+            with lock(root, 'adt engine status'):
+                return _locked_observation(root, path, identity_ok, identity_fault)
+        except store_cli.StoreBusy as busy:
+            if retry_pointer:
+                try:
+                    disappeared = lifecycle_paths.read_held_locator(root) is None
+                except (lifecycle_paths.HeldMetadataUnavailable, OSError, ValueError, RuntimeError):
+                    disappeared = False
+                if disappeared:
+                    return observe(lookup=True)
+            return _busy(busy.record, path)
+        except (store_layout.LayoutFault, OSError):
+            return _unavailable(path=path, why='identity_unavailable' if identity_fault is not None else 'unavailable',
+                                line=_identity_line(root, identity_fault) if identity_fault is not None else None)
+
+    return observe(lookup=held.kind == 'absent', retry_pointer=held.kind == 'stale_safe')
+
+
+def _observe_ready(ready, path, probe, deadline):
+    result = (probe(ready, deadline=deadline) if time.monotonic() < deadline
+              else ProbeResult('timeout', None, None))
+    if result.outcome == 'timeout':
+        return _ordinary('not answering', f'The engine (process {ready.pid}) is not answering.',
+                         pid=ready.pid, path=path)
+    if result.outcome != 'answered' or not _text(result.build_id) or not _HEX64.fullmatch(result.build_id):
+        return _unavailable(path=path)
+    try:
+        causes, projects = _running_fields(result.status, ready.pid)
+    except (TypeError, ValueError):
+        return _unavailable(path=path)
+    line = f'The engine is running (process {ready.pid}).'
+    if causes:
+        line += f' The store is held: {", ".join(causes)}.'
+    return _ordinary('running', line, pid=ready.pid, path=path, build=result.build_id,
+                     store='held' if causes else 'serving', causes=causes, projects=projects)
