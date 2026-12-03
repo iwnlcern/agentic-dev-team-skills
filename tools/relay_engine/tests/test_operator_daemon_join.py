@@ -21,7 +21,7 @@ import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from relay_engine import (
     api_client, api_operator_bridge, api_service, jcs, lifecycle_paths, queries, store_layout, submit,
@@ -2372,6 +2372,202 @@ class IsolatedParentTests(unittest.TestCase):
             for fd in pair:
                 with self.assertRaises(OSError):
                     os.fstat(fd)
+
+    @contextmanager
+    def _g12_client(self, ready, expected_instance):
+        registry, digest = api_client._registry_and_digest()
+        with closing(network.socket(network.AF_UNIX, network.SOCK_STREAM)) as sock:
+            sock.settimeout(5)
+            sock.connect(ready.socket)
+            client = api_client.ApiClient(sock, registry, digest)
+            reply = client._discover(ready, instance=expected_instance, deadline=time.monotonic() + 5)
+            yield client, reply
+
+    def _g12_cleanup(self, ready, child):
+        self.assertEqual(child.wait(timeout=5), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(child.pid, 0)
+        self.assertFalse(Path(ready.path).exists())
+        self.assertFalse(Path(ready.socket).exists())
+        self.assertFalse(Path(ready.path).parent.exists())
+
+    def _g12_second_root(self, first_ready, first_lock):
+        other = self.base / 'other'
+        tools = Path(api_client.__file__).resolve().parents[1]
+        # Use an independent owner so each direct child retains its own signal handler.
+        program = r"""
+import subprocess, sys
+from pathlib import Path
+from relay_engine import owner_start
+root, project, adt = sys.argv[1:]
+def launch(command, **options):
+    return subprocess.Popen([sys.executable, adt, *command], **options)
+sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_name='Other',
+                                 launch=launch, show=lambda line: print(line, flush=True)))
+"""
+        env = dict(os.environ, PYTHONPATH=str(tools))
+        owner = self.track(subprocess.Popen(
+            [sys.executable, '-B', '-c', program, str(other), P, str(tools / 'adt')],
+            env=env, stdout=subprocess.PIPE))
+        try:
+            self.assertTrue(select.select([owner.stdout], [], [], 15)[0], 'other ready timed out')
+            ready = api_client.read_ready_file(os.fsdecode(owner.stdout.readline().strip()))
+            self.assertNotEqual(ready.socket, first_ready.socket)
+            self.assertNotEqual(ready.store_id, first_ready.store_id)
+            self.assertNotEqual(store_layout._inode((other / store_layout._INCUMBENT_LOCK).stat()), first_lock)
+            with self._g12_client(ready, None) as (_, reply):
+                self.assertEqual(reply['store_kind'], 'isolated')
+            with self._g12_client(first_ready, None) as (_, reply):
+                self.assertEqual(reply['store_kind'], 'isolated')
+        finally:
+            if owner.poll() is None:
+                owner.send_signal(signal.SIGTERM)
+            owner.communicate(timeout=15)
+        self.assertEqual(owner.returncode, 0)
+
+    def test_original_child_stop_and_reacquire(self):
+        keys = {}
+        fixture = service_fixture.admitted_store_fixture(
+            self.root, P, project_name='Selected',
+            seed=lambda root: service_fixture.seed_service_store(root, keys, itertools.count(1)))
+        frame = store_layout._encode_idle_receipt(*fixture.receipt)
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=fixture.idle.lock) as guard:
+            guard.verify_idle(*fixture.receipt)
+            self.parent._retain_selected_receipt(self.root, P, frame,
+                                                 check_idle=lambda: guard._current(fixture.idle))
+        key = api_client.SeatKey(**keys['planner'])
+        observe = self.parent._observe_isolated
+        sightings = []
+
+        def witnessed(*args, **kwargs):
+            witness = observe(*args, **kwargs)
+            sightings.append(witness)
+            return witness
+
+        def exercise(line):
+            if Path(line).name != 'ready.json':
+                return
+            ready = api_client.read_ready_file(line)
+            self.ready.append(ready)
+            expected = UUID(sightings[-1].owner.epoch).hex
+            with self._g12_client(ready, expected) as (client, reply):
+                self.assertEqual(reply['runtime_instance_id'], expected)
+                identified = client.identify(key)
+                self.assertIsInstance(identified, dict)
+                session = client.sign_in(key, 'codex', 'g12-fixture', str(uuid4()))
+                self.assertIsInstance(session, dict)
+                result = client.call('relay.submit', {
+                    'draft_base64': base64.b64encode(draft(to='platform.implementer')).decode(),
+                    'submission_key': str(uuid4()),
+                })
+                self.assertIsInstance(result, dict)
+                self.assertIn('relay_id', result)
+            with self.assertRaisesRegex(self.parent.StartupRefused, '^receipt-unproved$') as blocked:
+                self.run_parent(initialize=False, launch=lambda *_a, **_kw: self.fail('second launch'))
+            self.assertIsInstance(blocked.exception.__cause__, store_layout.LayoutFault)
+            self.assertEqual(blocked.exception.__cause__.cause, 'store-locked')
+            try:
+                self._g12_second_root(ready, fixture.idle.lock)
+            finally:
+                next(child for child in self.children if child.pid == ready.pid).send_signal(signal.SIGTERM)
+
+        with patch.object(self.parent, '_observe_isolated', side_effect=witnessed):
+            self.assertEqual(self.run_parent(initialize=False, show=exercise), 0)
+            original = self.ready[0]
+            child = next(child for child in self.children if child.pid == original.pid)
+            self._g12_cleanup(original, child)
+            lock_path = self.root / store_layout._INCUMBENT_LOCK
+            script = """
+import fcntl, json, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    st = os.fstat(fd)
+    print(json.dumps([st.st_dev, st.st_ino]))
+finally:
+    os.close(fd)
+"""
+            observed = subprocess.check_output([sys.executable, '-c', script, str(lock_path)], timeout=5)
+            self.assertEqual(tuple(json.loads(observed)), fixture.idle.lock)
+            old = UUID(sightings[0].owner.epoch).hex
+
+            def successor(line):
+                if Path(line).name != 'ready.json':
+                    return
+                ready = api_client.read_ready_file(line)
+                self.assertEqual(ready.store_id, original.store_id)
+                new = UUID(sightings[-1].owner.epoch).hex
+                self.assertNotEqual(new, old)
+                with self._g12_client(ready, new) as (_, reply):
+                    self.assertEqual(reply['runtime_instance_id'], new)
+                with self.assertRaisesRegex(api_client.EndpointUnavailable, 'endpoint_mismatch'):
+                    with self._g12_client(ready, old):
+                        self.fail('old tuple was admitted')
+                self.stop_when_ready(line)
+
+            self.assertEqual(self.run_parent(initialize=False, show=successor), 0)
+            self._g12_cleanup(self.ready[-1], self.children[-1])
+            print(json.dumps({'g12_stop_witness': {
+                'original_pid': original.pid, 'original_instance': old,
+                'successor_pid': self.ready[-1].pid, 'successor_instance': UUID(sightings[-1].owner.epoch).hex,
+                'native_exit': child.returncode, 'signal': 'SIGTERM',
+                'original_lock': fixture.idle.lock, 'reacquired_lock': json.loads(observed),
+                'ready': original.path, 'endpoint': original.socket, 'runtime_disposition': 'removed',
+                'same_root_refused': True, 'simultaneous_distinct_root': True,
+            }}, sort_keys=True), flush=True)
+
+    def test_early_signal_and_failed_stop_controls(self):
+        read_ready = self.parent._isolated_ready_path
+
+        def request_before_ready(*args):
+            signal.raise_signal(signal.SIGTERM)
+            return read_ready(*args)
+
+        def early_launch(_argv, **kwargs):
+            script = 'import time; time.sleep(20)'
+            return self.track(subprocess.Popen([sys.executable, '-c', script], **kwargs))
+
+        with (patch.object(self.parent, '_isolated_ready_path', side_effect=request_before_ready),
+              patch.object(self.parent, '_observe_isolated', side_effect=AssertionError('unexpected handshake'))):
+            with self.assertRaisesRegex(self.parent.StartupRefused, '^retirement-incomplete$') as early:
+                self.run_parent(launch=early_launch)
+        early_detail = early.exception.detail
+        self.assertEqual(early_detail['inner_reason'], 'startup-stopped')
+        self.assertEqual(early_detail['child_exit_status'], -signal.SIGTERM)
+        self.assertEqual(early_detail['retirement_bytes'], b'')
+        self.assertNotIn('ready_path', early_detail)
+        lock = store_layout._inode((self.root / store_layout._INCUMBENT_LOCK).stat())
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=lock):
+            self.assertFalse((self.root / lifecycle_paths._LIVE_LOCATOR).exists())
+
+        def kill_after_witness(line):
+            if Path(line).name == 'ready.json':
+                ready = api_client.read_ready_file(line)
+                self.ready.append(ready)
+                self.children[-1].kill()
+
+        with self.assertRaisesRegex(self.parent.StartupRefused, '^retirement-incomplete$') as stopped:
+            self.run_parent(initialize=False, show=kill_after_witness)
+        failed = stopped.exception.detail
+        self.assertEqual((failed['branch'], failed['child_exit_status']),
+                         ('child-nonzero-exit', -signal.SIGKILL))
+        self.assertEqual(failed['retirement_bytes'], b'')
+        ready = self.ready[-1]
+        self.assertEqual(failed['ready_path'], ready.path)
+        self.assertEqual(failed['witness'].idle[1], lock)
+        self.assertEqual(failed['witness'].owner.pid, ready.pid)
+        # Unclean loss leaves the owned runtime members. This is not graceful cleanup.
+        self.assertTrue(Path(ready.path).is_file())
+        self.assertTrue(Path(ready.socket).is_socket())
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=lock):
+            self.assertEqual(self.children[-1].returncode, -signal.SIGKILL)
+        print(json.dumps({'g12_incomplete_stop_witness': {
+            'early': {'classification': early.exception.reason, 'native_exit': early_detail['child_exit_status'],
+                      'inner_reason': early_detail['inner_reason'], 'endpoint': 'unpublished'},
+            'forced': {'classification': stopped.exception.reason, 'native_exit': failed['child_exit_status'],
+                       'branch': failed['branch'], 'holder': ready.pid, 'lock': lock,
+                       'ready': ready.path, 'endpoint': ready.socket, 'runtime_disposition': 'retained'},
+        }}, sort_keys=True), flush=True)
 
     def test_witness_comes_from_the_live_child(self):
         from dataclasses import replace

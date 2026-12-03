@@ -481,6 +481,64 @@ class OwnerStartTests(unittest.TestCase):
             self.base / 'store', STORE, PROJECT, project_name='Example', initialize=True, bridge_port=0)
         self.owner = self.startup.NativeIdentity.current()
 
+    def test_isolated_runner_scrubs_environment(self):
+        repo = Path(__file__).resolve().parents[3]
+        runner = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'))
+        caller = {'GIT_DIR': '/unused', 'GIT_INDEX_FILE': '/unused-index',
+                  'ADT_READY_FILE': '/unused-ready', 'ADT_KEY_FILE': '/unused-key',
+                  'ADT_SESSION_ID': 'unused', 'ADT_PRIVATE_OLD': 'unused',
+                  'ADT_PRIVATE_IDLE_FD': '9999', 'TMPDIR': '/unused-tmp'}
+        supplied = dict(caller, ADT_PRIVATE_IDLE_FD='11', ADT_PRIVATE_RETIREMENT_FD='12')
+        interpreter = str(Path(sys.executable).absolute())
+        with tempfile.TemporaryDirectory(dir=self.base) as temporary:
+            workspace = Path(temporary)
+            argv = ['--candidate', str(repo), '--head', 'a' * 40, '--interpreter', interpreter,
+                    '--workspace', str(workspace), '--root', str(workspace / 'isolated'),
+                    '--project', PROJECT, '--initialize', '--project-name', 'Fixture']
+            def invoke(_root, _project, *, launch, **_):
+                launch(['engine', 'serve'], env=supplied, pass_fds=(11, 12),
+                       stdout=13, start_new_session=True)
+                return 0
+            evidence = io.StringIO()
+            with (patch.dict(os.environ, caller),
+                  patch.object(self.startup, 'run_isolated', side_effect=invoke),
+                  patch.object(subprocess, 'check_output', return_value='a' * 40 + chr(10)) as head,
+                  patch.object(subprocess, 'Popen') as spawn,
+                  redirect_stderr(evidence)):
+                self.assertEqual(runner['main'](argv), 0)
+            git_env = head.call_args.kwargs['env']
+            kwargs = spawn.call_args.kwargs
+            child_env = kwargs['env']
+            for name in caller.keys() - {'TMPDIR', 'ADT_PRIVATE_IDLE_FD'}:
+                self.assertNotIn(name, child_env)
+                self.assertNotIn(name, git_env)
+            self.assertNotIn('ADT_PRIVATE_IDLE_FD', git_env)
+            self.assertEqual({name: value for name, value in child_env.items()
+                              if name.startswith('ADT_PRIVATE_')},
+                             {'ADT_PRIVATE_IDLE_FD': '11', 'ADT_PRIVATE_RETIREMENT_FD': '12'})
+            self.assertEqual(kwargs['pass_fds'], (11, 12))
+            self.assertEqual(kwargs['stdout'], 13)
+            self.assertEqual(spawn.call_args.args[0],
+                             [interpreter, str(repo / 'tools' / 'adt'), 'engine', 'serve'])
+            scratch = Path(child_env['TMPDIR'])
+            self.assertEqual(scratch.parent, workspace)
+            self.assertNotEqual(str(scratch), caller['TMPDIR'])
+            self.assertIn(str(scratch), evidence.getvalue())
+            self.assertTrue((workspace / '.adt-owner' / 'receipts').is_dir())
+
+    def test_isolated_runner_not_shipped(self):
+        from relay_engine import version
+        repo = Path(__file__).resolve().parents[3]
+        self.assertTrue((repo / 'tools' / 'isolated-start.py').is_file())
+        inventory = runpy.run_path(str(repo / 'tools' / 'generate-plugins.py'))
+        for paths in (inventory['TOOLS_SET'], inventory['ENGINE_SET'], version.ROSTER):
+            self.assertFalse(any(Path(path).name == 'isolated-start.py' for path in paths))
+        from relay_engine import adt_cli
+        cli = runpy.run_path(str(repo / 'tools' / 'adt'))
+        parser = adt_cli._parser((cli['_engine_owner_group'](),))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(['engine', 'isolated-start'])
+
     def sign(self, message):
         return subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', str(self.key),
                                '-n', 'adt-terminal-check-v1'], input=message, check=True,
