@@ -11,7 +11,10 @@ from pathlib import Path
 from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1]
-ROWS = ("R1", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12")
+ROWS = ("R1", "R3", "R4", "R5", "R7", "R8", "R9", "R10", "R11", "R12", "R14")
+RUN_TIME = "2026-12-03T08:00:00+00:00"
+R6_DEFERRAL = {"row": "R6", "disposition": "out of 3.0", "date": "2026-12-03",
+               "authority": "v3-run/SITREP-orchestrator-planner-20261113-230349.md item 1b"}
 
 
 class StageR(unittest.TestCase):
@@ -22,6 +25,7 @@ class StageR(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.environ = {"HOME": str(self.home)}
         self.enterContext(mock.patch.object(sys, "path", [str(TOOLS), *sys.path]))
+        self.enterContext(mock.patch.object(self.runner, "_now", return_value=RUN_TIME))
 
     def call(self, command, *args, name="out"):
         out = self.home / name
@@ -47,6 +51,7 @@ class StageR(unittest.TestCase):
                 self.assertEqual(row["steps"], [])
         frank = next(row for row in result["rows"] if row["row"] == "R5")
         self.assertIn("Frank runner path and flags", frank["held"])
+        self.assertNotIn("deferrals", result)
 
     def report(self, out):
         files = list(out.glob("*.json"))
@@ -56,7 +61,7 @@ class StageR(unittest.TestCase):
     def test_aliases_and_named_selection(self):
         for command, selection, names in (
             ("consumers", (), ("R1", "R3", "R4")),
-            ("docs", (), ("R6",)),
+            ("docs", (), ("R14",)),
             ("frank", (), ("R5",)),
             ("stage-r", ("--rows", "R8,R7"), ("R8", "R7")),
         ):
@@ -64,6 +69,26 @@ class StageR(unittest.TestCase):
                 code, out, _ = self.call(command, *selection, name=command)
                 self.assertEqual(code, 3)
                 self.assertEqual(tuple(row["row"] for row in self.report(out)["rows"]), names)
+
+    def test_docs_reports_r14_gates_and_one_dated_r6_deferral(self):
+        code, out, _ = self.call("docs")
+        self.assertEqual(code, 3)
+        report = self.report(out)
+        self.assertEqual(report["deferrals"], [R6_DEFERRAL])
+        row, = report["rows"]
+        self.assertEqual((row["row"], row["outcome"], row["steps"]), ("R14", "held", []))
+        self.assertEqual(row["held"], [
+            "G12 isolated start (Packet A and first-project gate)",
+            "adt seat claim", "adt seat issue", "Adapter ringing doorbell (Task 7)",
+            "adt connect --list (Adapter Task 8)", "Kit shipped setup and delivery text (Units 3 and 4)",
+            "operator submit command and template answer",
+        ])
+
+    def test_explicit_r6_is_refused_without_creating_results(self):
+        code, out, errors = self.call("stage-r", "--rows", "R6")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown row 'R6'", errors)
+        self.assertFalse(out.exists())
 
     def test_unknown_row_is_a_usage_error_without_output(self):
         code, out, errors = self.call("stage-r", "--rows", "R1,UNKNOWN_CASE")
@@ -124,16 +149,22 @@ class StageR(unittest.TestCase):
                     events.append("row")
                     return rows.RowResult("R7", row_outcome, (), ("gate",) if row_outcome == "held" else ())
 
-                registry = (rows.Row("R7", (), run_row),)
+                def run_docs():
+                    events.append("R14")
+                    return rows.RowResult("R14", "pass", (), ())
+
+                registry = (rows.Row("R7", (), run_row), rows.Row("R14", (), run_docs))
                 with mock.patch.object(self.runner, "_run_host", side_effect=full):
                     with mock.patch.object(rows, "ROWS", registry):
                         code, out, _ = self.call("all", name=f"{failed_leg}-{row_outcome}")
                 self.assertEqual(code, expected)
-                self.assertEqual(events, ["full", "row"])
+                self.assertEqual(events, ["full", "row", "R14"])
                 result = self.report(out)
                 self.assertEqual(result["legs"], legs)
                 self.assertEqual(result["exit"], expected)
                 self.assertEqual(result["rows"][0]["outcome"], row_outcome)
+                self.assertEqual([row["row"] for row in result["rows"]], ["R7", "R14"])
+                self.assertEqual(result["deferrals"], [R6_DEFERRAL])
 
     def test_full_preflight_refusal_keeps_both_legs_not_run(self):
         pin = "sha256:" + "b" * 64
@@ -155,6 +186,22 @@ class StageR(unittest.TestCase):
         self.assertNotIn("Frank runner path and flags", row["held"])
         self.assertEqual(row["held"], ["R5 isolated Frank check (Task 10)"])
         self.assertEqual(row["steps"], [])
+
+    def test_harness_handoff_is_only_r4s_and_requires_all_three_inputs(self):
+        gate = "Harness copied workspace, r17 seam manifest and named mismatch witness"
+        inputs = ("--harness-workspace", "/fixture/workspace", "--harness-manifest", "/fixture/r17.json",
+                  "--harness-mismatch-witness", "version_or_schema")
+        for n, (args, missing) in enumerate((((), True), (inputs[:-2], True), (inputs, False))):
+            with self.subTest(args=args), mock.patch.object(self.runner, "_run_host") as full:
+                code, out, _ = self.call("consumers", *args, name=f"handoff-{n}")
+                self.assertEqual(code, 3)
+                full.assert_not_called()
+                result = {row["row"]: row for row in self.report(out)["rows"]}
+                self.assertTrue(all(row["outcome"] == "held" and not row["steps"] for row in result.values()))
+                self.assertNotIn(gate, result["R1"]["held"])
+                self.assertNotIn(gate, result["R3"]["held"])
+                self.assertEqual(gate in result["R4"]["held"], missing)
+                self.assertIn("R4 harness manifest refusal (Task 8)", result["R4"]["held"])
 
     def test_missing_gate_never_calls_row_callback(self):
         from release_stage_r import rows

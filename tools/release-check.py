@@ -1463,7 +1463,7 @@ def _parse_image_id(value):
     return value
 
 
-STAGE_R_SELECTIONS = {"consumers": "R1,R3,R4", "docs": "R6", "frank": "R5", "all": "all"}
+STAGE_R_SELECTIONS = {"consumers": "R1,R3,R4", "docs": "R14", "frank": "R5", "all": "all"}
 
 
 def _run_stage_r(args, parser, repo, environ, exclusions, history):
@@ -1481,6 +1481,7 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         except FileExistsError as error:
             raise SetupError(f"--out {out} exists; choose a new directory") from error
 
+        run_date = _now()[:10]
         legs = {}
         full_failed = False
         if args.command == "all":
@@ -1497,13 +1498,20 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
             legs = {leg: legs.get(leg, {"exit": None, "results": None}) for leg in ("mac", "linux")}
             full_failed = full_exit != 0 or any(value["exit"] != 0 for value in legs.values())
 
-        present = ()
+        present = set()
         if getattr(args, "frank_runner", None) and args.frank_arg:
-            present = (rows.FRANK_HANDOFF,)
+            present.add(rows.FRANK_HANDOFF)
+        if all(getattr(args, key, None) for key in ("harness_workspace", "harness_manifest",
+                                                    "harness_mismatch_witness")):
+            present.add(rows.HARNESS_HANDOFF)
         results = rows.run_rows(selected, present)
         status = rows.exit_status(results, full_failed=full_failed)
         report = {"command": args.command, "commit": _commit(repo), "exit": status,
                   "rows": [dataclasses.asdict(result) for result in results]}
+        if args.command in ("docs", "all"):
+            # A deferral is not a row outcome and cannot affect the exit.
+            report["deferrals"] = [{"row": "R6", "disposition": "out of 3.0", "date": run_date,
+                                    "authority": rows.R6_DEFERRAL_AUTHORITY}]
         if args.command == "all":
             report["full_exit"] = full_exit
             report["legs"] = legs
@@ -1539,6 +1547,10 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
         if name in ("stage-r", "frank", "all"):
             subcommand.add_argument("--frank-runner", type=Path, help="Frank runner from the external handoff")
             subcommand.add_argument("--frank-arg", action="append", help="repeat for each handoff argument")
+        if name in ("stage-r", "consumers", "all"):
+            subcommand.add_argument("--harness-workspace", type=Path, help="copied Harness workspace")
+            subcommand.add_argument("--harness-manifest", type=Path, help="Harness r17 seam manifest")
+            subcommand.add_argument("--harness-mismatch-witness", help="named version or schema mismatch witness")
         if name == "all":
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
     batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
