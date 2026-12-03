@@ -271,16 +271,20 @@ Status fields also escape terminal controls and non-ASCII characters.
 
 A window is the agent process the seat runs in.
 On Claude Code the window is discovered from the caller's ancestry and its Claude Code host records, `~/.claude/sessions/<pid>.json`.
+On macOS and Linux, if an ancestor's host record matches its pid but not its start, the walk stops there and accepts that ancestor only if a same-host window record exists under its exact derived key.
+On macOS, without that record, `adt connect` reports the mismatch and asks you to restart this Claude Code session, then run `adt connect`.
 The structural fallback uses the first non-shell ancestor above the nearest run of shells when there is no host-record candidate.
 On Linux the key is `cc-<pid>-l<ticks>-<boot-id>`, using kernel start ticks rather than a wall-clock start.
 An already-connected Linux window survives a clock step by its exact stable key, never by an old Linux key.
 On Linux, if the system clock changes after a Claude Code session starts and before it connects, `adt connect` asks you to restart that session; restart it, then run `adt connect`.
+On a Linux host whose `/proc/stat` gives no boot time, every window not yet connected gets the restart text, and restarting does not help; no such host is known.
 After installing 3.0, restart each running Claude Code session on macOS and Linux so every window runs the new doorbell.
 On Linux, then run `adt connect` once in each session.
 On macOS a valid key remains `cc-<pid>-<seconds>`, and on Codex the window remains `CODEX_THREAD_ID`.
 `ADT_HOST` names the host; otherwise `CODEX_THREAD_ID` selects Codex, because a Codex environment can inherit `CLAUDE_CODE_SESSION_ID`.
 A doorbell with no candidate keys on its session, but one with an unresolved candidate records `window-identity-unreadable` and does not start.
 Every doorbell acquires the 2.9.7-compatible per-session `<session>.leader` lock without waiting before it attempts the window lock.
+During the upgrade only, a 2.9.7 `status` or readiness call briefly takes the session lock, so a 3.0 doorbell starting at that moment stands aside until the session's next arm.
 An extra doorbell that cannot acquire either lock exits 0 with no output and leaves the current owner alone.
 `window=` in the status line names the window key, and `doorbell=` names the running doorbell's own kit version and the first eight hex digits of its `relay-monitor.py` sha256, taken from the doorbell's record rather than from the process running `status`.
 

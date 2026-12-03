@@ -174,6 +174,49 @@ class HostKeyTests(unittest.TestCase):
 
         self.assert_caller_key(macos, f"cc-12-{window.lstart_epoch(BEFORE)}")
 
+    @contextlib.contextmanager
+    def macos_rule4(self, *, inner_start=AFTER):
+        isdir = os.path.isdir
+        rows = {pid: (row[0], row[1], BEFORE) for pid, row in self.rows.items()}
+        self.record(12, inner_start)
+        self.record(14, BEFORE)
+        outer = self.write(f"cc-14-{window.lstart_epoch(BEFORE)}", seat="outer")
+        with (
+            mock.patch.object(os.path, "isdir", side_effect=lambda p: p != "/proc/self" and isdir(p)),
+            mock.patch.object(window, "ps_process_table", side_effect=lambda pid, _: rows.get(pid)),
+            mock.patch.object(Path, "home", return_value=self.home),
+        ):
+            yield outer
+
+    def test_macos_stale_inner_without_exact_record_refuses_outer(self):
+        with self.macos_rule4() as outer:
+            self.write(f"cc-12-{window.lstart_epoch(AFTER)}", seat="old-inner")
+            self.assertIsNone(self.resolved(), "resolver must not admit the outer window after an inner mismatch")
+            found = self.identity()
+            self.assertEqual(getattr(found, "reason", None), "start-mismatch")
+            self.assertNotEqual(getattr(found, "key", None), outer.window_key)
+
+    def test_macos_stale_inner_with_exact_record_keeps_inner(self):
+        with self.macos_rule4():
+            key = f"cc-12-{window.lstart_epoch(BEFORE)}"
+            record = self.write(key, seat="inner")
+            self.assertEqual(getattr(self.identity(), "key", None), key,
+                             "the exact inner record must keep the walk from selecting the outer key")
+            result = self.resolved()
+            self.assertEqual(getattr(result, "key_path", None), record.key_path)
+
+    def test_macos_same_second_keeps_identical_key(self):
+        with self.macos_rule4(inner_start=BEFORE.replace("Nov ", "Nov  ")):
+            self.assertEqual(getattr(self.identity(), "key", None), f"cc-12-{window.lstart_epoch(BEFORE)}")
+
+    def test_macos_connect_refusal_does_not_blame_the_clock(self):
+        with self.macos_rule4():
+            rc, message = self.connect_refusal()
+        self.assertEqual(message,
+                         "adt connect: this window's start time no longer matches its Claude Code record; "
+                         "restart this Claude Code session, then run adt connect")
+        self.assertNotEqual(rc, 0)
+
     def test_inner_miss_stops_and_cannot_read_outer_seat(self):
         with self.proc():
             self.clock += 7

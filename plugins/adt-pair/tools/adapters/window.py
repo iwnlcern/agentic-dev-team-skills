@@ -319,26 +319,18 @@ def window_identity(
             continue
         if _same_instant(str(record.get("procStart", "")), lstart):
             return _claude_window(proc, lstart, row, "host-record")
-        if isinstance(row, LinuxProcessRow):
-            candidate = _claude_window(proc, lstart, row, "host-record")
-            if isinstance(candidate, Unresolved):
-                return candidate
-            if __package__:
-                from . import window_record
-            else:
-                import window_record
-            existing = window_record.read(candidate.key, home=home)
-            if existing is not None and existing.host == candidate.host:
-                return candidate
-            return Unresolved("start-mismatch")
-        if not lstart:
-            return Unresolved("identity-unreadable")
-        # An unparseable macOS start is not evidence to walk past this host.
-        try:
-            lstart_epoch(lstart)
-        except (ValueError, TypeError, AttributeError):
-            return Unresolved("identity-unreadable")
-        # A macOS host record for a stale process retains the legacy behavior.
+        # A mismatched host record must not lend the caller an outer window's seat.
+        candidate = _claude_window(proc, lstart, row, "host-record")
+        if isinstance(candidate, Unresolved):
+            return candidate
+        if __package__:
+            from . import window_record
+        else:
+            import window_record
+        existing = window_record.read(candidate.key, home=home)
+        if existing is not None and existing.host == candidate.host:
+            return candidate
+        return Unresolved("start-mismatch")
     first_shell = next((i for i, (_, name, _, _) in enumerate(chain) if _is_shell(name)), None)
     if first_shell is None:
         return None
