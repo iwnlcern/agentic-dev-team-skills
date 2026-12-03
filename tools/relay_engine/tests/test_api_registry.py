@@ -36,6 +36,16 @@ class TestSliceBRules(unittest.TestCase):
         with self.assertRaises(r.RegistryCompileError):
             self.compile(replace(graph, operations=(replace(op, principal='unknown'),)))
 
+    def test_delivery_operations_metadata(self):
+        from relay_engine.api_platform import build_platform
+        registry = build_platform().registry
+        for name in ('delivery.wait', 'delivery.claim', 'delivery.list'):
+            with self.subTest(name=name):
+                op = registry.operation(name)
+                self.assertIsNotNone(op)
+                self.assertEqual((op.principal, op.effect, op.retry, op.browser_get),
+                                 ('seat_session', 'delivery_state', 'read_repeat', 'none'))
+
     def test_identify_metadata(self):
         from relay_engine.api_platform import build_platform
         op = build_platform().registry.operation('seat.identify')

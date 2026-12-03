@@ -367,6 +367,15 @@ class SubmitService:
         self.context = context
 
     def run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
+        from relay_engine.delivery_state import notify_admitted
+
+        result = self._run(args, binding)
+        if not isinstance(result, ComponentRefusal):
+            # The writer has finished the admission (or matched its durable receipt).
+            notify_admitted(self.context.port.store_id(), binding.project_id)
+        return result
+
+    def _run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
         try:
             port, sender = self.context.port, binding.project_id
             data = base64.b64decode(args['draft_base64'], validate=True)

@@ -1,0 +1,185 @@
+"""Delivery operations on the project named by a captured seat binding."""
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from relay_engine import delivery_state
+from relay_engine.api_protocol import ComponentRefusal, SeatBinding
+
+if TYPE_CHECKING:
+    from relay_engine.api_writer import StorePort
+
+
+_NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+_INVALID_ARGS = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
+
+
+class DeliveryBindingRefused(Exception):
+    """A binding failure whose reason belongs to the delivery catalogue."""
+
+
+def _exists(conn, statement, args):
+    with closing(conn.execute(statement, args)) as cursor:
+        return cursor.fetchone() is not None
+
+
+def delivery_binding(conn, captured: SeatBinding) -> SeatBinding:
+    from relay_engine.api_sessions import BindingNotCurrent, current_binding
+
+    try:
+        current = current_binding(conn, captured.session_id)
+    except BindingNotCurrent as refusal:
+        reason = refusal.reason
+        if reason == 'seat_stood_down' and _exists(
+                conn, 'SELECT 1 FROM team_instances WHERE id=? AND closed_at IS NOT NULL',
+                (captured.team_instance_id,)):
+            reason = 'team_closed'
+        elif reason == 'session_not_current' and _exists(
+                conn, 'SELECT 1 FROM seat_sessions WHERE seat_id=? AND ended_at IS NULL AND id<>?',
+                (captured.seat_id, captured.session_id)):
+            reason = 'session_replaced'
+        raise DeliveryBindingRefused(reason) from None
+    if current != captured:
+        raise DeliveryBindingRefused('session_not_current')
+    return current
+
+
+@dataclass(frozen=True)
+class DeliveryPort:
+    store: StorePort
+    state: delivery_state.DeliveryState
+    project_id: str
+    clock: Callable[[], int]
+
+    def take(self, binding, relay, holder, kind, connection):
+        self.state.take(self.project_id, delivery_state.Claim(
+            relay, binding.seat_id, binding.session_id, binding.generation,
+            holder, kind, connection, self.clock(), None))
+
+    def read_page(self, binding, holder, limit, after=None):
+        from relay_engine.queries import deliverable_page
+
+        def page(conn):
+            # Currency and the page share a snapshot, even on unbound readers.
+            own_snapshot = not conn.in_transaction
+            if own_snapshot:
+                conn.execute('BEGIN').close()
+            try:
+                current = delivery_binding(conn, binding)
+                exclude = self.state.excluded(self.project_id, current.seat_id,
+                                              current.session_id, current.generation, holder)
+                return deliverable_page(conn, current.seat_id, current.generation,
+                                        limit, after_handle=after, exclude=exclude)
+            finally:
+                if own_snapshot and conn.in_transaction:
+                    conn.execute('ROLLBACK').close()
+
+        return self.store.read(self.project_id, page)
+
+
+@dataclass(frozen=True)
+class DeliveryService:
+    store: StorePort
+    clock: Callable[[], int]
+
+    def scoped(self, binding: SeatBinding) -> DeliveryPort | None:
+        state = delivery_state.state_for(self.store.store_id())
+        if state is None:
+            return None
+        return DeliveryPort(self.store, state, binding.project_id, self.clock)
+
+
+def _row(value):
+    return {'relay_id': value.relay_id, 'sender': value.sender_address,
+            'subject': value.subject, 'reoffer': 'true' if value.reoffer else 'false'}
+
+
+def _claim(port, args, binding, connection):
+    if connection is None:
+        return _NOT_READY
+    port.take(binding, args['relay_id'], args['holder_id'], args['holder_kind'], connection)
+    return {'claimed': 'true'}
+
+
+def _list(port, args, binding, connection):
+    claim = args['claim'] == 'true'
+    holder, kind = args.get('holder_id'), args.get('holder_kind')
+    if claim and (holder is None or kind is None):
+        return _INVALID_ARGS
+    if claim and connection is None:
+        return _NOT_READY
+    page = port.read_page(binding, holder, int(args.get('limit', '20')))
+    rows = []
+    for value in page.rows:
+        if claim:
+            try:
+                port.take(binding, value.relay_id, holder, kind, connection)
+            except delivery_state.ClaimHeld:
+                continue
+        rows.append(_row(value))
+    return {'rows': rows, 'more': str(page.more)}
+
+
+def _wait(port, args, binding, _connection):
+    received = port.clock()
+    deadline = monotonic() + int(args['timeout_ms']) / 1000
+    instance = args['instance_id']
+    limit = int(args.get('limit', '20'))
+    after = int(args['after_handle']) if 'after_handle' in args else None
+    condition = port.state.condition(port.project_id)
+    first = True
+    # Read while holding the condition so an admission cannot slip between an
+    # empty read and parking. Producers notify after committing and dropping
+    # their store lock.
+    with condition:
+        while True:
+            page = port.read_page(binding, instance, limit, after)
+            if first:
+                port.state.beat(port.project_id, binding.session_id, instance, received)
+                first = False
+            remaining = deadline - monotonic()
+            if page.rows or remaining <= 0:
+                return {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
+                        'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
+                        'held': None if page.held is None else str(page.held)}
+            condition.wait(remaining)
+
+
+def _handle(operation, args, binding, platform, connection):
+    import sqlite3
+
+    from relay_engine.api_sessions import BindingUnavailable
+    from relay_engine.api_writer import WriterUnavailable
+
+    try:
+        port = platform.delivery.scoped(binding)
+        if port is None:
+            return _NOT_READY
+        return operation(port, args, binding, connection)
+    except DeliveryBindingRefused as refusal:
+        return ComponentRefusal('E_API_AUTH', str(refusal))
+    except delivery_state.ClaimHeld:
+        return ComponentRefusal('E_API_CONFLICT', 'claim_held')
+    except (BindingUnavailable, WriterUnavailable, sqlite3.Error):
+        return _NOT_READY
+
+
+def _handle_claim(args, binding, port, *, connection_id):
+    return _handle(_claim, args, binding, port, connection_id)
+
+
+def _handle_list(args, binding, port, *, connection_id):
+    return _handle(_list, args, binding, port, connection_id)
+
+
+def _handle_wait(args, binding, port, *, connection_id):
+    return _handle(_wait, args, binding, port, connection_id)
+
+
+def delivery_handlers():
+    return {'delivery.claim': _handle_claim, 'delivery.list': _handle_list,
+            'delivery.wait': _handle_wait}

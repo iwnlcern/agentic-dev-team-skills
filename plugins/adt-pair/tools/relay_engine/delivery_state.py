@@ -141,7 +141,9 @@ class DeliveryState:
         with self._lock:
             record = self._reports.get((project_id, session_id))
             if record is not None and not record.ended and record.heard.current_instance == instance_id:
-                record.heard = replace(record.heard, last_beat_ms=at_ms)
+                last = record.heard.last_beat_ms
+                if last is None or at_ms > last:
+                    record.heard = replace(record.heard, last_beat_ms=at_ms)
 
     def heard(self, project_id: str, session_id: str) -> Heard:
         with self._lock:

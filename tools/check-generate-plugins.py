@@ -134,6 +134,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/api_client.py",
     "relay_engine/api_compose.py",
     "relay_engine/api_definitions.py",
+    "relay_engine/api_delivery.py",
     "relay_engine/api_keys.py",
     "relay_engine/api_operator_bridge.py",
     "relay_engine/api_platform.py",
