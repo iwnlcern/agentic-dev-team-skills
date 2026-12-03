@@ -1,6 +1,7 @@
 """Pure effect classification controls for the host guardrail."""
 
 import ast
+import inspect
 import json
 import os
 import shlex
@@ -953,3 +954,100 @@ class TestAnswerRouteRules(unittest.TestCase):
         self.assertEqual(table["refused_paths"],
                          ["frank operator key", "prompt-hook key", "other seat keys", "approval-seal folder"])
         self.assertEqual(table["design"], "DD-v3-authority-20261104-r22")
+
+
+class TestRefusedFolders(unittest.TestCase):
+    SEAL = "/h/seal"
+    OPERATOR = "/h/.adt/operator"
+    KEYS = "/h/.adt/projects/*/keys"
+    OWN = "/h/.adt/projects/P1/keys/S1"
+
+    @staticmethod
+    def classify(tool, inputs, paths=(), *, refused_folders=(), refused_folder_exceptions=(), **context):
+        # Exercise the old classifier on red-first bases without the new interface.
+        classify = g.classify_tool
+        if "refused_folders" in inspect.signature(classify).parameters:
+            context.update(refused_folders=refused_folders,
+                           refused_folder_exceptions=refused_folder_exceptions)
+        return classify(tool, inputs, paths, **context)
+
+    def assert_denied(self, result, folder):
+        self.assertIsNotNone(result, f"expected a key-file-read match for {folder}")
+        self.assertEqual((result.effect, result.path), ("key-file-read", folder))
+
+    def test_refused_folder_covers_inside(self):
+        for tool, fields, expected in (
+            ("Read", {"path": "/h/seal/projects/p/c.seal"}, self.SEAL),
+            ("Read", {"path": "/h/.adt/operator/k.key"}, self.OPERATOR),
+            ("Read", {"path": "/h/seal"}, self.SEAL),
+            ("Bash", {"command": "cat /h/seal/projects/p/c.seal"}, self.SEAL),
+            ("Grep", {"path": "/h/seal/projects", "output_mode": "content"}, self.SEAL),
+            ("Grep", {"path": "/h", "output_mode": "content"}, self.SEAL),
+        ):
+            with self.subTest(tool=tool, fields=fields):
+                self.assert_denied(self.classify(tool, fields, refused_folders=(self.SEAL, self.OPERATOR)), expected)
+        for tool, path in (("Read", "/h/sealed/x"), ("Read", "/h/.adt/operators/k"),
+                           ("Glob", "/h/seal"), ("Glob", "/h/seal/projects"),
+                           ("mcp__filesystem__list_directory", "/h")):
+            with self.subTest(tool=tool, path=path):
+                self.assertIsNone(self.classify(tool, {"path": path}, refused_folders=(self.SEAL, self.OPERATOR)))
+        self.assertIsNone(self.classify("Read", {"path": "/h/seal/x"}))
+        self.assertIsNone(self.classify("Bash", {"command": "cat /h"}, refused_folders=(self.SEAL,)))
+
+    def test_refused_folder_wildcard_and_exception(self):
+        roles = dict(refused_folders=(self.KEYS,), refused_folder_exceptions=(self.OWN,))
+        for tool, fields in (
+            ("Read", {"path": "/h/.adt/projects/P2/keys/S9/k.key"}),
+            ("Read", {"path": "/h/.adt/projects/P1/keys/S2/k.key"}),
+            ("Read", {"path": "/h/.adt/projects/P1/keys/S10/k.key"}),
+            ("Bash", {"command": "cat /h/.adt/projects/P2/keys/S9/k.key"}),
+            ("Grep", {"path": "/h/.adt/projects/P1/keys", "output_mode": "content"}),
+        ):
+            with self.subTest(tool=tool, fields=fields):
+                self.assert_denied(self.classify(tool, fields, **roles), self.KEYS)
+        self.assertIsNone(self.classify("Read", {"path": self.OWN + "/k.key"}, **roles))
+        self.assertIsNone(self.classify("Grep", {"path": self.OWN, "output_mode": "content"}, **roles))
+        self.assertIsNone(self.classify("Read", {"path": "/h/.adt/projects/P1/evidence/x"}, **roles))
+
+    def test_refused_folder_unresolved(self):
+        for path in ("~/x/seal/y", "~/x/SEAL/y"):
+            with self.subTest(path=path):
+                self.assert_denied(self.classify("Read", {"path": path}, refused_folders=(self.SEAL,)), self.SEAL)
+        self.assertIsNone(self.classify("Read", {"path": "~/x/seal/y"}, refused_folders=(self.SEAL,), home="/h"))
+
+    def test_refused_paths_unchanged(self):
+        classify = g.classify_tool
+        supports_folders = "refused_folders" in inspect.signature(classify).parameters
+
+        def with_empty_folders(*args, **options):
+            original = classify(*args, **options)
+            if supports_folders:
+                self.assertEqual(classify(*args, refused_folders=(), refused_folder_exceptions=(), **options),
+                                 original)
+            return original
+
+        with mock.patch.object(g, "classify_tool", side_effect=with_empty_folders):
+            TestGuardrail().test_key_file_read()
+            TestGuardrail().test_path_candidates_are_whole_values()
+            TestAnswerRouteRules().test_launch_page_role_refused()
+
+    def test_refused_folder_through_link(self):
+        target = self.OPERATOR + "/k.key"
+        aliases = {"/t/a/operator/k.key": target, "/t/parent/../k.key": target}
+        for path, fields in (("/t/a/operator/k.key", {}), ("parent/../k.key", {"cwd": "/t"})):
+            with self.subTest(path=path):
+                context = g.ClassifierContext(None, (), (), (), {}, lambda path: aliases.get(path, path))
+                self.assert_denied(self.classify("Read", {"path": path}, refused_folders=(self.OPERATOR,),
+                                                context=context, **fields), self.OPERATOR)
+                identity = g.ClassifierContext(None, (), (), (), {}, lambda path: path)
+                self.assertIsNone(self.classify("Read", {"path": path}, refused_folders=(self.OPERATOR,),
+                                                context=identity, **fields))
+
+    def test_refused_folder_case(self):
+        roles = dict(refused_folders=(self.OPERATOR, self.KEYS), refused_folder_exceptions=(self.OWN,))
+        for path, folder in (("/h/.ADT/operator/k", self.OPERATOR),
+                             ("/h/.adt/Projects/P2/KEYS/S9/k.key", self.KEYS),
+                             ("/h/.adt/projects/P1/keys/s1/k.key", self.KEYS)):
+            with self.subTest(path=path):
+                self.assert_denied(self.classify("Read", {"path": path}, **roles), folder)
+        self.assertIsNone(self.classify("Read", {"path": self.OWN + "/k.key"}, **roles))

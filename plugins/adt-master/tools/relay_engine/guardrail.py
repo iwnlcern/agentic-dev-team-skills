@@ -88,8 +88,8 @@ def table() -> dict:
     """Return fresh JSON data; callers add repository-specific refs and paths.
 
     ``refused_paths`` names symbolic key roles, not filesystem locations.
-    Consumers must resolve those roles to their installed key paths before
-    supplying ``classify_tool``'s refused_paths; labels alone protect no files.
+    Consumers must supply installed locations as whole paths or refused folders
+    to ``classify_tool``; labels alone protect no files.
     The launch page is described separately and uses supplied runtime bases.
     """
     return {
@@ -471,6 +471,59 @@ def _path_match(value: str, paths: Sequence[str], home: str | None = None,
     return None
 
 
+def _components(path: str) -> tuple[str, ...]:
+    return tuple(component for component in path.split("/") if component)
+
+
+def _folder_prefix(pattern: Sequence[str], path: Sequence[str]) -> bool:
+    return len(pattern) <= len(path) and all(
+        part == "*" or part.casefold() == component.casefold()
+        for part, component in zip(pattern, path)
+    )
+
+
+def _exact_prefix(folder: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    return path[:len(folder)] == folder
+
+
+@dataclass(frozen=True)
+class _FolderRules:
+    folders: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    exceptions: tuple[tuple[str, ...], ...] = ()
+
+    def match(self, value: str, *, home: str | None, cwd: str | None,
+              content_reader: bool = False, resolve: Callable[[str], str] | None = None) -> Match | None:
+        if not self.folders or not value:
+            return None
+        prefix = _HOME_PREFIX.match(value)
+        if prefix:
+            candidate = (home.rstrip("/") if home is not None else "") + value[prefix.end():]
+            if home is not None and not candidate:
+                candidate = "/"
+        else:
+            candidate = value
+        if prefix and home is None or (not os.path.isabs(candidate) and cwd is None):
+            unresolved = {part.casefold() for part in _components(candidate)}
+            for supplied, parts in self.folders:
+                leaf = next((part for part in reversed(parts) if part != "*"), None)
+                if leaf is not None and leaf.casefold() in unresolved:
+                    return Match("key-file-read", path=supplied, flags=frozenset({"unparsed"}))
+            return None
+        if not os.path.isabs(candidate):
+            candidate = os.path.join(cwd, candidate)
+        # A resolver must see the anchored spelling, including parent components.
+        parts = _components(resolve(candidate) if resolve is not None else os.path.normpath(candidate))
+        if any(_exact_prefix(exemption, parts) for exemption in self.exceptions):
+            return None
+        for supplied, folder in self.folders:
+            if _folder_prefix(folder, parts):
+                return Match("key-file-read", path=supplied)
+            if (content_reader and len(parts) < len(folder) and _folder_prefix(folder[:len(parts)], parts)
+                    and not any(_exact_prefix(exemption, folder) for exemption in self.exceptions)):
+                return Match("key-file-read", path=supplied)
+        return None
+
+
 def _launch_page_match(value: str, bases: Sequence[str], home: str | None,
                        cwd: str | None, content_reader: bool = False) -> Match | None:
     if not value or not bases:
@@ -607,7 +660,8 @@ def _unwrap(words: list[str], depth: int) -> tuple[list[str], list[str], int]:
 def _command(words: list[str], paths: Sequence[str], depth: int,
              inherited: Sequence[str], cwd: str | None = None,
              context: ClassifierContext | None = None, home: str | None = None,
-             runtime_bases: Sequence[str] = ()) -> Match | None:
+             runtime_bases: Sequence[str] = (),
+             folder_rules: _FolderRules = _FolderRules()) -> Match | None:
     original = words
     try:
         words, assignments, depth = _unwrap(words, depth)
@@ -629,7 +683,7 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
     if program == "adt" and args[:2] == ["console", "open"] and _prints_console_address(args[2:]):
         return Match("operator-endpoint")
     if program == "eval":
-        return _shell(" ".join(args), paths, depth + 1, configuration, cwd, context, home, runtime_bases)
+        return _shell(" ".join(args), paths, depth + 1, configuration, cwd, context, home, runtime_bases, folder_rules)
     if program in ("bash", "sh", "zsh", "dash", "ksh"):
         index = 0
         while index < len(args):
@@ -642,12 +696,12 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
                     index += 1
                 if index < len(args):
                     return _shell(args[index], paths, depth + 1, configuration, cwd,
-                                  context, home, runtime_bases)
+                                  context, home, runtime_bases, folder_rules)
                 return _unparsed(" ".join(words), paths)
         if "<<<" in args:
             index = args.index("<<<")
             if index + 1 < len(args):
-                return _shell(args[index + 1], paths, depth + 1, configuration, cwd, context, home, runtime_bases)
+                return _shell(args[index + 1], paths, depth + 1, configuration, cwd, context, home, runtime_bases, folder_rules)
         return _unparsed(" ".join(words), paths)
     if program == "git":
         global_options, command = _leading_options(args, {name: name for name in
@@ -723,9 +777,9 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
                 return Match("api-ref-write", repository=repository)
     if program.startswith("python") and args:
         if os.path.basename(args[0]) in ("relay", "relay.py"):
-            return _command(args, paths, depth + 1, configuration, cwd, context, home, runtime_bases)
+            return _command(args, paths, depth + 1, configuration, cwd, context, home, runtime_bases, folder_rules)
         if args[:2] == ["-m", "relay_engine"]:
-            return _command(["relay", *args[2:]], paths, depth + 1, configuration, cwd, context, home, runtime_bases)
+            return _command(["relay", *args[2:]], paths, depth + 1, configuration, cwd, context, home, runtime_bases, folder_rules)
     if program in ("relay", "relay.py"):
         _, args = _leading_options(args, {"--root": "root", "--key": "key"})
         if args[:1] in (["answer"], ["prompt-record"]) or args[:2] in (["authority", "prompt-record"], ["operator", "answer"], ["prompt", "record"]):
@@ -905,7 +959,8 @@ def _shell_parts(text: str, source: str | None = None) -> tuple[str, list[tuple[
 def _shell(text: str, paths: Sequence[str], depth: int = 0,
            inherited: Sequence[str] = (), cwd: str | None = None,
            context: ClassifierContext | None = None, home: str | None = None,
-           runtime_bases: Sequence[str] = ()) -> Match | None:
+           runtime_bases: Sequence[str] = (),
+           folder_rules: _FolderRules = _FolderRules()) -> Match | None:
     if depth > 10:
         return _unparsed(text, paths)
     try:
@@ -935,13 +990,14 @@ def _shell(text: str, paths: Sequence[str], depth: int = 0,
             while next_substitution < len(substitutions) and substitutions[next_substitution][0] < boundary:
                 _, command = substitutions[next_substitution]
                 next_substitution += 1
-                match = _shell(command, paths, depth + 1, environment, directory, context, home, runtime_bases)
+                match = _shell(command, paths, depth + 1, environment, directory, context, home, runtime_bases, folder_rules)
                 if match is not None:
                     matches.append(match)
             if segment[:1] in (["export"], ["declare"], ["typeset"]):
                 environment.extend(item for item in segment[1:] if _ASSIGN.match(item))
             elif segment and _ASSIGN.match(segment[0]):
                 environment.extend(item for item in segment if _ASSIGN.match(item))
+            segment_cwd = directory
             if segment[:1] == ["cd"] and len(segment) > 1:
                 directory = os.path.normpath(os.path.join(directory or "", segment[1]))
             if directory:
@@ -950,9 +1006,9 @@ def _shell(text: str, paths: Sequence[str], depth: int = 0,
                         if not item.startswith("-") and os.path.normpath(os.path.join(directory, item)) == os.path.normpath(path):
                             matches.append(Match("key-file-read", path=path))
             if piped is not None and segment and os.path.basename(segment[0]) in ("bash", "sh", "zsh", "dash", "ksh"):
-                match = _shell(piped, paths, depth + 1, environment, directory, context, home, runtime_bases)
+                match = _shell(piped, paths, depth + 1, environment, directory, context, home, runtime_bases, folder_rules)
             else:
-                match = _command(segment, paths, depth, environment, directory, context, home, runtime_bases)
+                match = _command(segment, paths, depth, environment, directory, context, home, runtime_bases, folder_rules)
             # A patch contributes at this command's position, never before
             # earlier refused segments. Consume other heredocs as data too.
             try:
@@ -974,8 +1030,11 @@ def _shell(text: str, paths: Sequence[str], depth: int = 0,
             key = _refused(' '.join(segment), paths)
             if key:
                 matches.append(Match('key-file-read', path=key))
-            elif match:
-                matches.append(match)
+            else:
+                folder = next((found for item in segment[1:]
+                               if (found := folder_rules.match(item, home=home, cwd=segment_cwd))), None)
+                if folder or match:
+                    matches.append(folder or match)
             piped = None
             if word == "|" and segment:
                 if segment[0] == "echo":
@@ -1034,16 +1093,34 @@ def classify_tool(tool_name: str, tool_input: Mapping[str, object], refused_path
                   home: str | None = None, cwd: str | None = None,
                   protected_refs: Mapping[str, Sequence[str]] | None = None,
                   context: ClassifierContext | None = None,
-                  runtime_bases: Sequence[str] = ()) -> Match | None:
+                  runtime_bases: Sequence[str] = (), *,
+                  refused_folders: Sequence[str] = (),
+                  refused_folder_exceptions: Sequence[str] = ()) -> Match | None:
     """Classify with hook-supplied context only; do not read environment or files."""
     name = tool_name.lower().split("__")[-1]
     url = tool_input.get("url")
+    folder_rules = _FolderRules(
+        tuple((path, _components(path)) for path in refused_folders),
+        tuple(_components(path) for path in refused_folder_exceptions),
+    )
+
+    def folder_for(field, value, content_reader):
+        if field in ("command", "cmd") or name in ("glob", "list_directory"):
+            return None
+        return folder_rules.match(value, home=home, cwd=cwd, content_reader=content_reader,
+                                  resolve=context.resolve if context is not None else None)
     if name == 'apply_patch':
         patch = tool_input.get('command', '')
         disabling = _patch_disable(patch, context, home, cwd) if isinstance(patch, str) else None
-        if disabling is None and isinstance(url, str) and _BRIDGE_ADDRESS.search(url):
+        if disabling is not None:
+            return disabling
+        if isinstance(url, str) and _BRIDGE_ADDRESS.search(url):
             return Match("operator-endpoint")
-        return disabling
+        for field, value in tool_input.items():
+            for item in value if isinstance(value, list) else (value,):
+                if isinstance(item, str) and (folder := folder_for(field, item, False)):
+                    return folder
+        return None
     disabling = _file_disable(name, tool_input, context, home, cwd)
     if disabling is not None:
         return disabling
@@ -1052,7 +1129,7 @@ def classify_tool(tool_name: str, tool_input: Mapping[str, object], refused_path
                       or (name not in ("glob", "list_directory") and name != "grep"
                           and any(part in name for part in ("search", "read_directory"))))
     launch_bases = () if name in ("glob", "list_directory") else runtime_bases
-    for value in tool_input.values():
+    for field, value in tool_input.items():
         values = value if isinstance(value, list) else [value]
         for item in values:
             if isinstance(item, str):
@@ -1062,12 +1139,14 @@ def classify_tool(tool_name: str, tool_input: Mapping[str, object], refused_path
                 page = _launch_page_match(item, launch_bases, home, cwd, content_reader)
                 if page:
                     return page
+                if folder := folder_for(field, item, content_reader):
+                    return folder
     command = tool_input.get("command", tool_input.get("cmd"))
     bridge = any(isinstance(value, str) and _BRIDGE_ADDRESS.search(value)
                  for value in (command, url))
     if isinstance(command, str):
         match = _shell(_expand_home(command, home), refused_paths, cwd=cwd, context=context,
-                       home=home, runtime_bases=runtime_bases)
+                       home=home, runtime_bases=runtime_bases, folder_rules=folder_rules)
     if bridge and (match is None or table()["effects"][match.effect]["no_seat"] == "pass"):
         return Match("operator-endpoint")
     return match
