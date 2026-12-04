@@ -1539,11 +1539,42 @@ class ProjectWriterFixture(unittest.TestCase):
 
 
 class CommandLifecycleTests(ProjectWriterFixture):
+    def test_record_lifecycle_act_locks_its_store(self):
+        from relay_engine import store_backup
+
+        entered_turn = threading.Event()
+        finish_turn = threading.Event()
+        record_stop = store_layout.record_stop
+
+        def pause_in_turn(*args, **kwargs):
+            entered_turn.set()
+            self.assertTrue(finish_turn.wait(5), 'competitor did not finish')
+            return record_stop(*args, **kwargs)
+
+        emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
+            fake_adt = Path(home) / '.adt'
+            fake_adt.mkdir()
+            with mock.patch.object(store_layout, 'record_stop', side_effect=pause_in_turn):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    act = executor.submit(
+                        api_writer.record_lifecycle_act, self.root, kind='isolated',
+                        runtime_instance_id='command-store-lock', act='stop', scope='store',
+                        project_id=None, by=self.principal, emit_answer=emit)
+                    try:
+                        self.assertTrue(entered_turn.wait(5), 'offline turn did not start')
+                        with self.assertRaises(store_backup.JobsBusy):
+                            with store_backup.jobs_lock(self.root, wait_s=0.2):
+                                pass
+                    finally:
+                        finish_turn.set()
+                    self.assertEqual(act.result(timeout=5), 'stopped')
+            self.assertEqual(list(fake_adt.iterdir()), [])
+        emit.assert_not_called()
+
     def test_record_lifecycle_act_answers(self):
         emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
-            lock_dir = Path(home) / '.adt'
-            lock_dir.mkdir()
 
             def act(action, *, scope='store', project=None):
                 try:
@@ -1552,10 +1583,8 @@ class CommandLifecycleTests(ProjectWriterFixture):
                         act=action, scope=scope, project_id=project, by=self.principal,
                         emit_answer=emit)
                 finally:
-                    lock_path = lock_dir / 'jobs.lock'
-                    if lock_path.exists():
-                        with lock_path.open('rb') as lock:
-                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    with (self.root / 'jobs.lock').open('rb') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
             self.assertEqual(act('stop'), 'stopped')
             self.assertEqual(act('stop'), 'already_stopped')
@@ -1586,8 +1615,6 @@ class CommandLifecycleTests(ProjectWriterFixture):
 
         emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
-            lock_dir = Path(home) / '.adt'
-            lock_dir.mkdir()
             prior_threads = set(threading.enumerate())
 
             def act(action, project=None):
@@ -1597,7 +1624,7 @@ class CommandLifecycleTests(ProjectWriterFixture):
                         act=action, scope='store', project_id=project,
                         by=self.principal, emit_answer=emit)
                 finally:
-                    with (lock_dir / 'jobs.lock').open('rb') as lock:
+                    with (self.root / 'jobs.lock').open('rb') as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.assertFalse(any(t.name == 'store-writer' for t in
                                          set(threading.enumerate()) - prior_threads))
@@ -1626,6 +1653,9 @@ class CommandLifecycleTests(ProjectWriterFixture):
             emit.assert_not_called()
 
     def test_record_lifecycle_act_stuck_worker_exits(self):
+        import selectors
+
+        marker = b's21-stuck-worker-ready'
         script = '''
 import os
 from pathlib import Path
@@ -1635,6 +1665,7 @@ import threading
 from relay_engine import api_writer, strings
 
 api_writer.StoreWriter._close_files = lambda self: threading.Event().wait()
+print('s21-stuck-worker-ready', file=sys.stderr, flush=True)
 api_writer.record_lifecycle_act(
     Path(sys.argv[1]), kind='isolated', runtime_instance_id='s21-hard-exit',
     act='stop', scope='project', project_id=sys.argv[2], by='operator',
@@ -1642,12 +1673,56 @@ api_writer.record_lifecycle_act(
                                              key='subject', value=answer))
 os._exit(99)
 '''
+
+        def run_until_exit(argv, env, stdout, *, full_pipe):
+            launched = time.monotonic()
+            with subprocess.Popen(argv, env=env, stdout=stdout,
+                                  stderr=subprocess.PIPE) as proc:
+                before_marker = bytearray()
+
+                def stop_child(reason):
+                    proc.kill()
+                    _, tail = proc.communicate()
+                    self.fail(f'{reason}: {bytes(before_marker) + tail!r}')
+
+                try:
+                    with selectors.DefaultSelector() as watch:
+                        watch.register(proc.stderr, selectors.EVENT_READ)
+                        ready_deadline = launched + 60
+                        while marker not in before_marker.split(b'\n')[:-1]:
+                            remaining = ready_deadline - time.monotonic()
+                            if remaining <= 0 or not watch.select(remaining):
+                                stop_child('child readiness timed out')
+                            data = os.read(proc.stderr.fileno(), 4096)
+                            if not data:
+                                stop_child('child stderr closed before readiness')
+                            before_marker.extend(data)
+                    ready = time.monotonic()
+                    if ready > ready_deadline:
+                        stop_child('child readiness timed out')
+                    exit_deadline = ready + 5
+                    try:
+                        output, tail = proc.communicate(timeout=max(0, exit_deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        stop_child('child exit timed out')
+                    finished = time.monotonic()
+                    diagnostic = bytes(before_marker) + tail
+                    self.assertLessEqual(finished, exit_deadline, diagnostic)
+                    if os.environ.get('RELAY_S21_WITNESS_TIMING') == '1':
+                        print(f'S21_TIMING full_pipe={full_pipe} '
+                              f'launch_to_marker_s={ready - launched:.6f} '
+                              f'marker_to_exit_s={finished - ready:.6f}', flush=True)
+                    self.assertEqual(proc.returncode, 75, diagnostic)
+                    return output, diagnostic
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
         for full_pipe, project in ((False, P), (True, Q)):
             with self.subTest(full_pipe=full_pipe), tempfile.TemporaryDirectory() as home:
                 if project == Q:
                     self.make_ledger(Q)
-                lock_dir = Path(home) / '.adt'
-                lock_dir.mkdir()
                 argv = [sys.executable, '-c', script, str(self.root), project]
                 env = dict(os.environ, HOME=home)
                 if full_pipe:
@@ -1661,17 +1736,16 @@ os._exit(99)
                                 except BlockingIOError:
                                     break
                         os.set_blocking(write_fd, True)
-                        run = subprocess.run(argv, env=env, stdout=write_fd,
-                                             stderr=subprocess.PIPE, timeout=3)
+                        run_until_exit(argv, env, write_fd, full_pipe=True)
                         self.assertTrue(os.get_blocking(write_fd))
                     finally:
                         os.close(write_fd)
                         os.close(read_fd)
                 else:
-                    run = subprocess.run(argv, env=env, capture_output=True, timeout=3)
-                    self.assertEqual(run.stdout, b'subject: stopped\n', run.stderr)
-                self.assertEqual(run.returncode, 75, run.stderr)
-                with (lock_dir / 'jobs.lock').open('rb') as lock:
+                    output, diagnostic = run_until_exit(
+                        argv, env, subprocess.PIPE, full_pipe=False)
+                    self.assertEqual(output, b'subject: stopped\n', diagnostic)
+                with (self.root / 'jobs.lock').open('rb') as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_stop_record_lines_preserve_unknown_outcome(self):
