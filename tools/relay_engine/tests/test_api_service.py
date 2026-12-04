@@ -584,7 +584,7 @@ class ApiServiceTests(unittest.TestCase):
         from relay_engine.api_submit import ServiceContext
 
         self.assertEqual([field.name for field in dataclasses.fields(ServiceContext)],
-                         ['port', 'clock', 'store_root'])
+                         ['port', 'clock', 'store_root', 'delivery_store_id'])
         module_dir = Path(self.m.__file__).parent
         offenders = []
         for path in sorted(module_dir.glob('api_*.py')):
