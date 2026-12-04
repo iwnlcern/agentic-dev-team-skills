@@ -11,14 +11,19 @@ leaves the job running to its own outcome without telling that caller.
 A same-key retry reconciles through the session receipt in that case.
 """
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+import json
 import os
 import queue
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 
@@ -36,6 +41,117 @@ class JobOutcome:
     indeterminate: bool = False
     fault: str | None = None
     records: object | None = None
+
+
+@dataclass(frozen=True)
+class AbandonedWork:
+    kind: Literal['job', 'stop_void', 'read']
+    form: Literal['worker', 'declared', 'callee', 'read']
+    job_id: str
+    project_ids: tuple[str, ...]
+    files: tuple[str, ...]
+    outcome: Literal['not_committed', 'not_yet_known', 'read_left_running']
+
+
+@dataclass(frozen=True)
+class StopRecord:
+    runtime_instance_id: str
+    written_at: str
+    abandoned: tuple[AbandonedWork, ...]
+
+
+@dataclass(frozen=True)
+class StopReport:
+    abandoned: tuple[AbandonedWork, ...]
+    record: StopRecord | None
+    record_path: str | None
+    record_error: str | None
+
+
+def read_stop_records(root) -> tuple[StopRecord, ...]:
+    records = []
+    for path in sorted((Path(root) / 'writer').glob('stop-*.json')):
+        try:
+            record = _read_stop_record(path)
+        except FileNotFoundError:
+            # A successful start may retire the file after the directory scan.
+            continue
+        records.append(record)
+    return tuple(records)
+
+
+def _read_stop_record(path: Path) -> StopRecord:
+    payload = json.loads(path.read_bytes())
+    items = tuple(AbandonedWork(item['kind'], item['form'], item['job_id'],
+                                tuple(item['project_ids']), tuple(item['files']),
+                                item['outcome']) for item in payload['abandoned'])
+    return StopRecord(payload['runtime_instance_id'], payload['written_at'], items)
+
+
+def _write_stop_record(path: Path, record: StopRecord) -> None:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.stop-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(asdict(record), stream, ensure_ascii=False)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def _stop_record_text(value: str) -> str:
+    return value.replace('\r', r'\r').replace('\n', r'\n')
+
+
+def _stop_record_header_fields(record: StopRecord) -> dict[str, str]:
+    return {
+        'runtime_instance_id': _stop_record_text(record.runtime_instance_id),
+        'written_at': _stop_record_text(record.written_at),
+    }
+
+
+def _stop_record_item_fields(item: AbandonedWork) -> dict[str, str]:
+    return {
+        'kind': item.kind,
+        'form': item.form,
+        'job_id': _stop_record_text(item.job_id),
+        'projects': _stop_record_text(', '.join(item.project_ids) or '-'),
+        'files': _stop_record_text(', '.join(item.files) or '-'),
+    }
+
+
+def _stop_record_item_line(item: AbandonedWork, write_line):
+    fields = _stop_record_item_fields(item)
+    if item.outcome == 'not_committed':
+        return write_line('store-stop-record-item-not-committed', **fields)
+    if item.outcome == 'not_yet_known':
+        return write_line('store-stop-record-item-not-yet-known', **fields)
+    if item.outcome == 'read_left_running':
+        return write_line('store-stop-record-item-read-left-running', **fields)
+    raise ValueError('unknown stop record outcome')
+
+
+def stop_record_lines(record: StopRecord) -> tuple[str, ...]:
+    """Render one header and one line per item, preserving uncertain outcomes."""
+    header = strings.render('store-stop-record-header', **_stop_record_header_fields(record))
+    items = (_stop_record_item_line(item, strings.render) for item in record.abandoned)
+    return (header, *items)
+
+
+def emit_stop_record_lines(record: StopRecord) -> None:
+    """Emit the same record lines, in order, flushing each to stderr."""
+    strings.emit('stderr', 'store-stop-record-header', **_stop_record_header_fields(record))
+    emit_line = partial(strings.emit, 'stderr')
+    for item in record.abandoned:
+        _stop_record_item_line(item, emit_line)
 
 
 def _sender_in_transaction(conn: sqlite3.Connection) -> bool:
@@ -550,6 +666,8 @@ class _Request:
     join_slot: _JoinSlot | None = None
     join_error: BaseException | None = None
     join_serve: bool = False
+    stop_id: str | None = None
+    receiver_project: str | None = None
 
 
 def _unavailable(reason, cause):
@@ -561,8 +679,10 @@ def _unavailable(reason, cause):
 class StoreWriter:
     def __init__(self, root: str | os.PathLike, *, runtime_instance_id: str,
                  phase_hook: Callable[[str], None] | None = None,
-                 hooks: WriterHooks | None = None):
+                 hooks: WriterHooks | None = None,
+                 kind: Literal['production', 'isolated'] | None = None):
         self._root = root
+        self._kind = kind
         self._runtime_instance_id = runtime_instance_id
         self._active_project = None
         self._phase_hook = phase_hook
@@ -580,6 +700,11 @@ class StoreWriter:
         self._checkpoint_only = False
         self._checkpoint_reentry = False
         self._readers = {}
+        self._reader_work: dict[object, AbandonedWork] = {}
+        self._next_request_id = 0
+        self._abandoned_job: AbandonedWork | None = None
+        self._stop_report_lock = threading.Lock()
+        self._stop_report: StopReport | None = None
         self._failed_closes = []
         self._requests = {}
         self._active_request = None
@@ -588,6 +713,7 @@ class StoreWriter:
         self._worker = None
         self._closed = False
         self._served = set()
+        self._served_after_join = set()
         self._project_locks = {}
         self._project_admission = {}
         self._pending_project_start = set()
@@ -772,7 +898,7 @@ class StoreWriter:
         return self.read_catalogue(identity)
 
     @contextmanager
-    def _reader(self, open_connection, check):
+    def _reader(self, open_connection, check, label):
         reader = object()
         with self._changed:
             check()
@@ -788,6 +914,10 @@ class StoreWriter:
                 raise
             with self._changed:
                 self._readers[reader] = conn
+                self._reader_work[reader] = AbandonedWork(
+                    'read', 'read', self._allocate_request_id('read'),
+                    () if label == 'catalogue' else (label,),
+                    (str(self._file_path(label)),), 'read_left_running')
                 check()
             yield conn
         finally:
@@ -797,6 +927,7 @@ class StoreWriter:
             finally:
                 with self._changed:
                     del self._readers[reader]
+                    self._reader_work.pop(reader, None)
                     self._changed.notify_all()
 
     def read(self, project_id: str, fn: Callable[[sqlite3.Connection], T]) -> T:
@@ -825,7 +956,7 @@ class StoreWriter:
                     self._check_writer_admission(project_id)
             return store_layout.open_ledger_readonly(self._root, project_id)
 
-        with self._reader(open_connection, check) as conn:
+        with self._reader(open_connection, check, project_id) as conn:
             was_reading = getattr(self._local, 'reader', False)
             self._local.reader = True
             try:
@@ -870,7 +1001,7 @@ class StoreWriter:
             self._require_catalogue()
             self._check_binding('catalogue', binding)
 
-        with self._reader(open_connection, check) as conn:
+        with self._reader(open_connection, check, 'catalogue') as conn:
             self._local.active = True
             try:
                 return fn(conn)
@@ -953,6 +1084,7 @@ class StoreWriter:
             result = StartResult('held', ('ingest_fault',), _HeldPort(self))
         else:
             result = StartResult('serving', (), self)
+            self._retire_stop_records()
         with self._changed:
             if self._closed or self._admission_closed():
                 return
@@ -987,6 +1119,10 @@ class StoreWriter:
         if self._phase_hook is not None:
             self._phase_hook(phase)
 
+    def _allocate_request_id(self, kind):
+        self._next_request_id += 1
+        return f'{kind}-{self._next_request_id}'
+
     def _call(self, request):
         if self._nested():
             raise NestedWriterJob()
@@ -999,6 +1135,7 @@ class StoreWriter:
                     self._await_startup_join(project_id)
         self._local.active = True
         try:
+            job_id = getattr(request.job, 'job_id', None)
             with self._lock:
                 if request.join_token is None:
                     self._require_running()
@@ -1037,6 +1174,8 @@ class StoreWriter:
                     self._require_declared_bindings(request.bindings)
                 if request.join_token is None:
                     self._require_running()
+                fallback_id = self._allocate_request_id(request.kind)
+                request.stop_id = job_id if type(job_id) is str and job_id else fallback_id
                 self._requests[id(request)] = request
                 self._queue.put(request)
             try:
@@ -1251,6 +1390,7 @@ class StoreWriter:
             self._join_control('join_end', slot, error)
         else:
             self._join_control('join_end', slot, None, serve=True)
+            self._retire_stop_records()
 
     def _release_queued_join(self, slot, outcome=None):
         if self._join_slot.get(slot.project_id) is slot and slot.state == 'queued':
@@ -1349,6 +1489,7 @@ class StoreWriter:
             if can_serve and self._join_authorized(slot.token):
                 self._joining.pop(project)
                 self._served.add(project)
+                self._served_after_join.add(project)
                 del self._join_slot[project]
                 slot.ticket._resolve(JoinOutcome('served'))
                 return
@@ -1699,6 +1840,19 @@ class StoreWriter:
             uncertain = request.committing or request.kind == 'callee'
             fault = 'stop_commit_unknown' if uncertain else 'stop_unwritten'
             request.result = JobOutcome(False, None, uncertain, fault)
+            forms = {'job': 'worker', 'join_submit': 'worker', 'hold_release': 'worker',
+                     'declared': 'declared', 'transfer': 'declared', 'callee': 'callee'}
+            if self._abandoned_job is None and request.kind in forms:
+                labels = set(request.bindings)
+                if request.project_id is not None:
+                    labels.add(request.project_id)
+                if request.receiver_project is not None:
+                    labels.add(request.receiver_project)
+                self._abandoned_job = AbandonedWork(
+                    'job', forms[request.kind], request.stop_id,
+                    tuple(sorted(labels - {'catalogue'})),
+                    tuple(str(self._file_path(label)) for label in sorted(labels)),
+                    'not_yet_known' if uncertain else 'not_committed')
         else:
             request.error = WriterUnavailable('stopped')
         request.done.set()
@@ -1779,10 +1933,70 @@ class StoreWriter:
                                              and (self._close_complete or self._start_error is not None))
             if not (worker_ended and hook_ended and join_ended):
                 self._settle_missed_attempt = attempt
-            if self._settle_missed_attempt is attempt:
-                return False
-            self._changed.wait_for(lambda: not self._readers, max(0, attempt.work - time.monotonic()))
-            return not self._readers and not self._failed_closes
+            settled = False
+            if self._settle_missed_attempt is not attempt:
+                self._changed.wait_for(lambda: not self._readers,
+                                       max(0, attempt.work - time.monotonic()))
+                settled = not self._readers and not self._failed_closes
+        self.stop_report(attempt)
+        return settled
+
+    def stop_report(self, attempt) -> StopReport:
+        """Build once from the cutoff publication and readers still open."""
+        with self._stop_report_lock:
+            if self._stop_attempt() is not attempt or attempt is None:
+                return StopReport((), None, None, None)
+            if self._stop_report is None:
+                with self._lock:
+                    job = () if self._abandoned_job is None else (self._abandoned_job,)
+                    abandoned = job + tuple(self._reader_work.values())
+                self._stop_report = self._finish_stop_report(attempt, abandoned)
+            return self._stop_report
+
+    def _finish_stop_report(self, attempt, abandoned):
+        if not abandoned:
+            return StopReport((), None, None, None)
+        record = StopRecord(self._runtime_instance_id,
+                            datetime.now(timezone.utc).isoformat(timespec='seconds'),
+                            abandoned)
+        filename = f'stop-{record.runtime_instance_id}.json'
+        if Path(filename).name != filename:
+            return StopReport(abandoned, record, None, 'invalid runtime instance id')
+        path = Path(self._root) / 'writer' / filename
+        error = []
+
+        def write():
+            try:
+                _write_stop_record(path, record)
+            except Exception as failure:
+                error.append(str(failure))
+
+        worker = threading.Thread(target=write, name='store-stop-record', daemon=True)
+        worker.start()
+        deadline = getattr(attempt, 'diagnostic', attempt.work)
+        worker.join(max(0, deadline - time.monotonic()))
+        if worker.is_alive():
+            return StopReport(abandoned, record, None, 'timeout')
+        if error:
+            return StopReport(abandoned, record, None, error[0])
+        return StopReport(abandoned, record, str(path), None)
+
+    def _retire_stop_records(self):
+        with self._lock:
+            if self._startup_state is None or self._closed or self._admission_closed():
+                return
+            served = frozenset(self._served_after_join)
+        for path in (Path(self._root) / 'writer').glob('stop-*.json'):
+            if path.name == f'stop-{self._runtime_instance_id}.json':
+                continue
+            try:
+                record = _read_stop_record(path)
+                if path.name == f'stop-{record.runtime_instance_id}.json' and all(
+                        served.issuperset(item.project_ids) for item in record.abandoned):
+                    path.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError, KeyError):
+                # Leave unreadable, invalid or unremovable records for status.
+                continue
 
     def settle_private_io(self, deadline, *, checkpoint=False):
         with self._changed:
@@ -2518,6 +2732,7 @@ class StoreWriter:
                         binding = self._bindings[project]
                         self._check_binding(project, binding)
                         conn = request.receiver = binding.conn
+                    request.receiver_project = project
             except store_layout.LayoutFault as error:
                 reason = 'rollback_failed' if error.cause == 'close-unresolved' else 'layout_fault'
                 return ReceiverUnavailable(project, reason)
@@ -2550,6 +2765,7 @@ class StoreWriter:
                         request.transient = None
                     else:
                         request.receiver = None
+                    request.receiver_project = None
                     turn._reading = False
                     if callback_returned and self._stop_attempt() is not None:
                         raise WriterUnavailable('stopped')
@@ -2649,7 +2865,8 @@ class StoreWriter:
             identity = _identity(path)
             self._check_store_open()
             if self._store_guard is None:
-                conn = store_layout.open_catalogue(self._root)
+                conn = (store_layout.open_catalogue(self._root) if self._kind is None
+                        else store_layout.open_catalogue(self._root, kind=self._kind))
             else:
                 arm = self._store_arm
                 conn = store_layout._open_catalogue(self._root, None, admission=(arm.store, arm.project),
@@ -2761,3 +2978,92 @@ class StoreWriter:
             self._served.clear()
             self._bindings.clear()
             self._close_complete = True
+
+
+def _command_exit_unsettled(answer, emit_answer: Callable[[str], None]):
+    def emit():
+        try:
+            # The daemon cannot hold up the bounded exit, even on a full
+            # pipe. The caller owns the keyed answer and its emission.
+            emit_answer(answer)
+        except BaseException:
+            pass
+
+    try:
+        if answer is not None:
+            emission = threading.Thread(target=emit, name='store-command-answer', daemon=True)
+            emission.start()
+            emission.join(0.1)
+    finally:
+        os._exit(75)
+
+
+def record_lifecycle_act(
+        root, *, kind: Literal['production', 'isolated'], runtime_instance_id: str,
+        act: Literal['stop', 'start'], scope: Literal['store', 'project'],
+        project_id: str | None, by: str, emit_answer: Callable[[str], None],
+        ) -> Literal['stopped', 'already_stopped', 'not_recorded', 'started',
+                     'not_stopped', 'still_stopped', 'not_known']:
+    """Record an offline lifecycle act under the caller's existing Store lock."""
+    from relay_engine import store_backup
+
+    if act not in {'start', 'stop'}:
+        raise ValueError('unsupported lifecycle act')
+    record = store_layout.record_stop if act == 'stop' else store_layout.record_start
+    answer = None
+
+    def write(conns):
+        if (scope not in {'store', 'project'}
+                or (scope == 'store') != (project_id is None)):
+            raise sqlite3.IntegrityError('stop scope and project do not agree')
+        return JobOutcome(True, record(conns['catalogue'], scope, project_id, by=by))
+
+    def read_open(conns):
+        return any(row.scope == scope and row.project_id == project_id
+                   for row in store_layout.open_stops(conns['catalogue']))
+
+    with store_backup.jobs_lock(Path.home() / '.adt'):
+        writer = StoreWriter(root, kind=kind, runtime_instance_id=runtime_instance_id)
+        try:
+            try:
+                writer.start()
+            except (OSError, sqlite3.Error, store_layout.LayoutFault) as error:
+                raise WriterUnavailable('catalogue_unopenable') from error
+
+            try:
+                outcome = writer.submit_declared(DeclaredJob(store_steps.Declared('written', {}), write))
+            except sqlite3.IntegrityError as error:
+                if (act != 'stop'
+                        or getattr(error, 'sqlite_errorcode', None) != sqlite3.SQLITE_CONSTRAINT_UNIQUE
+                        or "index 'engine_stops_one_open'" not in str(error)):
+                    raise
+                answer = 'already_stopped'
+                return answer
+            except WriterUnavailable:
+                outcome = JobOutcome(False, None)
+
+            if outcome.commit and not outcome.indeterminate:
+                if act == 'stop':
+                    answer = 'stopped'
+                else:
+                    answer = 'started' if outcome.value is not None else 'not_stopped'
+            elif act == 'stop' and not outcome.indeterminate:
+                answer = 'not_recorded'
+            else:
+                try:
+                    open_row = writer.read_declared(store_steps.Declared('read', {}), read_open)
+                except (WriterUnavailable, OSError, sqlite3.Error, store_layout.LayoutFault):
+                    answer = 'not_known'
+                else:
+                    if act == 'stop':
+                        answer = 'stopped' if open_row else 'not_recorded'
+                    else:
+                        answer = 'still_stopped' if open_row else 'not_stopped'
+            return answer
+        finally:
+            try:
+                settled = writer.settle_private_io(time.monotonic() + 2)
+            except BaseException:
+                settled = False
+            if not settled:
+                _command_exit_unsettled(answer, emit_answer)

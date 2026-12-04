@@ -495,6 +495,13 @@ INVENTORY.update({
     'store-migration-undo-advice': 'You can undo this move with adt store migrate undo {job} until its first v3 write.',
     'store-jobs-busy': 'Another job is starting; try again.',
     'store-job-lock-error': "The store's job lock could not be taken ({error}). Nothing changed.",
+    'store-stop-record-header': 'Writer stop {runtime_instance_id} at {written_at}',
+    'store-stop-record-item-not-committed':
+        '{kind} {form} {job_id} projects={projects} files={files}: not committed',
+    'store-stop-record-item-not-yet-known':
+        '{kind} {form} {job_id} projects={projects} files={files}: outcome is read at the next start',
+    'store-stop-record-item-read-left-running':
+        '{kind} {form} {job_id} projects={projects} files={files}: read left running',
     'store-restore-open': ('Job {job}: this job is not finished: restart the engine to finish it, '
                            'or abandon it if it has stopped for you.'),
     'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
@@ -527,6 +534,24 @@ for _key in tuple(INVENTORY):
             _VALIDATORS[(_key, _field)] = _is_show_text
 for _pair in (('store-migration-report-line', 'line'), ('store-prompt', 'prompt')):
     _VALIDATORS[_pair] = lambda value: value == '' or _is_show_text(value)
+
+def _is_stop_record_field(value):
+    # Stop-record fields escape CR and LF before rendering. Preserve all
+    # other characters and empty fields as in the existing record format.
+    return isinstance(value, str) and '\r' not in value and '\n' not in value
+
+
+for _field in ('runtime_instance_id', 'written_at'):
+    _VALIDATORS[('store-stop-record-header', _field)] = _is_stop_record_field
+for _key in ('store-stop-record-item-not-committed',
+             'store-stop-record-item-not-yet-known',
+             'store-stop-record-item-read-left-running'):
+    for _field in ('job_id', 'projects', 'files'):
+        _VALIDATORS[(_key, _field)] = _is_stop_record_field
+    _VALIDATORS[(_key, 'kind')] = (
+        lambda value: isinstance(value, str) and value in {'job', 'stop_void', 'read'})
+    _VALIDATORS[(_key, 'form')] = (
+        lambda value: isinstance(value, str) and value in {'worker', 'declared', 'callee', 'read'})
 
 
 def render(key, /, **params):

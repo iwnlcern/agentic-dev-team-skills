@@ -71,9 +71,6 @@ DOCKER_STOP_MARGIN_SECONDS = 20
 # Each linux-leg container carries this label with the run's id (plan r4 T11).
 RUN_LABEL = "adt.release-check.run"
 CONTAINER_RECORD = "container.json"
-# History the tests read from pinned commits must resolve in the container (DD AC 14):
-# test_gate_review's PRE_B8_BASE.
-PINNED_HISTORY = ("2138c1c",)
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DOCKER_PLATFORMS = {"aarch64": "linux/arm64", "arm64": "linux/arm64",
                     "x86_64": "linux/amd64", "amd64": "linux/amd64"}
@@ -767,15 +764,16 @@ def _unittest_reason(log_path):
     return None
 
 
-def _pin_validator(environ):
+def _pin_validator(environ, *, child_env=None):
     """Resolve CLAUDE_BIN, else the first claude on PATH, to its real (versioned) path."""
     candidate = environ.get("CLAUDE_BIN") or shutil.which("claude", path=environ.get("PATH"))
     if not candidate:
         return None, None
     real = os.path.realpath(candidate)
     try:
+        options = {"env": child_env} if child_env is not None else {}
         version = subprocess.run([real, "--version"], capture_output=True, text=True,
-                                 stdin=subprocess.DEVNULL, timeout=60).stdout.strip()
+                                 stdin=subprocess.DEVNULL, timeout=60, **options).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         version = None
     return real, version
@@ -1272,7 +1270,7 @@ def docker_args(worktree, common_git_dir, out, image_id, expected_head, extra=()
     return args
 
 
-def write_container_plan(leg_dir, steps, leg, exclusions, history=PINNED_HISTORY, *,
+def write_container_plan(leg_dir, steps, leg, exclusions, history=(), *,
                          exact_exclusions=False):
     """The host's step selection, which the container runs as given, and the pinned history
     its preflight resolves."""
@@ -1364,7 +1362,7 @@ def _stop_container(docker, label, proc):
         subprocess.run([docker, "rm", "-f", *leftover], capture_output=True, stdin=subprocess.DEVNULL)
 
 
-def _run_linux_host(steps, args, repo, environ, exclusions, history=PINNED_HISTORY, *,
+def _run_linux_host(steps, args, repo, environ, exclusions, history=(), *,
                     exact_exclusions=False):
     leg_dir = Path(args.out) / "linux"
     leg_dir.mkdir(parents=True, exist_ok=True)
@@ -1518,7 +1516,7 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         return 2
 
 
-def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=PINNED_HISTORY):
+def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=()):
     environ = dict(os.environ if environ is None else environ)
     parser = argparse.ArgumentParser(prog="release-check.py", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1543,6 +1541,10 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=P
             subcommand.add_argument("--frank-arg", action="append", help="repeat for each handoff argument")
         if name == "all":
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
+    batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
+    batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report"))
+    batch.add_argument("--file", required=True, type=Path, help="pinned batch JSON file")
+    batch.add_argument("--out", required=True, type=Path, help="batch evidence directory under HOME")
     image = commands.add_parser("image", help="inspect or explicitly build the release check image")
     image_commands = image.add_subparsers(dest="image_command", required=True)
     image_commands.add_parser("show", help="resolve the tag and print its probe record")
@@ -1556,6 +1558,23 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=P
     if threading.current_thread() is threading.main_thread():
         previous = {sig: signal.signal(sig, _request_stop) for sig in STOP_SIGNALS}
     try:
+        if args.command == "batch":
+            import release_check_batch
+            # Dynamic test loaders need not register this module in sys.modules.
+            release = argparse.Namespace(_pin_validator=_pin_validator,
+                                         _docker_binary=_docker_binary,
+                                         stopped=STOP.is_set, steps=step_table, uncovered=uncovered,
+                                         selected_steps=_selected_steps, exclusions=exclusions)
+            aliases = {"admission": "host-image-admission", "mac": "mac-checks", "full": "full-ordinary"}
+            try:
+                if not _under_home(args.out, environ):
+                    raise release_check_batch.Refusal("batch output must be under HOME")
+                release_check_batch.Batch(release, repo, args.out, release_check_batch.read_json(args.file),
+                                          environ).run(aliases.get(args.stage, args.stage))
+            except (SetupError, Stopped, OSError, ValueError) as error:
+                print(f"release-check batch: {error}", file=sys.stderr)
+                return 2
+            return 0
         if args.command == "image":
             return _run_image_command(args, environ)
         if args.command == "stage-r" or args.command in STAGE_R_SELECTIONS:

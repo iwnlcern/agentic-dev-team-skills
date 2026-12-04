@@ -4,9 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
+import fcntl
 import os
 import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,7 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_writer, store_layout, store_steps, strings, submit, catalogue, restore_cancel
+from relay_engine import api_service, api_writer, store_layout, store_steps, strings, submit, catalogue, restore_cancel
 from relay_engine.tests.writer_support import serve_for_test
 
 
@@ -1534,6 +1536,513 @@ class ProjectWriterFixture(unittest.TestCase):
             return real_close(conn)
 
         return mock.patch.object(writer, '_close_handle', side_effect=close)
+
+
+class CommandLifecycleTests(ProjectWriterFixture):
+    def test_record_lifecycle_act_answers(self):
+        emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
+            lock_dir = Path(home) / '.adt'
+            lock_dir.mkdir()
+
+            def act(action, *, scope='store', project=None):
+                try:
+                    return api_writer.record_lifecycle_act(
+                        self.root, kind='isolated', runtime_instance_id='command-lifecycle',
+                        act=action, scope=scope, project_id=project, by=self.principal,
+                        emit_answer=emit)
+                finally:
+                    lock_path = lock_dir / 'jobs.lock'
+                    if lock_path.exists():
+                        with lock_path.open('rb') as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            self.assertEqual(act('stop'), 'stopped')
+            self.assertEqual(act('stop'), 'already_stopped')
+            with closing(store_layout.open_catalogue(self.root)) as conn:
+                rows = store_layout.open_stops(conn)
+                self.assertEqual([(r.scope, r.project_id, r.stopped_by) for r in rows],
+                                 [('store', None, self.principal)])
+                self.assertEqual([r.kind for r in store_layout.stop_events_after(conn, 0)],
+                                 ['stop'])
+            self.assertEqual(act('start'), 'started')
+            self.assertEqual(act('start'), 'not_stopped')
+            with self.assertRaises(sqlite3.IntegrityError):
+                act('stop', project=P)
+            self.assertEqual(act('stop', scope='project', project=P), 'stopped')
+            self.assertEqual(act('start', scope='project', project=P), 'started')
+            emit.assert_not_called()
+
+    def test_record_lifecycle_act_readback_and_cleanup(self):
+        path = store_layout.catalogue_path(self.root)
+        record_stop, record_start = store_layout.record_stop, store_layout.record_start
+
+        def ended_in_body(record):
+            def early_commit(conn, *args, **kwargs):
+                value = record(conn, *args, **kwargs)
+                conn.execute('COMMIT').close()
+                return value
+            return early_commit
+
+        emit = mock.Mock(side_effect=AssertionError('emitter is only for hard exit'))
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {'HOME': home}):
+            lock_dir = Path(home) / '.adt'
+            lock_dir.mkdir()
+            prior_threads = set(threading.enumerate())
+
+            def act(action, project=None):
+                try:
+                    return api_writer.record_lifecycle_act(
+                        self.root, kind='isolated', runtime_instance_id='command-readback',
+                        act=action, scope='store', project_id=project,
+                        by=self.principal, emit_answer=emit)
+                finally:
+                    with (lock_dir / 'jobs.lock').open('rb') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertFalse(any(t.name == 'store-writer' for t in
+                                         set(threading.enumerate()) - prior_threads))
+                    for suffix in ('-wal', '-shm'):
+                        self.assertFalse(path.with_name(path.name + suffix).exists())
+
+            with mock.patch.object(store_layout, 'record_stop', side_effect=ended_in_body(record_stop)):
+                self.assertEqual(act('stop'), 'stopped')
+            with mock.patch.object(store_layout, 'record_start', side_effect=ended_in_body(record_start)):
+                self.assertEqual(act('start'), 'not_stopped')
+            with mock.patch.object(store_layout, 'record_stop', side_effect=ended_in_body(record_stop)), \
+                 mock.patch.object(api_writer.StoreWriter, 'read_declared',
+                                   side_effect=api_writer.WriterUnavailable('catalogue_faulted')):
+                self.assertEqual(act('stop'), 'not_known')
+            with mock.patch.object(api_writer.StoreWriter, 'submit_declared',
+                                   return_value=api_writer.JobOutcome(False, None)):
+                self.assertEqual(act('stop'), 'not_recorded')
+                self.assertEqual(act('start'), 'still_stopped')
+            with self.assertRaises(sqlite3.IntegrityError):
+                act('stop', P)
+            path.unlink()
+            with self.assertRaises(api_writer.WriterUnavailable) as error:
+                act('stop')
+            self.assertEqual(error.exception.reason, 'catalogue_unopenable')
+            self.assertFalse(path.exists())
+            emit.assert_not_called()
+
+    def test_record_lifecycle_act_stuck_worker_exits(self):
+        script = '''
+import os
+from pathlib import Path
+import sys
+import threading
+
+from relay_engine import api_writer, strings
+
+api_writer.StoreWriter._close_files = lambda self: threading.Event().wait()
+api_writer.record_lifecycle_act(
+    Path(sys.argv[1]), kind='isolated', runtime_instance_id='s21-hard-exit',
+    act='stop', scope='project', project_id=sys.argv[2], by='operator',
+    emit_answer=lambda answer: strings.emit('stdout', 'adt-read-field',
+                                             key='subject', value=answer))
+os._exit(99)
+'''
+        for full_pipe, project in ((False, P), (True, Q)):
+            with self.subTest(full_pipe=full_pipe), tempfile.TemporaryDirectory() as home:
+                if project == Q:
+                    self.make_ledger(Q)
+                lock_dir = Path(home) / '.adt'
+                lock_dir.mkdir()
+                argv = [sys.executable, '-c', script, str(self.root), project]
+                env = dict(os.environ, HOME=home)
+                if full_pipe:
+                    read_fd, write_fd = os.pipe()
+                    try:
+                        os.set_blocking(write_fd, False)
+                        for size in (4096, 1):
+                            while True:
+                                try:
+                                    os.write(write_fd, b'x' * size)
+                                except BlockingIOError:
+                                    break
+                        os.set_blocking(write_fd, True)
+                        run = subprocess.run(argv, env=env, stdout=write_fd,
+                                             stderr=subprocess.PIPE, timeout=3)
+                        self.assertTrue(os.get_blocking(write_fd))
+                    finally:
+                        os.close(write_fd)
+                        os.close(read_fd)
+                else:
+                    run = subprocess.run(argv, env=env, capture_output=True, timeout=3)
+                    self.assertEqual(run.stdout, b'subject: stopped\n', run.stderr)
+                self.assertEqual(run.returncode, 75, run.stderr)
+                with (lock_dir / 'jobs.lock').open('rb') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_stop_record_lines_preserve_unknown_outcome(self):
+        record = api_writer.StopRecord('fixture-instance', '2026-12-01T02:00:00+00:00', (
+            api_writer.AbandonedWork('job', 'worker', 'known-id', (P,),
+                                     ('known.sqlite',), 'not_committed'),
+            api_writer.AbandonedWork('job', 'callee', 'unknown-id', (Q,),
+                                     ('unknown.sqlite',), 'not_yet_known'),
+        ))
+        header, known, unknown = api_writer.stop_record_lines(record)
+        for token in (record.runtime_instance_id, record.written_at):
+            self.assertIn(token, header)
+        for token in ('job', 'worker', 'known-id', P, 'known.sqlite', 'not committed'):
+            self.assertIn(token, known)
+        for token in ('job', 'callee', 'unknown-id', Q, 'unknown.sqlite', 'next start'):
+            self.assertIn(token, unknown)
+        self.assertNotIn('not committed', unknown)
+        for line in (header, known, unknown):
+            self.assertNotIn(chr(10), line)
+
+    def test_stop_record_lines_keyed(self):
+        record = api_writer.StopRecord('fixture\rinstance', '2026-12-01T02:00:00+00:00\n', (
+            api_writer.AbandonedWork('job', 'worker', 'j\r\n1', (P, Q),
+                                     ('one.sqlite', 'two\n.sqlite'), 'not_committed'),
+            api_writer.AbandonedWork('job', 'declared', 'j2', (), (), 'not_committed'),
+            api_writer.AbandonedWork('job', 'callee', 'j3', (Q,),
+                                     ('three.sqlite',), 'not_yet_known'),
+            api_writer.AbandonedWork('read', 'read', 'r1', (), (), 'read_left_running'),
+        ))
+        expected = (
+            r'Writer stop fixture\rinstance at 2026-12-01T02:00:00+00:00\n',
+            rf'job worker j\r\n1 projects={P}, {Q} files=one.sqlite, two\n.sqlite: not committed',
+            'job declared j2 projects=- files=-: not committed',
+            f'job callee j3 projects={Q} files=three.sqlite: outcome is read at the next start',
+            'read read r1 projects=- files=-: read left running',
+        )
+        self.assertEqual(api_writer.stop_record_lines(record), expected)
+        with StringIO() as stderr, redirect_stderr(stderr), \
+                mock.patch.object(stderr, 'flush', wraps=stderr.flush) as flush:
+            self.assertIsNone(api_writer.emit_stop_record_lines(record))
+            self.assertEqual(stderr.getvalue(), '\n'.join(expected) + '\n')
+            self.assertEqual(flush.call_count, len(expected))
+        for key, phrase in (
+                ('store-stop-record-item-not-committed', 'not committed'),
+                ('store-stop-record-item-not-yet-known', 'outcome is read at the next start'),
+                ('store-stop-record-item-read-left-running', 'read left running')):
+            with self.subTest(key=key):
+                self.assertIn(key, strings.INVENTORY)
+                self.assertTrue(strings.INVENTORY[key].endswith(': ' + phrase))
+                self.assertNotIn('{outcome}', strings.INVENTORY[key])
+        bad = api_writer.StopRecord(record.runtime_instance_id, record.written_at, (
+            api_writer.AbandonedWork('job', 'worker', 'j4', (), (), 'unknown'),
+        ))
+        with self.assertRaisesRegex(ValueError, 'unknown stop record outcome'):
+            api_writer.stop_record_lines(bad)
+        with StringIO() as stderr, redirect_stderr(stderr):
+            with self.assertRaisesRegex(ValueError, 'unknown stop record outcome'):
+                api_writer.emit_stop_record_lines(bad)
+            self.assertEqual(stderr.getvalue(), expected[0] + '\n')
+
+
+class StopRecordTests(ProjectWriterFixture):
+    def attempt(self, writer):
+        now = time.monotonic()
+        attempt = SimpleNamespace(active=now, work=now + 2, diagnostic=now + 3,
+                                  hard=now + 4)
+        writer.bind_service_owner(None, SimpleNamespace(attempt=attempt,
+                                                        admission_closed=True))
+        return attempt
+
+    def test_stop_report_empty_when_settled(self):
+        writer = self.writer()
+        attempt = self.attempt(writer)
+        self.assertTrue(writer.fence_for_stop(attempt))
+        self.assertTrue(writer.settle_service_stop(attempt))
+        self.assertEqual(writer.stop_report(attempt), api_writer.StopReport((), None, None, None))
+        self.assertEqual(tuple(api_writer.read_stop_records(self.root)), ())
+        self.assertEqual(list((self.root / 'writer').glob('stop-*.json')), [])
+
+    def test_stop_record_reader_only(self):
+        writer = self.writer()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        entered, release = threading.Event(), threading.Event()
+
+        def read(conn):
+            with closing(conn.execute('SELECT id FROM projects')) as rows:
+                project = rows.fetchone()[0]
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return project
+
+        with self.pool(1, release) as pool:
+            pending = pool.submit(writer.read, P, read)
+            self.assertTrue(entered.wait(2))
+            now = time.monotonic()
+            attempt = SimpleNamespace(active=now, work=now + 0.15,
+                                      diagnostic=now + 2, hard=now + 3)
+            epoch.attempt = attempt
+            epoch.admission_closed = True
+            self.assertTrue(writer.fence_for_stop(attempt))
+            self.assertFalse(writer.settle_service_stop(attempt))
+            self.assertFalse(pending.done())
+
+            report = writer.stop_report(attempt)
+            self.assertEqual(len(report.abandoned), 1)
+            item, = report.abandoned
+            self.assertEqual((item.kind, item.form, item.project_ids, item.outcome),
+                             ('read', 'read', (P,), 'read_left_running'))
+            self.assertEqual(item.files, (str(store_layout.ledger_path(self.root, P)),))
+            self.assertIsNone(report.record_error)
+            self.assertEqual(tuple(api_writer.read_stop_records(self.root)), (report.record,))
+            release.set()
+            self.assertEqual(pending.result(2), P)
+
+    def test_stop_record_worker_job_and_read(self):
+        writer = self.writer()
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        job_open, read_open, release = (threading.Event() for _ in range(3))
+
+        def wait(opened):
+            opened.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the turn')
+
+        def run(_):
+            wait(job_open)
+            return api_writer.JobOutcome(True, None)
+
+        job = self.job(run)
+        job.job_id = 'identified-job'
+        with self.pool(2, release) as pool:
+            read = pool.submit(writer.read, P, lambda _: wait(read_open))
+            self.assertTrue(read_open.wait(2))
+            pending = pool.submit(writer.submit, P, job)
+            self.assertTrue(job_open.wait(2))
+            attempt = api_service._StopAttempt(time.monotonic())
+            epoch.attempt = attempt
+            epoch.admission_closed = True
+            self.assertTrue(writer.fence_for_stop(attempt))
+            outcome = pending.result(1)
+            self.assertEqual(outcome.fault, 'stop_unwritten')
+            self.assertFalse(writer.settle_service_stop(attempt))
+            self.assertFalse(read.done())
+            report = writer.stop_report(attempt)
+            job_entry, read_entry = report.abandoned
+            self.assertEqual((job_entry.job_id, job_entry.form, job_entry.outcome),
+                             ('identified-job', 'worker', 'not_committed'))
+            self.assertEqual((read_entry.kind, read_entry.outcome), ('read', 'read_left_running'))
+            ledger = str(store_layout.ledger_path(self.root, P))
+            for item in report.abandoned:
+                self.assertEqual((item.project_ids, item.files), ((P,), (ledger,)))
+            self.assertEqual(api_writer.read_stop_records(self.root), (report.record,))
+            path = Path(report.record_path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_stop_record_forms_by_request_kind(self):
+        for kind, form, outcome in (('callee', 'callee', 'not_yet_known'),
+                                    ('transfer', 'declared', 'not_committed'),
+                                    ('join_submit', 'worker', 'not_committed')):
+            with self.subTest(kind=kind):
+                entered, release = threading.Event(), threading.Event()
+
+                def run(_):
+                    entered.set()
+                    if not release.wait(4):
+                        raise AssertionError('test did not release the turn')
+                    return api_writer.JobOutcome(False, None)
+
+                writer = api_writer.StoreWriter(self.root, runtime_instance_id=kind)
+                self.addCleanup(writer.close)
+                if kind == 'join_submit':
+                    writer.start(mode='service',
+                                 project_join=lambda port, project: port.submit(self.job(run, project)))
+                    self.assertEqual(writer.wait_started().state, 'serving')
+                else:
+                    writer.start()
+                    serve_for_test(writer, P)
+                with self.pool(1, release) as pool:
+                    if kind == 'join_submit':
+                        writer.join_project(P)
+                    elif kind == 'callee':
+                        pool.submit(writer.submit_callee, P, self.job(run))
+                    else:
+                        pool.submit(writer.submit_transfer, api_writer.TransferJob(P, run))
+                    self.assertTrue(entered.wait(2))
+                    attempt = self.attempt(writer)
+                    self.assertTrue(writer.fence_for_stop(attempt))
+                    release.set()
+                    self.assertTrue(writer.settle_service_stop(attempt))
+                    item, = writer.stop_report(attempt).abandoned
+                    self.assertEqual((item.kind, item.form, item.outcome), ('job', form, outcome))
+
+    def test_stop_record_write_timeout(self):
+        writer = self.writer()
+        entered, release = threading.Event(), threading.Event()
+        write_started, finished = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def run(_):
+            entered.set()
+            release.wait(4)
+            return api_writer.JobOutcome(False, None)
+
+        def blocked_write(_path, _record):
+            write_started.set()
+            try:
+                release.wait(4)
+            finally:
+                finished.set()
+
+        with mock.patch.object(api_writer, '_write_stop_record', side_effect=blocked_write) as write, \
+             self.pool(1, release) as pool:
+            pending = pool.submit(writer.submit, P, self.job(run))
+            self.assertTrue(entered.wait(2))
+            now = time.monotonic()
+            attempt = SimpleNamespace(active=now, work=now + 0.05,
+                                      diagnostic=now + 0.25, hard=now + 2)
+            writer.bind_service_owner(None, SimpleNamespace(attempt=attempt,
+                                                            admission_closed=True))
+            self.assertTrue(writer.fence_for_stop(attempt))
+            self.assertEqual(pending.result(1).fault, 'stop_unwritten')
+            self.assertFalse(writer.settle_service_stop(attempt))
+            self.assertTrue(write_started.is_set())
+            self.assertFalse(finished.is_set())
+            self.assertLess(time.monotonic(), attempt.hard)
+            report = writer.stop_report(attempt)
+            self.assertEqual(report.record_error, 'timeout')
+            self.assertIn('not committed', api_writer.stop_record_lines(report.record)[1])
+            release.set()
+            self.assertTrue(finished.wait(1))
+            self.assertIs(writer.stop_report(attempt), report)
+            write.assert_called_once()
+
+    def test_stop_record_removed_after_named_projects_serve(self):
+        self.make_ledger(Q)
+        record_dir = self.root / 'writer'
+
+        def make_record(name, projects):
+            item = api_writer.AbandonedWork('job', 'declared', 'test', projects, (), 'not_yet_known')
+            record = api_writer.StopRecord(name, '2026-12-02T00:00:00+00:00', (item,))
+            path = record_dir / f'stop-{name}.json'
+            api_writer._write_stop_record(path, record)
+            return path
+
+        startup_only = make_record('store-only', ())
+        served = make_record('both', (P, Q))
+        unserved = make_record('unserved', ('cccccccc-cccc-4ccc-8ccc-cccccccccccc',))
+        writer = api_writer.StoreWriter(self.root, runtime_instance_id='next')
+        self.addCleanup(writer.close)
+        writer.start(mode='service')
+        self.assertEqual(writer.wait_started().state, 'serving')
+        self.assertFalse(startup_only.exists())
+        self.assertEqual(writer.join_project(P).wait(time.monotonic() + 2).state, 'served')
+        self.assertTrue(served.exists())
+        removed = threading.Event()
+        retire = writer._retire_stop_records
+
+        def observe():
+            retire()
+            if not served.exists():
+                removed.set()
+
+        with mock.patch.object(writer, '_retire_stop_records', side_effect=observe):
+            self.assertEqual(writer.join_project(Q).wait(time.monotonic() + 2).state, 'served')
+            self.assertTrue(removed.wait(2))
+        self.assertTrue(unserved.exists())
+
+    def test_stop_record_declared_job(self):
+        writer = self.writer()
+        entered, release = threading.Event(), threading.Event()
+
+        def run(conns):
+            self.assertEqual(set(conns), {'catalogue', P})
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return api_writer.JobOutcome(False, None)
+
+        with self.pool(1, release) as pool:
+            pending = pool.submit(writer.submit_declared, self.declared(run, P))
+            self.assertTrue(entered.wait(2))
+            attempt = self.attempt(writer)
+            self.assertTrue(writer.fence_for_stop(attempt))
+            self.assertEqual(pending.result(2),
+                             api_writer.JobOutcome(False, None, False, 'stop_unwritten'))
+            release.set()
+            self.assertTrue(writer.settle_service_stop(attempt))
+
+        report = writer.stop_report(attempt)
+        item, = report.abandoned
+        self.assertEqual((item.kind, item.form, item.project_ids, item.outcome),
+                         ('job', 'declared', (P,), 'not_committed'))
+        self.assertEqual(tuple(api_writer.read_stop_records(self.root)), (report.record,))
+
+    def test_stop_record_self_ended_job_not_abandoned(self):
+        writer = self.writer()
+        entered, release = threading.Event(), threading.Event()
+        self_ended = api_writer.JobOutcome(False, None, False, 'stop_unwritten')
+
+        def run(_conn):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return self_ended
+
+        with mock.patch.object(writer, '_publish_stop_outcome',
+                               wraps=writer._publish_stop_outcome) as publish, \
+             self.pool(1, release) as pool:
+            pending = pool.submit(writer.submit, P, self.job(run))
+            self.assertTrue(entered.wait(2))
+            now = time.monotonic()
+            attempt = SimpleNamespace(active=now + 2, work=now + 3,
+                                      diagnostic=now + 3.5, hard=now + 4)
+            writer.bind_service_owner(None, SimpleNamespace(attempt=attempt,
+                                                            admission_closed=True))
+            release.set()
+            self.assertEqual(pending.result(2), self_ended)
+            self.assertTrue(writer.fence_for_stop(attempt))
+            self.assertTrue(writer.settle_service_stop(attempt))
+            publish.assert_not_called()
+
+        self.assertEqual(writer.stop_report(attempt), api_writer.StopReport((), None, None, None))
+        self.assertEqual(tuple(api_writer.read_stop_records(self.root)), ())
+
+    def test_stop_record_worker_publication_first(self):
+        writer = self.writer()
+        ready, allow_commit, published, release = (threading.Event() for _ in range(4))
+        permit = writer._permit_commit
+        publish = writer._publish_stop_outcome
+        publications = []
+
+        def pause_permit():
+            ready.set()
+            self.assertTrue(allow_commit.wait(3))
+            decision = permit()
+            published.set()
+            self.assertTrue(release.wait(3))
+            return decision
+
+        def observe(request):
+            publications.append((threading.current_thread(), request.done.is_set()))
+            return publish(request)
+
+        with mock.patch.object(writer, '_permit_commit', side_effect=pause_permit), \
+             mock.patch.object(writer, '_publish_stop_outcome', side_effect=observe), \
+             self.pool(2, allow_commit, release) as pool:
+            pending = pool.submit(writer.submit, P, self.job(self.success))
+            self.assertTrue(ready.wait(2))
+            attempt = self.attempt(writer)
+            allow_commit.set()
+            self.assertTrue(published.wait(2))
+            self.assertEqual(publications, [(writer._worker, False)])
+            self.assertEqual(pending.result(2),
+                             api_writer.JobOutcome(False, None, False, 'stop_unwritten'))
+            self.assertTrue(pool.submit(writer.fence_for_stop, attempt).result(2))
+            self.assertTrue(any(thread is not writer._worker and done
+                                for thread, done in publications))
+            release.set()
+            self.assertTrue(writer.settle_service_stop(attempt))
+
+        report = writer.stop_report(attempt)
+        self.assertEqual(len(report.abandoned), 1)
+        item, = report.abandoned
+        self.assertEqual((item.kind, item.form, item.project_ids, item.outcome),
+                         ('job', 'worker', (P,), 'not_committed'))
+        self.assertIsNotNone(report.record_path)
+        self.assertIsNone(report.record_error)
+        self.assertEqual(tuple(api_writer.read_stop_records(self.root)), (report.record,))
+        self.assertIs(writer.stop_report(attempt), report)
+        self.assertEqual(len(list((self.root / 'writer').glob('stop-*.json'))), 1)
 
 
 class ProjectStopTests(ProjectWriterFixture):
@@ -3521,6 +4030,37 @@ class HoldReleaseTests(GuardedWriterFixture):
     def persisted_hold(self):
         with closing(sqlite3.connect(self.ledger.as_uri() + '?mode=ro', uri=True)) as conn:
             return restore_cancel.held(conn, Q)
+
+    def test_stop_records_cutoff_hold_release_as_worker(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def paused(conn):
+            outcome = self.release(conn)
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the turn')
+            return outcome
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.writer.submit_hold_release, Q, self.job(paused))
+            try:
+                self.assertTrue(entered.wait(2))
+                now = time.monotonic()
+                attempt = SimpleNamespace(active=now, work=now + 2, diagnostic=now + 3)
+                self.writer.bind_service_owner(
+                    None, SimpleNamespace(attempt=attempt, admission_closed=True))
+                self.assertTrue(self.writer.fence_for_stop(attempt))
+                self.assertEqual(pending.result(1),
+                                 api_writer.JobOutcome(False, None, False, 'stop_unwritten'))
+            finally:
+                release.set()
+        self.assertTrue(self.writer.settle_service_stop(attempt))
+        report = self.writer.stop_report(attempt)
+        self.assertEqual(len(report.abandoned), 1)
+        item, = report.abandoned
+        self.assertEqual((item.kind, item.form, item.project_ids, item.files, item.outcome),
+                         ('job', 'worker', (Q,), (str(self.ledger),), 'not_committed'))
+        self.assertEqual(api_writer.read_stop_records(self.root), (report.record,))
 
     def test_committed_release_rejoins(self):
         entered = threading.Event()
