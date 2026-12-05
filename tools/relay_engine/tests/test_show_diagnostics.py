@@ -807,9 +807,10 @@ class TestClientDiagnosticRecords(unittest.TestCase):
                                 [sys.executable, "-c", self._failure_script, str(self.root)],
                                 capture_output=True, timeout=8)
                             self.assertEqual(result.returncode, 1)
-                            self.assertIn(b"not kept", result.stderr)
+                            self.assertIn(b"client diagnostic not kept",
+                                          result.stderr.splitlines())
                         else:
-                            self.assertIn("not kept", self._catch_all())
+                            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
                     self.assertEqual(outside.read_bytes(), b"unchanged")
                     if case in {"mode", "foreign-owner", "not-regular"}:
                         self.assertEqual(target.read_bytes(), b"unchanged")
@@ -835,8 +836,7 @@ class TestClientDiagnosticRecords(unittest.TestCase):
         content = b"x" * 65535
         self._seed(content)
         err = self._catch_all()
-        self.assertIn("full", err)
-        self.assertIn(str(self.log), err)
+        self.assertIn(f"client diagnostic log full: {self.log}", err.splitlines())
         self.assertEqual(self.log.read_bytes(), content)
 
     def test_diagnostic_exact_cap(self):
@@ -875,8 +875,9 @@ sys.exit(cli.main(["status", "--root", sys.argv[1]]))
         raw = self.log.read_bytes()
         self.assertLessEqual(len(raw), 65536)
         records = list(map(json.loads, raw.splitlines()))[21700:]
-        kept = sum(os.fsencode(self.log) in report and
-                   b"not kept" not in report and b"full" not in report
+        kept_suffix = b" in " + os.fsencode(self.log)
+        kept = sum(any(line.startswith(b"client diagnostic kept for builtins.RuntimeError")
+                       and line.endswith(kept_suffix) for line in report.splitlines())
                    for report in reports)
         self.assertGreater(kept, 0)
         self.assertEqual(kept, len(records))
@@ -885,13 +886,13 @@ sys.exit(cli.main(["status", "--root", sys.argv[1]]))
         original = os.write
         with patch.object(cli.os, "write",
                           side_effect=lambda fd, raw: original(fd, raw[:4])):
-            self.assertIn("not kept", self._catch_all())
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
         self.assertEqual(len(self.log.read_bytes()), 4)
 
     def test_diagnostic_unwritable_keeps_exit(self):
         self.engine.chmod(0o500)
         try:
-            self.assertIn("not kept", self._catch_all())
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
             self.assertFalse(self.log.exists())
         finally:
             self.engine.chmod(0o700)
@@ -900,5 +901,5 @@ sys.exit(cli.main(["status", "--root", sys.argv[1]]))
         self._seed(b"unchanged")
         with self.log.open("rb") as locked:
             fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIn("not kept", self._catch_all())
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
         self.assertEqual(self.log.read_bytes(), b"unchanged")
