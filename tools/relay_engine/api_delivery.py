@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 _NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 _INVALID_ARGS = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
+_HANDLER_FAULT = ComponentRefusal('E_API_INTERNAL', 'handler_fault')
+_NOT_A_RECIPIENT = ComponentRefusal('E_API_CONFLICT', 'not_a_recipient')
 
 
 class DeliveryBindingRefused(Exception):
@@ -94,6 +96,101 @@ class DeliveryService:
         if state is None:
             return None
         return DeliveryPort(self.store, state, binding.project_id, self.clock)
+
+
+@dataclass(frozen=True)
+class _AcknowledgementJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    relay_id: str
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import mark_delivered_step
+
+        current = delivery_binding(conn, self.binding)
+        at_ms = self.port.clock()
+        try:
+            word = mark_delivered_step(conn, self.relay_id, current.seat_id,
+                                       current.generation, at_ms)
+        except ValueError:
+            return JobOutcome(False, _NOT_A_RECIPIENT)
+        return JobOutcome(True, (word, at_ms))
+
+
+@dataclass(frozen=True)
+class _DoorbellReportJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    state: str
+    reason: str | None
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import set_doorbell_state_step
+
+        current = delivery_binding(conn, self.binding)
+        at_ms = self.port.clock()
+        try:
+            set_doorbell_state_step(conn, current.session_id, self.state, self.reason, at_ms)
+        except ValueError:
+            raise DeliveryBindingRefused('session_not_current') from None
+        version = self.port.state.next_version()
+        return JobOutcome(True, (version, self.reason, at_ms))
+
+
+def _job_refusal(outcome):
+    if outcome.indeterminate:
+        return _HANDLER_FAULT
+    if isinstance(outcome.value, ComponentRefusal):
+        return outcome.value
+    if outcome.fault == 'stop_unwritten':
+        return _NOT_READY
+    if not outcome.commit or outcome.fault is not None:
+        return _HANDLER_FAULT
+    return None
+
+
+def _acknowledge(port, args, binding, _connection):
+    relay, holder = args['relay_id'], args['holder_id']
+    try:
+        port.state.require_holder(port.project_id, binding.seat_id, relay, binding.session_id,
+                                  binding.generation, holder)
+    except delivery_state.ClaimNotHeld:
+        return ComponentRefusal('E_API_CONFLICT', 'claim_not_held')
+    outcome = port.store.submit(port.project_id, _AcknowledgementJob(port, binding, relay))
+    refusal = _job_refusal(outcome)
+    if refusal is not None:
+        return refusal
+    word, at_ms = outcome.value
+    port.state.mark_acknowledged(port.project_id, binding.seat_id, relay, holder, at_ms)
+    return {'outcome': word}
+
+
+def _doorbell_report(port, args, binding, _connection):
+    from relay_engine.schema import DOORBELL_OFF_REASONS
+
+    state, reason = args['state'], args.get('reason')
+    if not ((state == 'armed' and reason in (None, 'backlog'))
+            or (state == 'unavailable' and reason == 'monitor-tool')
+            or (state == 'off' and reason in DOORBELL_OFF_REASONS)):
+        return _INVALID_ARGS
+    outcome = port.store.submit(port.project_id, _DoorbellReportJob(port, binding, state, reason))
+    refusal = _job_refusal(outcome)
+    if refusal is not None:
+        return refusal
+    version, reason, at_ms = outcome.value
+    port.state.publish_report(port.project_id, binding.session_id, version, state,
+                              reason, args['instance_id'], at_ms)
+    return {'doorbell_at': str(at_ms)}
 
 
 def _row(value):
@@ -183,6 +280,15 @@ def _handle_wait(args, binding, port, *, connection_id):
     return _handle(_wait, args, binding, port, connection_id)
 
 
+def _handle_acknowledge(args, binding, port):
+    return _handle(_acknowledge, args, binding, port, None)
+
+
+def _handle_doorbell_report(args, binding, port):
+    return _handle(_doorbell_report, args, binding, port, None)
+
+
 def delivery_handlers():
-    return {'delivery.claim': _handle_claim, 'delivery.list': _handle_list,
-            'delivery.wait': _handle_wait}
+    return {'delivery.acknowledge': _handle_acknowledge, 'delivery.claim': _handle_claim,
+            'delivery.list': _handle_list, 'delivery.wait': _handle_wait,
+            'session.doorbell-state': _handle_doorbell_report}

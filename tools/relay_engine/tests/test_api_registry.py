@@ -45,6 +45,13 @@ class TestSliceBRules(unittest.TestCase):
                 self.assertIsNotNone(op)
                 self.assertEqual((op.principal, op.effect, op.retry, op.browser_get),
                                  ('seat_session', 'delivery_state', 'read_repeat', 'none'))
+        for name, effect in (('delivery.acknowledge', 'delivery_mark'),
+                             ('session.doorbell-state', 'session_write')):
+            with self.subTest(name=name):
+                op = registry.operation(name)
+                self.assertIsNotNone(op)
+                self.assertEqual((op.principal, op.effect, op.retry, op.browser_get),
+                                 ('seat_session', effect, 'read_repeat', 'none'))
 
     def test_identify_metadata(self):
         from relay_engine.api_platform import build_platform
