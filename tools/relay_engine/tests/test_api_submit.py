@@ -18,7 +18,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from relay_engine import api_keys, api_sessions, queries, slips, store_evidence, store_layout
-from relay_engine import approval_seal, approvals, restore_cancel, submit
+from relay_engine import approval_seal, approvals, delivery_state, restore_cancel, submit
 from relay_engine import api_platform, api_protocol as p, api_schema, api_submit, api_wire, api_writer
 from relay_engine import api_registry, api_definitions as d, api_compose, errors, strings
 from relay_engine.tests.writer_support import serve_for_test
@@ -127,8 +127,11 @@ class SubmitContextTests(unittest.TestCase):
                 return '/ledger-' + str(self.version)
         port = RecordingPort()
         service = self.service(port=port)
-        self.assertEqual([field.name for field in dataclasses.fields(service)],
-                         ['port', 'clock', 'store_root'])
+        fields = dataclasses.fields(service)
+        self.assertEqual([field.name for field in fields],
+                         ['port', 'clock', 'store_root', 'delivery_store_id'])
+        self.assertTrue(fields[-1].kw_only)
+        self.assertIsNone(service.delivery_store_id)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             service.port = None
         observed = []
@@ -187,7 +190,8 @@ class SubmitServiceTests(unittest.TestCase):
         self.addCleanup(self.writer.close)
         serve_for_test(self.writer, P)
         from relay_engine.api_submit import ServiceContext
-        self.context = ServiceContext(self.writer, lambda: next(self.tick), str(self.root))
+        self.context = ServiceContext(self.writer, lambda: next(self.tick), str(self.root),
+                                      delivery_store_id=self.writer.store_id())
         owner_ports = {owner: factory(self.context)
                        for owner, factory in self.build.composition.port_factories.items()}
         self.ports = {op: owner_ports[owner] for op, owner in self.build.composition.owners.items()}
@@ -286,6 +290,29 @@ class SubmitServiceTests(unittest.TestCase):
             result, _ = self.report_grant()
         read.assert_not_called()
         self.assertEqual(result.get('slip'), self.issued_live_outcome(result['relay_id']))
+
+    def test_submit_answer_survives_wake_failure(self):
+        grant_data = self.report_grant_draft()
+        store_id = self.writer.store_id()
+        role = 'orchestrator-planner'
+
+        def catalogue_read_after_commit():
+            [(count,)] = self.rows("SELECT count(*) FROM relays WHERE kind='IMPL'")
+            self.assertEqual(count, 1, 'injected store ID failure must be post-commit')
+            raise api_writer.WriterUnavailable('stopped')
+
+        with patch.object(self.writer, 'store_id', side_effect=catalogue_read_after_commit) as read:
+            first_answer = self.call(grant_data, 'wake-failure', role)
+            self.assertEqual(self.rows("SELECT count(*) FROM relays WHERE kind='IMPL'"), [(1,)])
+            first = self.admitted(first_answer)
+            read.assert_not_called()
+        self.assertEqual(first['slip'], self.issued_live_outcome(first['relay_id']))
+
+        with patch.object(delivery_state, 'notify_admitted', side_effect=RuntimeError('wake failed')) as wake:
+            retry = self.admitted(self.call(grant_data, 'wake-failure', role))
+            wake.assert_called_once_with(store_id, P)
+        self.assertEqual(retry, first)
+        self.assertEqual(self.rows("SELECT count(*) FROM relays WHERE kind='IMPL'"), [(1,)])
 
     def test_submit_reports_no_slip_with_reason(self):
         seat = slips._seat
@@ -1048,7 +1075,7 @@ class SubmitServiceTests(unittest.TestCase):
     def test_platform_is_one_component(self):
         self.assertCountEqual([component.owner for component in api_platform.platform_components()],
                               ['platform', 'console', 'authority', 'terminal'])
-        platform = ('console.open-at', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
+        platform = ('console.open-at', 'delivery.claim', 'delivery.list', 'delivery.wait', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
                     'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify',
                     'session.end', 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
@@ -1114,7 +1141,8 @@ print(json.dumps(sorted(sys.modules)))
             'relay_engine.api_submit', 'relay_engine.api_sessions', 'relay_engine.api_writer',
             'relay_engine.api_service', 'relay_engine.store_layout', 'relay_engine.store_evidence'})
         control_script = script + """from types import SimpleNamespace
-b.composition.port_factories['platform'](SimpleNamespace(port=None,clock=lambda:0,store_root='',project_id='P'))
+b.composition.port_factories['platform'](SimpleNamespace(
+    port=None,clock=lambda:0,store_root='',project_id='P',delivery_store_id=None))
 print(json.dumps(sorted(sys.modules)))
 """
         control = subprocess.run([sys.executable, '-I', '-B', '-c', control_script, tools],

@@ -2,7 +2,7 @@
 import base64
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import re
 import sqlite3
 from typing import Literal
@@ -20,6 +20,7 @@ class ServiceContext:
     port: StorePort
     clock: Callable[[], int]
     store_root: str
+    delivery_store_id: str | None = field(default=None, kw_only=True)
 
     def submit_context(self, conn: sqlite3.Connection, project_id: str,
                        sender: SeatRef, submission_key: str, *,
@@ -367,6 +368,19 @@ class SubmitService:
         self.context = context
 
     def run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
+        from relay_engine.delivery_state import notify_admitted
+
+        result = self._run(args, binding)
+        store_id = self.context.delivery_store_id
+        if store_id is not None and not isinstance(result, ComponentRefusal):
+            # Admission is already durable. A wake is only a hint to waiters.
+            try:
+                notify_admitted(store_id, binding.project_id)
+            except Exception:
+                pass
+        return result
+
+    def _run(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
         try:
             port, sender = self.context.port, binding.project_id
             data = base64.b64decode(args['draft_base64'], validate=True)

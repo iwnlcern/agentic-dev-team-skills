@@ -248,6 +248,48 @@ def discovery_definitions() -> DefinitionGraph:
     return DefinitionGraph(types, operations, TypeRef("ApiError"))
 
 
+def delivery_definitions() -> DefinitionGraph:
+    def record(name, required, optional=()):
+        return TypeDef(name, Record(
+            tuple(FieldDef(key, TypeRef(ref)) for key, ref in required)
+            + tuple(FieldDef(key, TypeRef(ref), optional=True) for key, ref in optional)))
+
+    types = (
+        TypeDef('DeliveryTimeoutMs', String(r'(?:0|[1-9][0-9]{0,2}|[1-4][0-9]{3}|5000)', 1, 4)),
+        TypeDef('DeliveryLimit', String(r'(?:[1-9]|[1-9][0-9]|100)', 1, 3)),
+        TypeDef('Flag', LiteralSet(('false', 'true'))),
+        TypeDef('DeliveryClaimed', LiteralSet(('true',))),
+        TypeDef('DeliveryHolderKind', LiteralSet(('doorbell', 'drain', 'list'))),
+        TypeDef('DeliveryListHolderKind', LiteralSet(('drain', 'list'))),
+        TypeDef('DeliverySender', Nullable(TypeRef('OpaqueId'))),
+        TypeDef('DeliveryCountOrNull', Nullable(TypeRef('UInt64'))),
+        record('DeliveryRow', (('relay_id', 'OpaqueId'), ('sender', 'DeliverySender'),
+                               ('subject', 'Utf8'), ('reoffer', 'Flag'))),
+        TypeDef('DeliveryRows', Array(TypeRef('DeliveryRow'), 100)),
+        record('DeliveryWaitArgs', (('instance_id', 'OpaqueId'), ('timeout_ms', 'DeliveryTimeoutMs')),
+               (('limit', 'DeliveryLimit'), ('after_handle', 'UInt64'))),
+        record('DeliveryWaitResult', (('rows', 'DeliveryRows'), ('more', 'UInt64'),
+                                      ('newest_handle', 'DeliveryCountOrNull'),
+                                      ('held', 'DeliveryCountOrNull'))),
+        record('DeliveryClaimArgs', (('relay_id', 'OpaqueId'), ('holder_id', 'OpaqueId'),
+                                     ('holder_kind', 'DeliveryHolderKind'))),
+        record('DeliveryClaimResult', (('claimed', 'DeliveryClaimed'),)),
+        record('DeliveryListArgs', (('claim', 'Flag'),),
+               (('holder_id', 'OpaqueId'), ('holder_kind', 'DeliveryListHolderKind'),
+                ('limit', 'DeliveryLimit'))),
+        record('DeliveryListResult', (('rows', 'DeliveryRows'), ('more', 'UInt64'))),
+    )
+    operations = tuple(
+        OperationDef(name, TypeRef(args), TypeRef(result), TypeRef('ApiError'),
+                     'seat_session', 'delivery_state', 'read_repeat', 'none')
+        for name, args, result in (
+            ('delivery.claim', 'DeliveryClaimArgs', 'DeliveryClaimResult'),
+            ('delivery.list', 'DeliveryListArgs', 'DeliveryListResult'),
+            ('delivery.wait', 'DeliveryWaitArgs', 'DeliveryWaitResult'),
+        ))
+    return DefinitionGraph(types, operations, TypeRef('ApiError'))
+
+
 def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
     """Native Platform definitions without runtime imports. Open-at requires the Queue's ItemId."""
     base = discovery_definitions()
@@ -323,6 +365,9 @@ def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
                   record('ConsoleOpenAtResult', (('path', 'Utf8'),)))
         operations += (OperationDef('console.open-at', TypeRef('ConsoleOpenAtArgs'), TypeRef('ConsoleOpenAtResult'),
                                     TypeRef('ApiError'), 'unsigned', 'session_write', 'none', 'none'),)
-    return DefinitionGraph(base.types + types, base.operations + operations + (
-        OperationDef('relay.submit', TypeRef('SubmitArgs'), TypeRef('SubmitResult'), TypeRef('ApiError'),
-                     'seat_session', 'relay_admission', 'submission_key', 'none'),), base.error_ref)
+    delivery = delivery_definitions()
+    submit = OperationDef('relay.submit', TypeRef('SubmitArgs'), TypeRef('SubmitResult'), TypeRef('ApiError'),
+                          'seat_session', 'relay_admission', 'submission_key', 'none')
+    return DefinitionGraph(base.types + types + delivery.types,
+                          base.operations + operations + (submit,) + delivery.operations,
+                          base.error_ref)

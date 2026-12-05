@@ -5,7 +5,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from relay_engine import api_compose, api_definitions, api_protocol, api_registry, api_relay_reads, api_settings, errors
+from relay_engine import api_compose, api_definitions, api_delivery, api_protocol
+from relay_engine import api_registry, api_relay_reads, api_settings, errors
 
 if TYPE_CHECKING:
     from relay_engine.api_settings_service import SettingsPort
@@ -17,6 +18,7 @@ class PlatformPort:
     submit: api_protocol.SubmitPort
     reads: api_relay_reads.RelayReadsPort
     settings: SettingsPort
+    delivery: api_delivery.DeliveryService
     open_at: Callable[[str], str] | None = None
 
 
@@ -39,7 +41,7 @@ def platform_handlers(*, include_open_at: bool = False) -> Mapping[str, Callable
     handlers = {'console.open-at': _console_open_at} if include_open_at else {}
     for additions in (api_protocol.discovery_handlers(), api_protocol.session_handlers(),
                       api_protocol.submit_handlers(), api_relay_reads.reads_handlers(),
-                      api_settings.settings_handlers()):
+                      api_settings.settings_handlers(), api_delivery.delivery_handlers()):
         if handlers.keys() & additions.keys():
             raise ValueError('overlapping_handler')
         handlers.update(additions)
@@ -50,7 +52,9 @@ def _platform_port(context):
     from relay_engine import api_relay_reads_service, api_sessions, api_settings_service, api_submit
     return PlatformPort(api_sessions.SessionService(context.port, context.clock),
         api_submit.SubmitService(context),
-        api_relay_reads_service.RelayReadsService(context), api_settings_service.SettingsService(context))
+        api_relay_reads_service.RelayReadsService(context),
+        api_settings_service.SettingsService(context),
+        api_delivery.DeliveryService(context.port, context.clock, context.delivery_store_id))
 
 
 def platform_component(*, include_open_at: bool = False) -> api_compose.ApiComponent:
