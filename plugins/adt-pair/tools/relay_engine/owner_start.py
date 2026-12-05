@@ -28,6 +28,7 @@ _MAX_NS = 2**63 - 1
 _MAX_NATIVE_ID = 2**64 - 1
 _MAX_FRAME = 16 * 1024
 _IO_SECONDS = 2
+_START_SECONDS = 15
 _DECIMAL = re.compile(r'0|[1-9][0-9]*')
 _HEX_VALUE = re.compile(r'[0-9a-f]{64}')
 _clock_ns = time.monotonic_ns
@@ -1014,7 +1015,7 @@ def _run_child(attempt, frame, idle, launch, stop):
 
         idle_input.close()
         retire_output.close()
-        deadline = time.monotonic() + _IO_SECONDS
+        deadline = time.monotonic() + _START_SECONDS
         try:
             check_starting()
             try:
@@ -1269,7 +1270,7 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
         retire_output.close()
         data = bytearray()
         observations = {}
-        deadline = time.monotonic() + _IO_SECONDS
+        deadline = time.monotonic() + _START_SECONDS
         try:
             native = NativeIdentity.read(child.pid)
             observations['native'] = native

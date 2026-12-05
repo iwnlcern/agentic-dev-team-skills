@@ -1149,8 +1149,8 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     proc.kill()
                 proc.communicate(timeout=5)
 
-    def ready_from(self, child):
-        self.assertTrue(select.select([child.stdout], [], [], 6)[0], 'installed ready timed out')
+    def ready_from(self, child, *, timeout=6):
+        self.assertTrue(select.select([child.stdout], [], [], timeout)[0], 'installed ready timed out')
         ready = child.stdout.readline().decode().strip()
         self.assertTrue(ready, child.stderr.read() if not ready else None)
         return Path(ready)
@@ -1394,7 +1394,7 @@ elif sys.argv[1:3] == ['engine', 'serve']:
             return bool(seen)
 
         try:
-            deadline = time.monotonic() + 8
+            deadline = time.monotonic() + 30
             while b'/ready.json' not in transcript and time.monotonic() < deadline:
                 if select.select([terminal], [], [], 0.1)[0]:
                     try:
@@ -1631,7 +1631,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
             return False
 
         try:
-            deadline = time.monotonic() + 8
+            deadline = time.monotonic() + 30
             while b'/ready.json' not in transcript and time.monotonic() < deadline:
                 if select.select([terminal], [], [], 0.1)[0]:
                     try:
@@ -1710,7 +1710,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
             with subprocess.Popen(command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   env=dict(env, ADT_SYNTHETIC_ROUND=round_tag)) as owner:
                 try:
-                    next_ready = self.ready_from(owner)
+                    next_ready = self.ready_from(owner, timeout=30)
                     current = arm()
                     self.assertNotEqual(current.owner.epoch, live.owner.epoch)
                     self.assertEqual(current.lock, live.lock)
@@ -2418,7 +2418,7 @@ sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_
             [sys.executable, '-B', '-c', program, str(other), P, str(tools / 'adt')],
             env=env, stdout=subprocess.PIPE))
         try:
-            self.assertTrue(select.select([owner.stdout], [], [], 15)[0], 'other ready timed out')
+            self.assertTrue(select.select([owner.stdout], [], [], 30)[0], 'other ready timed out')
             ready = api_client.read_ready_file(os.fsdecode(owner.stdout.readline().strip()))
             self.assertNotEqual(ready.socket, first_ready.socket)
             self.assertNotEqual(ready.store_id, first_ready.store_id)
@@ -2782,8 +2782,8 @@ class ForegroundOwnerTests(unittest.TestCase):
             command += ['--initialize', '--project-name', 'Selected project']
         return command
 
-    def _wait(self, observation):
-        deadline = time.monotonic() + 6
+    def _wait(self, observation, *, timeout=6):
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = observation()
             if result:
@@ -2935,7 +2935,7 @@ class ForegroundOwnerTests(unittest.TestCase):
         self.fail(f'owner did not print a ready line ({reason}): {json.dumps(details, sort_keys=True)}')
 
     def _ready(self, process):
-        if not select.select([process.stdout], [], [], 6)[0]:
+        if not select.select([process.stdout], [], [], 30)[0]:
             self._no_ready(process, 'wait expired')
         line = process.stdout.readline().strip()
         if not line:
@@ -2957,7 +2957,7 @@ class ForegroundOwnerTests(unittest.TestCase):
             os.execv(command[0], command)
         status = None
         try:
-            limit = time.monotonic() + 8
+            limit = time.monotonic() + 30
             output = bytearray()
             while b'/ready.json' not in output and time.monotonic() < limit:
                 if select.select([terminal], [], [], 0.1)[0]:
@@ -3008,7 +3008,7 @@ class ForegroundOwnerTests(unittest.TestCase):
 
     def test_owner_stop_during_witness_refuses_before_arm(self):
         with self._owner('witness-barrier') as owner:
-            self._wait((self.base / 'witness-pending').exists)
+            self._wait((self.base / 'witness-pending').exists, timeout=30)
             child = self._child_pid()
             receipt = self._receipt()
             idle = self._arm()
@@ -3079,7 +3079,7 @@ class ForegroundOwnerTests(unittest.TestCase):
         self.assertEqual(retry.stdout, b'')
 
     def test_owner_retains_verified_retirement_without_ready(self):
-        result = subprocess.run(self._command('pre-ready'), capture_output=True, timeout=8)
+        result = subprocess.run(self._command('pre-ready'), capture_output=True, timeout=35)
         self.assertEqual((result.returncode, result.stdout), (0, b''), result.stderr)
         idle, proof = store_layout._decode_idle_receipt(self._receipt())
         origin = json.loads(proof.evidence)['arm']
