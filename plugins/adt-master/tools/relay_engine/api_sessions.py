@@ -5,7 +5,7 @@ import hashlib
 import json
 import sqlite3
 
-from relay_engine import store_layout
+from relay_engine import delivery_state, store_layout
 from relay_engine.api_keys import verifier_matches
 from relay_engine.api_protocol import SeatBinding, SessionOutcome, SessionRefusal
 from relay_engine.api_writer import JobOutcome, StorePort, UndeclaredFile, WriterUnavailable
@@ -122,6 +122,12 @@ def _identity(row):
 
 
 @dataclass(frozen=True, slots=True)
+class _SessionWrite:
+    outcome: SessionOutcome
+    ended: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _SessionJob:
     service: 'SessionService'
     project_id: str
@@ -139,10 +145,12 @@ class _SessionJob:
 
 class SessionService:
     def __init__(self, writer: StorePort, clock: Callable[[], int], *,
-                 step_hook: Callable[[str], None] | None = None):
+                 step_hook: Callable[[str], None] | None = None,
+                 delivery_store_id: str | None = None):
         self.writer = writer
         self.clock = clock
         self.step_hook = step_hook
+        self.delivery_store_id = delivery_store_id
 
     def run(self, operation: str, args: Mapping,
             binding: SeatBinding | None) -> SessionOutcome | SessionRefusal | Mapping:
@@ -158,6 +166,16 @@ class SessionService:
             outcome = self.writer.submit(project, _SessionJob(self, project, operation, dict(args), binding))
             if outcome.indeterminate:
                 return _refuse('handler_fault')
+            if outcome.commit:
+                write = outcome.value
+                if self.delivery_store_id is not None:
+                    for session_id in write.ended:
+                        # The receipt is durable. A local wake failure cannot undo it.
+                        try:
+                            delivery_state.notify_session_ended(self.delivery_store_id, project, session_id)
+                        except Exception:
+                            pass
+                return write.outcome
             return outcome.value
         except WriterUnavailable:
             return _refuse('runtime_not_ready')
@@ -206,6 +224,12 @@ class SessionService:
         if operation == 'session.sign-in':
             if binding is not None:
                 return JobOutcome(False, _refuse('already_bound'))
+            cursor = conn.execute(
+                'SELECT id FROM seat_sessions WHERE seat_id = ? AND ended_at IS NULL', (seat_id,))
+            try:
+                ended = tuple(session_id for (session_id,) in cursor)
+            finally:
+                cursor.close()
             session_id = record_session_step(conn, args['host_session_id'], args['host'], seat_id, now)
             current = _session(conn, session_id)
             if current is None or current['occupant_id'] != occupant or current['seat_id'] != seat_id:
@@ -224,6 +248,7 @@ class SessionService:
             if operation == 'session.resume':
                 return JobOutcome(False, SessionOutcome(_identity(current), 'set', _binding(current)))
             end_session_step(conn, args['session_id'], now)
+            ended = (args['session_id'],)
             self._phase('stepped')
             result = {'session_id': args['session_id'], 'ended_at': str(now)}
             action, new_binding = 'clear', None
@@ -231,4 +256,5 @@ class SessionService:
             'operation_key,request_digest,result,committed_at) VALUES (?,?,?,?,?,?,?)',
             ('occupant', occupant, operation, args['operation_key'], digest,
              jcs_encode(result).decode('utf-8'), now)).close()
-        return JobOutcome(True, SessionOutcome(dict(result, receipt='original'), action, new_binding))
+        return JobOutcome(True, _SessionWrite(
+            SessionOutcome(dict(result, receipt='original'), action, new_binding), ended))

@@ -751,6 +751,43 @@ print(json.dumps(sorted(sys.modules)))
         self.assertNotIn('SAVEPOINT', Path(sessions.__file__).read_text())
         self.assertNotEqual(len(starts + ['platform_probe']), 1)
 
+    def test_end_reason_values(self):
+        for index, reason in enumerate(('new-conversation', 'operator', 'switch',
+                                         'window-gone', None)):
+            with self.subTest(reason=reason):
+                signed = self.call(args=self.args(operation_key=f'sign-{index}'))
+                args = self.end_args(self.success(signed), operation_key=f'end-{index}')
+                for invalid in ('other', None):
+                    self.refusal(self.call('session.end', dict(args, reason=invalid),
+                                           signed.state), 'invalid_args')
+                if reason is not None:
+                    args['reason'] = reason
+                self.success(self.call('session.end', args, signed.state))
+
+    def test_end_reason_bound_by_digest(self):
+        signed = self.call()
+        args = dict(self.end_args(self.success(signed)), reason='switch')
+        original = self.success(self.call('session.end', args, signed.state))
+        self.refusal(self.call('session.end', dict(args, reason='operator')), 'operation_key_reused')
+        self.assertEqual(self.success(self.call('session.end', args)),
+                         dict(original, receipt='replayed'))
+        (stored,), = self.rows("SELECT result FROM mutation_receipts WHERE operation='session.end'")
+        self.assertNotIn('reason', json.loads(stored))
+        self.assertNotIn('reason', original)
+
+    def test_end_writes_ended_at_only(self):
+        signed = self.call()
+        value = self.success(signed)
+        fields = "SELECT ended_at, doorbell_state, doorbell_reason, doorbell_at FROM seat_sessions"
+        self.writer.submit(P, self.job(lambda conn: (
+            conn.execute("UPDATE seat_sessions SET doorbell_state='off', "
+                         "doorbell_reason='window-gone', doorbell_at=42 WHERE id=?",
+                         (value['session_id'],)).close(), writer.JobOutcome(True, None))[1]))
+        before, = self.rows(fields)
+        self.assertEqual(before, (None, 'off', 'window-gone', 42))
+        ended = self.success(self.call('session.end', self.end_args(value), signed.state))
+        self.assertEqual(self.rows(fields), [(int(ended['ended_at']), *before[1:])])
+
     def test_end_retry_after_lost_response(self):
         result = self.call(); signed = self.success(result); args = self.end_args(signed)
         ended = self.call('session.end', args, result.state); value = self.success(ended)

@@ -50,7 +50,8 @@ def platform_handlers(*, include_open_at: bool = False) -> Mapping[str, Callable
 
 def _platform_port(context):
     from relay_engine import api_relay_reads_service, api_sessions, api_settings_service, api_submit
-    return PlatformPort(api_sessions.SessionService(context.port, context.clock),
+    return PlatformPort(api_sessions.SessionService(context.port, context.clock,
+                        delivery_store_id=context.delivery_store_id),
         api_submit.SubmitService(context),
         api_relay_reads_service.RelayReadsService(context),
         api_settings_service.SettingsService(context),

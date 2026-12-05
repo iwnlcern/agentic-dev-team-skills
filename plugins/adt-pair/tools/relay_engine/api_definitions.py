@@ -312,8 +312,10 @@ def delivery_definitions() -> DefinitionGraph:
 def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
     """Native Platform definitions without runtime imports. Open-at requires the Queue's ItemId."""
     base = discovery_definitions()
-    def record(name, fields):
-        return TypeDef(name, Record(tuple(FieldDef(field, TypeRef(ref)) for field, ref in fields)))
+    def record(name, fields, optional=()):
+        return TypeDef(name, Record(
+            tuple(FieldDef(field, TypeRef(ref)) for field, ref in fields)
+            + tuple(FieldDef(field, TypeRef(ref), optional=True) for field, ref in optional)))
     credentials = (('key_id', 'KeyId'), ('key_secret', 'KeySecret'))
     identity = tuple((key, 'OpaqueId') for key in
                      ('project_id', 'team_instance_id', 'seat_id', 'occupant_id', 'session_id'))
@@ -360,6 +362,7 @@ def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
         TypeDef('SessionHost', LiteralSet(('claude-code', 'codex', 'frank', 'other'))),
         TypeDef('SessionReceipt', LiteralSet(('original', 'replayed'))),
         TypeDef('SessionState', LiteralSet(('open', 'ended'))),
+        TypeDef('SessionEndReason', LiteralSet(('new-conversation', 'operator', 'switch', 'window-gone'))),
         record('SeatIdentifyArgs', credentials),
         record('SeatIdentifyResult', (('seat_id', 'OpaqueId'), ('seat_address', 'OpaqueId'),
                                      ('project_id', 'OpaqueId'))),
@@ -369,7 +372,8 @@ def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
                                                 ('session_state', 'SessionState'))),
         record('SessionResumeArgs', credentials + (('session_id', 'OpaqueId'),)),
         record('SessionResumeResult', identity),
-        record('SessionEndArgs', credentials + (('session_id', 'OpaqueId'), ('operation_key', 'OpaqueId'))),
+        record('SessionEndArgs', credentials + (('session_id', 'OpaqueId'), ('operation_key', 'OpaqueId')),
+               optional=(('reason', 'SessionEndReason'),)),
         record('SessionEndResult', (('session_id', 'OpaqueId'), ('ended_at', 'UInt64'),
                                     ('receipt', 'SessionReceipt'))),
     )
