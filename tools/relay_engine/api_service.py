@@ -1110,9 +1110,14 @@ class ApiService:
         return self._bridge.start()
 
     def _queue_pass(self, projects):
+        from relay_engine import api_delivery
+        from relay_engine.operator_queue import host_notice
+
         queue = self._queue
         try:
             ingest.question_ingest_pass(queue.port, sorted(projects), self.clock())
+            host_notice.host_notice_pass(queue.port, sorted(projects), self.clock(),
+                                         lambda selected: api_delivery.open_session_states(self.writer, selected))
             saga.reconcile_pass(queue.port, queue.runtime, self.clock, stopping=self.is_stopping)
         except records.JobUnavailable:
             queue.runtime.ready = False

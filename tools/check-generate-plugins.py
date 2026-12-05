@@ -197,6 +197,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/operator_check_words.py",
     "relay_engine/operator_queue/__init__.py",
     "relay_engine/operator_queue/component.py",
+    "relay_engine/operator_queue/host_notice.py",
     "relay_engine/operator_queue/ingest.py",
     "relay_engine/operator_queue/kinds.py",
     "relay_engine/operator_queue/liveness.py",
