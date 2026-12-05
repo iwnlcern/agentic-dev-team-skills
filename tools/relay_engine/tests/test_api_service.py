@@ -3399,6 +3399,9 @@ print('stopped', flush=True)
         self.assertEqual(answer['request_id'], '3')
         self.assertIn('result', answer)
 
+    def test_max_connections_value(self):
+        self.assertEqual(self.m.MAX_CONNECTIONS, 128)
+
     def test_connection_bound(self):
         self.start()
         clients = [self.connect() for _ in range(self.m.MAX_CONNECTIONS)]

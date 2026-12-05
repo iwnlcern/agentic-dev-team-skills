@@ -30,7 +30,7 @@ from relay_engine.operator_queue import ingest, notifier, records, saga
 
 REQUEST_BUDGET_UNBOUND = 16384
 REQUEST_BUDGET_BOUND = 262144
-MAX_CONNECTIONS = 64
+MAX_CONNECTIONS = 128
 QUEUE_INTERVAL = 1.0
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
