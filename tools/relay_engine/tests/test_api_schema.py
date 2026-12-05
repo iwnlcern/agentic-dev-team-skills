@@ -797,6 +797,9 @@ class TestGeneratedConsumers(unittest.TestCase):
             ('session.end', 'SessionEndArgs', 'SessionEndResult',
              dict(key, session_id='session', operation_key='op'),
              dict(session_id='session', ended_at='2001', receipt='original')),
+            ('session.end', 'SessionEndArgs', 'SessionEndResult',
+             dict(key, session_id='session', operation_key='op', reason='switch'),
+             dict(session_id='session', ended_at='2001', receipt='original')),
             ('relay.inbox', 'RelayInboxArgs', 'RelayInboxResult',
              dict(seat_address='team.planner@project', limit='500', since_ms='0', before_handle='9'),
              dict(total='2', answered='0', unanswered='1', imported='1', truncated='false',
@@ -840,6 +843,14 @@ class TestGeneratedConsumers(unittest.TestCase):
                   'connect': frame(connected.response),
                   'frame': frame({'request_id': '2', 'result': bad_result})}, {'unavailable': True}),
             ])
+        bad_reason = dict(key, session_id='session', operation_key='op', reason='other')
+        cases.extend([
+            ({'action': 'encode_checked', 'id': '2', 'operation': 'session.end', 'value': bad_reason},
+             {'invalid': True}),
+            ({'action': 'decode_request', 'id': '2', 'operation': 'session.end', 'type': 'SessionEndArgs',
+              'frame': frame({'request_id': '2', 'op': 'session.end', 'args': bad_reason})},
+             {'unavailable': True}),
+        ])
         for language in ('rs', 'ts'):
             self.run_consumer(language, cases=cases, controls=False)
             # Each vector is beside its negative; wrong correlation must discriminate.

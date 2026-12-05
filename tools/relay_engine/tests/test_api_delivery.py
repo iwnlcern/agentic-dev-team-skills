@@ -1,9 +1,11 @@
 """Delivery Task 4 through API dispatch and a real project StorePort."""
+import ast
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from itertools import repeat
+from pathlib import Path
 from threading import Event, local
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,28 @@ from unittest.mock import patch
 from relay_engine import api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
 from relay_engine import api_protocol as protocol
 from relay_engine.tests import test_api_submit as admission
+
+
+ENDING_STEPS = frozenset({"end_session_step", "record_session_step"})
+ENDING_ACTS = {("tools/relay_engine/api_sessions.py", "SessionService._run_job"):
+               "SessionService.run"}
+
+
+class _CallsByFunction(ast.NodeVisitor):
+    def __init__(self):
+        self.scope = []
+        self.calls = {}
+
+    def _visit_definition(self, node):
+        self.scope.append(node.name)
+        self.generic_visit(node)
+        self.scope.pop()
+
+    visit_ClassDef = visit_FunctionDef = visit_AsyncFunctionDef = _visit_definition
+
+    def visit_Call(self, node):
+        self.calls.setdefault(".".join(self.scope), []).append(node.func)
+        self.generic_visit(node)
 
 
 class TestDelivery(unittest.TestCase):
@@ -92,6 +116,114 @@ class TestDelivery(unittest.TestCase):
                 page = self.success(result.result(timeout=1))
             read_store_id.assert_not_called()
         self.assertEqual([row["relay_id"] for row in page["rows"]], [receipt["relay_id"]])
+
+    def end_current_session(self, *, state=None):
+        binding = self.states["implementer"].binding
+        key_id, key_secret = self.keys["implementer"]
+        return self.invoke("session.end", {"key_id": key_id, "key_secret": key_secret,
+                                           "session_id": binding.session_id,
+                                           "operation_key": "end-current"}, state=state)
+
+    def test_each_ending_act_wakes_held_wait(self):
+        condition = self.delivery.condition(admission.P)
+        real_wait = condition.wait
+        for act, refusal in (("end", "session_not_current"), ("replace", "session_replaced")):
+            with self.subTest(act=act):
+                parked = Event()
+                self.states["implementer"] = admission.SubmitServiceTests.sign_in(
+                    self, "implementer", f"before-{act}")
+
+                def observed_wait(*args, **kwargs):
+                    parked.set()
+                    return real_wait(*args, **kwargs)
+
+                with (patch.object(condition, "wait", side_effect=observed_wait),
+                      ThreadPoolExecutor(max_workers=1) as pool):
+                    waiting = pool.submit(self.wait, timeout_ms="5000")
+                    try:
+                        self.assertTrue(parked.wait(2), "delivery.wait never parked")
+                        if act == "end":
+                            self.success(self.end_current_session())
+                        else:
+                            admission.SubmitServiceTests.sign_in(self, "implementer", "replacement")
+                        answer = waiting.result(timeout=1)
+                        self.assertEqual(answer.response["error"]["cause"]["kind"], refusal)
+                    finally:
+                        self.delivery.relay_admitted(admission.P)
+
+    def test_ending_acts_census(self):
+        root = Path(__file__).resolve().parents[3]
+        ending = set()
+        calls = {}
+        for path in (root / "tools/relay_engine").rglob("*.py"):
+            parts = path.relative_to(root).parts
+            if "tests" in parts or parts == ("tools", "relay_engine", "queries.py"):
+                continue
+            visitor = _CallsByFunction()
+            visitor.visit(ast.parse(path.read_text(encoding="utf-8")))
+            for qualified, targets in visitor.calls.items():
+                key = (path.relative_to(root).as_posix(), qualified)
+                calls[key] = targets
+                if any((isinstance(call, ast.Name) and call.id in ENDING_STEPS)
+                       or (isinstance(call, ast.Attribute) and call.attr in ENDING_STEPS)
+                       for call in targets):
+                    ending.add(key)
+        self.assertEqual(ending, set(ENDING_ACTS))
+        for (path, _), notifier in ENDING_ACTS.items():
+            with self.subTest(path=path, notifier=notifier):
+                self.assertTrue(any(
+                    isinstance(call, ast.Attribute) and call.attr == "notify_session_ended"
+                    and isinstance(call.value, ast.Name) and call.value.id == "delivery_state"
+                    for call in calls.get((path, notifier), ())), "missing post-commit notifier")
+
+    def test_unconfirmed_end_notifies_nothing(self):
+        condition = self.delivery.condition(admission.P)
+        real_wait = condition.wait
+        parked = Event()
+
+        def observed_wait(*args, **kwargs):
+            parked.set()
+            return real_wait(*args, **kwargs)
+
+        with (patch.object(condition, "wait", side_effect=observed_wait),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            waiting = pool.submit(self.wait, timeout_ms="5000")
+            try:
+                self.assertTrue(parked.wait(2), "delivery.wait never parked")
+                with (patch.object(self.writer, "submit",
+                                   return_value=api_writer.JobOutcome(False, None, indeterminate=True)),
+                      patch.object(condition, "notify_all", wraps=condition.notify_all) as wake):
+                    result = self.end_current_session()
+                    self.assertEqual(result.response["error"]["cause"]["kind"], "handler_fault")
+                    wake.assert_not_called()
+                self.assertFalse(waiting.done())
+                self.success(self.report("armed"))
+                binding = self.states["implementer"].binding
+                heard = self.delivery.heard(binding.project_id, binding.session_id)
+                self.assertEqual(heard.current_instance, "doorbell")
+            finally:
+                self.admit(0)
+            self.success(waiting.result(timeout=1))
+
+    def test_failed_wake_preserves_committed_end_and_replay(self):
+        binding = self.states["implementer"].binding
+        seen = []
+
+        def failed_wake(store_id, project_id, session_id):
+            self.assertEqual((store_id, project_id, session_id),
+                             (self.context.delivery_store_id, binding.project_id, binding.session_id))
+            seen.extend(self.rows("SELECT ended_at FROM seat_sessions WHERE id=?", (session_id,)))
+            raise RuntimeError("wake failed after commit")
+
+        with (patch.object(delivery_state, "notify_session_ended", side_effect=failed_wake) as wake,
+              patch.object(self.writer, "store_id", side_effect=AssertionError) as store_id):
+            ended = self.end_current_session()
+            result = self.success(ended)
+            self.assertEqual(seen, [(int(result["ended_at"]),)])
+            replay = self.success(self.end_current_session(state=ended.state))
+            self.assertEqual(replay, dict(result, receipt="replayed"))
+            wake.assert_called_once()
+            store_id.assert_not_called()
 
     def test_wait_beat_rules(self):
         receipt = self.admit(0)
