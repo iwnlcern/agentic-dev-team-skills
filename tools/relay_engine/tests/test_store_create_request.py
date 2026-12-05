@@ -269,12 +269,14 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
             writer.submit_declared(api_writer.DeclaredJob(declared('read', {other: 'created'}), body))
         self.assertTrue(hasattr(writer, '_submit_created'), 'private created turn is missing')
         for shape in (declared('read', {P: 'created'}),
+                      declared('read', {other: 'created'}),
                       declared('written', {other: 'created'}),
                       declared('read', {P: 'written', other: 'created'}),
                       declared('read', {P: 'created', other: 'created'})):
             with self.subTest(shape=shape), self.assertRaises(api_writer.UndeclaredFile):
                 writer._submit_created(api_writer.DeclaredJob(shape, body))
         body.assert_not_called()
+        self.assertFalse(store_layout.ledger_path(self.root, other).exists())
 
     def test_request_project_create_serves(self):
         root, service = self.guarded_service()

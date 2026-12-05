@@ -2659,6 +2659,11 @@ class StoreWriter:
             self._require_created_candidate(project)
         guard, arm = self._store_guard, self._store_arm
         if guard is None:
+            reserved = store_layout._row(
+                self._catalogue, 'SELECT state,held_by_job FROM project_routes WHERE project_id=?',
+                (project,))
+            if reserved != ('creating', None):
+                raise UndeclaredFile()
             conn = store_layout.open_ledger(self._root, project, create=True)
             identity = None
         else:
