@@ -686,7 +686,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adt",
-    "sha256": "235ec79e305dcbabbc84f60f99081406829f8ac6f64fae4f8295252456f08cea",
+    "sha256": "4ced1e7ac63df71a5f9cec9b562a3859627ecfb5f21afd9eed99a7f0e615789c",
     "source": "tools/adt"
   },
   {
@@ -12062,7 +12062,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adt",
-    "sha256": "235ec79e305dcbabbc84f60f99081406829f8ac6f64fae4f8295252456f08cea",
+    "sha256": "4ced1e7ac63df71a5f9cec9b562a3859627ecfb5f21afd9eed99a7f0e615789c",
     "source": "tools/adt"
   },
   {
@@ -23342,7 +23342,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adt",
-    "sha256": "235ec79e305dcbabbc84f60f99081406829f8ac6f64fae4f8295252456f08cea",
+    "sha256": "4ced1e7ac63df71a5f9cec9b562a3859627ecfb5f21afd9eed99a7f0e615789c",
     "source": "tools/adt"
   },
   {

@@ -161,6 +161,62 @@ class PrefixOnlySocket:
         self.closed = True
 
 
+class NotifierHostEligibilityTests(unittest.TestCase):
+    _adt = Path(__file__).resolve().parents[2] / 'adt'
+
+    def test_notifier_eligible_on_any_architecture(self):
+        import runpy
+
+        eligible = runpy.run_path(str(self._adt))['_notifier_eligible']
+        for platform, machine, expected in (
+            ('linux', 'x86_64', True),
+            ('linux', 'aarch64', True),
+            ('darwin', 'x86_64', True),
+            ('darwin', 'arm64', True),
+            ('freebsd', 'amd64', False),
+            ('win32', 'AMD64', False),
+        ):
+            with self.subTest(platform=platform, machine=machine):
+                self.assertIs(eligible(platform, machine), expected)
+
+    def test_queue_notifier_reaches_setup_on_x86_64(self):
+        from io import StringIO
+        import runpy
+        from types import SimpleNamespace
+
+        class PipeReached(Exception):
+            pass
+
+        setup = runpy.run_path(str(self._adt))['_queue_notifier']
+        warning = 'adt engine serve: notifier issue capability unavailable\n'
+
+        def attempt(platform, machine):
+            stderr = StringIO()
+            pipe = Mock(side_effect=PipeReached)
+            system = SimpleNamespace(platform=platform, stderr=stderr)
+            os_api = SimpleNamespace(uname=lambda: SimpleNamespace(machine=machine), pipe=pipe)
+            with patch.dict(setup.__globals__, sys=system, os=os_api):
+                try:
+                    setup(None, None)
+                except PipeReached:
+                    return stderr.getvalue(), pipe.call_count, True
+            return stderr.getvalue(), pipe.call_count, False
+
+        self.assertEqual(attempt('linux', 'x86_64'), ('', 1, True))
+        self.assertEqual(attempt('freebsd', 'amd64'), (warning, 0, False))
+
+    def test_gate_rule_has_one_copy(self):
+        architectures = zip(('darwin', 'linux'), ('arm64', 'aarch64'))
+        pairs = tuple(map(repr, architectures))
+        tools_root = self._adt.parent
+        hits = []
+        for path in sorted([self._adt, *tools_root.rglob('*.py')]):
+            for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+                if any(pair in line for pair in pairs):
+                    hits.append(f'{path.relative_to(tools_root.parent)}:{number}')
+        self.assertEqual(hits, [], 'architecture gate copies remain: ' + ', '.join(hits))
+
+
 class ApiServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='as-', dir='/tmp')

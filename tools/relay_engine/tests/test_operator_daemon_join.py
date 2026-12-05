@@ -36,6 +36,14 @@ ADMISSION_CEILING_SECONDS = 20
 HOST_PROGRESS_CEILING_SECONDS = 20
 
 
+def notifier_eligible_on_host():
+    import runpy
+
+    adt = Path(__file__).resolve().parents[2] / 'adt'
+    eligible = runpy.run_path(str(adt))['_notifier_eligible']
+    return eligible(sys.platform, os.uname().machine)
+
+
 class OperatorDaemonJoinTests(unittest.TestCase):
     start = service_fixture.ApiServiceTests.start
     connect = service_fixture.ApiServiceTests.connect
@@ -433,7 +441,7 @@ const { chromium } = require(process.argv[1]);
     def test_installed_cli_delivers_and_reaps_held_notifier_on_term(self):
         launcher = self.install_candidate()
         cases = ('ordinary', 'finishing', 'commit_permitted', 'held')
-        qualified = (sys.platform, os.uname().machine) in {('darwin', 'arm64'), ('linux', 'aarch64')}
+        qualified = notifier_eligible_on_host()
         if not qualified:
             cases = ('unsupported',)
 
@@ -1731,7 +1739,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
         abandoned = stop_round(kill_child=True)
         refused_at = refuse(command(root), b'incumbent-changed', late_round='abandoned')
         rows = fixture_custodians(trace_rows())
-        qualified = (sys.platform, os.uname().machine) in {('darwin', 'arm64'), ('linux', 'aarch64')}
+        qualified = notifier_eligible_on_host()
         self.assertEqual(sorted(row['round'] for row in rows),
                          ['abandoned', 'initial', 'successor'] if qualified else [],
                          ('custodian startups per eligible round', rows))

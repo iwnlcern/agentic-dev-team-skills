@@ -412,9 +412,12 @@ def _builtin_notifier():
     return 'osascript' if sys.platform == 'darwin' else 'notify-send'
 
 
+def _notifier_eligible(platform: str, machine: str) -> bool:
+    return platform in {'darwin', 'linux'}
+
+
 def _queue_notifier(terminal_notifier, service):
-    # Only the locally qualified host may use the installed issue edge.
-    if (sys.platform, os.uname().machine) not in {('darwin', 'arm64'), ('linux', 'aarch64')}:
+    if not _notifier_eligible(sys.platform, os.uname().machine):
         print('adt engine serve: notifier issue capability unavailable', file=sys.stderr, flush=True)
         return
     from relay_engine.api_service import _NotifierGate
