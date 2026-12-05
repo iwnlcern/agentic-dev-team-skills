@@ -402,6 +402,66 @@ class TestQueueRecords(unittest.TestCase):
         return self.request(subkind='approval_seal_backup_included', project=None,
                             key='backup_exclusion', **changes)
 
+    def host_request(self):
+        return self.request(
+            subkind='host_unavailable', project=None,
+            key={'host': 'codex', 'reason': 'monitor-tool'},
+            pins={'count': 2, 'seats': [
+                {'project_id': P, 'seat_address': 'a.planner'},
+                {'project_id': Q, 'seat_address': None},
+            ]},
+        )
+
+    def test_host_unavailable_row(self):
+        subkind = 'host_unavailable'
+        request = self.host_request()
+        enabled = kinds.ENABLED_TAGS
+        row = kinds.raiser_row('notice', subkind, 'console_queue', enabled=enabled)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.entry, 'internal')
+        self.assertIn('notice/' + subkind, kinds.RING_SET)
+        self.assertIn(subkind, kinds.NO_PROJECT_SUBKINDS)
+        self.assertEqual([r for r in kinds.RAISER_MATRIX if r.subkind == subkind], [row])
+        for name in api_principals.SERVICE_NAMES:
+            with self.subTest(service=name):
+                self.host_refusal(ServicePrincipal(name), request, 'kind_not_raisable')
+        self.host_refusal(self.internal, replace(request, project_id=P), 'subject_unresolved')
+        self.assertIsInstance(records.raise_item(self.conn, self.internal, request, 100,
+                                                 enabled=enabled), records.RaiseResult)
+
+    def host_refusal(self, principal, request, cause='subject_unresolved'):
+        before, changes = self.snapshot(), self.conn.total_changes
+        result = records.raise_item(self.conn, principal, request, 100, enabled=kinds.ENABLED_TAGS)
+        self.assertIsInstance(result, records.QueueRefusal)
+        self.assertEqual((result.code, result.cause_kind), ('E_QUEUE_INVALID', cause))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.conn.total_changes, changes)
+
+    def test_host_unavailable_key_and_pins(self):
+        request = self.host_request()
+        key, pins = request.condition_key, request.pins
+        for invalid in (
+            replace(request, condition_key='codex'),
+            replace(request, condition_key={'host': 'codex'}),
+            replace(request, condition_key={**key, 'extra': ''}),
+            replace(request, condition_key={**key, 'host': 'unknown'}),
+            replace(request, condition_key={**key, 'host': []}),
+            replace(request, condition_key={**key, 'reason': 'backlog'}),
+            replace(request, pins={'seats': pins['seats']}),
+            replace(request, pins={**pins, 'extra': ''}),
+            replace(request, pins={**pins, 'count': 1}),
+            replace(request, pins={**pins, 'count': True}),
+            replace(request, pins={**pins, 'count': '2'}),
+            replace(request, pins={**pins, 'seats': [pins['seats'][0]] * 21}),
+            replace(request, pins={**pins, 'seats': [{'project_id': P}]}),
+            replace(request, pins={**pins, 'seats': [{'project_id': 1, 'seat_address': None}]}),
+            replace(request, pins={**pins, 'seats': [{'project_id': P, 'seat_address': []}]}),
+        ):
+            with self.subTest(key=invalid.condition_key, pins=invalid.pins):
+                self.host_refusal(self.internal, invalid)
+        self.assertIsInstance(records.raise_item(self.conn, self.internal, request, 100,
+                                                 enabled=kinds.ENABLED_TAGS), records.RaiseResult)
+
     def test_backup_notice_matrix(self):
         seal = ServicePrincipal('approval_seal')
         self.conn.execute('DELETE FROM project_routes').close()

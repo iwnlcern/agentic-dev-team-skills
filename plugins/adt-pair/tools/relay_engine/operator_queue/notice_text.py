@@ -4,6 +4,24 @@ from dataclasses import dataclass
 
 FREE_VALUE_MAX_BYTES = 512
 
+_GENERIC_HOST_NOTICE = (
+    '<n> agents on <host> cannot be told when a relay arrives, because <host> has no monitor tool. '
+    'Fix <host>, then send each of them a message so it starts listening again.'
+)
+HOST_NOTICE_SENTENCES = {
+    ('codex', 'monitor-tool'): (
+        "<n> agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, "
+        "often by updating itself. Reinstall your build, restart Codex's background service, "
+        "then message each agent."
+    ),
+    **{(host, 'monitor-tool'): _GENERIC_HOST_NOTICE.replace('<host>', name)
+       for host, name in (('claude-code', 'Claude Code'), ('frank', 'frank'), ('other', 'their host'))},
+}
+
+
+def host_notice_texts(host: str, reason: str, count: int) -> Mapping[str, str]:
+    return {'sentence': HOST_NOTICE_SENTENCES[host, reason].replace('<n>', str(count), 1)}
+
 SETTLEMENT_SENTENCES = {('settlement_finished', 'start'): 'After a sudden stop, the program finished an approval change in <project> when it restarted; whoever asked for it was told its outcome was not yet known, or had not yet been answered.', ('settlement_undone', 'start'): 'After a sudden stop, the program undid an unfinished approval change in <project> when it restarted; it is in effect only if it was asked for again and recorded since.', ('settlement_undone', 'running'): 'An approval change in <project> that was not completed has been undone; it is in effect only if it was asked for again and recorded since.', ('settlement_undone', 'stop'): 'When the program stopped, it undid an approval change in <project> that was not completed; it is in effect only if it was asked for again and recorded since.', ('settlement_undone', 'resolve'): "On your answer that this project's store was not put back from a backup, the program discarded an unfinished approval change in <project>; it is in effect only if it was asked for again and recorded since."}
 
 EVENT_PHRASES = {'slip-issued': 'permission given', 'slip-revoked': 'permission withdrawn', 'branch-bound': 'branch tied to a bundle', 'claim-recorded': 'approval claim recorded', 'verification-approved': 'review approved', 'verification-objected': 'review objection', 'waiver': 'waiver', 'reviewer-assigned': 'reviewer assigned', 'verification-interrupted': 'review interrupted', 'reviewer-withheld': 'reviewer held'}

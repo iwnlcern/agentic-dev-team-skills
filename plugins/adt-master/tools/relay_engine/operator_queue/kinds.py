@@ -9,7 +9,7 @@ from relay_engine.jcs import jcs_encode
 
 INTEGER_PATTERN = r"(?:0|[1-9][0-9]{0,14})"
 INTEGER_MAX = 999_999_999_999_999
-_INTEGER_FIELDS = frozenset({'generation', 'pr', 'expected_allow_revision'})
+_INTEGER_FIELDS = frozenset({'generation', 'pr', 'expected_allow_revision', 'count'})
 
 
 KINDS = frozenset({'question', 'cross_project_permission', 'merge_go_ahead', 'verification_held', 'notice'})
@@ -22,7 +22,7 @@ NOTICE_SUBKINDS = frozenset({
     'settlement_finished', 'settlement_undone', 'engine_stopped', 'engine_started',
     'project_stopped', 'project_started', 'engine_was_down', 'merge_target_changed',
     'approval_seal_unusable', 'approval_seal_backup_included',
-    'restore_command_started', 'report_awaiting_confirmation',
+    'restore_command_started', 'report_awaiting_confirmation', 'host_unavailable',
 })
 STATES = frozenset({'pending', 'applying', 'resolved', 'superseded', 'refused', 'faulted',
                     'dismissed', 'withdrawn', 'cleared', 'retired'})
@@ -34,14 +34,17 @@ RETIRE_REASONS = frozenset({'project_undone'})
 NO_PROJECT_SUBKINDS = frozenset({'notifier_unhealthy', 'worker_stalled', 'bridge_refused',
     'panel_key_enrolled', 'engine_updated', 'engine_update_failed', 'instruction_carried',
     'seat_record_missing', 'seat_ambiguous', 'backup_missed', 'engine_stopped',
-    'engine_started', 'engine_was_down', 'approval_seal_backup_included'})
+    'engine_started', 'engine_was_down', 'approval_seal_backup_included', 'host_unavailable'})
 EITHER_PROJECT_SUBKINDS = frozenset({'restore_command_started', 'report_awaiting_confirmation'})
 NO_CLEAR_SUBKINDS = frozenset({'bridge_refused', 'panel_key_enrolled', 'instruction_carried',
                              'seat_record_missing', 'seat_ambiguous', 'merge_target_changed'})
 OPERATOR_CLOSED_SUBKINDS = frozenset({'instruction_carried'})
 STALL_WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
 SURFACES = frozenset({'page', 'frank_panel', 'terminal'})
-ENABLED_TAGS = frozenset({'pr1', 'pr3', 'pr3e'})
+ENABLED_TAGS = frozenset({'pr1', 'pr3', 'pr3e', 'host_notice'})
+SESSION_HOSTS = frozenset({'claude-code', 'codex', 'frank', 'other'})
+UNAVAILABLE_REASONS = frozenset({'monitor-tool'})
+HOST_NOTICE_SEAT_LIMIT = 20
 
 
 @dataclass(frozen=True)
@@ -86,12 +89,13 @@ RAISER_MATRIX = (
               frozenset({'backup_exclusion'})),
     RaiserRow('notice', 'restore_command_started', 'internal', 'console_queue', 'pr3e', None),
     RaiserRow('notice', 'report_awaiting_confirmation', 'internal', 'console_queue', 'pr3e', None),
+    RaiserRow('notice', 'host_unavailable', 'internal', 'console_queue', 'host_notice', None),
 )
 
 RING_SET = frozenset({'question', 'cross_project_permission', 'merge_go_ahead', 'verification_held',
     'notice/doorbell_off', 'notice/instruction_carried', 'notice/worker_stalled', 'notice/bridge_refused', 'notice/answer_faulted', 'notice/backup_missed', 'notice/merge_target_changed',
     'notice/approval_seal_unusable',
-    'notice/restore_command_started', 'notice/report_awaiting_confirmation',
+    'notice/restore_command_started', 'notice/report_awaiting_confirmation', 'notice/host_unavailable',
 })
 FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({('worker_stalled', 'queue_question_ingest'): "v3 has stopped turning agents' questions into "
                                               'items, so new questions are not shown. Run adt '
@@ -124,6 +128,27 @@ ANSWER_FAULTED_TEXTS: Mapping[str, str] = MappingProxyType({
     'question': "v3 stopped an answer you gave: a different version had already been sent to this agent, which only a fault in v3 can cause. Open the question on v3's page to check it.",
 })
 PIN_TOKENS: Mapping[str, tuple[str, str]] = MappingProxyType({})
+
+
+def host_unavailable_args_valid(key: Mapping | str, pins: Mapping) -> bool:
+    if not isinstance(key, Mapping) or key.keys() != {'host', 'reason'}:
+        return False
+    host, reason = key['host'], key['reason']
+    if not isinstance(host, str) or host not in SESSION_HOSTS:
+        return False
+    if not isinstance(reason, str) or reason not in UNAVAILABLE_REASONS:
+        return False
+    if not isinstance(pins, Mapping) or pins.keys() != {'count', 'seats'}:
+        return False
+    count, seats = pins['count'], pins['seats']
+    if type(count) is not int or not 2 <= count <= INTEGER_MAX:
+        return False
+    if not isinstance(seats, (tuple, list)) or len(seats) > HOST_NOTICE_SEAT_LIMIT:
+        return False
+    return all(isinstance(seat, Mapping) and seat.keys() == {'project_id', 'seat_address'}
+               and isinstance(seat['project_id'], str)
+               and (seat['seat_address'] is None or isinstance(seat['seat_address'], str))
+               for seat in seats)
 
 
 def seal_key_valid(key: Mapping) -> bool:

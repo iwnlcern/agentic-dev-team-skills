@@ -41,8 +41,9 @@ EXPECTED_MATRIX = (
      frozenset({'backup_exclusion'})),
     ('notice', 'restore_command_started', 'internal', 'console_queue', 'pr3e', None),
     ('notice', 'report_awaiting_confirmation', 'internal', 'console_queue', 'pr3e', None),
+    ('notice', 'host_unavailable', 'internal', 'console_queue', 'host_notice', None),
 )
-ALL_TAGS = frozenset({'pr1','pr2','pr3','pr3c','pr3e','pr4','pr5','pr6'})
+ALL_TAGS = frozenset({'pr1','pr2','pr3','pr3c','pr3e','pr4','pr5','pr6','host_notice'})
 NOTICE_NAMES = frozenset({'seat_registered','seat_replaced','seat_stood_down','seat_unseated',
     'engine_restart_requested','engine_updated','engine_update_failed','doorbell_off',
     'notifier_unhealthy','operator_act_carried','worker_stalled','bridge_refused',
@@ -50,7 +51,7 @@ NOTICE_NAMES = frozenset({'seat_registered','seat_replaced','seat_stood_down','s
     'settlement_finished','settlement_undone','engine_stopped','engine_started',
     'project_stopped','project_started','engine_was_down','merge_target_changed',
     'approval_seal_unusable','approval_seal_backup_included',
-    'restore_command_started','report_awaiting_confirmation'})
+    'restore_command_started','report_awaiting_confirmation','host_unavailable'})
 
 
 class TestQueueKinds(unittest.TestCase):
@@ -73,7 +74,7 @@ class TestQueueKinds(unittest.TestCase):
             'EVENT_KINDS': {'raised','answered','applied','superseded','refused','faulted','withdrawn','opened','dismissed','dismissed_all','cleared','clear_requested','condition_closed','retired'},
             'NOTIFICATION_STATES': {'pending','delivered','retired'},
             'RETIRE_REASONS': {'project_undone'},
-            'NO_PROJECT_SUBKINDS': {'notifier_unhealthy','worker_stalled','bridge_refused','panel_key_enrolled','engine_updated','engine_update_failed','instruction_carried','seat_record_missing','seat_ambiguous','backup_missed','engine_stopped','engine_started','engine_was_down','approval_seal_backup_included'},
+            'NO_PROJECT_SUBKINDS': {'notifier_unhealthy','worker_stalled','bridge_refused','panel_key_enrolled','engine_updated','engine_update_failed','instruction_carried','seat_record_missing','seat_ambiguous','backup_missed','engine_stopped','engine_started','engine_was_down','approval_seal_backup_included','host_unavailable'},
             'NO_CLEAR_SUBKINDS': {'bridge_refused','panel_key_enrolled','instruction_carried','seat_record_missing','seat_ambiguous','merge_target_changed'},
             'OPERATOR_CLOSED_SUBKINDS': {'instruction_carried'},
         }
@@ -83,7 +84,7 @@ class TestQueueKinds(unittest.TestCase):
         self.assertEqual(kinds.STALL_WORKERS,WORKERS)
 
     def test_rows_enabled_by_pr(self):
-        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr3','pr3e'}))
+        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr3','pr3e','host_notice'}))
         for expected in EXPECTED_MATRIX:
             row = kinds.raiser_row(expected[0],expected[1],expected[3],enabled=frozenset({'pr1'}))
             self.assertEqual(row is not None,expected[4]=='pr1')
@@ -94,7 +95,7 @@ class TestQueueKinds(unittest.TestCase):
     def test_ring_set(self):
         expected = frozenset({'question','cross_project_permission','merge_go_ahead','verification_held',
                              'notice/doorbell_off','notice/instruction_carried','notice/worker_stalled','notice/bridge_refused','notice/answer_faulted','notice/backup_missed','notice/merge_target_changed','notice/approval_seal_unusable',
-                             'notice/restore_command_started','notice/report_awaiting_confirmation'})
+                             'notice/restore_command_started','notice/report_awaiting_confirmation','notice/host_unavailable'})
         self.assertEqual(kinds.RING_SET,expected)
         for member in expected:
             parts=member.split('/')

@@ -418,6 +418,7 @@ _KEY_FIELDS = {
     'panel_key_enrolled': (('value', 'OpaqueId'),),
     'seat_record_missing': (('seat_id', 'OpaqueId'), ('session_digest', 'Digest')),
     'seat_ambiguous': (('host', 'QueueSeatHost'), ('session_digest', 'Digest')),
+    'host_unavailable': (('host', 'SessionHost'), ('reason', 'QueueUnavailableReason')),
 }
 
 _PINS_FIELDS = {
@@ -431,6 +432,7 @@ _PINS_FIELDS = {
     'approval_seal_unusable': _KEY_FIELDS['approval_seal_unusable'],
     'approval_seal_backup_included': (('folder', 'QueueSealFolder'),),
     'seat_record_missing': (('seat_id', 'OpaqueId'),),
+    'host_unavailable': (('count', 'QueueHostNoticeCount'), ('seats', 'QueueHostNoticeSeats')),
 }
 
 
@@ -466,6 +468,7 @@ def queue_definitions() -> d.DefinitionGraph:
         ('QueueDaily', ('daily',)), ('QueueSeatHost', ('claude-code', 'codex')),
         ('QueueClaimKind', ('design', 'plan')), ('QueueSealFolder', ('approval_seal',)),
         ('QueueJobPhase', ('recorded', 'confirmed', 'faulted')),
+        ('QueueUnavailableReason', kinds.UNAVAILABLE_REASONS),
         ('QueuePrincipalKind', ('internal', 'operator', 'seat', 'service')),
     ):
         literal(name, values)
@@ -473,6 +476,9 @@ def queue_definitions() -> d.DefinitionGraph:
     add('ItemId', d.String(r'[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',
                            36, 36))
     add('QueueInteger', d.String(kinds.INTEGER_PATTERN, 1, 15))
+    add('QueueHostNoticeCount', d.String(r'(?:[2-9]|[1-9][0-9]{1,14})', 1, 15))
+    record('QueueHostNoticeSeat', (('project_id', 'OpaqueId'), ('seat_address', 'QueueNullableText')))
+    add('QueueHostNoticeSeats', d.Array(ref('QueueHostNoticeSeat'), kinds.HOST_NOTICE_SEAT_LIMIT))
     literal('QueueState', kinds.STATES)
     add('QueuePageSize', d.String(r'(?:[1-9][0-9]{0,2}|1000)', 1, 4))
     add('QueueDisplayText', d.String(r'[^\x00]+', 1, 4096))
