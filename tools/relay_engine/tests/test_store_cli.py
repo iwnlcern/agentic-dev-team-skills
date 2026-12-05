@@ -48,13 +48,30 @@ class TestStoreRootDefault(unittest.TestCase):
             ambient_home = Path(tmp) / 'ambient-home'
             account_home.mkdir()
             ambient_home.mkdir()
+            group = store_cli.store_group(None, stdout=io.StringIO())
             with mock.patch.dict(os.environ, {'HOME': str(ambient_home)}), \
-                 mock.patch.object(submit, '_home', return_value=str(account_home)):
-                parser = adt_cli._parser((store_cli.store_group(None),))
+                 mock.patch.object(submit, '_home', return_value=str(account_home)), \
+                 mock.patch.object(store_cli, 'held_store',
+                                   side_effect=store_cli.StoreBusy(None)) as held_store:
                 for command in commands:
-                    with self.subTest(command=command):
-                        args = parser.parse_args(['store', *command])
-                        self.assertEqual(args.store_root, str(account_home / '.adt'))
+                    for given, expected in (((), account_home / '.adt'),
+                                            (('--store-root', str(ambient_home)), ambient_home)):
+                        with self.subTest(command=command, given=given):
+                            held_store.reset_mock()
+                            self.assertEqual(adt_cli.main(['store', *command, *given], groups=(group,)), 1)
+                            held_store.assert_called_once()
+                            self.assertEqual(held_store.call_args.args[0], expected.resolve())
+
+    def test_store_parser_does_not_look_up_account_home(self):
+        from unittest import mock
+        from relay_engine import account_paths, store_cli, submit
+
+        with mock.patch.object(account_paths, 'account_home',
+                               side_effect=AssertionError('parser looked up account home')), \
+             mock.patch.object(submit, '_home',
+                               side_effect=AssertionError('parser looked up Store home')):
+            parser = adt_cli._parser((store_cli.store_group(None),))
+            parser.parse_args(['store', 'confirm-report', JOB])
 
 
 class TestConfirmReport(unittest.TestCase):

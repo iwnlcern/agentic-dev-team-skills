@@ -144,13 +144,17 @@ def _show_report(lines, stdout):
         strings.emit('stdout', 'store-migration-report-line', line=field(line), output=stdout)
 
 
+def _command_root(given):
+    return store_layout.resolve_root(store_layout.production_root() if given is None else given)
+
+
 def _run(args, confirm, stdout):
     try:
         job = store_layout._canonical_job(args.job)
     except ValueError:
         strings.emit('stdout', 'store-job-invalid', job=repr(args.job), output=stdout)
         return 2
-    root = store_layout.resolve_root(args.store_root)
+    root = _command_root(args.store_root)
     try:
         with held_store(root, _CONFIRM) as guard:
             return _confirm_report(root, job, confirm, guard, stdout)
@@ -170,7 +174,7 @@ def store_group(confirm, *, prove=None, require=require_operator,
         nested = store.add_subparsers(dest='store_command', required=True)
         command = nested.add_parser('confirm-report', help='Confirm that you read a restore report')
         command.add_argument('job', metavar='JOB')
-        command.add_argument('--store-root', default=str(store_layout.production_root()), metavar='PATH')
+        command.add_argument('--store-root', default=None, metavar='PATH')
         command.set_defaults(handler=lambda args: _run(args, confirm, stdout))
 
         migrate = nested.add_parser('migrate', help='Move a project into this store')
@@ -186,7 +190,7 @@ def store_group(confirm, *, prove=None, require=require_operator,
         unmark = nested.add_parser('unmark', help='Put back 2.9.7 folders after a store restore')
         unmark.add_argument('job', metavar='JOB')
         for action in (start, resume, undo, unmark):
-            action.add_argument('--store-root', default=str(store_layout.production_root()), metavar='PATH')
+            action.add_argument('--store-root', default=None, metavar='PATH')
             action.set_defaults(handler=lambda args: _run_migration(
                 args, require=require, prove=prove, stdin=sys.stdin if stdin is None else stdin,
                 stdout=stdout))
@@ -520,7 +524,7 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         except ValueError:
             strings.emit('stdout', 'store-job-invalid', job=repr(args.job), output=stdout)
             return 2
-    root = store_layout.resolve_root(args.store_root)
+    root = _command_root(args.store_root)
     try:
         holder = 'adt store unmark' if command == 'unmark' else f'adt store migrate {command}'
         with held_store(root, holder) as guard:
