@@ -10,12 +10,14 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Literal
+from typing import Literal, TYPE_CHECKING
 
-from relay_engine import errors, guardrail, slips, strings
-from relay_engine.adt_cli import CommandGroup
+from relay_engine import errors, guardrail, strings
 
 from . import seat_record
+
+if TYPE_CHECKING:
+    from relay_engine.adt_cli import CommandGroup
 
 
 PRETOOLUSE_DEADLINE_S = 12.0
@@ -52,18 +54,23 @@ def _git_ids(environ: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
     return tuple((host, environ[key]) for host, key in _HOST_IDS if environ.get(key))
 
 
-def marking_from_host_input(host: str, payload: Mapping[str, object], *, home: Path | None) -> Who:
+def _marking_and_record(host: str, payload: Mapping[str, object], *,
+                        home: Path | None) -> tuple[Who, seat_record.SeatRecord | None]:
     session = payload.get("session_id")
     if (host not in ("claude-code", "codex") or not isinstance(session, str) or not session
             or home is None or not home.is_absolute()):
-        return Who("unanswerable")
+        return Who("unanswerable"), None
     try:
         record = seat_record.read(host, session, home=home)
     except (seat_record.SeatRecordUnreadable, OSError, ValueError):
-        return Who("unanswerable", host, session)
+        return Who("unanswerable", host, session), None
     if record is None:
-        return Who("none", host, session)
-    return Who("seat", host, session, record.seat_id, record.seat_address)
+        return Who("none", host, session), None
+    return Who("seat", host, session, record.seat_id, record.seat_address), record
+
+
+def marking_from_host_input(host: str, payload: Mapping[str, object], *, home: Path | None) -> Who:
+    return _marking_and_record(host, payload, home=home)[0]
 
 
 def marking_from_git_env(environ: Mapping[str, str], *, home: Path | None) -> Who:
@@ -137,15 +144,17 @@ class Child:
 
 
 def _run(argv: list[str], deadline: Deadline, limit: float, *,
-         margin: float = PROBE_MARGIN_S, waiting: bool = False) -> Child:
+         margin: float = PROBE_MARGIN_S, waiting: bool = False,
+         cwd: str | None = None, environ: Mapping[str, str] | None = None) -> Child:
     budget = deadline.share(limit, margin)
     if budget <= 0:
         return Child(None, problem="deadline")
     end = time.monotonic() + budget
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = {key: value for key, value in (os.environ if environ is None else environ).items()
+           if not key.startswith("GIT_")}
     try:
         child = subprocess.Popen(
-            argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except (OSError, ValueError):
@@ -192,7 +201,8 @@ class ActResult:
 
 
 def run_act(argv: Sequence[str], *, deadline_ms: int, launcher: Path,
-            deadline: Deadline | None = None, waiting: bool = False) -> ActResult:
+            deadline: Deadline | None = None, waiting: bool = False,
+            cwd: str | None = None, environ: Mapping[str, str] | None = None) -> ActResult:
     args = list(argv)
     try:
         if args.count("--effect") != 1 or args[args.index("--effect") + 1] not in _ACT_EFFECTS:
@@ -204,7 +214,7 @@ def run_act(argv: Sequence[str], *, deadline_ms: int, launcher: Path,
     if deadline is None:
         deadline = Deadline(time.monotonic(), limit + margin)
     child = _run([str(launcher), "act", *args, "--deadline-ms", str(deadline_ms)],
-                 deadline, limit, margin=margin, waiting=waiting)
+                 deadline, limit, margin=margin, waiting=waiting, cwd=cwd, environ=environ)
     try:
         row = json.loads(child.stdout)
     except (ValueError, UnicodeError, RecursionError):
@@ -229,11 +239,17 @@ def _ask(home: Path, deadline: Deadline, effect: str, ref: str, host: str, sessi
                    deadline=deadline, waiting=seat is not None)
 
 
-def _unavailable(code: str) -> int:
+def unavailable_line_args(code: str) -> tuple[str, str, str, str]:
+    from relay_engine import slips
+
     if code not in slips.UNAVAILABLE_CODES:
         code = "fault"
     reason, remedy = slips.unavailable_words(code)
-    return _refusal(code, reason, remedy, "operator")
+    return code, reason, remedy, "operator"
+
+
+def _unavailable(code: str) -> int:
+    return _refusal(*unavailable_line_args(code))
 
 
 def refusal_lines(code: str, reason: str, remedy: str, unblocker: str) -> str:
@@ -246,7 +262,7 @@ def _refusal(code: str, reason: str, remedy: str, unblocker: str) -> int:
 
 
 def _refuse_row(code: str, seat: str | None = None) -> int:
-    if code in slips.UNAVAILABLE_CODES:
+    if not code.startswith("authority."):
         return _unavailable(code)
     try:
         reason, remedy, unblocker = errors.hook_words(code)
@@ -382,6 +398,10 @@ def _hook(args) -> int:
 
 
 def _build(commands, started):
+    def pre_tool_use(args):
+        from .pre_tool_use import run_cli
+        return run_cli(args.host, started=started)
+
     hook = commands.add_parser("hook")
     nested = hook.add_subparsers(dest="git_hook", required=True)
     prepared = nested.add_parser("reference-transaction")
@@ -391,10 +411,20 @@ def _build(commands, started):
     push.add_argument("url")
     for parser in (prepared, push):
         parser.set_defaults(handler=_hook, git_launch_started=started)
+    pre = nested.add_parser("pre-tool-use")
+    pre.add_argument("--host", choices=("claude-code", "codex", "auto"), default="auto")
+    pre.set_defaults(handler=pre_tool_use)
 
 
-def git_hook_group(started: float | None) -> CommandGroup:
+def git_hook_group(started: float | None) -> "CommandGroup":
+    from relay_engine.adt_cli import CommandGroup
     return CommandGroup("hook", lambda commands: _build(commands, started))
 
 
-HOOK_GROUP = git_hook_group(None)
+def __getattr__(name: str):
+    # The host entry imports the shared policy, not the service-backed CLI.
+    if name == "HOOK_GROUP":
+        group = git_hook_group(None)
+        globals()[name] = group
+        return group
+    raise AttributeError(name)
