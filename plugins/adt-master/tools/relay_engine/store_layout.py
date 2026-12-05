@@ -215,7 +215,8 @@ _UNOWNED_CLOSES: list[tuple[str, sqlite3.Connection, BaseException]] = []
 
 
 def open_ledger_runtime(root, project_id: str, *, check: Callable[[], None],
-                        on_failed_close: Callable[[sqlite3.Connection, BaseException], None]
+                        on_failed_close: Callable[[sqlite3.Connection, BaseException], None],
+                        _created: bool = False,
                         ) -> sqlite3.Connection:
     """Open a guarded writer ledger, preserving custody when a cleanup close fails."""
     path = ledger_path(root, project_id).absolute()
@@ -233,13 +234,16 @@ def open_ledger_runtime(root, project_id: str, *, check: Callable[[], None],
         raise
     try:
         check()
-        if _row(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'") is None:
+        has_projects = _row(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
+        if not _created and has_projects is None:
             raise LayoutFault('no-project-row')
-        with closing(conn.execute('SELECT id FROM projects NOT INDEXED LIMIT 2')) as rows:
-            projects = rows.fetchall()
-        if not projects:
+        projects = []
+        if has_projects is not None:
+            with closing(conn.execute('SELECT id FROM projects NOT INDEXED LIMIT 2')) as rows:
+                projects = rows.fetchall()
+        if not _created and not projects:
             raise LayoutFault('no-project-row')
-        if projects != [(project_id,)]:
+        if projects and projects != [(project_id,)]:
             raise LayoutFault('wrong-project')
         _pragma(conn, 'PRAGMA foreign_keys=ON')
         schema.init_v3(conn)
@@ -1569,6 +1573,90 @@ class IncumbentGuard:
         self._current(armed)
         members = self._member_identities(project_id, sidecar_free=(phase == 'initial'),
                                          catalogue_sidecar_free=False)
+        self._current(armed)
+        return members
+
+    def _runtime_create_admission(self, armed, project_id, catalogue):
+        self._current(armed)
+        if armed is None or armed.phase != 'armed' or catalogue.in_transaction:
+            raise LayoutFault('member-unproved')
+        _pragma(catalogue, 'BEGIN')
+        try:
+            if (_row(catalogue, 'SELECT store_id FROM catalogue_identity WHERE id=1') != (armed.store,)
+                    or _row(catalogue, 'SELECT state,held_by_job FROM project_routes WHERE project_id=?',
+                            (project_id,)) != ('creating', None)):
+                raise LayoutFault('member-unproved')
+            if any_hold(catalogue) is not None:
+                raise LayoutFault('creation-held')
+            if any(stop.scope == 'store' or stop.project_id == project_id
+                   for stop in open_stops(catalogue)):
+                raise LayoutFault('creation-stopped')
+        except sqlite3.Error as exc:
+            raise LayoutFault('member-unproved') from exc
+        finally:
+            _pragma(catalogue, 'ROLLBACK')
+        self._current(armed)
+
+    def runtime_create(self, armed, project_id, catalogue) -> tuple:
+        """Materialize an unheld creating route from the guard's root descriptor."""
+        try:
+            _canonical_id(project_id)
+        except ValueError:
+            raise LayoutFault('member-unproved') from None
+        self._runtime_create_admission(armed, project_id, catalogue)
+        path = ledger_path(self._path, project_id)
+        with ExitStack() as stack:
+            def opened(name, flags, directory, mode=0o600):
+                return stack.enter_context(closing(_DirectoryHandle(
+                    os.open(name, flags, mode, dir_fd=directory)))).fd
+
+            try:
+                projects = opened('projects', _DIRECTORY, self._root_fd)
+                projects_id = _owned_inode(os.fstat(projects), directory=True)
+                if projects_id != _owned_inode(os.stat(
+                        'projects', dir_fd=self._root_fd, follow_symlinks=False), directory=True):
+                    raise LayoutFault('member-changed')
+                try:
+                    os.mkdir(project_id, mode=0o700, dir_fd=projects)
+                except FileExistsError:
+                    pass
+                selected = opened(project_id, _DIRECTORY, projects)
+                selected_id = _owned_inode(os.fstat(selected), directory=True)
+                if selected_id != _owned_inode(os.stat(
+                        project_id, dir_fd=projects, follow_symlinks=False), directory=True):
+                    raise LayoutFault('member-changed')
+                try:
+                    ledger = opened(path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                                    selected)
+                except FileExistsError:
+                    if not stat.S_ISREG(os.stat(
+                            path.name, dir_fd=selected, follow_symlinks=False).st_mode):
+                        raise LayoutFault('member-changed')
+                    ledger = opened(path.name, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK, selected)
+                info = os.fstat(ledger)
+                ledger_id = _owned_inode(info)
+                members = self.runtime_members(armed, project_id, phase='initial')
+                if (members[0], members[1], members[-1]) != (projects_id, selected_id, ledger_id):
+                    raise LayoutFault('member-changed')
+                if info.st_size:
+                    with closing(_immutable_incumbent_read(path)) as existing:
+                        if _row(existing, "SELECT 1 FROM sqlite_master "
+                                "WHERE type='table' AND name='projects'"):
+                            with closing(existing.execute(
+                                    'SELECT id FROM projects NOT INDEXED LIMIT 2')) as cursor:
+                                rows = cursor.fetchall()
+                            if rows and rows != [(project_id,)]:
+                                raise LayoutFault('wrong-project')
+                for fd in (ledger, selected, projects):
+                    os.fsync(fd)
+                if self.runtime_members(armed, project_id, phase='initial') != members:
+                    raise LayoutFault('member-changed')
+            except LayoutFault as exc:
+                if exc.cause in ('incumbent-invalid', 'journal-unresolved'):
+                    raise LayoutFault('member-changed') from exc
+                raise
+            except (OSError, sqlite3.Error) as exc:
+                raise LayoutFault('member-changed') from exc
         self._current(armed)
         return members
 

@@ -1923,6 +1923,45 @@ class TestRuntimeAdmission(unittest.TestCase):
         for suffix in ('-wal', '-shm'):
             self.assertTrue(path.with_name(path.name + suffix).exists())
 
+    def test_runtime_create_refuses_foreign_members(self):
+        store_layout.reserve_project(self.catalogue, K, 'pending', 1)
+        self.catalogue.commit()
+        path = store_layout.ledger_path(self.root, K)
+        path.parent.mkdir(mode=0o700)
+        outside = self.root.parent / 'foreign'
+        outside.write_bytes(b'sentinel')
+        self.assertTrue(hasattr(self.guard, 'runtime_create'), 'guard runtime_create is missing')
+        path.symlink_to(outside)
+        self._fault('member-changed', self.guard.runtime_create, self.armed, K, self.catalogue)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(outside.read_bytes(), b'sentinel')
+        path.unlink()
+        path.touch(mode=0o600)
+        inode = path.stat().st_ino
+        owned = store_layout._owned_inode
+
+        def ownership(info, *, directory=False):
+            if info.st_ino == inode:
+                info = SimpleNamespace(st_uid=os.getuid() + 1, st_mode=info.st_mode,
+                                       st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_nlink=info.st_nlink)
+            return owned(info, directory=directory)
+
+        with mock.patch.object(store_layout, '_owned_inode', side_effect=ownership):
+            self._fault('member-changed', self.guard.runtime_create, self.armed, K, self.catalogue)
+        self.assertEqual(path.read_bytes(), b'')
+        file = path.as_uri() + '?mode=rw'
+        with closing(sqlite3.connect(file, uri=True)) as ledger, ledger:
+            schema.init_v3(ledger)
+            ledger.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)',
+                           (Q, 'foreign')).close()
+        before = path.read_bytes()
+        self._fault('wrong-project', self.guard.runtime_create, self.armed, K, self.catalogue)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(store_layout._row(
+            self.catalogue, 'SELECT state FROM project_routes WHERE project_id=?', (K,)),
+            ('creating',))
+
     def test_runtime_members_initial_allows_catalogue_sidecars(self):
         path = store_layout.catalogue_path(self.root)
         for suffix in ('-wal', '-shm'):
