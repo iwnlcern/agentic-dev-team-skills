@@ -3,21 +3,34 @@ import ast
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import astuple, replace
 from itertools import repeat
 from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 from threading import Event, local
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
+from relay_engine import api_delivery, api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
 from relay_engine import api_protocol as protocol
+from relay_engine import errors
 from relay_engine.tests import test_api_submit as admission, test_api_writer as writer_tests
 
 
-ENDING_STEPS = frozenset({"end_session_step", "record_session_step"})
+ENDING_STEPS = frozenset({"end_session_step", "record_session_step", "end_session", "record_session"})
 ENDING_ACTS = {("tools/relay_engine/api_sessions.py", "SessionService._run_job"):
                "SessionService.run"}
+
+
+def _session_read_refusals():
+    return (
+        ("writer unavailable", api_writer.WriterUnavailable("project_not_served")),
+        ("layout fault", store_layout.LayoutFault("missing")),
+        ("sqlite fault", sqlite3.OperationalError("read refused")),
+        ("undeclared file", api_writer.UndeclaredFile()),
+        ("schema mismatch", errors.error_for("E-SCHEMA-MISMATCH", found="wrong")),
+    )
 
 
 class _CallsByFunction(ast.NodeVisitor):
@@ -35,6 +48,18 @@ class _CallsByFunction(ast.NodeVisitor):
     def visit_Call(self, node):
         self.calls.setdefault(".".join(self.scope), []).append(node.func)
         self.generic_visit(node)
+
+
+def _ending_functions(source):
+    visitor = _CallsByFunction()
+    visitor.visit(ast.parse(source))
+    ending = {
+        qualified for qualified, targets in visitor.calls.items()
+        if any((isinstance(call, ast.Name) and call.id in ENDING_STEPS)
+               or (isinstance(call, ast.Attribute) and call.attr in ENDING_STEPS)
+               for call in targets)
+    }
+    return ending, visitor.calls
 
 
 class TestDelivery(unittest.TestCase):
@@ -177,6 +202,229 @@ class TestDelivery(unittest.TestCase):
         self.assertEqual(ledger.call_args.args[0], store_steps.Declared(None, {admission.P: "read"}))
         self.assertEqual(snapshot(), before)
 
+    def test_open_session_states_store_refusal(self):
+        for target, name in ((self.writer, "store_id"), (delivery_state, "state_for")):
+            for reason, refusal in _session_read_refusals():
+                with (self.subTest(boundary=name, refusal=reason),
+                      patch.object(target, name, side_effect=refusal),
+                      patch.object(self.writer, "read") as ledger):
+                    self.assertEqual(api_delivery.open_session_states(self.writer, [admission.P]), ())
+                    ledger.assert_not_called()
+            unexpected = errors.error_for("E-SQL-VERSION", found="3.36.0", minimum="3.37.0")
+            with (self.subTest(boundary=name, refusal="unexpected engine error"),
+                  patch.object(target, name, side_effect=unexpected),
+                  patch.object(self.writer, "read") as ledger):
+                with self.assertRaises(errors.EngineError) as raised:
+                    api_delivery.open_session_states(self.writer, [admission.P])
+                self.assertIs(raised.exception, unexpected)
+                ledger.assert_not_called()
+
+    def test_ending_census_names_the_wrappers(self):
+        with TemporaryDirectory() as temp:
+            source = Path(temp) / "scratch_product.py"
+            source.write_text(
+                "def ends():\n"
+                "    queries.end_session(conn, session_id, end_ms)\n"
+                "def replaces():\n"
+                "    record_session(conn, session_id, host, seat_id, start_ms)\n",
+                encoding="utf-8",
+            )
+            endings, _ = _ending_functions(source.read_text(encoding="utf-8"))
+        self.assertEqual(endings, {"ends", "replaces"})
+
+    def test_stale_claim_displaces_live_claim(self):
+        relay = self.admit(0)["relay_id"]
+        old_page = self.invoke("delivery.list", {"claim": "false"}, connection="old")
+        self.assertEqual([row["relay_id"] for row in self.success(old_page)["rows"]], [relay])
+        old = old_page.state
+        new = admission.SubmitServiceTests.sign_in(self, "implementer", "replacement")
+        self.assertNotEqual(new.binding.session_id, old.binding.session_id)
+        self.assertEqual(new.binding.seat_id, old.binding.seat_id)
+        self.states["implementer"] = new
+        self.assertEqual(self.success(self.claim(relay, "new")), {"claimed": "true"})
+        stale = self.invoke("delivery.claim", {
+            "relay_id": relay, "holder_id": "old", "holder_kind": "doorbell",
+        }, state=old, connection="old")
+        self.assertEqual(self.success(stale), {"claimed": "true"})
+        self.assertEqual(self.acknowledge(relay, "new").response["error"]["cause"]["kind"],
+                         "claim_not_held")
+        self.assertEqual(self.success(self.claim(relay, "other-new")), {"claimed": "true"})
+        refused = self.invoke("delivery.list", {"claim": "false"}, state=stale.state,
+                              connection="old")
+        self.assertEqual(refused.response["error"]["cause"]["kind"], "session_replaced")
+        self.assertIsNone(refused.state.binding)
+
+    def states_at(self, now):
+        with patch.object(self, "tick", repeat(now)):
+            rows = api_delivery.open_session_states(self.writer, [admission.P])
+        self.assertIsInstance(rows, tuple)
+        return {row.session_id: row for row in rows}
+
+    def assert_session_report(self, role, now, expected):
+        binding = self.states[role].binding
+        current = self.states_at(now)[binding.session_id]
+        self.assertEqual((current.state, current.reason, current.state_at_ms), expected)
+
+    def report_at(self, at, state, instance="doorbell", reason=None, *, role="implementer"):
+        self.tick = repeat(at)
+        args = {"state": state, "instance_id": instance}
+        if reason is not None:
+            args["reason"] = reason
+        return self.invoke("session.doorbell-state", args, state=self.states[role],
+                           connection=instance)
+
+    def test_open_sessions_only(self):
+        self.success(self.report_at(10_000, "armed", reason="backlog"))
+        ended = self.states["implementer"].binding.session_id
+        other = self.states["planner"].binding.session_id
+        self.success(self.end_current_session())
+        self.assertEqual(self.stored_report(), ("armed", "backlog", 10_000))
+        states = self.states_at(10_001)
+        self.assertNotIn(ended, states)
+        self.assertIn(other, states)
+        expected = {sid: (seat, generation) for sid, seat, generation in self.rows(
+            "SELECT id, seat_id, generation FROM seat_sessions WHERE ended_at IS NULL"
+        )}
+        self.assertEqual({sid: (row.seat_id, row.generation) for sid, row in states.items()},
+                         expected)
+
+    def test_never_reported_session_returned_with_none(self):
+        binding = self.states["implementer"].binding
+        row = self.states_at(10_000)[binding.session_id]
+        (seat, generation), = self.rows("SELECT seat_id, generation FROM seat_sessions WHERE id=?",
+                                         (binding.session_id,))
+        self.assertEqual(
+            astuple(row),
+            (binding.session_id, admission.P, seat, generation, "platform.implementer",
+             "codex", None, None, None),
+        )
+
+    def test_state_follows_the_open_generation(self):
+        old = self.states["implementer"].binding
+        first = self.states_at(next(self.tick))[old.session_id]
+        replacement = admission.SubmitServiceTests.sign_in(self, "implementer", "replacement")
+        new = replacement.binding
+        self.assertNotEqual(new.session_id, old.session_id)
+        current = self.states_at(next(self.tick))
+        self.assertNotIn(old.session_id, current)
+        result, = (row for row in current.values() if row.seat_id == first.seat_id)
+        self.assertEqual((result.session_id, result.generation),
+                         (new.session_id, first.generation + 1))
+        self.assertEqual(result.generation, new.generation)
+
+    def test_not_heard_derived(self):
+        self.success(self.report_at(10_000, "armed"))
+        self.tick = repeat(11_000)
+        self.success(self.wait())
+        self.assert_session_report("implementer", 21_000, ("off", "not-heard", 11_000))
+
+    def test_delayed_armed_two_seat_read(self):
+        self.success(self.report_at(9_000, "unavailable", "planner-connect", "monitor-tool",
+                                    role="planner"))
+        committed, release = Event(), Event()
+        publish = self.delivery.publish_report
+
+        def pause(*args):
+            if args[5] == "doorbell":
+                committed.set()
+                self.assertTrue(release.wait(5), "armed release missing")
+            return publish(*args)
+
+        with patch.object(self.delivery, "publish_report", side_effect=pause):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                armed = pool.submit(self.report_at, 10_000, "armed")
+                try:
+                    self.assertTrue(committed.wait(3), "armed did not commit")
+                    self.assertEqual(self.stored_report(), ("armed", None, 10_000))
+                    self.success(self.report_at(11_000, "unavailable", "connect", "monitor-tool"))
+                finally:
+                    release.set()
+                self.success(armed.result(timeout=3))
+        self.tick = repeat(12_000)
+        self.success(self.wait())
+        self.assert_session_report("implementer", 12_000, ("armed", None, 10_000))
+        self.assert_session_report("planner", 12_000, ("unavailable", "monitor-tool", 9_000))
+
+    def test_heard_read_two_sessions(self):
+        self.success(self.report_at(10_000, "armed"))
+        self.success(self.report_at(11_000, "unavailable", "connect", "monitor-tool"))
+        self.success(self.report_at(11_000, "unavailable", "planner-connect", "monitor-tool",
+                                    role="planner"))
+        self.tick = repeat(12_000)
+        self.success(self.wait())
+        self.assert_session_report("implementer", 12_000, ("armed", None, 10_000))
+        self.assert_session_report("planner", 12_000, ("unavailable", "monitor-tool", 11_000))
+
+    def test_heard_read_first_beat_and_expiry(self):
+        self.success(self.report_at(10_000, "armed"))
+        self.success(self.report_at(19_000, "unavailable", "connect", "monitor-tool"))
+        self.assert_session_report("implementer", 19_999, ("armed", None, 10_000))
+        unavailable = ("unavailable", "monitor-tool", 19_000)
+        self.assert_session_report("implementer", 20_000, unavailable)
+        self.tick = repeat(21_000)
+        self.success(self.wait())
+        self.assert_session_report("implementer", 30_999, ("armed", None, 10_000))
+        self.assert_session_report("implementer", 31_000, unavailable)
+
+    def test_heard_read_rearm_and_clear(self):
+        self.success(self.report_at(10_000, "armed"))
+        self.tick = repeat(11_000)
+        self.success(self.wait())
+        self.assert_session_report("implementer", 22_000, ("off", "not-heard", 11_000))
+        self.success(self.report_at(23_000, "armed", reason="backlog"))
+        self.assert_session_report("implementer", 23_000, ("armed", "backlog", 23_000))
+        self.success(self.report_at(24_000, "off", reason="window-gone"))
+        self.assert_session_report("implementer", 24_000, ("off", "window-gone", 24_000))
+        self.tick = repeat(25_000)
+        self.success(self.wait())
+        binding = self.states["implementer"].binding
+        heard = self.delivery.heard(binding.project_id, binding.session_id)
+        self.assertIsNone(heard.current_instance)
+        self.assertIsNone(heard.last_beat_ms)
+        self.assert_session_report("implementer", 25_000, ("off", "window-gone", 24_000))
+
+    def test_own_off_reads_off_before_publication(self):
+        for indeterminate in (False, True):
+            with self.subTest(indeterminate=indeterminate):
+                start = 100_000 if indeterminate else 10_000
+                self.success(self.report_at(start, "armed"))
+                self.tick = repeat(start + 1)
+                self.success(self.wait())
+                off = start + 2
+                expected = ("off", "window-gone", off)
+                if indeterminate:
+                    submit = self.writer.submit
+
+                    def lose_outcome(project, job):
+                        outcome = submit(project, job)
+                        self.assertTrue(outcome.commit)
+                        return replace(outcome, indeterminate=True)
+
+                    with (patch.object(self.writer, "submit", side_effect=lose_outcome),
+                          patch.object(self.delivery, "publish_report") as publish):
+                        result = self.report_at(off, "off", reason="window-gone")
+                        self.assertEqual(result.response["error"]["cause"]["kind"], "handler_fault")
+                        publish.assert_not_called()
+                    self.assert_session_report("implementer", off, expected)
+                else:
+                    committed, release = Event(), Event()
+                    publish = self.delivery.publish_report
+
+                    def pause(*args):
+                        committed.set()
+                        self.assertTrue(release.wait(5), "off release missing")
+                        return publish(*args)
+
+                    with patch.object(self.delivery, "publish_report", side_effect=pause):
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            result = pool.submit(self.report_at, off, "off", reason="window-gone")
+                            try:
+                                self.assertTrue(committed.wait(3), "off did not commit")
+                                self.assert_session_report("implementer", off, expected)
+                            finally:
+                                release.set()
+                            self.success(result.result(timeout=3))
+
     def test_wait_returns_bound_page(self):
         receipts = [self.admit(i) for i in range(23)]
         page = self.success(self.wait(limit="20"))
@@ -261,15 +509,10 @@ class TestDelivery(unittest.TestCase):
             parts = path.relative_to(root).parts
             if "tests" in parts or parts == ("tools", "relay_engine", "queries.py"):
                 continue
-            visitor = _CallsByFunction()
-            visitor.visit(ast.parse(path.read_text(encoding="utf-8")))
-            for qualified, targets in visitor.calls.items():
-                key = (path.relative_to(root).as_posix(), qualified)
-                calls[key] = targets
-                if any((isinstance(call, ast.Name) and call.id in ENDING_STEPS)
-                       or (isinstance(call, ast.Attribute) and call.attr in ENDING_STEPS)
-                       for call in targets):
-                    ending.add(key)
+            module = path.relative_to(root).as_posix()
+            functions, targets = _ending_functions(path.read_text(encoding="utf-8"))
+            ending.update((module, name) for name in functions)
+            calls.update({(module, name): nodes for name, nodes in targets.items()})
         self.assertEqual(ending, set(ENDING_ACTS))
         for (path, _), notifier in ENDING_ACTS.items():
             with self.subTest(path=path, notifier=notifier):
@@ -957,6 +1200,49 @@ class TestStoppedSessionRead(writer_tests.GuardedWriterFixture):
         self.assertEqual(reply.get("result"), {"state": "open"}, reply)
         self.assertEqual(self.ledger.read_bytes(), before)
         self.assert_no_side_files()
+
+    def test_stopped_project_left_out(self):
+        from relay_engine.queries import record_session_step
+
+        other = writer_tests.Q
+        self.admit_second()
+        with closing(store_layout.open_ledger(self.root, other)) as conn, conn:
+            conn.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                         " VALUES ('team',?,'other','pair',1,'operator')", (other,)).close()
+            conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                         " VALUES ('seat','team','implementer','vacant')").close()
+            api_keys.issue_occupant_key(conn, "seat", 2)
+            served = record_session_step(conn, "other-host", "codex", "seat", 3)
+        self.writer.open_project(other)
+        self.assertEqual(self.writer.served_projects(), frozenset({other}))
+        with patch.object(self.writer, "read", wraps=self.writer.read) as read:
+            rows = api_delivery.open_session_states(self.writer, [self.project, other])
+        self.assertEqual([call.args[0] for call in read.call_args_list], [self.project, other])
+        expected = [(served, other, "seat", 1, "other.implementer", "codex", None, None, None)]
+        self.assertEqual([astuple(row) for row in rows], expected)
+
+        real_read = self.writer.read
+
+        def refuse_first(project, read):
+            if project == self.project:
+                raise refusal
+            return real_read(project, read)
+
+        for reason, refusal in _session_read_refusals():
+            with (self.subTest(refusal=reason),
+                  patch.object(self.writer, "read", side_effect=refuse_first) as read):
+                rows = api_delivery.open_session_states(self.writer, [self.project, other])
+                self.assertEqual([astuple(row) for row in rows], expected)
+                self.assertEqual([call.args[0] for call in read.call_args_list], [self.project, other])
+        refusal = errors.error_for("E-SQL-VERSION", found="3.36.0", minimum="3.37.0")
+        with (patch.object(self.writer, "read", side_effect=refuse_first) as read,
+              self.assertRaises(errors.EngineError) as raised):
+            api_delivery.open_session_states(self.writer, [self.project, other])
+        self.assertIs(raised.exception, refusal)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0], self.project)
+        with patch.object(self.writer, "read", side_effect=AssertionError):
+            self.assertEqual(api_delivery.open_session_states(self.writer, []), ())
 
     def test_is_open_active_missing_ledger_is_not_ready(self):
         self.ledger.rename(self.ledger.with_suffix(".held"))
