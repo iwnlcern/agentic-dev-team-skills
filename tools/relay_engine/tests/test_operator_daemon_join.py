@@ -408,7 +408,7 @@ const { chromium } = require(process.argv[1]);
                     started = time.monotonic()
                     daemon.send_signal(signal.SIGTERM)
                     _, stderr = daemon.communicate(timeout=3)
-                    self.assertEqual(daemon.returncode, 0, stderr)
+                    self.assertEqual(daemon.returncode, 75, stderr)
                     self.assertLess(time.monotonic() - started, 3)
                     self.assertEqual(peer.recv(1), b'')
                 self.assertFalse(ready.parent.exists())
@@ -650,7 +650,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                         release.touch()
                     _, stderr = daemon.communicate(timeout=5)
                     elapsed = time.monotonic() - sent
-                    self.assertEqual(daemon.returncode, expected_status, stderr)
+                    self.assertEqual(daemon.returncode, 75, stderr)
                     self.assertLess(elapsed, 2 if expected_status == 0 else 5)
                     fcntl.flock(witness, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     after = (root / 'api-service.lock').stat()
@@ -1056,7 +1056,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     self.wait_until(claimed.exists)
                 _, stderr = daemon.communicate(timeout=5)
                 elapsed = time.monotonic() - sent
-                self.assertEqual(daemon.returncode, 0 if early else 75, stderr)
+                self.assertEqual(daemon.returncode, 0 if phase == 'pre_ready' else 75, stderr)
                 self.assertLess(elapsed, 2 if early else 5)
                 if early:
                     self.assertFalse(issued.exists())

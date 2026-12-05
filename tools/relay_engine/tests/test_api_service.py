@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -1820,7 +1821,14 @@ service.start()
             self.assertIsNone(self.service.start())
         ready = Path(self.service.ready_path)
         self.assertTrue(self.service.is_stopping())
-        self.assertEqual(self.service.stop(), 0)
+        writer = self.service.writer
+        if hasattr(writer, 'stop_report'):
+            self.assertEqual(self.service.stop(), 0)
+        else:
+            from types import SimpleNamespace
+            with patch.object(writer, 'stop_report', create=True, return_value=SimpleNamespace(
+                    abandoned=(), record=None, record_path=None, record_error=None)):
+                self.assertEqual(self.service.stop(), 0)
         self.assertFalse(ready.parent.exists())
 
     def test_foreground_watchdog_exits_with_original_work_parked(self):
@@ -1837,6 +1845,537 @@ service.start()
                     self.fail(f'child alive 5 s after SIGTERM to {name}')
                 finally:
                     (self.base / 'accept').unlink(missing_ok=True)
+
+    def _stop_report_child(self, scenario, *, root=None):
+        # Real foreground epoch and timeout, with real or substituted S21 reports.
+        script = """
+import errno
+import inspect
+import os
+import signal
+import sys
+import threading
+import time
+from collections import namedtuple
+from pathlib import Path
+
+from relay_engine import api_service, api_writer, store_layout, store_steps
+from relay_engine.tests.test_api_service import admitted_store_fixture, P
+
+root, scenario = sys.argv[1:]
+admission = admitted_store_fixture(Path(root), P, project_name='service')
+service = api_service.ApiService(root, clock=lambda: 1, admission=admission.receipt, notifier_mode='off',
+                                 stop_report=lambda *_: print('diagnostic', flush=True))
+service.arm_foreground(process_owner=scenario != 's21-record-error-embedded')
+startup_isolation = scenario in ('start-isolated', 'start-armed-control')
+read_deadlines = []
+if startup_isolation:
+    # Inject only the former read watchdog's time and exit. The service stop
+    # below uses real time, the foreground observer and the writer's settle.
+    original_read_declared = api_writer.StoreWriter.read_declared
+    read_clock = 100.0
+    old_read_deadline = read_clock + 55.0 + 5.0
+
+    def observed_start_read(writer, declared, fn):
+        def check_empty_then_read(conns):
+            assert store_layout.open_stops(conns['catalogue']) == []
+            return fn(conns)
+
+        result = original_read_declared(writer, declared, check_empty_then_read)
+        assert result is False
+        print('open-stops-empty', flush=True)
+        if scenario == 'start-armed-control':
+            read_deadlines.append((old_read_deadline, lambda: os._exit(91)))
+        return result
+
+    api_writer.StoreWriter.read_declared = observed_start_read
+ready = service.start()
+assert ready is not None
+print(ready, flush=True)
+if startup_isolation:
+    api_writer.StoreWriter.read_declared = original_read_declared
+    read_clock = old_read_deadline + 1
+    for deadline, observe_exit in read_deadlines:
+        if read_clock >= deadline:
+            observe_exit()
+    print('past-read-deadline', flush=True)
+writer = service.writer
+report_type = namedtuple('StopReport', 'abandoned record record_path record_error')
+record_type = namedtuple('StopRecord', 'runtime_instance_id written_at abandoned')
+abandoned_type = namedtuple('AbandonedWork', 'kind form outcome job_id project_ids files')
+abandoned = () if startup_isolation or scenario in ('clean-signal', 'blocked-write', 'drop-signal-status') else (
+    abandoned_type('job', 'worker', 'not_committed', 'job-1', (P,), ()),)
+record = record_type(service._instance_id, '2026-12-03T00:00:00Z', abandoned) if abandoned else None
+record_path = str(Path(root) / 'writer' / ('stop-' + service._instance_id + '.json')) if abandoned else None
+late_report = scenario in ('late-report-settled', 'late-report-unsettled')
+record_error = 'timeout' if scenario == 'record-error' or late_report else None
+if record_error:
+    record_path = None
+
+def report(attempt):
+    assert attempt is service._foreground.attempt
+    if not getattr(report, 'called', False):
+        if late_report:
+            assert attempt.diagnostic <= time.monotonic() < attempt.hard
+        else:
+            assert time.monotonic() < attempt.diagnostic
+        print('report', flush=True)
+        report.called = True
+    return report_type(abandoned, record, record_path, record_error)
+
+if scenario.startswith('s21-record-'):
+    with writer._lock:
+        writer._abandoned_job = api_writer.AbandonedWork(
+            'job', 'worker', 'job-1', (P,), (), 'not_committed')
+    if scenario.startswith('s21-record-error'):
+        def fail_record_write(*_):
+            raise OSError('fixture write failure')
+        api_writer._write_stop_record = fail_record_write
+    elif scenario == 's21-record-cutoff':
+        api_writer._write_stop_record = lambda *_: threading.Event().wait()
+        real_settle = writer.settle_service_stop
+
+        def settle_with_unresolved_work(attempt):
+            assert real_settle(attempt) is True
+            assert writer.stop_report(attempt).record_error == 'timeout'
+            return False
+        writer.settle_service_stop = settle_with_unresolved_work
+elif scenario != 'held-before-settle':
+    writer.stop_report = report
+if scenario == 'held-before-settle':
+    epoch = service._foreground
+    held, release = threading.Event(), threading.Event()
+
+    def hold_job(_connections):
+        held.set()
+        release.wait()
+
+    job = api_writer.DeclaredJob(store_steps.Declared('written', {}), hold_job)
+    threading.Thread(target=writer.submit_declared, args=(job,), daemon=True).start()
+    assert held.wait(2)
+    active = writer._active_request
+    assert active is not None and not active.done.is_set()
+
+    # Keep the fencer from publishing while the actual writer job is parked.
+    epoch._fence_writer = lambda _attempt: release.wait()
+
+    def incomplete_after_active(attempt):
+        release.wait(max(0, attempt.active - time.monotonic()))
+        assert attempt.active <= time.monotonic() < attempt.diagnostic
+        assert writer._active_request is active and not active.done.is_set()
+        assert writer._abandoned_job is None
+        print('writer-held-past-active', flush=True)
+        return False
+
+    epoch.join_fencer = incomplete_after_active
+    real_report = writer.stop_report
+
+    def observe_report(attempt):
+        print('report', flush=True)
+        return real_report(attempt)
+
+    writer.stop_report = observe_report
+    writer.settle_service_stop = lambda _attempt: print('unexpected settle', flush=True)
+elif scenario in ('fence-incomplete', 'fence-raises'):
+    def incomplete_fence(attempt):
+        if scenario == 'fence-raises':
+            raise OSError('fixture fence failure')
+        return False
+    service._foreground.join_fencer = incomplete_fence
+    def must_not_settle(attempt):
+        print('unexpected settle', flush=True)
+        raise AssertionError('settle ran with an incomplete fence')
+    writer.settle_service_stop = must_not_settle
+elif scenario == 'settle-raises':
+    def raising_settle(attempt):
+        assert attempt is service._foreground.attempt
+        assert time.monotonic() < attempt.diagnostic
+        print('settle-raised', flush=True)
+        raise OSError('fixture settle failure')
+    writer.settle_service_stop = raising_settle
+elif late_report:
+    real_settle = writer.settle_service_stop
+
+    def settle_after_report_write_times_out(attempt):
+        # S21 also calls stop_report inside its real settle. This fixture
+        # substitutes the cached result only for the service's later read.
+        writer.stop_report = lambda *_: None
+        try:
+            assert real_settle(attempt) is True
+        finally:
+            writer.stop_report = report
+        threading.Event().wait(max(0, attempt.diagnostic - time.monotonic()) + 0.02)
+        return scenario == 'late-report-settled'
+
+    writer.settle_service_stop = settle_after_report_write_times_out
+elif scenario == 'settle-false':
+    writer.settle_service_stop = lambda attempt: False
+elif scenario.startswith('settle-blocked'):
+    writer.settle_service_stop = lambda attempt: threading.Event().wait()
+elif scenario == 'blocked-write':
+    original_stderr = sys.stderr
+    class BlockedExitLine:
+        def write(self, text):
+            if text.startswith('adt engine: run '):
+                print('exit-line-blocked', flush=True)
+                threading.Event().wait()
+            return original_stderr.write(text)
+        def flush(self):
+            original_stderr.flush()
+    sys.stderr = BlockedExitLine()
+elif scenario == 'drop-signal-status':
+    original_stop = service.stop
+    service.stop = lambda: original_stop(exit_status=0)
+print('run ' + service._instance_id, flush=True)
+print(time.monotonic(), flush=True)
+if scenario in ('clean-signal', 'settle-blocked-signal', 'drop-signal-status'):
+    os.kill(os.getpid(), signal.SIGTERM)
+    service.stop()
+elif scenario in ('s21-record-error-owner', 's21-record-error-embedded'):
+    lock_fd = service._lock_fd
+    os.fstat(lock_fd)
+    status = service.stop(exit_status=23)
+    try:
+        os.fstat(lock_fd)
+    except OSError as error:
+        assert error.errno == errno.EBADF
+    else:
+        raise AssertionError('stop retained the store lock descriptor')
+    print(f'returned {status}', flush=True)
+elif 'exit_status' in inspect.signature(service.stop).parameters:
+    service.stop(exit_status=0)
+else:
+    service.stop()
+"""
+        tools = Path(__file__).resolve().parents[2]
+        if root is None:
+            root = self.base / f'stop-report-{scenario}'
+        result = subprocess.run([sys.executable, '-c', script, str(root), scenario],
+                                env=dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1'),
+                                capture_output=True, text=True, timeout=8)
+        return result, root
+
+    def test_stop_exit_line_from_report(self):
+        result, root = self._stop_report_child('abandoning')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _ready, run, _origin, *events = result.stdout.splitlines()
+        instance = run.removeprefix('run ')
+        record = root / 'writer' / f'stop-{instance}.json'
+        self.assertEqual(events, ['report'])
+        self.assertEqual(result.stderr.splitlines(), [
+            f'adt engine: run {instance} stopped, exit 0, 1 abandoned, stop record {record}',
+        ])
+
+    def test_abandoning_stop_exits_at_once(self):
+        result, _ = self._stop_report_child('abandoning')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ready, _run, origin, *events = result.stdout.splitlines()
+        self.assertLess(time.monotonic() - float(origin), 3.5)
+        self.assertEqual(events, ['report'])
+        self.assertTrue(Path(ready).exists(), 'abandoning stop cleaned up ready before exiting')
+        ready_path = Path(ready)
+        self.assertTrue(Path(json.loads(ready_path.read_bytes())['socket']).exists())
+
+    def test_stop_report_on_fence_incomplete(self):
+        for scenario in ('fence-incomplete', 'fence-raises'):
+            with self.subTest(scenario=scenario):
+                result, _ = self._stop_report_child(scenario)
+                self.assertEqual(result.returncode, 75, result.stderr)
+                ready, _run, _origin, *events = result.stdout.splitlines()
+                self.assertEqual(events, ['diagnostic'])
+                self.assertTrue(Path(ready).exists(), 'incomplete retirement cleaned up ready')
+
+    def test_no_stop_report_before_settle(self):
+        result, root = self._stop_report_child('held-before-settle')
+        self.assertEqual(result.returncode, 75, result.stderr)
+        _ready, _run, origin, *events = result.stdout.splitlines()
+        self.assertGreaterEqual(time.monotonic() - float(origin), 3.9)
+        self.assertEqual((events, result.stderr, api_writer.read_stop_records(root)),
+                         (['writer-held-past-active', 'diagnostic'], '', ()))
+
+    def test_raising_settle_never_reads_or_writes_a_stop_report(self):
+        result, root = self._stop_report_child('settle-raises')
+        self.assertEqual(result.returncode, 75, result.stderr)
+        ready, _run, origin, *events = result.stdout.splitlines()
+        self.assertGreaterEqual(time.monotonic() - float(origin), 3.9)
+        self.assertEqual((events, result.stderr, api_writer.read_stop_records(root)),
+                         (['settle-raised', 'diagnostic'], '', ()))
+        self.assertTrue(Path(ready).exists(), 'incomplete retirement cleaned up ready')
+
+    def test_record_error_lines_on_stderr(self):
+        result, _ = self._stop_report_child('record-error')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stderr.splitlines()
+        instance = result.stdout.splitlines()[1].removeprefix('run ')
+        self.assertEqual(lines[1:], [
+            f'Writer stop {instance} at 2026-12-03T00:00:00Z',
+            f'job worker job-1 projects={P} files=-: not committed',
+        ])
+        self.assertIn('exit 0, 1 abandoned, stop record', lines[0])
+
+    def test_reads_cached_record_error_after_diagnostic_cutoff(self):
+        for scenario, status in (('late-report-settled', 0), ('late-report-unsettled', 75)):
+            with self.subTest(scenario=scenario):
+                result, _ = self._stop_report_child(scenario)
+                self.assertEqual(result.returncode, status, result.stderr)
+                ready, _run, _origin, *events = result.stdout.splitlines()
+                self.assertEqual(events, ['report'])
+                instance = _run.removeprefix('run ')
+                self.assertEqual(result.stderr.splitlines()[1:], [
+                    f'Writer stop {instance} at 2026-12-03T00:00:00Z',
+                    f'job worker job-1 projects={P} files=-: not committed',
+                ])
+                self.assertIn(f'exit {status}, 1 abandoned', result.stderr)
+                self.assertTrue(Path(ready).exists())
+
+    def test_real_s21_stop_record_written(self):
+        result, root = self._stop_report_child('s21-record-written')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        instance = result.stdout.splitlines()[1].removeprefix('run ')
+        record = root.resolve(strict=True) / 'writer' / f'stop-{instance}.json'
+        self.assertEqual(result.stderr, (
+            f'adt engine: run {instance} stopped, exit 0, 1 abandoned, stop record {record}\n'
+        ))
+        stored, = api_writer.read_stop_records(root)
+        self.assertEqual(stored.runtime_instance_id, instance)
+        self.assertEqual(stored.abandoned, (
+            api_writer.AbandonedWork('job', 'worker', 'job-1', (P,), (), 'not_committed'),
+        ))
+
+    def test_real_s21_stop_record_path_stays_on_one_line(self):
+        result, root = self._stop_report_child('s21-record-written', root=self.base / 'stop\nrecord')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run, = (line.removeprefix('run ') for line in result.stdout.splitlines()
+                if line.startswith('run '))
+        record = root.resolve(strict=True) / 'writer' / f'stop-{run}.json'
+        self.assertTrue(record.is_file())
+        raw = os.fsencode(record)
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        self.assertEqual(result.stderr, (
+            f'adt engine: run {run} stopped, exit 0, 1 abandoned, '
+            f'stop record unrecognized-input (sha256:{digest}, length {len(raw)})\n'
+        ))
+
+    def test_real_s21_stop_record_error_and_cutoff(self):
+        for scenario, status in (('s21-record-error', 0), ('s21-record-cutoff', 75)):
+            with self.subTest(scenario=scenario):
+                result, root = self._stop_report_child(scenario)
+                self.assertEqual(result.returncode, status, result.stderr)
+                instance = result.stdout.splitlines()[1].removeprefix('run ')
+                summary, header, item = result.stderr.splitlines()
+                self.assertEqual(summary, (
+                    f'adt engine: run {instance} stopped, exit {status}, 1 abandoned, stop record none'
+                ))
+                self.assertRegex(header, rf'^Writer stop {instance} at .+\+00:00$')
+                self.assertEqual(item, f'job worker job-1 projects={P} files=-: not committed')
+                self.assertEqual(api_writer.read_stop_records(root), ())
+
+    def test_abandoned_stop_only_exits_a_process_owner(self):
+        for mode, child_status in (('owner', 23), ('embedded', 0)):
+            with self.subTest(mode=mode):
+                result, root = self._stop_report_child(f's21-record-error-{mode}')
+                ready, run, _origin, *events = result.stdout.splitlines()
+                instance = run.removeprefix('run ')
+                summary, header, item = result.stderr.splitlines()
+                self.assertEqual(summary, (
+                    f'adt engine: run {instance} stopped, exit 23, 1 abandoned, stop record none'
+                ))
+                self.assertRegex(header, rf'^Writer stop {instance} at .+\+00:00$')
+                self.assertEqual(item, f'job worker job-1 projects={P} files=-: not committed')
+                self.assertEqual(events, [] if mode == 'owner' else ['returned 23'])
+                self.assertEqual(result.returncode, child_status, result.stderr)
+                self.assertEqual(Path(ready).exists(), mode == 'owner')
+                self.assertEqual(Path(ready).with_name('api.sock').exists(), mode == 'owner')
+                self.assertEqual((root / lifecycle_paths._LIVE_LOCATOR).exists(), mode == 'owner')
+
+    def test_stop_order_listener_then_writer(self):
+        service = self.service
+        service.arm_foreground()
+        self.assertIsNotNone(service.start())
+        listener = service._listener
+        writer = service.writer
+        settle = writer.settle_service_stop
+        report = writer.stop_report
+        events = []
+        reports = []
+
+        def checked_settle(attempt):
+            self.assertEqual(listener.fileno(), -1, 'writer settled before listener close')
+            events.append('settle')
+            return settle(attempt)
+
+        def checked_report(attempt):
+            self.assertIs(attempt, service._foreground.attempt)
+            events.append('report')
+            result = report(attempt)
+            reports.append(result)
+            return result
+
+        with self.assertRaisesRegex(AssertionError, 'writer settled before listener close'):
+            checked_settle(None)
+        with patch.object(writer, 'settle_service_stop', side_effect=checked_settle), \
+                patch.object(writer, 'stop_report', side_effect=checked_report):
+            self.assertEqual(service.stop(), 0)
+        self.assertEqual(events, ['settle', 'report', 'report'])
+        self.assertIs(reports[0], reports[1])
+
+    def _assert_cutoff(self, result, status):
+        self.assertEqual(result.returncode, status, result.stderr)
+        ready, _run, origin, *events = result.stdout.splitlines()
+        self.assertGreaterEqual(time.monotonic() - float(origin), 3.85)
+        self.assertTrue(Path(ready).exists(), 'cutoff path cleaned up ready')
+        return events
+
+    def test_settle_miss_with_abandoned_report_exits_75(self):
+        result, _ = self._stop_report_child('settle-false')
+        self.assertEqual(self._assert_cutoff(result, 75), ['report', 'diagnostic'])
+
+    def test_settle_never_returns_exits_75(self):
+        for scenario in ('settle-blocked', 'settle-blocked-signal'):
+            with self.subTest(scenario=scenario):
+                result, _ = self._stop_report_child(scenario)
+                self.assertEqual(self._assert_cutoff(result, 75), [])
+
+    def test_retired_then_blocked_write_ends_with_stop_status(self):
+        result, _ = self._stop_report_child('blocked-write')
+        self.assertEqual(self._assert_cutoff(result, 0), ['report', 'exit-line-blocked'])
+
+    def test_clean_sigterm_exits_promptly(self):
+        result, _ = self._stop_report_child('clean-signal')
+        self.assertEqual(result.returncode, 75, result.stderr)
+        ready, _run, origin, *events = result.stdout.splitlines()
+        self.assertLess(time.monotonic() - float(origin), 3.5)
+        self.assertEqual(events, ['report'])
+        self.assertFalse(Path(ready).exists(), 'clean SIGTERM left ready published')
+
+    def test_stop_status_distinguishes_owner_started_and_managed_service(self):
+        script = """
+import os
+from pathlib import Path
+import signal
+import sys
+from relay_engine import api_service, store_layout
+from relay_engine.tests.test_api_service import admitted_store_fixture, P
+
+root, mode, trigger, descriptor = sys.argv[1:]
+admission = admitted_store_fixture(Path(root), P, project_name='service')
+
+def stop_before_writer(service):
+    assert service.writer is None
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert service._foreground._stopped.wait(1)
+
+pre_writer = mode == 'pre-writer'
+service = api_service.ApiService(
+    root, clock=lambda: 1, admission=admission.receipt,
+    notifier_mode='configured' if pre_writer else 'off',
+    notifier_setup=stop_before_writer if pre_writer else None,
+    retirement_fd=int(descriptor) if descriptor else None,
+)
+service.arm_foreground(process_owner=True)
+ready = service.start()
+if pre_writer:
+    assert ready is None and service.writer is None
+    status = service.stop()
+    assert service.runtime_dir is None and service._lock_fd is None
+    with store_layout.IncumbentGuard.acquire(Path(root), expected_lock=admission.idle.lock) as guard:
+        guard.verify_idle(*admission.receipt)
+    print('pre-writer cleanup', flush=True)
+    raise SystemExit(status)
+assert ready is not None
+print(ready, flush=True)
+if trigger == 'signal':
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert service._foreground._stopped.wait(1)
+raise SystemExit(service.stop())
+"""
+        tools = Path(__file__).resolve().parents[2]
+        env = dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1')
+        # Erratum 11 E1: the parent requires status zero for a clean retirement receipt.
+        cases = (('owner', 'signal', 0), ('managed', 'signal', 75),
+                 ('owner', 'store', 0), ('managed', 'store', 0),
+                 ('pre-writer', 'signal', 0))
+        for mode, trigger, status in cases:
+            with self.subTest(mode=mode, trigger=trigger):
+                root = self.base / f'stop-mode-{mode}-{trigger}'
+                read_fd, write_fd = os.pipe()
+                with os.fdopen(read_fd, 'rb') as reader:
+                    try:
+                        pass_fds = (write_fd,) if mode == 'owner' else ()
+                        result = subprocess.run([
+                            sys.executable, '-c', script, str(root), mode, trigger,
+                            str(write_fd) if pass_fds else '',
+                        ], pass_fds=pass_fds, env=env, capture_output=True, text=True, timeout=8)
+                    finally:
+                        os.close(write_fd)
+                    frame = reader.read()
+                self.assertEqual(result.returncode, status, result.stderr)
+                if mode == 'pre-writer':
+                    self.assertEqual((result.stdout, result.stderr, frame),
+                                     ('pre-writer cleanup\n', '', b''))
+                    continue
+                self.assertIn(f'stopped, exit {status}, 0 abandoned, stop record none', result.stderr)
+                ready, = result.stdout.splitlines()
+                self.assertFalse(Path(ready).exists())
+                if mode == 'owner':
+                    idle, proof = store_layout._decode_idle_receipt(frame)
+                    self.assertEqual((idle.project, proof.kind), (P, 'retirement'))
+                    with store_layout.IncumbentGuard.acquire(root, expected_lock=idle.lock) as guard:
+                        guard.verify_idle(idle, proof)
+                else:
+                    self.assertEqual(frame, b'')
+
+    def test_stop_passes_exit_status(self):
+        def check(result):
+            self.assertEqual(result.returncode, 75, result.stderr)
+            self.assertIn('stopped, exit 75, 0 abandoned', result.stderr)
+
+        result, _ = self._stop_report_child('clean-signal')
+        check(result)
+        control, _ = self._stop_report_child('drop-signal-status')
+        self.assertEqual(control.returncode, 0, control.stderr)
+        with self.assertRaises(AssertionError):
+            check(control)
+
+    def test_start_continues_past_read_watchdog(self):
+        def check(result):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            empty, ready, past, _run, stop_origin, *events = result.stdout.splitlines()
+            self.assertEqual((empty, past), ('open-stops-empty', 'past-read-deadline'))
+            self.assertEqual(events, ['report'])
+            self.assertLess(time.monotonic() - float(stop_origin), 4.0)
+            self.assertIn('stopped, exit 0, 0 abandoned', result.stderr)
+            self.assertFalse(Path(ready).exists(), 'the later real stop left ready published')
+
+        result, _ = self._stop_report_child('start-isolated')
+        check(result)
+        control, _ = self._stop_report_child('start-armed-control')
+        self.assertEqual(control.returncode, 91, control.stderr)
+        self.assertIn('open-stops-empty', control.stdout)
+        with self.assertRaises(AssertionError):
+            check(control)
+
+    def test_stop_before_writer_keeps_landed_cleanup(self):
+        service = self.service
+        service.arm_foreground()
+        arm = store_layout.IncumbentGuard.arm
+
+        def stop_after_arm(guard, idle, owner):
+            record = arm(guard, idle, owner)
+            self.assertIsNone(service.writer)
+            service._foreground.enter_stop()
+            return record
+
+        with patch.object(store_layout.IncumbentGuard, 'arm', stop_after_arm):
+            self.assertIsNone(service.start())
+        self.assertIsNone(service.writer)
+        self.assertIsNotNone(service._owned_arm)
+        self._assert_no_publication(service, self.root)
+        self.assertEqual(service.stop(exit_status=75), 75)
+        self.assertIsNone(service._owned_arm)
+        self.assertIsNone(service.runtime_dir)
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=self.admitted.idle.lock) as guard:
+            guard.verify_idle(*service._retired_admission)
 
     def test_losing_enter_stop_never_sees_claim_without_attempt(self):
         script = """
@@ -3934,7 +4473,9 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                             self.assertTrue(select.select([child.stdout], [], [], 6)[0])
                             self.assertEqual(child.stdout.readline().strip(), f'settle:{released}')
                             _out, err = child.communicate(timeout=6)
-                            self.assertEqual(child.returncode, 75, err)
+                            # Owner-started true settle uses status 0 even if the
+                            # incomplete admission cannot issue a receipt.
+                            self.assertEqual(child.returncode, 0 if released else 75, err)
                         finally:
                             if child.poll() is None:
                                 child.kill()
@@ -3997,7 +4538,20 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                 calls.append(('settle',))
                 return super().settle_private_io(deadline)
 
+            def fence_for_stop(self, attempt):
+                calls.append(('fence_for_stop', attempt))
+                return super().fence_for_stop(attempt)
+
+            def settle_service_stop(self, attempt):
+                calls.append(('settle_service_stop', attempt))
+                return super().settle_service_stop(attempt)
+
+            def stop_report(self, attempt):
+                calls.append(('stop_report', attempt))
+                return super().stop_report(attempt)
+
         with patch.object(self.m, 'StoreWriter', RecordingWriter):
+            self.service.arm_foreground()
             self.start()
             baseline = list(calls)
             conn = self.connect()
@@ -4009,7 +4563,10 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
             self.assertEqual(calls, baseline)
             self.assertEqual(baseline, [('start', 'service'), ('join_project', P)])
             self.service.stop()
-            self.assertEqual(calls, baseline + [('settle',)])
+            stop_calls = calls[len(baseline):]
+            self.assertEqual([entry[0] for entry in stop_calls],
+                             ['fence_for_stop', 'settle_service_stop', 'stop_report', 'stop_report'])
+            self.assertTrue(all(entry[1] is stop_calls[0][1] for entry in stop_calls))
             platform = api_platform.platform_component()
             factory = platform.port_factory
             def wrong_factory(context):

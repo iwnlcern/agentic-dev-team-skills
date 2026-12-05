@@ -496,6 +496,9 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                          (self.admitted.idle.store, fixture.P, 'idle', 'retirement'))
 
     def test_faulted_start_foreground_result(self):
+        from relay_engine import api_writer
+
+        tools = Path(__file__).resolve().parents[2]
         script = """
 import sys
 from relay_engine import adt_cli, api_service, api_writer
@@ -515,8 +518,193 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                 admission = fixture.admitted_store_fixture(root, fixture.P, project_name='faulted')
                 status, out, err, receipt, phase = self._start_with_retirement_channel(
                     root, admission, script.format(cause=repr(cause)))
-                self.assertEqual((status, out, receipt, phase), (75, '', b'', 'armed'), err)
-                self.assertIn(f'adt engine serve: the store at {root} cannot be opened ({cause})', err)
+                expected = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
+                self.assertEqual((status, out, err, receipt, phase),
+                                 (75, '', expected, b'', 'armed'))
+                self.assertEqual(api_writer.read_stop_records(root), ())
+            with self.subTest(cause=cause, retirement_channel=False):
+                root = self.base / f'managed-{cause}'
+                admission = fixture.admitted_store_fixture(root, fixture.P, project_name='faulted')
+                environment = dict(os.environ, PYTHONPATH=str(tools))
+                environment.pop('ADT_PRIVATE_RETIREMENT_FD', None)
+                with fixture.private_idle(admission, environment) as (idle, env):
+                    child = subprocess.run(
+                        [sys.executable, '-c', script.format(cause=repr(cause)), str(root)],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                        env=env, pass_fds=(idle,), timeout=8,
+                    )
+                expected = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
+                self.assertEqual((child.returncode, child.stdout, child.stderr), (75, '', expected))
+                self.assertEqual(api_writer.read_stop_records(root), ())
+
+    def test_post_writer_refusal_foreground_result(self):
+        from relay_engine import api_writer, store_layout
+
+        tools = Path(__file__).resolve().parents[2]
+        unreadable = 'adt engine serve: the store at {path} cannot be opened ({cause})'
+        incomplete = 'adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit'
+        unsafe = ('adt engine serve: the private folder it made in {tmp} for the store at {path} '
+                  'is not private to you; set TMPDIR to a folder of your own and run it again')
+        script = """
+from dataclasses import replace
+import os
+from pathlib import Path
+import socket
+import sys
+from unittest.mock import patch
+
+from relay_engine import adt_cli, api_platform, api_service, api_writer, store_layout
+
+argv = ['engine', 'serve', '--store-root', sys.argv[1]]
+
+if site == 'register':
+    def register(_):
+        raise ValueError('fixture port registration failed')
+    api_service.register_port_acts = register
+elif site in ('port_unrouted', 'port_missing'):
+    build_platform = api_platform.build_platform
+
+    def build():
+        build = build_platform()
+        composition = build.composition
+        owners = dict(composition.owners)
+        if site == 'port_unrouted':
+            del owners['relay.submit']
+        else:
+            owners['relay.submit'] = 'fixture-with-no-port'
+        return replace(build, composition=replace(composition, owners=owners))
+    api_platform.build_platform = build
+elif site in ('active_routes', 'identity'):
+    read_catalogue = api_writer.StoreWriter.read_catalogue
+
+    def read(self, fn):
+        if site == 'identity' and fn.__name__ == 'identity':
+            return None
+        if site == 'active_routes' and 'project_routes' in fn.__code__.co_names:
+            raise OSError('fixture route read failed')
+        return read_catalogue(self, fn)
+    api_writer.StoreWriter.read_catalogue = read
+elif site == 'ready_link':
+    link = os.link
+
+    def link_without_ready(source, target, **kwargs):
+        if Path(target).name == 'ready.json':
+            raise FileExistsError('fixture ready link collision')
+        return link(source, target, **kwargs)
+    os.link = link_without_ready
+    argv += ['--bridge-port', '0']
+elif site == 'locator':
+    publish = api_service.ApiService._publish_locator
+
+    def publish_with_changed_incumbent(self):
+        with patch.object(self._guard, '_current',
+                          side_effect=store_layout.LayoutFault('incumbent-changed')):
+            publish(self)
+    api_service.ApiService._publish_locator = publish_with_changed_incumbent
+
+if site == 'bridge_bind':
+    with socket.socket() as occupied:
+        occupied.bind(('127.0.0.1', 0))
+        occupied.listen()
+        raise SystemExit(adt_cli.main([*argv, '--bridge-port', str(occupied.getsockname()[1])]))
+raise SystemExit(adt_cli.main(argv))
+"""
+        for site, template, fields in (
+            ('register', unreadable, {'cause': 'start_fault'}),
+            ('port_unrouted', incomplete, {'reason': 'port_unrouted'}),
+            ('port_missing', incomplete, {'reason': 'port_missing'}),
+            ('active_routes', unreadable, {'cause': 'catalogue_unopenable'}),
+            ('ready_link', unsafe, {'tmp': os.path.abspath(tempfile.gettempdir())}),
+            ('bridge_bind', incomplete, {'reason': 'bridge_port_unavailable'}),
+            ('locator', unreadable, {'cause': 'incumbent-changed'}),
+            ('identity', unreadable, {'cause': 'member-unproved'}),
+        ):
+            for owner in (False, True):
+                with self.subTest(site=site, owner=owner):
+                    root = self.base / f'{site}-{owner}'
+                    admission = fixture.admitted_store_fixture(root, fixture.P, project_name='refused')
+                    command = f'site = {site!r}\n' + script
+                    if owner:
+                        status, out, err, receipt, phase = self._start_with_retirement_channel(
+                            root, admission, command)
+                    else:
+                        environment = dict(os.environ, PYTHONPATH=str(tools))
+                        environment.pop('ADT_PRIVATE_RETIREMENT_FD', None)
+                        with fixture.private_idle(admission, environment) as (idle_fd, env):
+                            child = subprocess.run(
+                                [sys.executable, '-c', command, str(root)], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,), timeout=8,
+                            )
+                        status, out, err = child.returncode, child.stdout, child.stderr
+                        with store_layout.IncumbentGuard.acquire(
+                                root, expected_lock=admission.idle.lock) as guard:
+                            phase = guard.read().phase
+                    cutoff = site == 'identity'
+                    expected = template.format(path=str(root), **fields) + '\n'
+                    self.assertEqual((status, out, err), (75 if cutoff else 1, '', expected))
+                    self.assertEqual(api_writer.read_stop_records(root), ())
+                    self.assertEqual(phase, 'armed' if cutoff else 'idle')
+                    if owner and cutoff:
+                        self.assertEqual(receipt, b'')
+                    elif owner:
+                        idle, proof = store_layout._decode_idle_receipt(receipt)
+                        self.assertEqual((idle.store, idle.project, idle.phase, proof.kind),
+                                         (admission.idle.store, fixture.P, 'idle', 'retirement'))
+
+    def test_writer_refusal_retains_provisional_stop_diagnostic(self):
+        import re
+        from relay_engine import api_writer, store_layout
+
+        tools = Path(__file__).resolve().parents[2]
+        script = """
+from pathlib import Path
+import runpy
+import sys
+from relay_engine import adt_cli, api_writer
+
+report = runpy.run_path(str(Path(adt_cli.__file__).resolve().parents[1] / 'adt'))[
+    '_report_incomplete_stop']
+if cause == 'member-unproved':
+    read_catalogue = api_writer.StoreWriter.read_catalogue
+
+    def read(self, fn):
+        return None if fn.__name__ == 'identity' else read_catalogue(self, fn)
+    api_writer.StoreWriter.read_catalogue = read
+else:
+    api_writer.StoreWriter.wait_started = lambda _: api_writer.StartResult(
+        'held', (cause,), api_writer._FaultedPort(cause, RuntimeError('fixture open fault')))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
+                             stop_report=report))
+"""
+        for cause in ('start_fault', 'catalogue_unopenable', 'member-unproved'):
+            for owner in (False, True):
+                with self.subTest(cause=cause, owner=owner):
+                    root = self.base / f'diagnostic-{cause}-{owner}'
+                    admission = fixture.admitted_store_fixture(root, fixture.P, project_name='refused')
+                    command = f'cause = {cause!r}\n' + script
+                    if owner:
+                        status, out, err, receipt, phase = self._start_with_retirement_channel(
+                            root, admission, command)
+                        self.assertEqual(receipt, b'')
+                    else:
+                        environment = dict(os.environ, PYTHONPATH=str(tools))
+                        environment.pop('ADT_PRIVATE_RETIREMENT_FD', None)
+                        with fixture.private_idle(admission, environment) as (idle_fd, env):
+                            child = subprocess.run(
+                                [sys.executable, '-c', command, str(root)], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,), timeout=8,
+                            )
+                        status, out, err = child.returncode, child.stdout, child.stderr
+                        with store_layout.IncumbentGuard.acquire(
+                                root, expected_lock=admission.idle.lock) as guard:
+                            phase = guard.read().phase
+                    self.assertEqual((status, out, phase), (75, '', 'armed'), err)
+                    refusal = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
+                    diagnostic = (r'adt engine serve: provisional stop instance=[0-9a-f]{32} '
+                                  r'origin=\d+\.\d{6} holder=\(\d+, \d+\) '
+                                  r'outstanding=Store admission unresolved; original arm remains fenced\n')
+                    self.assertRegex(err, r'\A' + re.escape(refusal) + diagnostic + r'\Z')
+                    self.assertEqual(api_writer.read_stop_records(root), ())
 
     def test_serve_command_prints_ready_path(self):
         tools = Path(__file__).resolve().parents[2]
@@ -535,7 +723,9 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
         self.assertTrue(Path(line).is_file())
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=10)
-        self.assertEqual((proc.returncode, out, err), (0, '', ''))
+        self.assertEqual((proc.returncode, out), (75, ''), err)
+        self.assertRegex(err, r'\Aadt engine: run [0-9a-f]{32} stopped, exit 75, '
+                              r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 
     def _assert_production_refusal(self, spelling, canonical, reason):

@@ -85,6 +85,8 @@ INVENTORY = {
     "serve-runtime-unsafe": "adt engine serve: the private folder it made in {tmp} for the store at {path} is not private to you; set TMPDIR to a folder of your own and run it again",
     "serve-install-incomplete": "adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit",
     "serve-install-mismatch": "adt engine serve: this install's files do not match its roster ({cause}), so it will not serve the store at {path}; reinstall the kit",
+    "engine-service-stop": ("adt engine: run {run_id} stopped, exit {status}, "
+                            "{abandoned} abandoned, stop record {record_path}"),
     "submit-slip-recipient-count": "no single TO seat in the sender's project",
     "submit-slip-target-role": "the one TO seat is not an Implementer in the sender's project",
     "submit-slip-lineage": "the lineage evidence failed",
@@ -391,6 +393,11 @@ _VALIDATORS.update({
     ("serve-install-incomplete", "reason"): _is_show_text,
     ("serve-install-mismatch", "cause"): _is_show_text,
     ("serve-install-mismatch", "path"): _is_show_path_or_rejected,
+    ("engine-service-stop", "run_id"): _is_show_text,
+    ("engine-service-stop", "status"): _is_count,
+    ("engine-service-stop", "abandoned"): _is_count,
+    ("engine-service-stop", "record_path"): lambda value: (
+        value == "none" or _is_show_path_or_rejected(value)),
     ("version-result", "result"): _is_machine_result,
     ("engine-root-sweep-summary", "count"): _is_count,
     ("engine-root-sweep-summary", "mode"):
