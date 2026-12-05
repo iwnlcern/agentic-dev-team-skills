@@ -10813,6 +10813,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-master/tools/relay_engine/act_lookup.py",
+    "sha256": "91a571c90fd9229d6c7c85cf82186162138d511107567a8c3538e51cac487c8b",
+    "source": "tools/relay_engine/act_lookup.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/addresses.py",
     "sha256": "c1f6085e37fd47473fa00a3b58b748ed1c6de703b2077cf9b218d05c2dd1cd80",
     "source": "tools/relay_engine/addresses.py"
@@ -11486,7 +11492,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/version.py",
-    "sha256": "75b9ff5f5ce42be4bd6c89a14df3192fe943a33d076efe37f1f6e59e064482d9",
+    "sha256": "b70b608622bb2ddbbb94a26296ad649bebe137205e60480e80f9aed53a723f3b",
     "source": "tools/relay_engine/version.py"
   },
   {
@@ -22189,6 +22195,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-orchestrator/tools/relay_engine/act_lookup.py",
+    "sha256": "91a571c90fd9229d6c7c85cf82186162138d511107567a8c3538e51cac487c8b",
+    "source": "tools/relay_engine/act_lookup.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/addresses.py",
     "sha256": "c1f6085e37fd47473fa00a3b58b748ed1c6de703b2077cf9b218d05c2dd1cd80",
     "source": "tools/relay_engine/addresses.py"
@@ -22862,7 +22874,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/version.py",
-    "sha256": "75b9ff5f5ce42be4bd6c89a14df3192fe943a33d076efe37f1f6e59e064482d9",
+    "sha256": "b70b608622bb2ddbbb94a26296ad649bebe137205e60480e80f9aed53a723f3b",
     "source": "tools/relay_engine/version.py"
   },
   {
@@ -33469,6 +33481,12 @@
   },
   {
     "kit_version": "2.9.7",
+    "path": "adt-pair/tools/relay_engine/act_lookup.py",
+    "sha256": "91a571c90fd9229d6c7c85cf82186162138d511107567a8c3538e51cac487c8b",
+    "source": "tools/relay_engine/act_lookup.py"
+  },
+  {
+    "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/addresses.py",
     "sha256": "c1f6085e37fd47473fa00a3b58b748ed1c6de703b2077cf9b218d05c2dd1cd80",
     "source": "tools/relay_engine/addresses.py"
@@ -34142,7 +34160,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/version.py",
-    "sha256": "75b9ff5f5ce42be4bd6c89a14df3192fe943a33d076efe37f1f6e59e064482d9",
+    "sha256": "b70b608622bb2ddbbb94a26296ad649bebe137205e60480e80f9aed53a723f3b",
     "source": "tools/relay_engine/version.py"
   },
   {
