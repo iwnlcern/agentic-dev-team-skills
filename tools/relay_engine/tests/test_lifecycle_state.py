@@ -18,35 +18,6 @@ from relay_engine import api_registry, api_schema, api_wire, errors, jcs
 from relay_engine import lifecycle_paths, lifecycle_state as state, store_backup, store_cli, store_layout, version
 
 
-def _build_platform_with_test_held_arm():
-    # Temporary H0 catalogue extension, only for the verified socket scenario.
-    # Remove this helper and rerun that scenario unpatched when H0 lands.
-    kind = 'held_identity_unavailable'
-    kind_type = d.TypeRef('ApiUnavailableCauseHeldIdentityUnavailableKind')
-    leaf = d.TypeRef('ApiUnavailableCauseHeldIdentityUnavailable')
-    catalog = errors.api_error_catalog()
-    opaque = next(node for node in d.discovery_definitions().types if node.name == 'OpaqueId')
-    variants = tuple(
-        replace(variant, branches=(*variant.branches, d.ErrorBranchDef(kind, 'inspect_held_store')))
-        if variant.code == 'E_API_UNAVAILABLE' else variant for variant in catalog.variants
-    )
-    types = tuple(
-        replace(node, shape=replace(node.shape, arms=(*node.shape.arms, leaf)))
-        if node.name == 'ApiUnavailableCause' else node for node in catalog.types
-    )
-    catalog = replace(catalog, variants=variants, types=(*types, opaque,
-        d.TypeDef(kind_type.name, d.LiteralSet((kind,))),
-        d.TypeDef(leaf.name, d.Record((
-            d.FieldDef('kind', kind_type),
-            d.FieldDef('runtime_instance_id', d.TypeRef('OpaqueId')),
-            d.FieldDef('build_id', d.TypeRef('Digest')),
-            d.FieldDef('schema_digest', d.TypeRef('Digest')),
-        ))),
-    ))
-    with patch.object(errors, 'api_error_catalog', return_value=catalog):
-        return api_platform.build_platform()
-
-
 class EngineStateTests(unittest.TestCase):
     def setUp(self):
         self.root = self.enterContext(tempfile.TemporaryDirectory())
@@ -473,14 +444,11 @@ class EngineStateTests(unittest.TestCase):
         scenarios = ('unsafe', 'wrong_build', 'connected_other', 'expired', 'verified')
         for scenario in scenarios:
             with self.subTest(scenario=scenario), contextlib.ExitStack() as stack:
-                platform = (_build_platform_with_test_held_arm() if scenario == 'verified'
-                            else api_platform.build_platform())
+                platform = api_platform.build_platform()
                 schema = api_schema.export_schema(platform.registry, '3.0')
                 locator = lifecycle_paths.HeldLocatorRead(
                     lifecycle_paths.HeldLocatorPaths('a' * 64, '1' * 32, socket_path, 'held', 'current'),
                     build, schema.digest, 8181, ('catalogue_unopenable',))
-                if scenario == 'verified':
-                    stack.enter_context(patch.object(api_platform, 'build_platform', return_value=platform))
                 identity = stack.enter_context(patch.object(store_layout, 'read_store_id'))
                 stack.enter_context(patch.object(version, 'fingerprint',
                                                 return_value='f' * 64 if scenario == 'wrong_build' else build))
