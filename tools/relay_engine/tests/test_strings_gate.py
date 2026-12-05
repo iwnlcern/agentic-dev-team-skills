@@ -23,6 +23,7 @@ PRIVATE_DESCRIPTOR_SITES = frozenset({
     ('api_service', '_publish_locator', 'fdopen', 'fd'),
     ('api_operator_bridge', '_publish', 'fdopen', 'descriptor'),
     ('api_writer', '_write_stop_record', 'fdopen', 'fd'),
+    ('cli', '_append_diagnostic', 'write', 'fd'),
     ('owner_start', '_read_receipt', 'fdopen', 'fd'),
     ('owner_start', '_stage_receipt', 'fdopen', 'fd'),
     ('owner_start', '_run_child', 'fdopen', 'idle_read'),
@@ -433,6 +434,7 @@ class TestGate(unittest.TestCase):
             ('api_service', '_publish_locator', 'fdopen', 'fd'),
             ('api_operator_bridge', '_publish', 'fdopen', 'descriptor'),
             ('api_writer', '_write_stop_record', 'fdopen', 'fd'),
+            ('cli', '_append_diagnostic', 'write', 'fd'),
             ('owner_start', '_read_receipt', 'fdopen', 'fd'),
             ('owner_start', '_stage_receipt', 'fdopen', 'fd'),
             ('owner_start', '_run_child', 'fdopen', 'idle_read'),
@@ -475,6 +477,14 @@ class TestGate(unittest.TestCase):
                     self.assertEqual(gate_violations([path]), [
                         (module, 2, violation) for violation in violations
                     ])
+
+    def test_client_diagnostic_rejects_other_descriptor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "cli.py"
+            path.write_text(
+                "def _append_diagnostic():\n    os.write(other_fd, b'x')\n",
+                encoding="utf-8")
+            self.assertEqual(gate_violations([path]), [("cli", 2, "raw os sink")])
 
     def test_production_tree_uses_only_keyed_output(self):
         self.assertEqual(gate_violations(self.production_paths()), [])
