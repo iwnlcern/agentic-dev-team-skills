@@ -3022,7 +3022,7 @@ def record_lifecycle_act(
         return any(row.scope == scope and row.project_id == project_id
                    for row in store_layout.open_stops(conns['catalogue']))
 
-    with store_backup.jobs_lock(Path.home() / '.adt'):
+    with store_backup.jobs_lock(root):
         writer = StoreWriter(root, kind=kind, runtime_instance_id=runtime_instance_id)
         try:
             try:

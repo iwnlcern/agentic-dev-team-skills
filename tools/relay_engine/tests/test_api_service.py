@@ -1272,6 +1272,102 @@ class ApiServiceTests(unittest.TestCase):
         self.assertEqual(record.read_bytes(), idle)
         self._assert_no_publication(self.service, self.root)
 
+    def _g12_assert_unarmed(self, service, original_record):
+        self.assertIsNone(service._owned_arm)
+        self.assertEqual((self.root / store_layout._INCUMBENT).read_bytes(), original_record)
+        self._assert_no_publication(service, self.root)
+
+    def test_g12_isolated_wrong_kind_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            db.execute("UPDATE catalogue_identity SET kind='production' WHERE id=1").close()
+        with patch.object(store_layout.IncumbentGuard, 'arm',
+                          side_effect=AssertionError('unexpected arm')) as arm:
+            with self.assertRaises(store_layout.LayoutFault) as refused:
+                self.service.start()
+            arm.assert_not_called()
+        self.assertEqual(refused.exception.cause, 'wrong-kind')
+        self._g12_assert_unarmed(self.service, record)
+
+    def test_g12_production_alias_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        alias = self.root.with_name('production-alias')
+        alias.symlink_to(self.root.resolve(), target_is_directory=True)
+        service = self.m.ApiService(str(alias), clock=lambda: 1, admission=self.admitted.receipt,
+                                    startup_socket=str(self.base / 'not-opened'))
+        self.addCleanup(service.stop)
+        from relay_engine import owner_start
+        with (patch.object(store_layout, 'production_root', return_value=self.root.resolve()),
+              patch.object(owner_start, 'verify_service_start',
+                           side_effect=AssertionError('unexpected startup exchange')) as exchange):
+            with self.assertRaises(store_layout.LayoutFault) as refused:
+                service.start()
+            exchange.assert_not_called()
+        self.assertEqual(refused.exception.cause, 'startup-unverified')
+        self._g12_assert_unarmed(service, record)
+
+    def test_g12_hard_linked_lock_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        os.link(self.root / store_layout._INCUMBENT_LOCK, self.base / 'lock-alias')
+        with patch.object(fcntl, 'flock', side_effect=AssertionError('unexpected flock')) as flock:
+            with self.assertRaises(store_layout.LayoutFault) as refused:
+                self.service.start()
+            flock.assert_not_called()
+        self.assertEqual(refused.exception.cause, 'incumbent-invalid')
+        self._g12_assert_unarmed(self.service, record)
+
+    def test_g12_root_substitution_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        parked = self.root.with_name('parked-store')
+        flock = fcntl.flock
+
+        def swap_after_lock(fd, operation):
+            flock(fd, operation)
+            self.root.rename(parked)
+            self.root.mkdir(mode=0o700)
+
+        def restore_root():
+            if parked.exists():
+                self.root.rmdir()
+                parked.rename(self.root)
+
+        self.addCleanup(restore_root)
+        with (patch.object(fcntl, 'flock', side_effect=swap_after_lock) as guarded_flock,
+              patch.object(store_layout.IncumbentGuard, 'verify_idle',
+                           side_effect=AssertionError('unexpected idle verification')) as verify):
+            with self.assertRaises(store_layout.LayoutFault) as refused:
+                self.service.start()
+            guarded_flock.assert_called_once()
+            verify.assert_not_called()
+        self.assertTrue(parked.is_dir())
+        restore_root()
+        self.assertEqual(refused.exception.cause, 'incumbent-invalid')
+        self._g12_assert_unarmed(self.service, record)
+
+    def test_g12_missing_catalogue_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        store_layout.catalogue_path(self.root).unlink()
+        with (patch.object(store_layout.IncumbentGuard, 'arm') as arm,
+              patch.object(store_layout.sqlite3, 'connect',
+                           side_effect=AssertionError('unexpected catalogue open')) as opens):
+            with self.assertRaises(store_layout.LayoutFault) as refused:
+                self.service.start()
+            arm.assert_not_called()
+            opens.assert_not_called()
+        self.assertEqual(refused.exception.cause, 'member-unproved')
+        self._g12_assert_unarmed(self.service, record)
+
+    def test_g12_held_original_lock_refused(self):
+        record = (self.root / store_layout._INCUMBENT).read_bytes()
+        with store_layout.IncumbentGuard.acquire(self.root, expected_lock=self.admitted.idle.lock):
+            with patch.object(self.service, '_check_startup',
+                           side_effect=AssertionError('unexpected startup check')) as startup:
+                with self.assertRaises(self.m.ServiceStartRefused) as refused:
+                    self.service.start()
+                startup.assert_not_called()
+            self.assertEqual(refused.exception.reason, 'store_locked')
+            self._g12_assert_unarmed(self.service, record)
+
     def test_wrong_store_or_selected_member_fences_before_writable_setup(self):
         for case in ('store', 'route', 'ledger'):
             with self.subTest(substitution=case):

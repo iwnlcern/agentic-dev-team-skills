@@ -1,6 +1,6 @@
 """Cold operator proof for one selected Store and one native direct child."""
 from collections.abc import Callable, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
@@ -12,12 +12,13 @@ import secrets
 import select
 import signal
 import socket
+import sqlite3
 import stat
 import tempfile
 from threading import Lock
 import time
 from typing import NamedTuple
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from relay_engine import jcs, lifecycle_paths, operator_terminal, store_layout
 
@@ -84,6 +85,67 @@ class StartSelection:
 def _production_root():
     root = store_layout.production_root()
     return root.parent.resolve() / root.name
+
+
+@dataclass(frozen=True)
+class IsolatedSelection:
+    root: Path
+    project: str
+    initialize: bool
+    project_name: str | None
+
+
+def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSelection:
+    try:
+        raw = os.fspath(root)
+        root = Path(raw)
+        production = _production_root()
+        if (not root.is_absolute() or raw != str(root) or not root.name
+                or len(os.fsencode(root)) > 1024 or not str(root).isprintable()
+                or root.resolve() != root or type(initialize) is not bool):
+            raise StartupRefused('startup_selection')
+        production_paths = (production, production.resolve())
+        for prod in production_paths:
+            if (root.parent == prod.parent or root == prod
+                    or root in prod.parents or prod in root.parents):
+                raise StartupRefused('startup_selection')
+        store_layout._canonical_id(project)
+        if (initialize and not store_layout._bounded_text(project_name)
+                or not initialize and project_name is not None):
+            raise StartupRefused('startup_selection')
+        fd = os.open(root.parent, store_layout._DIRECTORY)
+        try:
+            workspace = os.fstat(fd)
+            if (workspace.st_uid != os.geteuid() or stat.S_IMODE(workspace.st_mode) != 0o700
+                    or not os.path.samestat(workspace, root.parent.lstat())
+                    or any(os.path.samestat(workspace, prod.parent.stat())
+                           for prod in production_paths)):
+                raise StartupRefused('startup_selection')
+            try:
+                leaf = os.stat(root.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if not initialize:
+                    raise
+            else:
+                if initialize:
+                    raise StartupRefused('startup_selection')
+                identity = _selection_identity(root, False)
+                if identity != store_layout._inode(leaf):
+                    raise StartupRefused('startup_selection')
+                try:
+                    production_identity = store_layout._inode(production.stat())
+                except FileNotFoundError:
+                    pass
+                else:
+                    if identity == production_identity:
+                        raise StartupRefused('startup_selection')
+            if not os.path.samestat(workspace, root.parent.lstat()) or root.resolve() != root:
+                raise StartupRefused('startup_selection')
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, RuntimeError, TypeError, store_layout.LayoutFault) as error:
+        raise StartupRefused('startup_selection') from error
+    return IsolatedSelection(root, project, initialize, project_name)
 
 
 def _selection_identity(root: Path, initialize: bool):
@@ -693,9 +755,13 @@ def _require_receipt_settled(directory, name):
 def retain_owner_receipt(selection: StartSelection, frame: bytes, *, check_idle=None) -> None:
     _selection_args(selection)
     _selected_frame(selection, frame)
-    name = _receipt_name(selection.root, selection.project)
+    _retain_selected_receipt(selection.root, selection.project, frame, check_idle=check_idle)
+
+
+def _retain_selected_receipt(root, project, frame, *, check_idle):
+    name = _receipt_name(root, project)
     pending = name + '.pending'
-    with _receipt_directory(selection.root) as (directory, check):
+    with _receipt_directory(root) as (directory, check):
         candidate = backup = None
         try:
             _require_receipt_settled(directory, name)
@@ -798,6 +864,36 @@ def production_birth(selection, consume):
         return store_layout._encode_idle_receipt(idle, proof)
 
 
+def _isolated_birth(selection, store):
+    try:
+        guard, enrollment = store_layout.IncumbentGuard._create_new(
+            selection.root, store, selection.project, kind='isolated')
+    except FileExistsError as error:
+        raise StartupRefused('startup_selection') from error
+    with guard:
+        idle, _ = guard.enroll_new(enrollment)
+        native = NativeIdentity.current()
+        owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
+        armed = guard.arm(idle, owner)
+        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=time.time_ns() // 1_000_000)
+        proof = guard._retirement_proof(armed, b'guarded first birth settled')
+        idle = guard.retire(armed, proof)
+        return store_layout._encode_idle_receipt(idle, proof)
+
+
+def _isolated_restart(selection):
+    frame = _read_selected_receipt(selection.root, selection.project)
+    try:
+        idle, proof = store_layout._decode_idle_receipt(frame)
+        if (idle.root, idle.project) != (_selection_identity(selection.root, False), selection.project):
+            raise StartupRefused('receipt-unproved')
+        with store_layout.IncumbentGuard.acquire(selection.root, expected_lock=idle.lock) as guard:
+            guard.verify_idle(idle, proof)
+    except (OSError, ValueError, store_layout.LayoutFault) as error:
+        raise StartupRefused('receipt-unproved') from error
+    return frame, idle
+
+
 class _OwnerStop:
     def __init__(self):
         self.signum = None
@@ -838,10 +934,13 @@ def _retirement_detail(branch, status, stop, now, exited_at=None):
 
 
 def _collect_retirement(child, retirement, stop):
+    return _read_retirement(child, retirement, stop, bytearray())
+
+
+def _read_retirement(child, retirement, stop, data):
     status = None
     exited_at = None
     eof = False
-    data = bytearray()
     while status is None or not eof:
         stop.forward(child)
         status = child.poll()
@@ -976,5 +1075,235 @@ def run_owner(root, project, *, initialize, project_name, bridge_port, authorize
         stop.require_running()
         frame, witness = _run_child(attempt, frame, idle, launch, stop)
         retain_child_retirement(selection, frame, witness)
+        show('The Store stopped cleanly and its verified restart receipt was retained.')
+        return 0
+
+
+@dataclass(frozen=True)
+class IsolatedWitness:
+    idle: tuple
+    owner: store_layout._IncumbentOwner
+
+
+def _idle_tuple(record):
+    return record.root, record.lock, record.store, record.project
+
+
+def _require_selected_route(conn, project):
+    active = tuple(route.project_id for route in store_layout.project_routes(conn)
+                   if route.state == 'active')
+    if active != (project,):
+        raise StartupRefused('startup_project_routes', detail={'active_projects': active})
+
+
+def _prepare_isolated_launch(selection, frame, *, retain):
+    from relay_engine import catalogue, errors
+
+    idle, proof = store_layout._decode_idle_receipt(frame)
+    if (idle.root, idle.project) != (_selection_identity(selection.root, False), selection.project):
+        raise StartupRefused('receipt-unproved')
+    with store_layout.IncumbentGuard.acquire(selection.root, expected_lock=idle.lock) as guard:
+        guard.verify_idle(idle, proof)
+        before = guard._member_identities(idle.project)
+        try:
+            path = store_layout.catalogue_path(selection.root)
+            with closing(store_layout._immutable_incumbent_read(path)) as conn:
+                catalogue._require_matching(conn)
+                _require_selected_route(conn, idle.project)
+        except (sqlite3.Error, errors.EngineError) as error:
+            raise StartupRefused('startup_project_routes') from error
+        guard._current(idle)
+        if guard._member_identities(idle.project) != before:
+            raise StartupRefused('startup_project_routes')
+        if retain:
+            _retain_selected_receipt(selection.root, selection.project, frame,
+                                     check_idle=lambda: guard._current(idle))
+    return idle
+
+
+def _isolated_ready_path(fd, child, stop, deadline):
+    data = bytearray()
+    limit = 4096
+    while len(data) < limit:
+        stop.forward(child)
+        stop.require_running()
+        if not select.select([fd], [], [], min(0.05, _remaining(deadline)))[0]:
+            continue
+        chunk = os.read(fd, limit - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+        if b'\n' in data:
+            raw = bytes(data[:-1])
+            path = Path(os.fsdecode(raw))
+            if (data.count(b'\n') == 1 and data.endswith(b'\n') and path.is_absolute()
+                    and path.name == 'ready.json' and str(path).isprintable()
+                    and os.fsencode(path) == raw and path.resolve() == path):
+                return path
+            break
+    raise StartupRefused('startup_ready')
+
+
+def _observe_isolated(child, native, idle, path, deadline):
+    from relay_engine import api_client, version
+
+    folder = path.parent
+    endpoint = str(folder / 'api.sock')
+    fd = os.open(folder, store_layout._DIRECTORY)
+    try:
+        directory = os.fstat(fd)
+        if (not os.path.samestat(directory, folder.lstat()) or directory.st_uid != os.geteuid()
+                or stat.S_IMODE(directory.st_mode) != 0o700):
+            raise StartupRefused('startup_ready')
+
+        def members():
+            if not os.path.samestat(directory, folder.lstat()):
+                raise StartupRefused('startup_ready')
+            ready_stat = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            sock_stat = os.stat('api.sock', dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISSOCK(sock_stat.st_mode) or sock_stat.st_uid != os.geteuid():
+                raise StartupRefused('startup_ready')
+            return store_layout._owned_inode(ready_stat), store_layout._inode(sock_stat)
+
+        before = members()
+        ready_fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | store_layout._NOFOLLOW, dir_fd=fd)
+        try:
+            if store_layout._owned_inode(os.fstat(ready_fd)) != before[0]:
+                raise StartupRefused('startup_ready')
+            ready = api_client.read_ready_file(str(path))
+        finally:
+            os.close(ready_fd)
+        registry, schema = api_client._registry_and_digest()
+        build = version.fingerprint(Path(__file__).resolve().parents[1])
+        if (ready.path, ready.pid, ready.store_id, ready.socket, ready.build_id, ready.schema_digest) != (
+                str(path), native.pid, idle.store, endpoint, build, schema) or before != members():
+            raise StartupRefused('startup_ready')
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            channel.settimeout(_remaining(deadline))
+            channel.connect(endpoint)
+            if _require_child(channel, child) != native:
+                raise StartupRefused('startup_peer')
+            reply = api_client.ApiClient(channel, registry, schema)._discover(ready, deadline=deadline)
+            if (reply['store_kind'], reply['store_id'], reply['build_id'], reply['schema_digest']) != (
+                    'isolated', idle.store, build, schema):
+                raise StartupRefused('startup_discovery')
+            if _require_child(channel, child) != native or before != members():
+                raise StartupRefused('startup_peer')
+        instance = reply['runtime_instance_id']
+        epoch = UUID(hex=instance)
+        if epoch.hex != instance:
+            raise StartupRefused('startup_discovery')
+        return IsolatedWitness(_idle_tuple(idle), store_layout._IncumbentOwner(
+            str(epoch), *native, str(folder), 'off'))
+    finally:
+        os.close(fd)
+
+
+def _retain_isolated_retirement(selection, frame, witness):
+    try:
+        idle, proof = store_layout._decode_idle_receipt(frame)
+        evidence = json.loads(proof.evidence)
+        if (proof.kind != 'retirement' or set(evidence) != {'arm', 'settlement_sha256', 'nonce'}
+                or store_layout._canonical_frame(evidence) != proof.evidence
+                or not _HEX_VALUE.fullmatch(evidence['settlement_sha256'])
+                or not re.fullmatch(r'[0-9a-f]{32}', evidence['nonce'])):
+            raise StartupRefused('retirement-unproved')
+        arm = store_layout.IncumbentGuard._parse_record(store_layout._canonical_frame(evidence['arm']))
+        if (arm.phase != 'armed' or proof.prior_epoch != witness.owner.epoch
+                or arm.owner != witness.owner or _idle_tuple(arm) != witness.idle
+                or _idle_tuple(idle) != witness.idle
+                or (idle.root, idle.project) != (_selection_identity(selection.root, False), selection.project)):
+            raise StartupRefused('retirement-unproved')
+        with store_layout.IncumbentGuard.acquire(selection.root, expected_lock=idle.lock) as guard:
+            guard.verify_idle(idle, proof)
+            _retain_selected_receipt(selection.root, selection.project, frame,
+                                     check_idle=lambda: guard._current(idle))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, store_layout.LayoutFault) as error:
+        raise StartupRefused('retirement-unproved') from error
+
+
+def _isolated_failure(child, retirement, data, error, stop, observations):
+    if child.poll() is None:
+        _reap_failed_start(child, stop)
+    limit = store_layout._IDLE_RECEIPT_LIMIT + 1
+    while len(data) < limit and select.select([retirement], [], [], 0)[0]:
+        part = os.read(retirement, limit - len(data))
+        if not part:
+            break
+        data.extend(part)
+    detail = dict(getattr(error, 'detail', None) or {})
+    detail.update(observations, child_exit_status=child.returncode,
+                  retirement_bytes=bytes(data[:limit]), inner_reason=getattr(error, 'reason', type(error).__name__))
+    reason = 'retirement-unproved' if data else 'retirement-incomplete'
+    return StartupRefused(reason, detail=detail)
+
+
+def _run_isolated_child(selection, frame, idle, launch, show, stop):
+    from relay_engine import api_client, api_service, errors
+
+    with ExitStack() as pipes:
+        idle_read, idle_write = os.pipe()
+        idle_input = pipes.enter_context(os.fdopen(idle_read, 'rb', buffering=0))
+        idle_output = pipes.enter_context(os.fdopen(idle_write, 'wb', buffering=0))
+        retire_read, retire_write = os.pipe()
+        retirement = pipes.enter_context(os.fdopen(retire_read, 'rb', buffering=0))
+        retire_output = pipes.enter_context(os.fdopen(retire_write, 'wb', buffering=0))
+        environment = dict(os.environ, ADT_PRIVATE_IDLE_FD=str(idle_read),
+                           ADT_PRIVATE_RETIREMENT_FD=str(retire_write))
+        environment.pop('ADT_PRIVATE_START_SOCKET', None)
+        stop.require_running()
+        with ExitStack() as ready_writer:
+            ready_read, ready_write = os.pipe()
+            ready_writer.callback(os.close, ready_write)
+            pipes.callback(os.close, ready_read)
+            child = launch(['engine', 'serve', '--store-root', str(selection.root)], env=environment,
+                           stdout=ready_write, pass_fds=(idle_read, retire_write), start_new_session=True)
+
+        def reap_if_running():
+            if child.poll() is None:
+                _reap_failed_start(child, stop)
+
+        pipes.callback(reap_if_running)
+        idle_input.close()
+        retire_output.close()
+        data = bytearray()
+        observations = {}
+        deadline = time.monotonic() + _IO_SECONDS
+        try:
+            native = NativeIdentity.read(child.pid)
+            observations['native'] = native
+            try:
+                api_service._write_private_frame(os.dup(idle_write), frame, deadline)
+            finally:
+                idle_output.close()
+            path = _isolated_ready_path(ready_read, child, stop, deadline)
+            observations['ready_path'] = str(path)
+            witness = _observe_isolated(child, native, idle, path, deadline)
+            observations['witness'] = witness
+            with closing(store_layout.open_catalogue_readonly(selection.root)) as conn:
+                _require_selected_route(conn, idle.project)
+            stop.require_running()
+            show(str(path))
+            returned = _read_retirement(child, retire_read, stop, data)
+            _retain_isolated_retirement(selection, returned, witness)
+        except (StartupRefused, OSError, ValueError, TypeError, KeyError, store_layout.LayoutFault,
+                api_client.LocalRefusal, api_client.EndpointUnavailable, sqlite3.Error, errors.EngineError) as error:
+            idle_output.close()
+            raise _isolated_failure(child, retire_read, data, error, stop, observations) from error
+
+
+def run_isolated(root, project, *, initialize, project_name, launch, show):
+    selection = isolated_selection(root, project, initialize=initialize, project_name=project_name)
+    with _owner_stop() as stop:
+        stop.require_running()
+        if initialize:
+            with _receipt_directory(selection.root):
+                pass
+            frame = _isolated_birth(selection, str(uuid4()))
+        else:
+            frame, _ = _isolated_restart(selection)
+        idle = _prepare_isolated_launch(selection, frame, retain=initialize)
+        _run_isolated_child(selection, frame, idle, launch, show, stop)
         show('The Store stopped cleanly and its verified restart receipt was retained.')
         return 0

@@ -182,6 +182,7 @@ class ApiClient:
             expected['runtime_instance_id'] = instance
         if isinstance(result, ApiErrorValue) or any(result[name] != value for name, value in expected.items()):
             raise EndpointUnavailable('endpoint_mismatch')
+        return result
 
     def call(self, operation: str, args: Mapping, *,
              deadline: float | None = None) -> Mapping | ApiErrorValue:

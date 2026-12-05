@@ -9,6 +9,7 @@ import inspect
 import os
 from pathlib import Path
 import runpy
+import select
 import signal
 import socket
 import subprocess
@@ -79,6 +80,97 @@ def child_main(path, pub, root, clock, wrong_parent):
 
 class OwnerStartupBoundaryTests(unittest.TestCase):
     BOOT = str(UUID(int=7))
+
+    def test_isolated_selection_refusals(self):
+        from relay_engine import owner_start, store_layout
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            production = base / 'production'
+            production.mkdir(mode=0o700)
+            workspace = base / 'workspace'
+            workspace.mkdir(mode=0o700)
+            foreign = base / 'foreign'
+            foreign.write_bytes(b'untouched')
+            before = foreign.stat()
+            open_workspace = base / 'shared'
+            open_workspace.mkdir()
+            open_workspace.chmod(0o755)
+            alias = workspace / 'alias'
+            alias.symlink_to(production, target_is_directory=True)
+            linked_parent = base / 'linked'
+            linked_parent.symlink_to(workspace, target_is_directory=True)
+            present = workspace / 'present'
+            present.mkdir(mode=0o700)
+            leaf = workspace / 'new'
+            cases = (
+                ('production', production, PROJECT, False, None),
+                ('resolved production', alias, PROJECT, False, None),
+                ('descendant of production', production / 'new', PROJECT, True, 'Example'),
+                ('ancestor of production', base, PROJECT, False, None),
+                ('nonprivate workspace', open_workspace / 'new', PROJECT, True, 'Example'),
+                ('relative root', Path('relative'), PROJECT, True, 'Example'),
+                ('dot-dot root', workspace / '..' / 'new', PROJECT, True, 'Example'),
+                ('linked parent', linked_parent / 'new', PROJECT, True, 'Example'),
+                ('noncanonical project', leaf, 'NOT-CANONICAL', True, 'Example'),
+                ('existing leaf', present, PROJECT, True, 'Example'),
+                ('missing project name', leaf, PROJECT, True, None),
+                ('unexpected project name', present, PROJECT, False, 'Example'),
+            )
+            with patch.object(store_layout, 'production_root', return_value=production):
+                for label, root, project, initialize, name in cases:
+                    with self.subTest(label=label):
+                        with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                            owner_start.isolated_selection(root, project, initialize=initialize, project_name=name)
+                        self.assertEqual(foreign.read_bytes(), b'untouched')
+                        self.assertTrue(os.path.samestat(before, foreign.stat()))
+                        self.assertFalse(leaf.exists())
+                with patch.object(owner_start.os, 'geteuid', return_value=workspace.stat().st_uid + 1):
+                    with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                        owner_start.isolated_selection(leaf, PROJECT, initialize=True, project_name='Example')
+                stat_path = Path.stat
+                with patch.object(Path, 'stat', autospec=True,
+                                  side_effect=lambda path, **kwargs: stat_path(
+                                      present if path == production else path, **kwargs)):
+                    with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                        owner_start.isolated_selection(present, PROJECT, initialize=False, project_name=None)
+                good = owner_start.isolated_selection(leaf, PROJECT, initialize=True, project_name='Example')
+                self.assertEqual((good.root, good.project, good.initialize, good.project_name),
+                                 (leaf, PROJECT, True, 'Example'))
+
+    def test_isolated_selection_excludes_production_receipt_parent(self):
+        from relay_engine import owner_start
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            home = base / 'home'
+            home.mkdir(mode=0o700)
+            workspace = base / 'workspace'
+            workspace.mkdir(mode=0o700)
+            link = base / 'link'
+            link.symlink_to(home, target_is_directory=True)
+            prod = home / '.adt'
+            with patch.object(owner_start, '_production_root', return_value=prod):
+                for parent in (home, link):
+                    with self.subTest(parent=parent):
+                        with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                            owner_start.isolated_selection(
+                                parent / 'new', PROJECT, initialize=True, project_name='Example')
+                good = owner_start.isolated_selection(
+                    workspace / 'new', PROJECT, initialize=True, project_name='Example')
+                self.assertEqual(good.root, workspace / 'new')
+
+                # Make the production parent report the same inode as the
+                # separately spelled open directory, as with a mount alias.
+                real_stat = Path.stat
+                with patch.object(Path, 'stat', autospec=True,
+                                  side_effect=lambda path, **kw: real_stat(
+                                      workspace if path == home else path, **kw)):
+                    with self.assertRaisesRegex(owner_start.StartupRefused, '^startup_selection$'):
+                        owner_start.isolated_selection(
+                            workspace / 'new', PROJECT, initialize=True, project_name='Example')
+            self.assertFalse(list(home.iterdir()))
+            self.assertFalse(list(workspace.iterdir()))
 
     def test_darwin_boot_read_checks_length_and_call_failures(self):
         from relay_engine import lifecycle_paths, owner_start
@@ -424,6 +516,229 @@ class OwnerStartTests(unittest.TestCase):
             self.base / 'store', STORE, PROJECT, project_name='Example', initialize=True, bridge_port=0)
         self.owner = self.startup.NativeIdentity.current()
 
+    def test_isolated_runner_scrubs_environment(self):
+        repo = Path(__file__).resolve().parents[3]
+        runner = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'))
+        caller = {'GIT_DIR': '/unused', 'GIT_INDEX_FILE': '/unused-index',
+                  'ADT_READY_FILE': '/unused-ready', 'ADT_KEY_FILE': '/unused-key',
+                  'ADT_SESSION_ID': 'unused', 'ADT_PRIVATE_OLD': 'unused',
+                  'ADT_PRIVATE_IDLE_FD': '9999', 'TMPDIR': '/unused-tmp'}
+        supplied = dict(caller, ADT_PRIVATE_IDLE_FD='11', ADT_PRIVATE_RETIREMENT_FD='12')
+        interpreter = str(Path(sys.executable).absolute())
+        with tempfile.TemporaryDirectory(dir=self.base) as temporary:
+            workspace = Path(temporary)
+            argv = ['--candidate', str(repo), '--head', 'a' * 40, '--interpreter', interpreter,
+                    '--workspace', str(workspace), '--root', str(workspace / 'isolated'),
+                    '--project', PROJECT, '--initialize', '--project-name', 'Fixture']
+            def invoke(_root, _project, *, launch, **_):
+                launch(['engine', 'serve'], env=supplied, pass_fds=(11, 12),
+                       stdout=13, start_new_session=True)
+                return 0
+            evidence = io.StringIO()
+            with (patch.dict(os.environ, caller),
+                  patch.object(self.startup, 'run_isolated', side_effect=invoke),
+                  patch.object(subprocess, 'check_output', side_effect=['a' * 40 + chr(10), b'']) as git,
+                  patch.object(subprocess, 'Popen') as spawn,
+                  redirect_stderr(evidence)):
+                self.assertEqual(runner['main'](argv), 0)
+            git_env = git.call_args_list[0].kwargs['env']
+            self.assertEqual(git.call_args_list[1].kwargs['env'], git_env)
+            self.assertEqual(git.call_args_list[1].args[0][-3:],
+                             ['status', '--porcelain', '--untracked-files=all'])
+            kwargs = spawn.call_args.kwargs
+            child_env = kwargs['env']
+            for name in caller.keys() - {'TMPDIR', 'ADT_PRIVATE_IDLE_FD'}:
+                self.assertNotIn(name, child_env)
+                self.assertNotIn(name, git_env)
+            self.assertNotIn('ADT_PRIVATE_IDLE_FD', git_env)
+            self.assertEqual({name: value for name, value in child_env.items()
+                              if name.startswith('ADT_PRIVATE_')},
+                             {'ADT_PRIVATE_IDLE_FD': '11', 'ADT_PRIVATE_RETIREMENT_FD': '12'})
+            self.assertEqual(kwargs['pass_fds'], (11, 12))
+            self.assertEqual(kwargs['stdout'], 13)
+            self.assertEqual(spawn.call_args.args[0],
+                             [interpreter, '-s', '-E', '-B', str(repo / 'tools' / 'adt'), 'engine', 'serve'])
+            scratch = Path(child_env['TMPDIR'])
+            self.assertEqual(scratch.parent, workspace)
+            self.assertNotEqual(str(scratch), caller['TMPDIR'])
+            self.assertIn(str(scratch), evidence.getvalue())
+            self.assertTrue((workspace / '.adt-owner' / 'receipts').is_dir())
+
+    def test_isolated_runner_requires_clean_candidate(self):
+        original = Path(__file__).resolve().parents[3] / 'tools' / 'isolated-start.py'
+        with tempfile.TemporaryDirectory(dir=self.base) as temporary:
+            area = Path(temporary).resolve()
+            candidate = area / 'candidate'
+            tools = candidate / 'tools'
+            tools.mkdir(parents=True)
+            script = tools / original.name
+            script.write_bytes(original.read_bytes())
+            tracked = tools / 'tracked.py'
+            tracked.write_text('# clean\n')
+            env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+            def git(*args):
+                return subprocess.check_output(
+                    ['git', '-C', str(candidate), *args], env=env, text=True, timeout=10).strip()
+
+            git('init', '-q')
+            git('add', '--', 'tools')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null',
+                'commit', '-qm', 'fixture')
+            head = git('rev-parse', 'HEAD')
+            runner = runpy.run_path(str(script))
+            mutations = (('tracked', tracked, '# dirty\n'),
+                         ('untracked', tools / 'untracked.py', '# untracked\n'))
+            for case, changed, contents in mutations:
+                with self.subTest(case=case):
+                    workspace = area / case
+                    workspace.mkdir(mode=0o700)
+                    changed.write_text(contents)
+                    self.assertEqual(git('rev-parse', 'HEAD'), head)
+                    argv = ['--candidate', str(candidate), '--head', head, '--interpreter',
+                            str(Path(sys.executable).absolute()), '--workspace', str(workspace),
+                            '--root', str(workspace / 'isolated'), '--project', PROJECT,
+                            '--initialize', '--project-name', 'Fixture']
+                    diagnostic = io.StringIO()
+                    try:
+                        with (patch.object(self.startup, 'run_isolated', return_value=0) as launch,
+                              redirect_stderr(diagnostic)):
+                            result = runner['main'](argv)
+                        self.assertNotEqual(result, 0)
+                        self.assertIn('candidate working tree is not clean', diagnostic.getvalue())
+                        launch.assert_not_called()
+                        self.assertFalse(list(workspace.iterdir()))
+                    finally:
+                        if case == 'tracked':
+                            tracked.write_text('# clean\n')
+                        else:
+                            changed.unlink()
+            workspace = area / 'clean'
+            workspace.mkdir(mode=0o700)
+            argv[argv.index('--workspace') + 1] = str(workspace)
+            argv[argv.index('--root') + 1] = str(workspace / 'isolated')
+            with (patch.object(self.startup, 'run_isolated', return_value=0) as launch,
+                  redirect_stderr(io.StringIO())):
+                self.assertEqual(runner['main'](argv), 0)
+            launch.assert_called_once()
+            self.assertEqual(git('status', '--porcelain', '--untracked-files=all'), '')
+
+    def test_isolated_runner_real_child_ignores_caller_python_paths(self):
+        from relay_engine import api_client, version
+
+        original = Path(__file__).resolve().parents[2]
+        python = str(Path(sys.executable).absolute())
+        with tempfile.TemporaryDirectory(prefix='g12-', dir='/tmp') as scratch:
+            area = Path(scratch).resolve()
+            candidate, workspace, home = (area / name for name in ('c', 'w', 'h'))
+            for folder in (workspace, home):
+                folder.mkdir(mode=0o700)
+            tools = candidate / 'tools'
+            adapters = sorted(path.relative_to(original).as_posix()
+                              for path in (original / 'adapters').glob('*.py'))
+            for filename in (*version.ROSTER, *adapters, 'isolated-start.py'):
+                dst = tools / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((original / filename).read_bytes())
+
+            env = {name: value for name, value in os.environ.items()
+                   if not name.startswith(('GIT_', 'PYTHON', 'ADT_PRIVATE_'))}
+            env.update(HOME=str(home), TMPDIR=str(area), XDG_RUNTIME_DIR='')
+            def output(args, **kw):
+                return subprocess.check_output(args, env=env, timeout=10, **kw)
+
+            output(['git', '-C', str(candidate), 'init', '-q'])
+            output(['git', '-C', str(candidate), 'add', '-f', '--', 'tools'])
+            output(['git', '-C', str(candidate), '-c', 'user.name=Fixture',
+                    '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+                    '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture'])
+            head = output(['git', '-C', str(candidate), 'rev-parse', 'HEAD'], text=True).strip()
+
+            user_site = Path(output([python, '-s', '-E', '-B', '-c',
+                                     'import site; print(site.getusersitepackages())'],
+                                    text=True).strip())
+            self.assertTrue(user_site.is_relative_to(home))
+            user_site.mkdir(parents=True)
+            caller_path = area / 'caller'
+            caller_path.mkdir()
+            user_marker, path_marker = area / 'user-marker', area / 'path-marker'
+            (user_site / 'g12_shadow.py').write_text(
+                f'from pathlib import Path; Path({str(user_marker)!r}).touch()\n')
+            (user_site / 'g12-shadow.pth').write_text('import g12_shadow\n')
+            (caller_path / 'sitecustomize.py').write_text(
+                f'from pathlib import Path; Path({str(path_marker)!r}).touch()\n')
+            env['PYTHONPATH'] = str(caller_path)
+            # Both canaries are active with an ordinary interpreter, but the
+            # fixture's runner parent itself must not be the process that trips them.
+            output([python, '-B', '-c', 'pass'])
+            for marker in (user_marker, path_marker):
+                self.assertTrue(marker.is_file())
+                marker.unlink()
+
+            root = workspace / 'root'
+            argv = [python, '-s', '-E', '-B', str(tools / 'isolated-start.py'),
+                    '--candidate', str(candidate), '--head', head, '--interpreter', python,
+                    '--workspace', str(workspace), '--root', str(root), '--project', PROJECT,
+                    '--initialize', '--project-name', 'Flag witness']
+            with subprocess.Popen(argv, cwd=area, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+                signalled = False
+                try:
+                    self.assertTrue(select.select([parent.stdout], [], [], 12)[0],
+                                    'real isolated child did not publish readiness')
+                    line = parent.stdout.readline()
+                    if not line:
+                        self.fail(parent.stderr.read().decode(errors='replace'))
+                    ready = api_client.read_ready_file(os.fsdecode(line.strip()))
+                    self.assertTrue(Path(ready.socket).is_relative_to(workspace))
+                    registry, digest = api_client._registry_and_digest()
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client_socket:
+                        client_socket.settimeout(5)
+                        client_socket.connect(ready.socket)
+                        client = api_client.ApiClient(client_socket, registry, digest)
+                        reply = client._discover(ready, deadline=time.monotonic() + 5)
+                    self.assertEqual(reply['store_kind'], 'isolated')
+                    os.kill(ready.pid, signal.SIGTERM)
+                    signalled = True
+                finally:
+                    if not signalled and parent.poll() is None:
+                        parent.terminate()
+                    try:
+                        stopped, diagnostic = parent.communicate(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        parent.kill()
+                        parent.communicate(timeout=5)
+                        raise
+            self.assertEqual(parent.returncode, 0, diagnostic.decode(errors='replace'))
+            self.assertIn(b'verified restart receipt was retained', stopped)
+            self.assertFalse(Path(ready.path).exists())
+            self.assertFalse(Path(ready.socket).exists())
+            self.assertFalse(user_marker.exists(), 'real child loaded the scratch user-site shadow')
+            self.assertFalse(path_marker.exists(), 'real child loaded the caller PYTHONPATH')
+            records = [json.loads(line) for line in diagnostic.splitlines() if line.startswith(b'{')]
+            [launch] = [entry['launch_argv'] for entry in records if 'launch_argv' in entry]
+            self.assertEqual(launch, [python, '-s', '-E', '-B', str(tools / 'adt'),
+                                      'engine', 'serve', '--store-root', str(root)])
+            self.assertFalse(list(tools.rglob('__pycache__')))
+            print(json.dumps({'g12_flags_witness': {'child': ready.pid, 'store_kind': reply['store_kind'],
+                              'flags': launch[1:4], 'scratch_user_site': 'ignored',
+                              'caller_pythonpath': 'ignored', 'bytecode': 'none',
+                              'parent_exit': parent.returncode, 'runtime_removed': True}},
+                             sort_keys=True), flush=True)
+
+    def test_isolated_runner_not_shipped(self):
+        from relay_engine import version
+        repo = Path(__file__).resolve().parents[3]
+        self.assertTrue((repo / 'tools' / 'isolated-start.py').is_file())
+        inventory = runpy.run_path(str(repo / 'tools' / 'generate-plugins.py'))
+        for paths in (inventory['TOOLS_SET'], inventory['ENGINE_SET'], version.ROSTER):
+            self.assertFalse(any(Path(path).name == 'isolated-start.py' for path in paths))
+        from relay_engine import adt_cli
+        cli = runpy.run_path(str(repo / 'tools' / 'adt'))
+        parser = adt_cli._parser((cli['_engine_owner_group'](),))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(['engine', 'isolated-start'])
+
     def sign(self, message):
         return subprocess.run(['/usr/bin/ssh-keygen', '-Y', 'sign', '-f', str(self.key),
                                '-n', 'adt-terminal-check-v1'], input=message, check=True,
@@ -462,6 +777,99 @@ class OwnerStartTests(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=5)
+
+    def test_production_path_unchanged(self):
+        attempt = self.authorize()
+        launch = Mock()
+        authorize = Mock()
+        with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+            self.startup.run_owner(self.base / 'isolated', PROJECT, initialize=True,
+                                   project_name='Example', bridge_port=None, authorize=authorize,
+                                   launch=launch, show=Mock())
+        authorize.assert_not_called()
+        launch.assert_not_called()
+
+        # No existing, valid attempt may mean no launch, even with an inert launcher.
+        with self.assertRaises((AttributeError, self.startup.StartupRefused)):
+            self.startup._run_child(SimpleNamespace(selection=self.selection), b'frame', None,
+                                    launch, self.startup._OwnerStop())
+        self.assertEqual(launch.call_count, 0)
+
+        @contextmanager
+        def offer(listener, child, used, **kwargs):
+            self.assertIs(used, attempt)
+            yield object()
+
+        child = Mock()
+        child.poll.return_value = 1
+        def launch_inert(command, *, pass_fds, **kwargs):
+            reader = os.dup(pass_fds[0])
+            self.addCleanup(os.close, reader)
+            return child
+
+        launch.side_effect = launch_inert
+        idle = object()
+        with (patch.object(self.startup, '_clock_ns', return_value=ISSUED),
+              patch.object(self.startup, 'offer_child_start', offer),
+              patch.object(self.startup, 'read_child_epoch',
+                           side_effect=self.startup.StartupRefused('startup_witness')) as epoch,
+              patch.object(self.startup, '_collect_retirement') as collect):
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^retirement-incomplete$') as exc:
+                self.startup._run_child(attempt, b'frame', idle, launch, self.startup._OwnerStop())
+        launch.assert_called_once()
+        self.assertIn('ADT_PRIVATE_START_SOCKET', launch.call_args.kwargs['env'])
+        epoch.assert_called_once()
+        self.assertIs(epoch.call_args.kwargs['idle'], idle)
+        collect.assert_not_called()
+        self.assertEqual(exc.exception.detail['inner_reason'], 'startup_witness')
+
+    def test_isolated_existing_leaf_maps_to_startup_selection(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch).resolve()
+            (workspace / '.adt-owner' / 'receipts').mkdir(mode=0o700, parents=True)
+            (workspace / '.adt-owner').chmod(0o700)
+            root = workspace / 'selected'
+            selection = self.startup.isolated_selection(root, PROJECT, initialize=True, project_name='Example')
+            root.mkdir(mode=0o700)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup._isolated_birth(selection, STORE)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_isolated_restart_requires_its_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch).resolve()
+            receipts = workspace / '.adt-owner' / 'receipts'
+            receipts.mkdir(mode=0o700, parents=True)
+            receipts.parent.chmod(0o700)
+            root = workspace / 'selected'
+            root.mkdir(mode=0o700)
+            selection = self.startup.isolated_selection(root, PROJECT, initialize=False, project_name=None)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-missing$'):
+                self.startup._isolated_restart(selection)
+
+            other = workspace / 'other'
+            foreign = self.startup.isolated_selection(other, PROJECT, initialize=True, project_name='Other')
+            frame = self.startup._isolated_birth(foreign, STORE)
+            receipt_path = receipts / self.startup._receipt_name(root, PROJECT)
+            receipt_path.touch(mode=0o600)
+            receipt_path.write_bytes(frame)
+            before = receipt_path.stat()
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-unproved$'):
+                self.startup._isolated_restart(selection)
+            self.assertTrue(os.path.samestat(before, receipt_path.stat()))
+            self.assertEqual(receipt_path.read_bytes(), frame)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_receipt_core_keeps_production_checks(self):
+        other = replace(self.selection, root=self.base / 'isolated')
+        with (patch.object(self.startup, '_selected_frame',
+                           side_effect=AssertionError('receipt parsed before production selection')),
+              patch.object(self.startup, '_read_selected_receipt',
+                           side_effect=AssertionError('receipt read before production selection'))):
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup.read_owner_receipt(other)
+            with self.assertRaisesRegex(self.startup.StartupRefused, '^startup_selection$'):
+                self.startup.retain_owner_receipt(other, b'fixture')
 
     def test_owner_bad_proof_has_no_mutation_or_spawn(self):
         consume, spawn = Mock(), Mock()
