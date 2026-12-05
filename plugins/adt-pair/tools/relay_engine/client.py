@@ -213,7 +213,7 @@ def _roundtrip(socket_name, request_value, timeout=10.0):
             if frames:
                 try:
                     response = json.loads(frames[0].decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (ValueError, RecursionError) as exc:
                     raise _unreadable_reply() from exc
                 remaining()
                 return response
@@ -263,34 +263,30 @@ def request(root_name, op, args, timeout=10.0, cid=None):
         raise
     except (ConnectionError, FileNotFoundError, OSError) as exc:
         raise RemoteError(errors.error_for("E-DAEMON-DOWN").as_dict()) from exc
-    if not isinstance(response, dict):
-        _invalid_reply("malformed response envelope")
-    if response.get("id") != request_id:
-        _invalid_reply("response id mismatch")
-    if type(response.get("v")) is not int or response.get("v") != protocol:
-        _invalid_reply("response version mismatch")
-    if type(response.get("ok")) is not bool:
-        _invalid_reply("malformed response envelope")
-    if protocol == 2:
-        response_did = response.get("did")
-        if not _same_identity(record["identity"], response_did):
-            raise _mismatch(cid, response_did)
-    required = {"v", "id", "ok", "did"} if protocol == 2 else {
-        "v", "id", "ok"}
-    payload = "result" if response["ok"] else "error"
-    if set(response) != required | {payload}:
-        _invalid_reply("malformed response envelope")
-    if not response["ok"]:
-        remote = RemoteError(response["error"])
-        if remote.code is None:
-            _invalid_reply("malformed response envelope")
-        raise remote
-    return response["result"]
-
-
-def _invalid_reply(reason):
     try:
-        raise ValueError(reason)
+        if not isinstance(response, dict):
+            raise ValueError("malformed response envelope")
+        if response.get("id") != request_id:
+            raise ValueError("response id mismatch")
+        if type(response.get("v")) is not int or response.get("v") != protocol:
+            raise ValueError("response version mismatch")
+        if type(response.get("ok")) is not bool:
+            raise ValueError("malformed response envelope")
+        if protocol == 2:
+            response_did = response.get("did")
+            if not _same_identity(record["identity"], response_did):
+                raise _mismatch(cid, response_did)
+        required = {"v", "id", "ok", "did"} if protocol == 2 else {
+            "v", "id", "ok"}
+        payload = "result" if response["ok"] else "error"
+        if set(response) != required | {payload}:
+            raise ValueError("malformed response envelope")
+        if not response["ok"]:
+            remote = RemoteError(response["error"])
+            if remote.code is None:
+                raise ValueError("malformed response envelope")
+            raise remote
+        return response["result"]
     except ValueError as exc:
         raise _unreadable_reply() from exc
 

@@ -545,15 +545,18 @@ class TestUnreadableReply(_StatusHarness, unittest.TestCase):
                                 return_value=Mock(feed=Mock(side_effect=fault)))
             conn.recv.side_effect = None
             conn.recv.return_value = b"fixture"
-        elif label in {"utf8", "json"}:
-            decoded = b"\xff" if label == "utf8" else b"{"
+        elif label in {"utf8", "json", "large-integer", "deep-array"}:
+            decoded = {"utf8": b"\xff", "json": b"{",
+                       "large-integer": b"1" * 5000,
+                       "deep-array": b"[" * 200000 + b"0" + b"]" * 200000}[label]
             seam = patch.object(client, "FrameDecoder",
                                 return_value=Mock(feed=Mock(return_value=[decoded])))
             conn.recv.side_effect = None
             conn.recv.return_value = b"fixture"
         return conn, seam, fault
 
-    cases = ("framing", "utf8", "json", "not-object", "id", "version",
+    cases = ("framing", "utf8", "json", "large-integer", "deep-array",
+             "not-object", "id", "version",
              "ok", "keys", "no-code")
 
     def test_unreadable_reply_after_send_is_unanswered(self):
@@ -569,7 +572,8 @@ class TestUnreadableReply(_StatusHarness, unittest.TestCase):
                 if original is not None:
                     self.assertIs(caught.exception.__cause__, original)
                 expected = {"framing": cli.daemon.WireFault,
-                            "utf8": UnicodeDecodeError, "json": json.JSONDecodeError}
+                            "utf8": UnicodeDecodeError, "json": json.JSONDecodeError,
+                            "deep-array": RecursionError}
                 self.assertIs(type(caught.exception.__cause__),
                               expected.get(label, ValueError))
                 conn.sendall.assert_called_once()
@@ -622,6 +626,7 @@ class TestUnreadableReply(_StatusHarness, unittest.TestCase):
             self.assertFalse((root / ".engine/client-diagnostics.log").exists())
 
     def test_unreadable_reply_writes_one_record(self):
+        envelope_frames = {}
         for label in self.cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
@@ -634,10 +639,16 @@ class TestUnreadableReply(_StatusHarness, unittest.TestCase):
                 path = root / ".engine/client-diagnostics.log"
                 record, = map(json.loads, path.read_text().splitlines())
                 expected = {"framing": "WireFault", "utf8": "UnicodeDecodeError",
-                            "json": "JSONDecodeError"}.get(label, "ValueError")
+                            "json": "JSONDecodeError",
+                            "deep-array": "RecursionError"}.get(label, "ValueError")
                 self.assertEqual(record["exception"].rsplit(".", 1)[-1], expected)
                 self.assertIn(expected, err.splitlines()[-1])
                 self.assertIn(str(path), err.splitlines()[-1])
+                if label in {"id", "version"}:
+                    envelope_frames[label] = record["frames"][-1]
+        self.assertEqual(envelope_frames["id"]["function"], "request")
+        self.assertEqual(envelope_frames["version"]["function"], "request")
+        self.assertNotEqual(envelope_frames["id"]["line"], envelope_frames["version"]["line"])
 
     def test_timeout_writes_no_record(self):
         for failure in (TimeoutError(), OSError()):
@@ -755,8 +766,9 @@ class TestClientDiagnosticRecords(unittest.TestCase):
     def test_diagnostic_refuses_unsafe_targets(self):
         outside = self.scratch / "outside"
         outside.write_bytes(b"unchanged")
+        outside.chmod(0o600)
         for case in ("symlink-folder", "symlink-log", "hard-link", "mode",
-                     "foreign-owner", "fifo"):
+                     "foreign-owner", "fifo", "not-regular"):
             with self.subTest(case=case):
                 target = self.log
                 seam = contextlib.nullcontext()
@@ -771,18 +783,21 @@ class TestClientDiagnosticRecords(unittest.TestCase):
                     os.link(outside, target)
                 elif case == "mode":
                     self._seed(b"unchanged", 0o644)
-                elif case == "foreign-owner":
+                elif case in {"foreign-owner", "not-regular"}:
                     self._seed(b"unchanged")
                     real_fstat = os.fstat
                     target_inode = target.stat().st_ino
-                    def foreign(fd):
+                    def invalid_stat(fd):
                         info = real_fstat(fd)
                         if info.st_ino != target_inode:
                             return info
                         values = list(info)
-                        values[4] = os.getuid() + 1
+                        if case == "foreign-owner":
+                            values[4] = os.getuid() + 1
+                        else:
+                            values[0] = stat.S_IFIFO | 0o600
                         return os.stat_result(values)
-                    seam = patch.object(cli.os, "fstat", side_effect=foreign)
+                    seam = patch.object(cli.os, "fstat", side_effect=invalid_stat)
                 elif case == "fifo":
                     os.mkfifo(target, 0o600)
                 try:
@@ -796,7 +811,7 @@ class TestClientDiagnosticRecords(unittest.TestCase):
                         else:
                             self.assertIn("not kept", self._catch_all())
                     self.assertEqual(outside.read_bytes(), b"unchanged")
-                    if case in {"mode", "foreign-owner"}:
+                    if case in {"mode", "foreign-owner", "not-regular"}:
                         self.assertEqual(target.read_bytes(), b"unchanged")
                     self.assertFalse((self.scratch / self.log.name).exists())
                 finally:
@@ -823,6 +838,17 @@ class TestClientDiagnosticRecords(unittest.TestCase):
         self.assertIn("full", err)
         self.assertIn(str(self.log), err)
         self.assertEqual(self.log.read_bytes(), content)
+
+    def test_diagnostic_exact_cap(self):
+        cap = 65536
+        record = b'{}\n'
+        for size, expected in ((cap - len(record), "kept"), (cap - len(record) + 1, "full")):
+            with self.subTest(size=size):
+                content = b"x" * size
+                self._seed(content)
+                self.assertEqual(cli._append_diagnostic(self.root, record), expected)
+                self.assertEqual(self.log.read_bytes(),
+                                 content + (record if expected == "kept" else b""))
 
     _failure_script = """import sys
 from relay_engine import cli

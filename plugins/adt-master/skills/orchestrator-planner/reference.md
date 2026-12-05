@@ -447,9 +447,9 @@ E-REQUEST-NOT-SENT [client]
   remedy: run the command again
   explanation: the deadline passed before the request was fully sent
 E-REQUEST-UNANSWERED [client]
-  cause: the request was sent but no answer came in time, so its outcome is unknown
+  cause: the request was sent but no readable answer came, so its outcome is unknown
   remedy: before retrying, check whether it took effect; sending the same draft again replays it rather than filing it twice
-  explanation: the deadline passed after the request was fully sent, so its outcome is unknown
+  explanation: after the request was fully sent, no readable answer arrived before the deadline or the connection ended, so its outcome is unknown
 E-RESOLVE-NOT-RAISER [integrity]
   cause: line {line}: finding {value} was raised by another seat, and you do not hold the orchestrator-planner role
   remedy: ask the seat that raised the finding, or the orchestrator planner, to resolve it
