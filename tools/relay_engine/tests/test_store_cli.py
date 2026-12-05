@@ -31,6 +31,32 @@ def _invalid_principal_line():
     return refusal_line(operator_terminal.OperatorCheckRefused('invalid_principal')) + '\n'
 
 
+class TestStoreRootDefault(unittest.TestCase):
+    def test_store_commands_default_to_account_store(self):
+        from unittest import mock
+        from relay_engine import store_cli, submit
+
+        commands = (
+            ('confirm-report', JOB),
+            ('migrate', 'start', 'project', 'old-root'),
+            ('migrate', 'continue', JOB),
+            ('migrate', 'undo', JOB),
+            ('unmark', JOB),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            account_home = Path(tmp) / 'account-home'
+            ambient_home = Path(tmp) / 'ambient-home'
+            account_home.mkdir()
+            ambient_home.mkdir()
+            with mock.patch.dict(os.environ, {'HOME': str(ambient_home)}), \
+                 mock.patch.object(submit, '_home', return_value=str(account_home)):
+                parser = adt_cli._parser((store_cli.store_group(None),))
+                for command in commands:
+                    with self.subTest(command=command):
+                        args = parser.parse_args(['store', *command])
+                        self.assertEqual(args.store_root, str(account_home / '.adt'))
+
+
 class TestConfirmReport(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -170,7 +170,7 @@ def store_group(confirm, *, prove=None, require=require_operator,
         nested = store.add_subparsers(dest='store_command', required=True)
         command = nested.add_parser('confirm-report', help='Confirm that you read a restore report')
         command.add_argument('job', metavar='JOB')
-        command.add_argument('--store-root', default=str(Path.home() / '.adt'), metavar='PATH')
+        command.add_argument('--store-root', default=str(store_layout.production_root()), metavar='PATH')
         command.set_defaults(handler=lambda args: _run(args, confirm, stdout))
 
         migrate = nested.add_parser('migrate', help='Move a project into this store')
@@ -186,7 +186,7 @@ def store_group(confirm, *, prove=None, require=require_operator,
         unmark = nested.add_parser('unmark', help='Put back 2.9.7 folders after a store restore')
         unmark.add_argument('job', metavar='JOB')
         for action in (start, resume, undo, unmark):
-            action.add_argument('--store-root', default=str(Path.home() / '.adt'), metavar='PATH')
+            action.add_argument('--store-root', default=str(store_layout.production_root()), metavar='PATH')
             action.set_defaults(handler=lambda args: _run_migration(
                 args, require=require, prove=prove, stdin=sys.stdin if stdin is None else stdin,
                 stdout=stdout))
