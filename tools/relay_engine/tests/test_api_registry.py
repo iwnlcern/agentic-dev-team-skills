@@ -305,6 +305,45 @@ class TestDefinitions(unittest.TestCase):
 
 
 class TestErrorCatalog(unittest.TestCase):
+    def test_held_arm_in_catalog(self):
+        from relay_engine import api_protocol as p, api_registry as r, errors
+
+        catalog = errors.api_error_catalog()
+        family = next(v for v in catalog.variants if v.code == 'E_API_UNAVAILABLE')
+        self.assertEqual(family.api_class, 'unavailable')
+        self.assertEqual([b.remedy for b in family.branches
+                          if b.cause_kind == 'held_identity_unavailable'],
+                         ['inspect_held_store'])
+        types = {t.name: t for t in catalog.types}
+        discovery = {t.name: t for t in d.discovery_definitions().types}
+        for name in ('OpaqueId', 'Digest'):
+            self.assertEqual(types[name], discovery[name])
+        record = types['ApiCauseHeldIdentityUnavailable'].shape
+        self.assertEqual([(f.name, f.type_ref.name, f.optional) for f in record.fields], [
+            ('kind', 'ApiKindHeldIdentityUnavailable', False),
+            ('runtime_instance_id', 'OpaqueId', False),
+            ('build_id', 'Digest', False),
+            ('schema_digest', 'Digest', False),
+        ])
+        registry = p.discovery_registry()
+        self.assertEqual(len(registry.error_arms()), 62)
+        expected = {
+            'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+            'cause': {'kind': 'held_identity_unavailable', 'runtime_instance_id': 'held-runtime',
+                      'build_id': 'a' * 64, 'schema_digest': 'b' * 64},
+            'remedy': 'inspect_held_store',
+        }
+        ref = d.TypeRef('ApiError')
+        self.assertNotIsInstance(r.validate_type(registry, ref, expected), r.ValidationFailure)
+        self.assertIsInstance(r.validate_type(registry, ref, dict(expected, remedy='sign_in_again')),
+                              r.ValidationFailure)
+        generated = Path(__file__).resolve().parents[1] / 'generated' / 'api'
+        for extension, declaration in (
+                ('rs', 'pub struct ApiCauseHeldIdentityUnavailable {'),
+                ('ts', 'export type ApiCauseHeldIdentityUnavailable = {')):
+            with self.subTest(extension=extension):
+                self.assertIn(declaration, (generated / f'api_3_0.{extension}').read_text())
+
     def test_catalog_has_exact_pairs(self):
         from relay_engine import errors
         catalog = errors.api_error_catalog()
@@ -360,6 +399,7 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_INCOMPATIBLE', 'version', 'pin_mismatch', 'select_matching_candidate'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'runtime_not_ready', 'restore_expected_runtime'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'schema_unavailable', 'restore_expected_runtime'),
+                ('E_API_UNAVAILABLE', 'unavailable', 'held_identity_unavailable', 'inspect_held_store'),
                 ('E_API_INTERNAL', 'internal', 'handler_fault', 'report_nonsecret_failure'),
                 ('E_API_AUTH', 'auth', 'not_operator', 'use_operator_surface'),
                 ('E_API_AUTH', 'auth', 'not_asking_seat', 'withdraw_own_item'),
@@ -553,6 +593,9 @@ class TestErrorCatalog(unittest.TestCase):
                     self.assertEqual(payload['required'], 'Digest')
                     self.assertEqual(payload['actual'], 'Digest')
                     self.assertEqual(types[payload['field']].shape.values, ('build_id', 'schema_digest'))
+                elif kind == 'held_identity_unavailable':
+                    self.assertEqual(payload, {'runtime_instance_id': 'OpaqueId',
+                                               'build_id': 'Digest', 'schema_digest': 'Digest'})
                 elif variant.api_class == 'admission':
                     self.assertEqual(set(payload), {'engine_code'})
                 elif kind == 'revision_mismatch':
@@ -758,7 +801,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 61)
+        self.assertEqual(len(self.compile().error_arms()), 62)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -841,7 +884,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 61)
+        self.assertEqual(len(registry.error_arms()), 62)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]
