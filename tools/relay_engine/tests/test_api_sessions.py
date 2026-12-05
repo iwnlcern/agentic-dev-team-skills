@@ -353,9 +353,10 @@ class SessionTests(unittest.TestCase):
             self.assertEqual((op.principal, op.effect, op.retry, op.browser_get), row)
 
     def test_capabilities_are_exactly_the_handled_operations(self):
-        names = ('delivery.claim', 'delivery.list', 'delivery.wait', 'project.settings.get', 'project.settings.set', 'protocol.connect',
-                 'protocol.schema', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify',
-                 'session.end', 'session.resume', 'session.sign-in')
+        names = ('delivery.acknowledge', 'delivery.claim', 'delivery.list', 'delivery.wait', 'project.settings.get',
+                 'project.settings.set', 'protocol.connect', 'protocol.schema', 'relay.inbox', 'relay.inbox-foreign',
+                 'relay.read', 'relay.submit', 'seat.identify', 'session.doorbell-state', 'session.end',
+                 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
         terminal = ('operator.terminal-act', 'operator.terminal-challenge')

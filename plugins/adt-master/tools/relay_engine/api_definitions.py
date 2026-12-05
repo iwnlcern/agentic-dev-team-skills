@@ -278,6 +278,17 @@ def delivery_definitions() -> DefinitionGraph:
                (('holder_id', 'OpaqueId'), ('holder_kind', 'DeliveryListHolderKind'),
                 ('limit', 'DeliveryLimit'))),
         record('DeliveryListResult', (('rows', 'DeliveryRows'), ('more', 'UInt64'))),
+        TypeDef('DeliveryOutcome', LiteralSet(('first', 'reoffer', 'repeat', 'stale'))),
+        record('DeliveryAcknowledgeArgs', (('relay_id', 'OpaqueId'), ('holder_id', 'OpaqueId'))),
+        record('DeliveryAcknowledgeResult', (('outcome', 'DeliveryOutcome'),)),
+        TypeDef('DoorbellState', LiteralSet(('armed', 'off', 'unavailable'))),
+        TypeDef('DoorbellReason', LiteralSet((
+            'backlog', 'monitor-tool', 'new-conversation', 'project-closed', 'replaced',
+            'session-not-current', 'stood-down', 'version-refused', 'window-gone',
+        ))),
+        record('DoorbellReportArgs', (('state', 'DoorbellState'), ('instance_id', 'OpaqueId')),
+               (('reason', 'DoorbellReason'),)),
+        record('DoorbellReportResult', (('doorbell_at', 'UInt64'),)),
     )
     operations = tuple(
         OperationDef(name, TypeRef(args), TypeRef(result), TypeRef('ApiError'),
@@ -287,6 +298,14 @@ def delivery_definitions() -> DefinitionGraph:
             ('delivery.list', 'DeliveryListArgs', 'DeliveryListResult'),
             ('delivery.wait', 'DeliveryWaitArgs', 'DeliveryWaitResult'),
         ))
+    operations += (
+        OperationDef('delivery.acknowledge', TypeRef('DeliveryAcknowledgeArgs'),
+                     TypeRef('DeliveryAcknowledgeResult'), TypeRef('ApiError'),
+                     'seat_session', 'delivery_mark', 'read_repeat', 'none'),
+        OperationDef('session.doorbell-state', TypeRef('DoorbellReportArgs'),
+                     TypeRef('DoorbellReportResult'), TypeRef('ApiError'),
+                     'seat_session', 'session_write', 'read_repeat', 'none'),
+    )
     return DefinitionGraph(types, operations, TypeRef('ApiError'))
 
 

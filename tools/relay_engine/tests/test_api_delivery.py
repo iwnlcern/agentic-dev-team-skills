@@ -3,11 +3,12 @@ from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-from threading import Event
+from itertools import repeat
+from threading import Event, local
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_keys, api_wire, delivery_state, store_layout
+from relay_engine import api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
 from relay_engine import api_protocol as protocol
 from relay_engine.tests import test_api_submit as admission
 
@@ -322,3 +323,349 @@ class TestDelivery(unittest.TestCase):
             "instance_id": "foreign-reader", "timeout_ms": "0",
         }))
         self.assertEqual([row["relay_id"] for row in foreign_page["rows"]], [other["relay_id"]])
+
+    def acknowledge(self, relay, holder="doorbell"):
+        return self.invoke("delivery.acknowledge", {"relay_id": relay, "holder_id": holder},
+                           connection=holder)
+
+    def report(self, state, instance="doorbell", reason=None):
+        args = {"state": state, "instance_id": instance}
+        if reason is not None:
+            args["reason"] = reason
+        return self.invoke("session.doorbell-state", args, connection=instance)
+
+    def stored_report(self):
+        binding = self.states["implementer"].binding
+        row, = self.rows("SELECT doorbell_state, doorbell_reason, doorbell_at"
+                         " FROM seat_sessions WHERE id=?", (binding.session_id,))
+        return row
+
+    def stored_mark(self, relay):
+        binding = self.states["implementer"].binding
+        row, = self.rows("SELECT delivered_at, delivered_generation FROM recipients"
+                         " WHERE relay_id=? AND seat_id=?", (relay, binding.seat_id))
+        return row
+
+    def test_lost_ack_reply_retry(self):
+        self.assertIsNotNone(self.registry.operation("delivery.acknowledge"))
+        relays = [self.admit(number)["relay_id"] for number in range(3)]
+        binding = self.states["implementer"].binding
+        submit = self.writer.submit
+        for number, (relay, commits) in enumerate(zip(relays[:2], (True, False), strict=True)):
+            with self.subTest(commits=commits):
+                now = 100_000 + number * 100_000
+                self.tick = repeat(now)
+                self.success(self.claim(relay, "doorbell"))
+
+                def lose_reply(project, job):
+                    if commits:
+                        outcome = submit(project, job)
+                        self.assertTrue(outcome.commit)
+                        return replace(outcome, indeterminate=True)
+                    return api_writer.JobOutcome(False, None, indeterminate=True)
+
+                with patch.object(self.writer, "submit", side_effect=lose_reply) as lost:
+                    result = self.acknowledge(relay)
+                    self.assertEqual(result.response["error"]["cause"]["kind"], "handler_fault")
+                    lost.assert_called_once()
+                claim = self.delivery.require_holder(
+                    binding.project_id, binding.seat_id, relay, binding.session_id,
+                    binding.generation, "doorbell")
+                self.assertIsNone(claim.acknowledged_at_ms)
+                mark = (now, binding.generation)
+                self.assertEqual(self.stored_mark(relay), mark if commits else (None, None))
+                first_confirmed = now + 1000
+                self.tick = repeat(first_confirmed)
+                self.assertEqual(self.success(self.acknowledge(relay)),
+                                 {"outcome": "repeat" if commits else "first"})
+                expected = mark if commits else (first_confirmed, binding.generation)
+                self.tick = repeat(first_confirmed + 29_000)
+                self.assertEqual(self.success(self.acknowledge(relay)), {"outcome": "repeat"})
+                self.assertEqual(self.stored_mark(relay), expected)
+                self.tick = repeat(first_confirmed + 30_000)
+                result = self.acknowledge(relay)
+                self.assertEqual(result.response["error"]["cause"]["kind"], "claim_not_held")
+                self.assertEqual(self.stored_mark(relay), expected)
+        new_relay = relays[-1]
+        self.success(self.claim(new_relay, "doorbell"))
+        self.assertEqual(self.success(self.acknowledge(new_relay)), {"outcome": "first"})
+        self.delivery.require_holder(binding.project_id, binding.seat_id, new_relay,
+                                     binding.session_id, binding.generation, "doorbell")
+        restarted = delivery_state.DeliveryState(lambda: next(self.tick), lambda _id: True)
+        store = self.writer.store_id()
+        delivery_state.remove_state(store)
+        delivery_state.install_state(store, restarted)
+        result = self.acknowledge(new_relay)
+        self.assertEqual(result.response["error"]["cause"]["kind"], "claim_not_held")
+        self.assertEqual(self.success(self.wait())["rows"], [])
+
+    def test_job_checks_whole_binding_in_transaction(self):
+        for op in ("delivery.acknowledge", "session.doorbell-state"):
+            self.assertIsNotNone(self.registry.operation(op))
+        for op in ("acknowledge", "report"):
+            for cause, sql in (
+                ("key_replaced", "UPDATE seat_occupants SET ended_at=90000 WHERE id=?"),
+                ("seat_stood_down", "UPDATE seats SET state='stood-down' WHERE id=?"),
+            ):
+                with self.subTest(op=op, cause=cause):
+                    self.check_revoked_while_queued(op, cause, sql)
+
+    def check_revoked_while_queued(self, op, cause, sql):
+        binding = self.states["implementer"].binding
+        project = binding.project_id
+        relay = self.admit(f"{op}-{cause}")["relay_id"]
+        self.success(self.report("armed"))
+        self.success(self.wait())
+        self.success(self.claim(relay, "doorbell"))
+        before = self.stored_report(), self.delivery.heard(project, binding.session_id)
+        claim_key = (project, binding.seat_id, relay, binding.session_id,
+                     binding.generation, "doorbell")
+        claim = self.delivery.require_holder(*claim_key)
+        parked, release, queued_revoke, queued_delivery = (Event() for _ in range(4))
+        caller = local()
+        if cause == "key_replaced":
+            target = binding.occupant_id
+            reset = "UPDATE seat_occupants SET ended_at=? WHERE id=?"
+            previous = None
+        else:
+            target = binding.seat_id
+            reset = "UPDATE seats SET state=? WHERE id=?"
+            (previous,), = self.rows("SELECT state FROM seats WHERE id=?", (target,))
+
+        class Job:
+            files = frozenset({self.writer.ledger_file(project)})
+
+            def __init__(self, run):
+                self.run = run
+
+        def block(_conn):
+            parked.set()
+            if not release.wait(5):
+                raise AssertionError("worker blocker was not released")
+            return api_writer.JobOutcome(False, None)
+
+        def revoke(conn):
+            with closing(conn.execute(sql, (target,))) as cursor:
+                self.assertEqual(cursor.rowcount, 1)
+            return api_writer.JobOutcome(True, None)
+
+        def restore(conn):
+            conn.execute(reset, (previous, target)).close()
+            return api_writer.JobOutcome(True, None)
+
+        def call(label, action, *args):
+            caller.label = label
+            try:
+                return action(*args)
+            finally:
+                del caller.label
+
+        def phase(name):
+            event = getattr(caller, "label", None)
+            if name == "queued" and event is not None:
+                event.set()
+
+        action = (lambda: self.acknowledge(relay)) if op == "acknowledge" else (
+            lambda: self.report("armed", "other"))
+        try:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                blocker = pool.submit(self.writer.submit, project, Job(block))
+                try:
+                    self.assertTrue(parked.wait(2))
+                    self.phase = phase
+                    revoked = pool.submit(call, queued_revoke, self.writer.submit, project, Job(revoke))
+                    self.assertTrue(queued_revoke.wait(2), "revocation was not queued")
+                    delivery = pool.submit(call, queued_delivery, action)
+                    self.assertTrue(queued_delivery.wait(2), "delivery job was not queued")
+                finally:
+                    release.set()
+                blocker.result(timeout=3)
+                self.assertTrue(revoked.result(timeout=3).commit)
+                rejected = delivery.result(timeout=3)
+            self.assertEqual(self.stored_mark(relay), (None, None))
+            self.assertEqual((self.stored_report(),
+                              self.delivery.heard(project, binding.session_id)), before)
+            self.assertEqual(self.delivery.require_holder(*claim_key), claim)
+            self.assertEqual(rejected.response["error"]["cause"]["kind"], cause)
+            self.assertIsNone(rejected.state.binding)
+        finally:
+            self.phase = None
+            self.assertTrue(self.writer.submit(project, Job(restore)).commit)
+
+    def test_reports_publish_in_commit_order(self):
+        self.assertIsNotNone(self.registry.operation("session.doorbell-state"))
+        binding = self.states["implementer"].binding
+        key = (binding.project_id, binding.session_id)
+        for number, delta in enumerate((0, -1)):
+            with self.subTest(clock_delta=delta):
+                self.tick = iter(range(10_000 + number * 10_000, 20_000 + number * 10_000))
+                relay = self.admit(f"version-{number}")["relay_id"]
+                a, b = f"a-{number}", f"b-{number}"
+                self.success(self.report("armed", a))
+                self.success(self.claim(relay, a))
+                committed, resume = Event(), Event()
+                publish = self.delivery.publish_report
+                versions = {}
+
+                def pause(project_id, session_id, version, state, reason, instance_id, at_ms):
+                    versions[instance_id] = version
+                    if instance_id == a:
+                        committed.set()
+                        self.assertTrue(resume.wait(3), "first report was not released")
+                    return publish(project_id, session_id, version, state, reason, instance_id, at_ms)
+
+                now = 200_000 + number * 100_000
+                self.tick = repeat(now)
+                with patch.object(self.delivery, "publish_report", side_effect=pause):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        older = pool.submit(self.report, "armed", a, "backlog")
+                        try:
+                            self.assertTrue(committed.wait(2))
+                            self.assertEqual(self.stored_report(), ("armed", "backlog", now))
+                            self.tick = repeat(now + delta)
+                            self.success(self.report("armed", b))
+                        finally:
+                            resume.set()
+                        self.success(older.result(timeout=2))
+                self.assertLess(versions[a], versions[b])
+                self.assertEqual(self.stored_report(), ("armed", None, now + delta))
+                self.assertEqual(self.delivery.heard(*key).current_instance, b)
+                self.assertEqual(self.delivery.excluded(
+                    binding.project_id, binding.seat_id, binding.session_id,
+                    binding.generation, None), frozenset())
+
+    def test_doorbell_claim_across_stop(self):
+        for op in ("delivery.acknowledge", "session.doorbell-state"):
+            self.assertIsNotNone(self.registry.operation(op))
+        relays = [self.admit(number)["relay_id"] for number in range(2)]
+        binding = self.states["implementer"].binding
+        project = binding.project_id
+        self.tick = repeat(100_000)
+        self.success(self.report("armed"))
+        for relay in relays:
+            self.success(self.claim(relay, "doorbell"))
+        self.assertEqual(self.writer.request_project_stop(project, "test"), "stopped")
+        # Drain the queued close before requesting a start, which changes admission state.
+        barrier = api_writer.DeclaredJob(
+            store_steps.Declared("written", {}), lambda _conns: api_writer.JobOutcome(False, None))
+        self.writer.submit_declared(barrier)
+        self.assertNotIn(project, self.writer.served_projects())
+        stopped = self.acknowledge(relays[0])
+        self.assertEqual(stopped.response["error"]["cause"]["kind"], "runtime_not_ready")
+        self.assertEqual(stopped.state.binding, binding)
+        self.assertEqual(self.stored_mark(relays[0]), (None, None))
+        self.assertEqual(self.writer.request_project_start(project, "test"), "started")
+        self.writer.open_project(project)
+        self.assertIn(project, self.writer.served_projects())
+        self.tick = repeat(130_001)
+
+        def list_claim(relay):
+            return self.invoke("delivery.claim", {
+                "relay_id": relay, "holder_id": "list", "holder_kind": "list",
+            }, connection="list")
+
+        for relay in relays:
+            refused = list_claim(relay)
+            self.assertIn("error", refused.response, "list claim displaced a live doorbell claim")
+            self.assertEqual(refused.response["error"]["cause"]["kind"], "claim_held")
+        self.assertEqual(self.success(self.acknowledge(relays[0])), {"outcome": "first"})
+        mark = (130_001, binding.generation)
+        self.assertEqual(self.stored_mark(relays[0]), mark)
+        self.tick = repeat(130_002)
+        self.assertEqual(self.success(self.acknowledge(relays[0])), {"outcome": "repeat"})
+        self.assertEqual(self.stored_mark(relays[0]), mark)
+        self.success(self.report("armed", "replacement"))
+        self.assertEqual(self.success(list_claim(relays[1])), {"claimed": "true"})
+        self.assertEqual(self.stored_mark(relays[1]), (None, None))
+
+    def test_ack_words_and_marks(self):
+        relay = self.admit(0)["relay_id"]
+        seat = self.states["implementer"].binding
+
+        def mark(relay_id):
+            row, = self.rows("SELECT delivered_at, delivered_generation FROM recipients"
+                             " WHERE relay_id=? AND seat_id=?", (relay_id, seat.seat_id))
+            return row
+
+        self.success(self.claim(relay, "doorbell"))
+        rejected = self.acknowledge(relay, "other")
+        self.assertEqual(rejected.response["error"]["cause"]["kind"], "claim_not_held")
+        self.assertEqual(mark(relay), (None, None))
+        self.assertEqual(self.success(self.acknowledge(relay)), {"outcome": "first"})
+        delivered_at, generation = mark(relay)
+        self.assertIsNotNone(delivered_at)
+        self.assertEqual(generation, seat.generation)
+
+        cc = admission.draft(to="platform.reviewer", cc="platform.implementer")
+        cc_relay = self.success(admission.SubmitServiceTests.call(self, cc, key="cc-only"))["relay_id"]
+        self.success(self.claim(cc_relay, "doorbell"))
+        rejected = self.acknowledge(cc_relay)
+        self.assertEqual(rejected.response["error"]["cause"]["kind"], "not_a_recipient")
+        self.assertEqual(mark(cc_relay), (None, None))
+        self.assertEqual(mark(relay), (delivered_at, generation))
+
+    def test_late_report_refused(self):
+        binding = self.states["implementer"].binding
+        before = self.stored_report()
+        with closing(store_layout.open_ledger(self.root, admission.P)) as conn, conn:
+            conn.execute("UPDATE seat_sessions SET ended_at=? WHERE id=?",
+                         (next(self.tick), binding.session_id)).close()
+        rejected = self.report("armed")
+        self.assertEqual(rejected.response["error"]["cause"]["kind"], "session_not_current")
+        self.assertIsNone(rejected.state.binding)
+        self.assertEqual(self.stored_report(), before)
+
+    def test_report_pairs_refused_before_job(self):
+        before = self.stored_report()
+        with patch.object(self.writer, "submit", wraps=self.writer.submit) as submit:
+            for state, reason in (("armed", "monitor-tool"), ("off", None)):
+                with self.subTest(state=state, reason=reason):
+                    rejected = self.report(state, reason=reason)
+                    self.assertEqual(rejected.response["error"]["cause"]["kind"], "invalid_args")
+            submit.assert_not_called()
+        self.assertEqual(self.stored_report(), before)
+
+    def test_monitor_tool_report_sets_no_current(self):
+        binding = self.states["implementer"].binding
+        key = (binding.project_id, binding.session_id)
+        result = self.success(self.report("unavailable", "foreign", "monitor-tool"))
+        self.assertEqual(self.stored_report(), ("unavailable", "monitor-tool", int(result["doorbell_at"])))
+        self.assertIsNone(self.delivery.heard(*key).current_instance)
+        self.success(self.report("armed"))
+        before = self.delivery.heard(*key)
+        self.assertEqual(before.current_instance, "doorbell")
+        result = self.success(self.report("unavailable", "foreign", "monitor-tool"))
+        self.assertEqual(self.stored_report(), ("unavailable", "monitor-tool", int(result["doorbell_at"])))
+        self.assertEqual(self.delivery.heard(*key), before)
+
+    def test_delayed_armed_survives_foreign_report(self):
+        self.assertIsNotNone(self.registry.operation("session.doorbell-state"),
+                             "missing session.doorbell-state")
+        binding = self.states["implementer"].binding
+        key = (binding.project_id, binding.session_id)
+        committed, resume = Event(), Event()
+        publish = self.delivery.publish_report
+
+        def pause(project_id, session_id, version, state, reason, instance_id, at_ms):
+            if instance_id == "doorbell":
+                committed.set()
+                self.assertTrue(resume.wait(3), "delayed publication never released")
+            return publish(project_id, session_id, version, state, reason, instance_id, at_ms)
+
+        with patch.object(self.delivery, "publish_report", side_effect=pause):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                armed = pool.submit(self.report, "armed")
+                try:
+                    self.assertTrue(committed.wait(2), "armed report did not reach postcommit publication")
+                    self.assertEqual(self.stored_report()[0], "armed")
+                    self.success(self.report("unavailable", "foreign", "monitor-tool"))
+                    self.assertIsNone(self.delivery.heard(*key).current_instance)
+                finally:
+                    resume.set()
+                result = self.success(armed.result(timeout=2))
+        heard = self.delivery.heard(*key)
+        self.assertEqual(heard.current_instance, "doorbell")
+        self.assertEqual(heard.armed_at_ms, int(result["doorbell_at"]))
+        self.assertIsNone(heard.last_beat_ms)
+        self.success(self.wait())
+        self.assertIsNotNone(self.delivery.heard(*key).last_beat_ms)
