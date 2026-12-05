@@ -1,4 +1,4 @@
-"""Delivery operations on the project named by a captured seat binding."""
+"""Delivery operations and the unsigned session-status read."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -288,7 +288,43 @@ def _handle_doorbell_report(args, binding, port):
     return _handle(_doorbell_report, args, binding, port, None)
 
 
+def _handle_session_is_open(args, _principal, platform):
+    import sqlite3
+
+    from relay_engine import store_layout, store_steps
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+    from relay_engine.errors import EngineError
+
+    try:
+        project = store_layout._canonical_id(args['project_id'])
+    except ValueError:
+        return {'state': 'unknown-session'}
+
+    def read(connections):
+        with closing(connections[project].execute(
+                'SELECT ended_at, generation FROM seat_sessions WHERE id=?',
+                (args['session_id'],))) as cursor:
+            row = cursor.fetchone()
+        if row is None:
+            return 'unknown-session'
+        ended_at, generation = row
+        return 'open' if ended_at is None and str(generation) == args['generation'] else 'closed'
+
+    store = platform.delivery.store
+    try:
+        if store.read_catalogue(lambda conn: store_layout.route_state(conn, project)) != 'active':
+            return {'state': 'unknown-session'}
+        return {'state': store.read_declared(store_steps.Declared(None, {project: 'read'}), read)}
+    except (UndeclaredFile, WriterUnavailable, store_layout.LayoutFault, sqlite3.Error):
+        return _NOT_READY
+    except EngineError as refusal:
+        if refusal.code == 'E-SCHEMA-MISMATCH':
+            return _NOT_READY
+        raise
+
+
 def delivery_handlers():
     return {'delivery.acknowledge': _handle_acknowledge, 'delivery.claim': _handle_claim,
             'delivery.list': _handle_list, 'delivery.wait': _handle_wait,
-            'session.doorbell-state': _handle_doorbell_report}
+            'session.doorbell-state': _handle_doorbell_report,
+            'session.is-open': _handle_session_is_open}

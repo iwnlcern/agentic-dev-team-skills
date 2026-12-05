@@ -972,7 +972,7 @@ class TestGeneratedConsumers(unittest.TestCase):
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
             'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit',
             'seat.identify', 'session.doorbell-state', 'session.end',
-            'session.resume', 'session.sign-in',
+            'session.is-open', 'session.resume', 'session.sign-in',
         ])
         self.assertEqual(set(manifest['bindings']), {'api_3_0.rs', 'api_3_0.ts'})
         for name, digest in manifest['bindings'].items():

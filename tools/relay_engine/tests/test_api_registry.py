@@ -53,6 +53,13 @@ class TestSliceBRules(unittest.TestCase):
                 self.assertEqual((op.principal, op.effect, op.retry, op.browser_get),
                                  ('seat_session', effect, 'read_repeat', 'none'))
 
+    def test_session_is_open_metadata(self):
+        from relay_engine.api_platform import build_platform
+        op = build_platform().registry.operation('session.is-open')
+        self.assertIsNotNone(op)
+        self.assertEqual((op.principal, op.effect, op.retry, op.browser_get),
+                         ('unsigned', 'pure_observation', 'read_repeat', 'none'))
+
     def test_identify_metadata(self):
         from relay_engine.api_platform import build_platform
         op = build_platform().registry.operation('seat.identify')

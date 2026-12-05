@@ -1267,12 +1267,15 @@ def route_state_calls(source):
 
 
 def route_state_census_violations(sources):
-    """Check the exact serving call plus any test calls at this donor."""
-    page_module = 'api_xproject.py'
-    page_scopes = {('_step_page',), ('_step_page', 'run')}
+    """Check the exact serving calls, exempting calls in tests."""
+    allowed = {
+        'api_xproject.py': {('_step_page',), ('_step_page', 'run')},
+        'api_delivery.py': {('_handle_session_is_open',),
+                            ('_handle_session_is_open', '<lambda>')},
+    }
     # The seal worker currently uses an injected reader. Its owning task
     # must name the exact site if it adds a direct store_layout.route_state call.
-    page_calls = []
+    calls = {path: [] for path in allowed}
     violations = []
 
     def describe(path, line, scopes):
@@ -1283,15 +1286,17 @@ def route_state_census_violations(sources):
             if path.startswith('tests/'):
                 continue
             location = describe(path, line, scopes)
-            if path == page_module and scopes in page_scopes:
-                page_calls.append(location)
+            if scopes in allowed.get(path, ()):
+                calls[path].append(location)
             else:
                 violations.append(f'unauthorized route_state call at {location}')
 
-    if not page_calls:
-        violations.append(f'missing route_state call in {page_module} (_step_page)')
-    for location in page_calls[1:]:
-        violations.append(f'extra route_state call at {location}')
+    for path, locations in calls.items():
+        if not locations:
+            scope = next(name for name, *rest in allowed[path] if not rest)
+            violations.append(f'missing route_state call in {path} ({scope})')
+        for location in locations[1:]:
+            violations.append(f'extra route_state call at {location}')
     return violations
 
 
@@ -1531,38 +1536,64 @@ class TestReadonlyOpeners(unittest.TestCase):
         violations = route_state_census_violations(sources)
         self.assertFalse(violations, '\n'.join(violations))
 
-    def test_route_state_census_rejects_another_module(self):
-        source = (
-            'from relay_engine import store_layout\n'
-            'def _step_page(catalogue, receiver):\n'
-            '    store_layout.route_state(catalogue, receiver)\n'
-        )
-        sources = {'api_xproject.py': source}
+    def route_state_census_sources(self):
+        return {
+            'api_xproject.py': (
+                'from relay_engine.store_layout import route_state as route\n'
+                'def _step_page(catalogue, receiver):\n'
+                '    def run():\n'
+                '        route(catalogue, receiver)\n'
+            ),
+            'api_delivery.py': (
+                'from relay_engine import store_layout\n'
+                'def _handle_session_is_open(store, project):\n'
+                '    store.read_catalogue(lambda conn: store_layout.route_state(conn, project))\n'
+            ),
+        }
+
+    def test_route_state_census_requires_both_sites(self):
+        sources = self.route_state_census_sources()
         self.assert_route_state_census(sources)
-        with self.assertRaises(AssertionError) as caught:
-            self.assert_route_state_census({**sources, 'other.py': source})
-        self.assertIn('unauthorized route_state call at other.py:3 (_step_page)',
-                      str(caught.exception))
+        for path, scope in (('api_xproject.py', '_step_page'),
+                            ('api_delivery.py', '_handle_session_is_open')):
+            with self.subTest(path=path):
+                incomplete = dict(sources)
+                del incomplete[path]
+                self.assertEqual(route_state_census_violations(incomplete),
+                                 [f'missing route_state call in {path} ({scope})'])
+
+    def test_route_state_census_rejects_another_module(self):
+        sources = self.route_state_census_sources()
+        self.assert_route_state_census(sources)
+        other = ('from relay_engine import store_layout\n'
+                 'def _step_page(catalogue, receiver):\n'
+                 '    store_layout.route_state(catalogue, receiver)\n')
+        self.assertEqual(route_state_census_violations({**sources, 'other.py': other}),
+                         ['unauthorized route_state call at other.py:3 (_step_page)'])
 
     def test_route_state_census_rejects_a_second_call_in_api_xproject(self):
-        source = (
-            'from relay_engine.store_layout import route_state as route\n'
-            'def _step_page(catalogue, receiver):\n'
-            '    def run():\n'
-            '        route(catalogue, receiver)\n'
-        )
-        self.assert_route_state_census({'api_xproject.py': source})
-        mutants = (
+        self.check_route_state_census_extra_calls('api_xproject.py', (
             ('        route(catalogue, receiver)\n',
              'extra route_state call at api_xproject.py:5 (_step_page.run)'),
             ('def other(catalogue, receiver):\n    route(catalogue, receiver)\n',
              'unauthorized route_state call at api_xproject.py:6 (other)'),
-        )
+        ))
+
+    def test_route_state_census_rejects_a_second_call_in_api_delivery(self):
+        self.check_route_state_census_extra_calls('api_delivery.py', (
+            ('    store.read_catalogue(lambda conn: store_layout.route_state(conn, project))\n',
+             'extra route_state call at api_delivery.py:4 (_handle_session_is_open.<lambda>)'),
+            ('def other(conn, project):\n    store_layout.route_state(conn, project)\n',
+             'unauthorized route_state call at api_delivery.py:5 (other)'),
+        ))
+
+    def check_route_state_census_extra_calls(self, path, mutants):
+        sources = self.route_state_census_sources()
+        self.assert_route_state_census(sources)
         for suffix, diagnostic in mutants:
             with self.subTest(diagnostic=diagnostic):
-                with self.assertRaises(AssertionError) as caught:
-                    self.assert_route_state_census({'api_xproject.py': source + suffix})
-                self.assertIn(diagnostic, str(caught.exception))
+                variant = {**sources, path: sources[path] + suffix}
+                self.assertEqual(route_state_census_violations(variant), [diagnostic])
 
     def test_served_path_one_spelling(self):
         real = Path(self.tmp.name) / 'real'

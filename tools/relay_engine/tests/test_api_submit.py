@@ -1078,7 +1078,7 @@ class SubmitServiceTests(unittest.TestCase):
         platform = ('console.open-at', 'delivery.acknowledge', 'delivery.claim', 'delivery.list',
                     'delivery.wait', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
                     'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.identify',
-                    'session.doorbell-state', 'session.end', 'session.resume', 'session.sign-in')
+                    'session.doorbell-state', 'session.end', 'session.is-open', 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
         terminal = ('operator.terminal-act', 'operator.terminal-challenge')

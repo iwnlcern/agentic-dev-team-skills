@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from relay_engine import api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
 from relay_engine import api_protocol as protocol
-from relay_engine.tests import test_api_submit as admission
+from relay_engine.tests import test_api_submit as admission, test_api_writer as writer_tests
 
 
 ENDING_STEPS = frozenset({"end_session_step", "record_session_step"})
@@ -74,6 +74,108 @@ class TestDelivery(unittest.TestCase):
         return self.invoke("delivery.claim", {
             "relay_id": relay, "holder_id": holder, "holder_kind": "doorbell",
         }, connection=holder)
+
+    def is_open(self, *, project=None, session=None, generation=None, state=None):
+        binding = self.states["implementer"].binding
+        return self.invoke("session.is-open", {
+            "project_id": admission.P if project is None else project,
+            "session_id": binding.session_id if session is None else session,
+            "generation": str(binding.generation if generation is None else generation),
+        }, state=state)
+
+    def test_is_open_answers(self):
+        self.assertEqual(self.success(self.is_open()), {"state": "open"})
+        self.assertEqual(self.success(self.is_open(generation=999)), {"state": "closed"})
+        self.assertEqual(self.success(self.is_open(session="missing")), {"state": "unknown-session"})
+        creating = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
+            store_layout.reserve_project(catalogue, creating, "creating", 1)
+        with (patch.object(self.writer, "read_catalogue", wraps=self.writer.read_catalogue) as route,
+              patch.object(self.writer, "read_declared", wraps=self.writer.read_declared) as ledger):
+            self.assertEqual(self.success(self.is_open(project="not-canonical")),
+                             {"state": "unknown-session"})
+            route.assert_not_called()
+            self.assertEqual(self.success(self.is_open(project="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")),
+                             {"state": "unknown-session"})
+            route.assert_called_once()
+            self.assertEqual(self.success(self.is_open(project=creating)),
+                             {"state": "unknown-session"})
+            self.assertEqual(route.call_count, 2)
+            ledger.assert_not_called()
+        self.success(self.end_current_session())
+        self.assertEqual(self.success(self.is_open()), {"state": "closed"})
+
+    def test_is_open_refusing_rows(self):
+        from relay_engine import errors
+
+        def unavailable(result):
+            self.assertEqual(result.response.get("error", {}).get("code"),
+                             "E_API_UNAVAILABLE", result.response)
+            self.assertEqual(result.response["error"]["cause"]["kind"], "runtime_not_ready")
+
+        for reason in ("store_held", "closed", "project_not_served", "busy", "rollback_failed"):
+            with (self.subTest(reason=reason),
+                  patch.object(self.writer, "read_declared",
+                               side_effect=api_writer.WriterUnavailable(reason))):
+                unavailable(self.is_open())
+        for cause in ("missing", "unsafe-file", "wrong-project", "no-project-row", "busy"):
+            with (self.subTest(layout=cause),
+                  patch.object(self.writer, "read_declared",
+                               side_effect=store_layout.LayoutFault(cause))):
+                unavailable(self.is_open())
+        with patch.object(self.writer, "read_declared",
+                          side_effect=errors.error_for("E-SCHEMA-MISMATCH", found="wrong")):
+            unavailable(self.is_open())
+        with patch.object(self.writer, "read_catalogue",
+                          side_effect=api_writer.WriterUnavailable("closed")):
+            unavailable(self.is_open())
+
+        with self.subTest(identity="served ledger missing"):
+            path = store_layout.ledger_path(self.root, admission.P)
+            held = path.with_suffix(".held")
+            path.rename(held)
+            try:
+                unavailable(self.is_open())
+            finally:
+                held.rename(path)
+        with (self.subTest(identity="catalogue binding refused"),
+              patch.object(self.writer, "read_catalogue",
+                           side_effect=api_writer.UndeclaredFile()),
+              patch.object(self.writer, "read_declared") as ledger):
+            unavailable(self.is_open())
+            ledger.assert_not_called()
+
+    def test_is_open_binds_nothing(self):
+        bound = self.states["implementer"]
+        unbound = replace(bound, binding=None)
+        for state in (bound, unbound):
+            for args, expected in (({}, "open"), ({"generation": 999}, "closed"),
+                                   ({"project": "none"}, "unknown-session")):
+                with self.subTest(bound=state is bound, expected=expected):
+                    answer = self.is_open(state=state, **args)
+                    self.assertEqual(self.success(answer), {"state": expected})
+                    self.assertIs(answer.state.binding, state.binding)
+
+    def test_is_open_writes_nothing(self):
+        def snapshot():
+            with closing(store_layout.open_ledger_readonly(self.root, admission.P)) as conn:
+                with closing(conn.execute(
+                        "SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")) as cur:
+                    tables = cur.fetchall()
+                rows = {}
+                for (name,) in tables:
+                    quoted = '"' + name.replace('"', '""') + '"'
+                    with closing(conn.execute("SELECT * FROM " + quoted)) as cur:
+                        rows[name] = sorted(cur.fetchall(), key=repr)
+                return rows
+
+        before = snapshot()
+        with (patch.object(self.writer, "read_declared", wraps=self.writer.read_declared) as ledger,
+              patch.object(self.writer, "submit_declared", side_effect=AssertionError)):
+            self.assertEqual(self.success(self.is_open()), {"state": "open"})
+        ledger.assert_called_once()
+        self.assertEqual(ledger.call_args.args[0], store_steps.Declared(None, {admission.P: "read"}))
+        self.assertEqual(snapshot(), before)
 
     def test_wait_returns_bound_page(self):
         receipts = [self.admit(i) for i in range(23)]
@@ -801,3 +903,63 @@ class TestDelivery(unittest.TestCase):
         self.assertIsNone(heard.last_beat_ms)
         self.success(self.wait())
         self.assertIsNotNone(self.delivery.heard(*key).last_beat_ms)
+
+
+class TestStoppedSessionRead(writer_tests.GuardedWriterFixture):
+    def setUp(self):
+        super().setUp()
+        from relay_engine import api_platform, api_schema, api_submit
+
+        self.project = writer_tests.P
+        with closing(store_layout.open_ledger(self.root, self.project)) as conn, conn:
+            conn.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                         " VALUES ('team',?,'platform','pair',1,'operator')", (self.project,)).close()
+            conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                         " VALUES ('seat','team','implementer','vacant')").close()
+            api_keys.issue_occupant_key(conn, "seat", 2)
+            from relay_engine.queries import record_session_step
+            self.session = record_session_step(conn, "host-session", "codex", "seat", 3)
+
+        build = api_platform.build_platform()
+        self.registry = build.registry
+        ctx = api_submit.ServiceContext(self.writer, lambda: 4, str(self.root))
+        self.ports = {op: build.composition.port_factories[owner](ctx)
+                      for op, owner in build.composition.owners.items()}
+        artifact = api_schema.export_schema(self.registry, "3.0")
+        self.runtime = protocol.RuntimeContext("scratch-store", "isolated", "test", "3.0.0",
+                                               "a" * 64, True, {"3.0": artifact})
+        connected = protocol.dispatch_api(protocol.initial_connection_state(),
+            api_wire.ApiRequest("1", "protocol.connect", {"supported": {"min": "3.0", "max": "3.0"}}),
+            self.runtime, self.registry, self.ports)
+        self.connected = connected.state
+        self.assertEqual(self.writer.request_project_stop(self.project, "test"), "stopped")
+        self.writer.submit_declared(api_writer.DeclaredJob(
+            store_steps.Declared("written", {}), lambda _: api_writer.JobOutcome(False, None)))
+        self.assertNotIn(self.project, self.writer.served_projects())
+        self.ledger = store_layout.ledger_path(self.root, self.project)
+        self.assert_no_side_files()
+
+    def assert_no_side_files(self):
+        for suffix in ("-wal", "-shm"):
+            self.assertFalse(self.ledger.with_name(self.ledger.name + suffix).exists())
+
+    def probe(self):
+        return protocol.dispatch_api(self.connected, api_wire.ApiRequest("2", "session.is-open", {
+            "project_id": self.project, "session_id": self.session, "generation": "1",
+        }), self.runtime, self.registry, self.ports)
+
+    def test_is_open_reads_cleanly_closed_ledger(self):
+        before = self.ledger.read_bytes()
+        with self.assertRaises(store_layout.LayoutFault) as control:
+            store_layout.open_ledger_readonly(self.root, self.project)
+        self.assertEqual(control.exception.cause, "no-writer")
+        reply = self.probe().response
+        self.assertEqual(reply.get("result"), {"state": "open"}, reply)
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.assert_no_side_files()
+
+    def test_is_open_active_missing_ledger_is_not_ready(self):
+        self.ledger.rename(self.ledger.with_suffix(".held"))
+        reply = self.probe().response
+        self.assertEqual(reply.get("error", {}).get("code"), "E_API_UNAVAILABLE", reply)
+        self.assertEqual(reply["error"]["cause"]["kind"], "runtime_not_ready")
