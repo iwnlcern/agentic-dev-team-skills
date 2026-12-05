@@ -146,6 +146,18 @@ ALL_CODES = POLICY_CODES | {
 
 
 class TestErrorRegistry(unittest.TestCase):
+    def test_request_unanswered_text_covers_any_missing_readable_reply(self):
+        code = "E-REQUEST-UNANSWERED"
+        for field, value, expected in (
+            ("cause", errors.error_for(code).cause,
+             "the request was sent but no readable answer came, so its outcome is unknown"),
+            ("explanation", errors.explain_for(code)[0],
+             "after the request was fully sent, no readable answer arrived before the "
+             "deadline or the connection ended, so its outcome is unknown"),
+        ):
+            with self.subTest(field=field):
+                self.assertEqual(value, expected)
+
     def test_setting_value_explain_names_every_range(self):
         # Breaks: incomplete setting advice, including a setting registered later.
         from relay_engine import queries

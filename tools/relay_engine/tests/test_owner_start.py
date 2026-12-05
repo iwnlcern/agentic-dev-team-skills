@@ -1,4 +1,5 @@
 """Exercise signed cold startup with a test signer and native process peers."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from dataclasses import replace
@@ -684,7 +685,7 @@ class OwnerStartTests(unittest.TestCase):
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
                 signalled = False
                 try:
-                    self.assertTrue(select.select([parent.stdout], [], [], 12)[0],
+                    self.assertTrue(select.select([parent.stdout], [], [], 30)[0],
                                     'real isolated child did not publish readiness')
                     line = parent.stdout.readline()
                     if not line:
@@ -777,6 +778,130 @@ class OwnerStartTests(unittest.TestCase):
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=5)
+
+    def _slow_healthy_start(self, *, isolated, never_answers=False):
+        from relay_engine import api_client, store_layout
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='slow-', dir='/tmp'))).resolve()
+        root = base / 'store'
+        receipts = base / '.adt-owner' / 'receipts'
+        receipts.parent.mkdir(mode=0o700)
+        receipts.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, TMPDIR=str(base), XDG_RUNTIME_DIR=''))
+        if not isolated:
+            self.enterContext(patch.object(store_layout, 'production_root', return_value=root))
+
+        child_program = '''
+import sys, time
+from pathlib import Path
+from unittest.mock import patch
+from relay_engine import adt_cli, operator_terminal, store_layout
+from relay_engine.tests.test_owner_start import installed_key
+
+mode, root, pub, delay, *command = sys.argv[1:]
+# Delay before creating the signed session or publishing readiness.
+time.sleep(int(delay))
+if mode == 'isolated':
+    raise SystemExit(adt_cli.main(command))
+with (patch.object(store_layout, 'production_root', return_value=Path(root)),
+      patch.object(operator_terminal, '_installed_key', return_value=installed_key(Path(pub), None))):
+    raise SystemExit(adt_cli.main(command))
+'''
+        mode = 'isolated' if isolated else 'production'
+        children = []
+        observers = []
+        ready_paths = []
+
+        def serve_and_stop(path, child):
+            ready = api_client.read_ready_file(os.fsdecode(path))
+            registry, digest = api_client._registry_and_digest()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                channel.settimeout(5)
+                channel.connect(ready.socket)
+                client = api_client.ApiClient(channel, registry, digest)
+                reply = client._discover(ready, deadline=time.monotonic() + 5)
+            self.assertEqual(reply['store_kind'], mode)
+            self.assertEqual(ready.pid, child.pid)
+            ready_paths.append(Path(ready.path))
+
+        def observe_owner(child):
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 25)[0],
+                                'slow production child did not publish readiness')
+                path = child.stdout.readline().strip()
+                self.assertTrue(path, 'slow production child exited before readiness')
+                serve_and_stop(path, child)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+
+        def show(line):
+            if Path(line).name == 'ready.json':
+                serve_and_stop(line, children[-1])
+                children[-1].terminate()
+
+        with ThreadPoolExecutor(max_workers=1) as observer:
+            def launch(command, **options):
+                if not isolated:
+                    options['stdout'] = subprocess.PIPE
+                child = subprocess.Popen([sys.executable, '-B', '-c', child_program, mode,
+                                          str(root), str(self.pub),
+                                          '60' if never_answers else '3', *command], **options)
+                children.append(child)
+                if not isolated:
+                    self.addCleanup(child.stdout.close)
+                    if not never_answers:
+                        observers.append(observer.submit(observe_owner, child))
+                return child
+
+            def run_parent():
+                if isolated:
+                    return self.startup.run_isolated(root, PROJECT, initialize=True, project_name='Example',
+                                                     launch=launch, show=show)
+
+                def authorize(selection):
+                    return self.startup.authorize_owner_start(
+                        selection, self.owner, prove=self.sign, show=lambda _: None)
+
+                return self.startup.run_owner(root, PROJECT, initialize=True, project_name='Example',
+                                              bridge_port=None, authorize=authorize, launch=launch,
+                                              birth_provider=synthetic_birth, show=show)
+
+            if never_answers:
+                with (patch.object(self.startup, '_START_SECONDS', 1),
+                      self.assertRaisesRegex(self.startup.StartupRefused, '^retirement-incomplete$') as refused):
+                    run_parent()
+                self.assertEqual(refused.exception.detail['inner_reason'], 'startup_timeout')
+                [child] = children
+                self.assertEqual(child.returncode, -signal.SIGTERM)
+                self.assertFalse(ready_paths)
+                return
+
+            status = run_parent()
+            for observed in observers:
+                observed.result()
+
+        self.assertEqual(status, 0)
+        self.assertEqual(children[0].returncode, 0)
+        [ready_path] = ready_paths
+        self.assertFalse(ready_path.exists())
+        receipt = receipts / self.startup._receipt_name(root, PROJECT)
+        idle, proof = store_layout._decode_idle_receipt(receipt.read_bytes())
+        self.assertEqual((idle.project, proof.kind), (PROJECT, 'retirement'))
+        with store_layout.IncumbentGuard.acquire(root, expected_lock=idle.lock) as guard:
+            guard.verify_idle(idle, proof)
+
+    def test_slow_healthy_owner_start_serves(self):
+        self._slow_healthy_start(isolated=False)
+
+    def test_slow_healthy_isolated_start_serves(self):
+        self._slow_healthy_start(isolated=True)
+
+    def test_silent_owner_child_times_out_and_is_reaped(self):
+        self._slow_healthy_start(isolated=False, never_answers=True)
+
+    def test_silent_isolated_child_times_out_and_is_reaped(self):
+        self._slow_healthy_start(isolated=True, never_answers=True)
 
     def test_production_path_unchanged(self):
         attempt = self.authorize()

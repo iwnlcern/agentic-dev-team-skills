@@ -1,9 +1,12 @@
 """Root discovery distinguishes missing roots from stopped writers."""
 import contextlib
+import fcntl
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -420,18 +423,20 @@ class TestItem11Fold(TestItem11Diagnostics):
         self.assertNotIn('unexpected error', stderr)
 
 
-class TestTimeoutDiagnostics(unittest.TestCase):
-    def _status(self, connection):
+class _StatusHarness:
+    def _status(self, connection, root="/unused-test-root"):
         record = {"version": 1, "state": "ready", "socket": "/unused-test-socket"}
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(client, "discover_root", return_value="/unused-test-root"), \
+        with patch.object(client, "discover_root", return_value=str(root)), \
                 patch.object(client, "_daemon_record", return_value=record), \
                 patch.object(client.socket, "socket", return_value=connection), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            result = cli.main(["status", "--root", "/unused-test-root", "--timeout", "1"])
+            result = cli.main(["status", "--root", str(root), "--timeout", "1"])
         self.assertEqual(out.getvalue(), "")
         return result, err.getvalue()
 
+
+class TestTimeoutDiagnostics(_StatusHarness, unittest.TestCase):
     def test_timeout_exit_codes_and_explanations(self):
         for stage, label, exit_code in (
             ("connect", "E-REQUEST-NOT-SENT", 3),
@@ -499,10 +504,402 @@ class TestTimeoutDiagnostics(unittest.TestCase):
                 self.assertEqual(err.splitlines()[0], "E-DAEMON-DOWN")
                 self.assertNotEqual(rc, 4, err)
 
-    def test_other_failures_keep_unexpected_error(self):
+    def test_plain_oserror_after_send_is_unanswered(self):
         connection = Mock()
-        connection.recv.return_value = client.encode_frame([])
+        connection.recv.side_effect = OSError("scripted read failure")
         rc, err = self._status(connection)
-        self.assertEqual(rc, 1, err)
-        self.assertIn("unexpected error", err)
-        self.assertNotIn("E-REQUEST-", err)
+        self.assertEqual((rc, err.splitlines()[0]),
+                         (4, "E-REQUEST-UNANSWERED"))
+        connection.sendall.assert_called_once()
+
+
+class TestUnreadableReply(_StatusHarness, unittest.TestCase):
+    def _case(self, label):
+        conn = Mock()
+        fault = None
+
+        def receive(_size):
+            sent, = client.FrameDecoder().feed(conn.sendall.call_args.args[0])
+            reply = {"v": 1, "id": json.loads(sent)["id"], "ok": True,
+                     "result": {}}
+            if label == "not-object":
+                reply = []
+            elif label == "id":
+                reply["id"] = "wrong"
+            elif label == "version":
+                reply["v"] = 2
+            elif label == "ok":
+                reply["ok"] = 1
+            elif label == "keys":
+                reply["extra"] = True
+            elif label == "no-code":
+                reply.pop("result")
+                reply.update(ok=False, error={})
+            return client.encode_frame(reply)
+
+        conn.recv.side_effect = receive
+        seam = contextlib.nullcontext()
+        if label == "framing":
+            fault = cli.daemon.WireFault(errors.error_for("E-ENVELOPE"))
+            seam = patch.object(client, "FrameDecoder",
+                                return_value=Mock(feed=Mock(side_effect=fault)))
+            conn.recv.side_effect = None
+            conn.recv.return_value = b"fixture"
+        elif label in {"utf8", "json", "large-integer", "deep-array"}:
+            decoded = {"utf8": b"\xff", "json": b"{",
+                       "large-integer": b"1" * 5000,
+                       "deep-array": b"[" * 200000 + b"0" + b"]" * 200000}[label]
+            seam = patch.object(client, "FrameDecoder",
+                                return_value=Mock(feed=Mock(return_value=[decoded])))
+            conn.recv.side_effect = None
+            conn.recv.return_value = b"fixture"
+        return conn, seam, fault
+
+    cases = ("framing", "utf8", "json", "large-integer", "deep-array",
+             "not-object", "id", "version",
+             "ok", "keys", "no-code")
+
+    def test_unreadable_reply_after_send_is_unanswered(self):
+        record = {"version": 1, "state": "ready", "socket": "/unused-test-socket"}
+        for label in self.cases:
+            with self.subTest(label=label):
+                conn, seam, original = self._case(label)
+                with (seam, patch.object(client, "_daemon_record", return_value=record),
+                      patch.object(client.socket, "socket", return_value=conn)):
+                    with self.assertRaises(client.RemoteError) as caught:
+                        client.request("/unused-test-root", "status", {}, cid={})
+                self.assertEqual(caught.exception.code, "E-REQUEST-UNANSWERED")
+                if original is not None:
+                    self.assertIs(caught.exception.__cause__, original)
+                expected = {"framing": cli.daemon.WireFault,
+                            "utf8": UnicodeDecodeError, "json": json.JSONDecodeError,
+                            "deep-array": RecursionError}
+                self.assertIs(type(caught.exception.__cause__),
+                              expected.get(label, ValueError))
+                conn.sendall.assert_called_once()
+
+    def test_excluded_failures_unchanged(self):
+        record = {"version": 1, "state": "ready", "socket": "/unused-test-socket"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / ".engine").mkdir()
+            for stage, failure, code in (
+                ("connect", TimeoutError(), "E-REQUEST-NOT-SENT"),
+                ("connect", ConnectionRefusedError(), "E-DAEMON-DOWN"),
+                ("recv", TimeoutError(), "E-REQUEST-UNANSWERED"),
+                ("recv", ConnectionResetError(), "E-REQUEST-UNANSWERED"),
+                ("recv", OSError(), "E-REQUEST-UNANSWERED"),
+            ):
+                with self.subTest(stage=stage, failure=type(failure)):
+                    conn = Mock()
+                    getattr(conn, stage).side_effect = failure
+                    with (patch.object(client, "_daemon_record", return_value=record),
+                          patch.object(client.socket, "socket", return_value=conn)):
+                        with self.assertRaises(client.RemoteError) as caught:
+                            client.request(root, "status", {}, cid={})
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertFalse(caught.exception.unreadable_reply)
+
+            with (patch.object(client, "_daemon_record", return_value=record),
+                  patch.object(client.socket, "socket") as dial,
+                  patch.object(client, "encode_frame", side_effect=TypeError("encode"))):
+                with self.assertRaisesRegex(TypeError, "^encode$"):
+                    client.request(root, "status", {}, cid={})
+                dial.return_value.sendall.assert_not_called()
+
+            with patch.object(client, "_daemon_record", return_value=record):
+                with self.assertRaises(client.RemoteError) as caught:
+                    client.request(root, "submit", {}, cid={})
+            self.assertEqual(caught.exception.code, "E-VERSION-MISMATCH")
+            self.assertFalse(caught.exception.unreadable_reply)
+
+            conn = Mock()
+            def registered_reply(_size):
+                sent, = client.FrameDecoder().feed(conn.sendall.call_args.args[0])
+                return client.encode_frame({
+                    "v": 1, "id": json.loads(sent)["id"], "ok": False,
+                    "error": errors.error_for("E-DAEMON-DOWN").as_dict(),
+                })
+            conn.recv.side_effect = registered_reply
+            rc, err = self._status(conn, root)
+            self.assertEqual((rc, err.splitlines()[0]), (1, "E-DAEMON-DOWN"))
+            self.assertFalse((root / ".engine/client-diagnostics.log").exists())
+
+    def test_unreadable_reply_writes_one_record(self):
+        envelope_frames = {}
+        for label in self.cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                (root / ".engine").mkdir()
+                conn, seam, _ = self._case(label)
+                with seam:
+                    rc, err = self._status(conn, root)
+                self.assertEqual((rc, err.splitlines()[0]),
+                                 (4, "E-REQUEST-UNANSWERED"))
+                path = root / ".engine/client-diagnostics.log"
+                record, = map(json.loads, path.read_text().splitlines())
+                expected = {"framing": "WireFault", "utf8": "UnicodeDecodeError",
+                            "json": "JSONDecodeError",
+                            "deep-array": "RecursionError"}.get(label, "ValueError")
+                self.assertEqual(record["exception"].rsplit(".", 1)[-1], expected)
+                self.assertIn(expected, err.splitlines()[-1])
+                self.assertIn(str(path), err.splitlines()[-1])
+                if label in {"id", "version"}:
+                    envelope_frames[label] = record["frames"][-1]
+        self.assertEqual(envelope_frames["id"]["function"], "request")
+        self.assertEqual(envelope_frames["version"]["function"], "request")
+        self.assertNotEqual(envelope_frames["id"]["line"], envelope_frames["version"]["line"])
+
+    def test_timeout_writes_no_record(self):
+        for failure in (TimeoutError(), OSError()):
+            with self.subTest(failure=type(failure)), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                (root / ".engine").mkdir()
+                conn = Mock()
+                conn.recv.side_effect = failure
+                rc, err = self._status(conn, root)
+                self.assertEqual(rc, 4)
+                self.assertIn(errors.error_for("E-REQUEST-UNANSWERED").remedy, err)
+                self.assertFalse((root / ".engine/client-diagnostics.log").exists())
+
+
+class TestClientDiagnosticRecords(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name).resolve()
+        self.root = self.scratch / "store"
+        self.engine = self.root / ".engine"
+        self.engine.mkdir(parents=True)
+        self.log = self.engine / "client-diagnostics.log"
+
+    def _catch_all(self, *, establish_root=True, fault=None):
+        def handler(args):
+            if establish_root:
+                cli._command_root(args)
+            if fault is not None:
+                fault()
+            raise RuntimeError("sentinel-keeps-no-message or fixture-secret-arg")
+
+        err = io.StringIO()
+        with (patch.object(cli, "_cmd_submit", handler),
+              patch.object(client, "discover_root", return_value=str(self.root)),
+              contextlib.redirect_stderr(err)):
+            rc = cli.main(["submit", "fixture-secret-arg", "--key", "fixture-key",
+                           "--root", str(self.root)])
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue().splitlines()[0], "unexpected error")
+        self.assertNotIn("fixture-secret-arg", err.getvalue())
+        return err.getvalue()
+
+    def _seed(self, data=b"", mode=0o600):
+        self.log.write_bytes(data)
+        self.log.chmod(mode)
+
+    def test_rejected_value_branch_unchanged(self):
+        def handler(args):
+            cli._command_root(args)
+            raise client.RemoteError({"code": "E-FUTURE-DAEMON", "cause": "future cause",
+                                      "remedy": "future remedy", "cls": "wire"})
+
+        err = io.StringIO()
+        with patch.object(cli, "_cmd_status", handler), contextlib.redirect_stderr(err):
+            rc = cli.main(["status", "--root", str(self.root)])
+        self.assertEqual(rc, 1)
+        self.assertEqual(err.getvalue(), "unexpected error\n"
+                         "unrecognized-input (sha256:ae11568440b6, length 87)\n")
+        self.assertFalse(self.log.exists())
+
+    def test_engine_error_writes_no_record(self):
+        def handler(args):
+            cli._command_root(args)
+            raise errors.error_for("E-DAEMON-DOWN")
+
+        err = io.StringIO()
+        with patch.object(cli, "_cmd_status", handler), contextlib.redirect_stderr(err):
+            rc = cli.main(["status", "--root", str(self.root)])
+        self.assertEqual((rc, err.getvalue().splitlines()[0]), (1, "E-DAEMON-DOWN"))
+        self.assertFalse(self.log.exists())
+
+    def test_catch_all_writes_class_and_frames_only(self):
+        self.assertIn(str(self.log), self._catch_all())
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+        raw = self.log.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"))
+        record, = map(json.loads, raw.splitlines())
+        self.assertEqual(set(record), {"timestamp", "command", "exception", "frames"})
+        self.assertEqual(record["command"], "submit")
+        self.assertTrue(record["timestamp"].endswith("Z"))
+        self.assertEqual(record["exception"], "builtins.RuntimeError")
+        self.assertTrue(record["frames"])
+        self.assertLessEqual(len(record["frames"]), 20)
+        for frame in record["frames"]:
+            self.assertEqual(set(frame), {"file", "line", "function"})
+            self.assertFalse(Path(frame["file"]).is_absolute())
+            self.assertNotIn("..", Path(frame["file"]).parts)
+        for forbidden in (b"sentinel-keeps-no-message", b"fixture-secret-arg",
+                          b"fixture-key"):
+            self.assertNotIn(forbidden, raw)
+
+    def test_diagnostic_unshowable_path_uses_rejected_form(self):
+        self.root = self.root.rename(self.scratch / "store\ncontinues")
+        self.engine = self.root / ".engine"
+        self.log = self.engine / "client-diagnostics.log"
+        raw = os.fsencode(self.log)
+        rejected = f"unrecognized-input (sha256:{hashlib.sha256(raw).hexdigest()[:12]}, length {len(raw)})"
+        self.assertEqual(self._catch_all().splitlines(), [
+            "unexpected error",
+            f"client diagnostic kept for builtins.RuntimeError in {rejected}",
+        ])
+        self.assertTrue(self.log.is_file())
+        self._seed(b"x" * 65535)
+        self.assertEqual(self._catch_all().splitlines(), [
+            "unexpected error",
+            f"client diagnostic log full: {rejected}",
+        ])
+        self.assertEqual(self.log.read_bytes(), b"x" * 65535)
+
+    def test_diagnostic_no_root_no_write(self):
+        self.assertEqual(self._catch_all(establish_root=False), "unexpected error\n")
+        self.assertEqual(list(self.engine.iterdir()), [])
+
+    def test_diagnostic_refuses_unsafe_targets(self):
+        outside = self.scratch / "outside"
+        outside.write_bytes(b"unchanged")
+        outside.chmod(0o600)
+        for case in ("symlink-folder", "symlink-log", "hard-link", "mode",
+                     "foreign-owner", "fifo", "not-regular"):
+            with self.subTest(case=case):
+                target = self.log
+                seam = contextlib.nullcontext()
+                if case == "symlink-folder":
+                    target = self.engine
+                    target.rmdir()
+                    target.symlink_to(self.scratch, target_is_directory=True)
+                elif case == "symlink-log":
+                    target.symlink_to(outside)
+                elif case == "hard-link":
+                    outside.chmod(0o600)
+                    os.link(outside, target)
+                elif case == "mode":
+                    self._seed(b"unchanged", 0o644)
+                elif case in {"foreign-owner", "not-regular"}:
+                    self._seed(b"unchanged")
+                    real_fstat = os.fstat
+                    target_inode = target.stat().st_ino
+                    def invalid_stat(fd):
+                        info = real_fstat(fd)
+                        if info.st_ino != target_inode:
+                            return info
+                        values = list(info)
+                        if case == "foreign-owner":
+                            values[4] = os.getuid() + 1
+                        else:
+                            values[0] = stat.S_IFIFO | 0o600
+                        return os.stat_result(values)
+                    seam = patch.object(cli.os, "fstat", side_effect=invalid_stat)
+                elif case == "fifo":
+                    os.mkfifo(target, 0o600)
+                try:
+                    with seam:
+                        if case == "fifo":
+                            result = subprocess.run(
+                                [sys.executable, "-c", self._failure_script, str(self.root)],
+                                capture_output=True, timeout=8)
+                            self.assertEqual(result.returncode, 1)
+                            self.assertIn(b"client diagnostic not kept",
+                                          result.stderr.splitlines())
+                        else:
+                            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
+                    self.assertEqual(outside.read_bytes(), b"unchanged")
+                    if case in {"mode", "foreign-owner", "not-regular"}:
+                        self.assertEqual(target.read_bytes(), b"unchanged")
+                    self.assertFalse((self.scratch / self.log.name).exists())
+                finally:
+                    target.unlink()
+                    if case == "symlink-folder":
+                        self.engine.mkdir()
+
+    def test_diagnostic_bounds(self):
+        def recurse(depth):
+            if depth:
+                recurse(depth - 1)
+            else:
+                raise type("X" * 1000, (RuntimeError,), {})()
+        self.assertIn(str(self.log), self._catch_all(fault=lambda: recurse(100)))
+        raw = self.log.read_bytes()
+        self.assertLessEqual(len(raw), 2048)
+        record = json.loads(raw)
+        self.assertEqual(len(record["exception"]), 128)
+        self.assertLessEqual(len(record["frames"]), 20)
+        self.assertEqual(record["frames"][-1]["function"], "recurse")
+        content = b"x" * 65535
+        self._seed(content)
+        err = self._catch_all()
+        self.assertIn(f"client diagnostic log full: {self.log}", err.splitlines())
+        self.assertEqual(self.log.read_bytes(), content)
+
+    def test_diagnostic_exact_cap(self):
+        cap = 65536
+        record = b'{}\n'
+        for size, expected in ((cap - len(record), "kept"), (cap - len(record) + 1, "full")):
+            with self.subTest(size=size):
+                content = b"x" * size
+                self._seed(content)
+                self.assertEqual(cli._append_diagnostic(self.root, record), expected)
+                self.assertEqual(self.log.read_bytes(),
+                                 content + (record if expected == "kept" else b""))
+
+    _failure_script = """import sys
+from relay_engine import cli
+def fail(args):
+    cli._command_root(args)
+    raise RuntimeError()
+cli._cmd_status = fail
+sys.exit(cli.main(["status", "--root", sys.argv[1]]))
+"""
+
+    def test_diagnostic_overlapping_clients(self):
+        self._seed(b'{}\n' * 21700)
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", self._failure_script, str(self.root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
+        try:
+            reports = [proc.communicate(timeout=8)[1] for proc in procs]
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        self.assertTrue(all(proc.returncode == 1 for proc in procs))
+        raw = self.log.read_bytes()
+        self.assertLessEqual(len(raw), 65536)
+        records = list(map(json.loads, raw.splitlines()))[21700:]
+        kept_suffix = b" in " + os.fsencode(self.log)
+        kept = sum(any(line.startswith(b"client diagnostic kept for builtins.RuntimeError")
+                       and line.endswith(kept_suffix) for line in report.splitlines())
+                   for report in reports)
+        self.assertGreater(kept, 0)
+        self.assertEqual(kept, len(records))
+
+    def test_diagnostic_short_write_not_kept(self):
+        original = os.write
+        with patch.object(cli.os, "write",
+                          side_effect=lambda fd, raw: original(fd, raw[:4])):
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
+        self.assertEqual(len(self.log.read_bytes()), 4)
+
+    def test_diagnostic_unwritable_keeps_exit(self):
+        self.engine.chmod(0o500)
+        try:
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
+            self.assertFalse(self.log.exists())
+        finally:
+            self.engine.chmod(0o700)
+
+    def test_diagnostic_lock_busy_keeps_exit(self):
+        self._seed(b"unchanged")
+        with self.log.open("rb") as locked:
+            fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIn("client diagnostic not kept", self._catch_all().splitlines())
+        self.assertEqual(self.log.read_bytes(), b"unchanged")

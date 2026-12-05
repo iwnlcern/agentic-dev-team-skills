@@ -1595,6 +1595,50 @@ class TestDeliverySteps(Store):
                          1, statements)
         self.assertFalse(self.conn.in_transaction)
 
+    def test_deliverable_page_operator_pending(self):
+        seat_relay = self.submit(draft(to=IMPL.address))
+
+        def page(limit=1, **filters):
+            return queries.deliverable_page(self.conn, IMPL.seat_id, 1, limit, **filters)
+
+        self.assertEqual(page().operator_pending, 0)
+        self.assertEqual(page(after_handle=0).operator_pending, 0)
+
+        first = self.submit(draft(to=IMPL.address), sender=OPERATOR)
+        limited = page()
+        self.assertEqual([row.relay_id for row in limited.rows], [seat_relay.relay_id])
+        self.assertIs(type(limited.operator_pending), int)
+        self.assertEqual(limited.operator_pending, 1)
+        self.assertEqual(page(after_handle=first.handle).operator_pending, 0)
+        self.assertEqual(page(exclude=frozenset({first.relay_id})).operator_pending, 0)
+
+        second = self.submit(draft(to=IMPL.address), sender=OPERATOR)
+        self.assertEqual(page().operator_pending, 2)
+        self.assertEqual(page(limit=3).operator_pending, 2)
+        self.assertEqual(page(after_handle=first.handle).operator_pending, 1)
+        self.assertEqual(page(after_handle=second.handle).operator_pending, 0)
+        queries.mark_opened(self.conn, first.relay_id, IMPL.seat_id, self.clock)
+        self.assertEqual(page().operator_pending, 1)
+        queries.mark_delivered(self.conn, second.relay_id, IMPL.seat_id, 1, self.clock)
+        self.assertEqual(page().operator_pending, 0)
+        self.assertEqual(queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1).operator_pending, 1)
+
+        boot_id = "00000000-0000-7000-8000-000000000bad"
+        body = b"boot\n"
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO relays (id, handle, project_id, kind, needs, subject, sender_special,"
+                " created_at, body_sha256, meta_sha256, body_bytes, header_bytes)"
+                " VALUES (?, ?, ?, 'BOOT', 'none', 'boot', 'system', ?, ?, ?, ?, 0)",
+                (boot_id, second.handle + 1, PROJECT, second.created_at_ms + 1,
+                 hashlib.sha256(body).hexdigest(), "a" * 64, len(body)))
+            self.conn.execute("INSERT INTO bodies VALUES (?, ?)", (boot_id, body))
+            self.conn.execute("INSERT INTO recipients (relay_id, seat_id, role) VALUES (?, ?, 'to')",
+                              (boot_id, IMPL.seat_id))
+        with_boot = page(after_handle=second.handle)
+        self.assertEqual([(row.kind, row.sender_address) for row in with_boot.rows], [("BOOT", "system")])
+        self.assertEqual(with_boot.operator_pending, 0)
+
     def test_deliverable_page_bound_exclusion_held(self):
         first, second, third, fourth = [self.submit(draft(to=IMPL.address)) for _ in range(4)]
         other = self.submit(draft(to=OTHER.address, cc=IMPL.address))
@@ -1604,17 +1648,20 @@ class TestDeliverySteps(Store):
                                          after_handle=first.handle,
                                          exclude=frozenset({first.relay_id, second.relay_id}))
         self.assertEqual([(row.relay_id, row.reoffer) for row in result.rows], [(third.relay_id, True)])
-        self.assertEqual((result.more, result.newest_handle, result.held), (1, fourth.handle, 1))
+        self.assertEqual((result.more, result.newest_handle, result.held, result.operator_pending),
+                         (1, fourth.handle, 1, 0))
         result = queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1,
                                          exclude=frozenset({first.relay_id, fourth.relay_id}))
         self.assertEqual([row.relay_id for row in result.rows], [second.relay_id])
-        self.assertEqual((result.more, result.newest_handle, result.held), (1, third.handle, None))
+        self.assertEqual((result.more, result.newest_handle, result.held, result.operator_pending),
+                         (1, third.handle, None, 0))
         for invalid in ({'limit': 0}, {'after_handle': -1}, {'exclude': frozenset({123})}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 queries.deliverable_page(self.conn, IMPL.seat_id, 2, **({'limit': 1} | invalid))
         empty = queries.deliverable_page(self.conn, IMPL.seat_id, 2, 1,
                                         after_handle=fourth.handle)
-        self.assertEqual((empty.rows, empty.more, empty.newest_handle, empty.held), ([], 0, None, 4))
+        self.assertEqual((empty.rows, empty.more, empty.newest_handle, empty.held, empty.operator_pending),
+                         ([], 0, None, 4, 0))
         queries.mark_opened(self.conn, fourth.relay_id, IMPL.seat_id, 20)
         only_new = queries.deliverable_page(self.conn, IMPL.seat_id, 1, 10)
         self.assertEqual([row.relay_id for row in only_new.rows], [first.relay_id, second.relay_id])
@@ -1648,11 +1695,12 @@ class TestDeliverySteps(Store):
         self.addCleanup(reader.close)
 
         def append_relay():
-            second.append(submit.submit(writer, self.ctx(), draft(to=IMPL.address)))
+            second.append(submit.submit(writer, self.ctx(sender=OPERATOR), draft(to=IMPL.address)))
 
         before = queries.deliverable_page(reader, IMPL.seat_id, 1, 10)
         self.assertEqual(select_count, 2)
         self.assertEqual(before.more, 0)
+        self.assertEqual(before.operator_pending, 0)
         self.assertEqual([row.relay_id for row in before.rows], [first.relay_id])
         self.assertEqual(before.newest_handle, first.handle)
         self.assertFalse(reader.in_transaction)

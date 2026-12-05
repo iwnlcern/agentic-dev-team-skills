@@ -11,7 +11,7 @@ import time
 import uuid
 
 from relay_engine import errors, strings, version
-from relay_engine.daemon import FrameDecoder, encode_frame
+from relay_engine.daemon import FrameDecoder, WireFault, encode_frame
 from relay_engine.envelope import body_sha256, content_hash, parse_draft
 from relay_engine.paths import Root, clear_sid, sid_for
 
@@ -19,6 +19,7 @@ from relay_engine.paths import Root, clear_sid, sid_for
 class RemoteError(Exception):
     def __init__(self, value):
         self.rejected = None
+        self.unreadable_reply = False
         if (not isinstance(value, dict) or
                 set(value) != {"code", "cause", "remedy", "cls"} or
                 not isinstance(value.get("code"), str) or
@@ -38,6 +39,12 @@ class RemoteError(Exception):
         self.remedy = value["remedy"]
         self.cls = value["cls"]
         super().__init__(self.code)
+
+
+def _unreadable_reply():
+    failure = RemoteError(errors.error_for("E-REQUEST-UNANSWERED").as_dict())
+    failure.unreadable_reply = True
+    return failure
 
 
 V1_ADMIN_OPS = {"status", "daemon.stop"}
@@ -199,9 +206,15 @@ def _roundtrip(socket_name, request_value, timeout=10.0):
             data = connection.recv(65536)
             if not data:
                 raise ConnectionError("daemon closed before response")
-            frames = decoder.feed(data)
+            try:
+                frames = decoder.feed(data)
+            except WireFault as exc:
+                raise _unreadable_reply() from exc
             if frames:
-                response = json.loads(frames[0].decode("utf-8"))
+                try:
+                    response = json.loads(frames[0].decode("utf-8"))
+                except (ValueError, RecursionError) as exc:
+                    raise _unreadable_reply() from exc
                 remaining()
                 return response
     except TimeoutError as exc:
@@ -250,29 +263,32 @@ def request(root_name, op, args, timeout=10.0, cid=None):
         raise
     except (ConnectionError, FileNotFoundError, OSError) as exc:
         raise RemoteError(errors.error_for("E-DAEMON-DOWN").as_dict()) from exc
-    if not isinstance(response, dict):
-        raise ValueError("malformed response envelope")
-    if response.get("id") != request_id:
-        raise ValueError("response id mismatch")
-    if type(response.get("v")) is not int or response.get("v") != protocol:
-        raise ValueError("response version mismatch")
-    if type(response.get("ok")) is not bool:
-        raise ValueError("malformed response envelope")
-    if protocol == 2:
-        response_did = response.get("did")
-        if not _same_identity(record["identity"], response_did):
-            raise _mismatch(cid, response_did)
-    required = {"v", "id", "ok", "did"} if protocol == 2 else {
-        "v", "id", "ok"}
-    payload = "result" if response["ok"] else "error"
-    if set(response) != required | {payload}:
-        raise ValueError("malformed response envelope")
-    if not response["ok"]:
-        remote = RemoteError(response["error"])
-        if remote.code is None:
+    try:
+        if not isinstance(response, dict):
             raise ValueError("malformed response envelope")
-        raise remote
-    return response["result"]
+        if response.get("id") != request_id:
+            raise ValueError("response id mismatch")
+        if type(response.get("v")) is not int or response.get("v") != protocol:
+            raise ValueError("response version mismatch")
+        if type(response.get("ok")) is not bool:
+            raise ValueError("malformed response envelope")
+        if protocol == 2:
+            response_did = response.get("did")
+            if not _same_identity(record["identity"], response_did):
+                raise _mismatch(cid, response_did)
+        required = {"v", "id", "ok", "did"} if protocol == 2 else {
+            "v", "id", "ok"}
+        payload = "result" if response["ok"] else "error"
+        if set(response) != required | {payload}:
+            raise ValueError("malformed response envelope")
+        if not response["ok"]:
+            remote = RemoteError(response["error"])
+            if remote.code is None:
+                raise ValueError("malformed response envelope")
+            raise remote
+        return response["result"]
+    except ValueError as exc:
+        raise _unreadable_reply() from exc
 
 
 def _context_snapshot(value):

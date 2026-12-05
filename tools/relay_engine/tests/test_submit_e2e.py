@@ -2,11 +2,14 @@ import base64
 import json
 import io
 import os
+import runpy
+import sys
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
 from relay_engine import cli, client, daemon, errors
 from relay_engine.client import discover_root
@@ -150,6 +153,74 @@ class TestSubmitE2E(unittest.TestCase):
                       Path(self.root_name, "INDEX.md").read_text())
         self.assertFalse(Path(self.root_name,
                               self.draft_rel + ".sid").exists())
+
+    def _run_submit_launcher(self):
+        launcher = Path(cli.__file__).resolve().parents[1] / "relay"
+        argv = [str(launcher), "submit", self.draft_rel,
+                "--root", self.root_name, "--key", self.key_rel]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (patch.object(sys, "argv", argv),
+              patch.object(client, "_local_identity", return_value=CID),
+              redirect_stdout(stdout), redirect_stderr(stderr),
+              self.assertRaises(SystemExit) as caught):
+            runpy.run_path(str(launcher), run_name="__main__")
+        return caught.exception.code, stdout.getvalue(), stderr.getvalue()
+
+    def _check_unreadable_reply_after_admission(self, failure):
+        admitted = []
+
+        class ReplyReader:
+            JSONDecodeError = json.JSONDecodeError
+
+            @staticmethod
+            def loads(frame):
+                reply = json.loads(frame)
+                if isinstance(reply, dict) and "path" in reply.get("result", {}):
+                    admitted.append(reply["result"]["path"])
+                    if failure == "decode":
+                        raise json.JSONDecodeError("fixture decode failure", "", 0)
+                    return {**reply, "id": "mismatched-fixture-id"}
+                return reply
+
+        with patch.object(client, "json", ReplyReader()):
+            status, stdout, stderr = self._run_submit_launcher()
+        self.assertEqual(stdout, "")
+        self.assertEqual(len(admitted), 1)
+        path, = admitted
+        self.assertEqual(Path(self.root_name, path).read_bytes(), DRAFT.encode())
+        self.assertIn(path, Path(self.root_name, "INDEX.md").read_text())
+        with Root(self.root_name) as root:
+            engine_fd = ensure_engine_dir(root.dirfd)
+            try:
+                ledger = open_ledger(engine_fd)
+                try:
+                    count, = ledger.execute(
+                        "SELECT count(*) FROM relays WHERE rendered_path=?",
+                        (path,)).fetchone()
+                    self.assertEqual(count, 1)
+                finally:
+                    ledger.close()
+            finally:
+                os.close(engine_fd)
+        replay_status, replay_output, replay_error = self._run_submit_launcher()
+        self.assertEqual((replay_status, replay_error), (0, ""))
+        replay = json.loads(replay_output)
+        self.assertTrue(replay["duplicate"])
+        self.assertEqual(replay["path"], path)
+        self.assertEqual((status, stderr.splitlines()[0]),
+                         (4, "E-REQUEST-UNANSWERED"))
+        self.assertIn(errors.error_for("E-REQUEST-UNANSWERED").remedy, stderr)
+        records = Path(self.root_name, ".engine/client-diagnostics.log")
+        record, = map(json.loads, records.read_text().splitlines())
+        expected = "JSONDecodeError" if failure == "decode" else "ValueError"
+        self.assertEqual(record["exception"].rsplit(".", 1)[-1], expected)
+        self.assertIn(str(records), stderr.splitlines()[-1])
+
+    def test_submit_admitted_before_unreadable_json_reply(self):
+        self._check_unreadable_reply_after_admission("decode")
+
+    def test_submit_admitted_before_mismatched_reply_id(self):
+        self._check_unreadable_reply_after_admission("id")
 
     def test_missing_draft_is_typed(self):
         stderr = io.StringIO()

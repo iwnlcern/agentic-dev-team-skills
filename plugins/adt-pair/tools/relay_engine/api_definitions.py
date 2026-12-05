@@ -289,6 +289,10 @@ def delivery_definitions() -> DefinitionGraph:
         record('DoorbellReportArgs', (('state', 'DoorbellState'), ('instance_id', 'OpaqueId')),
                (('reason', 'DoorbellReason'),)),
         record('DoorbellReportResult', (('doorbell_at', 'UInt64'),)),
+        TypeDef('SessionOpenState', LiteralSet(('closed', 'open', 'unknown-session'))),
+        record('SessionIsOpenArgs', (('project_id', 'OpaqueId'), ('session_id', 'OpaqueId'),
+                                     ('generation', 'UInt64'))),
+        record('SessionIsOpenResult', (('state', 'SessionOpenState'),)),
     )
     operations = tuple(
         OperationDef(name, TypeRef(args), TypeRef(result), TypeRef('ApiError'),
@@ -305,6 +309,9 @@ def delivery_definitions() -> DefinitionGraph:
         OperationDef('session.doorbell-state', TypeRef('DoorbellReportArgs'),
                      TypeRef('DoorbellReportResult'), TypeRef('ApiError'),
                      'seat_session', 'session_write', 'read_repeat', 'none'),
+        OperationDef('session.is-open', TypeRef('SessionIsOpenArgs'),
+                     TypeRef('SessionIsOpenResult'), TypeRef('ApiError'),
+                     'unsigned', 'pure_observation', 'read_repeat', 'none'),
     )
     return DefinitionGraph(types, operations, TypeRef('ApiError'))
 

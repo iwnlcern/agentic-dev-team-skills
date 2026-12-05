@@ -88,10 +88,10 @@ _TEXT = {
     "error-daemon-down-cause": "no live designated writer owns this root",
     "error-daemon-down-remedy": E_DAEMON_DOWN_ESCALATION,
     "error-request-not-sent-explain": "the deadline passed before the request was fully sent",
-    "error-request-unanswered-explain": "the deadline passed after the request was fully sent, so its outcome is unknown",
+    "error-request-unanswered-explain": "after the request was fully sent, no readable answer arrived before the deadline or the connection ended, so its outcome is unknown",
     "error-request-not-sent-cause": "the service did not receive the full request in time, so nothing was applied",
     "error-request-not-sent-remedy": "run the command again",
-    "error-request-unanswered-cause": "the request was sent but no answer came in time, so its outcome is unknown",
+    "error-request-unanswered-cause": "the request was sent but no readable answer came, so its outcome is unknown",
     "error-request-unanswered-remedy": (
         "before retrying, check whether it took effect; "
         "sending the same draft again replays it rather than filing it twice"),
@@ -1192,9 +1192,9 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
     from relay_engine.operator_queue import kinds
 
     d = api_definitions
-    # Reuse the neutral producer's nodes rather than author a second window/digest type.
+    # Reuse the neutral producer's nodes rather than author a second window, digest or opaque ID type.
     types = [t for t in d.discovery_definitions().types
-             if t.name in {"ProtocolVersion", "ProtocolWindow", "Digest"}]
+             if t.name in {"ProtocolVersion", "ProtocolWindow", "Digest", "OpaqueId"}]
     types.append(d.TypeDef("ApiPinField", d.LiteralSet(("build_id", "schema_digest"))))
     types.append(d.TypeDef("ApiEngineCode", d.String(r"E-[A-Z0-9-]{1,63}", 3, 65)))
     types.extend((
@@ -1229,6 +1229,7 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
         ("E_API_UNAVAILABLE", "unavailable", "ApiUnavailableCause", (
             ("runtime_not_ready", "restore_expected_runtime"),
             ("schema_unavailable", "restore_expected_runtime"),
+            ("held_identity_unavailable", "inspect_held_store"),
             ("authority_unavailable", "retry_same_submission"),
             ("admission_not_stored", "retry_same_submission"),
             ("admission_unknown", "retry_same_submission"),
@@ -1313,6 +1314,10 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
                 members.extend((d.FieldDef("field", d.TypeRef("ApiPinField")),
                                 d.FieldDef("required", d.TypeRef("Digest")),
                                 d.FieldDef("actual", d.TypeRef("Digest"))))
+            elif kind == "held_identity_unavailable":
+                members.extend((d.FieldDef("runtime_instance_id", d.TypeRef("OpaqueId")),
+                                d.FieldDef("build_id", d.TypeRef("Digest")),
+                                d.FieldDef("schema_digest", d.TypeRef("Digest"))))
             elif kind == "revision_mismatch":
                 members.extend((d.FieldDef("current_revision", d.TypeRef("QueueInteger")),
                                 d.FieldDef("current_state", d.TypeRef("QueueState"))))

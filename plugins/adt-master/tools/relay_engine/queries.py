@@ -1245,6 +1245,7 @@ class DeliverablePage(NamedTuple):
     more: int
     newest_handle: int | None
     held: int | None
+    operator_pending: int
 
 
 def deliverable_page(conn, seat_id: str, generation: int, limit: int, *,
@@ -1280,10 +1281,12 @@ def deliverable_page(conn, seat_id: str, generation: int, limit: int, *,
             " ti.name, r.sender_role, ti.closed_at, r.sender_special"
             + source + " LEFT JOIN team_instances ti ON ti.id = r.team_instance_id"
             + scope + " AND " + eligible + " ORDER BY r.handle LIMIT :limit", params).fetchall()
-        count, newest, held = conn.execute(
+        count, newest, held, operator_pending = conn.execute(
             "SELECT count(CASE WHEN " + eligible + " THEN 1 END),"
             " max(CASE WHEN " + eligible + " THEN r.handle END),"
-            " count(CASE WHEN r.handle <= :after THEN 1 END)" + source + scope, params).fetchone()
+            " count(CASE WHEN r.handle <= :after THEN 1 END),"
+            " count(CASE WHEN " + eligible + " AND r.sender_special = 'operator' THEN 1 END)"
+            + source + scope, params).fetchone()
     finally:
         if own_snapshot and conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -1293,7 +1296,8 @@ def deliverable_page(conn, seat_id: str, generation: int, limit: int, *,
         if address is None and name is not None and role is not None and closed_at is None:
             address = addresses.render(addresses.Address(team=name, role=role))
         rows.append(DeliverableRow(relay_id, handle, kind, at_ms, address, subject, bool(reoffer)))
-    return DeliverablePage(rows, count - len(rows), newest, None if after_handle is None else held)
+    return DeliverablePage(rows, count - len(rows), newest, None if after_handle is None else held,
+                           operator_pending)
 
 
 def operator_questions(conn, project_id: str, after_handle: int, limit: int) -> list[QuestionRow]:

@@ -63,7 +63,7 @@ class TestExport(unittest.TestCase):
         old_digest = '9445baeef11240763072427eee4f9f629979f0a3cc03a6951428dc005784044a'
         artifact = self.export()
         self.assertNotEqual(artifact.digest, old_digest)
-        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 61)
+        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 62)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(load_generator().main(['--check']), 0)
 
@@ -87,7 +87,7 @@ class TestExport(unittest.TestCase):
             'protocol_window_v1', 'schema_payload_v1', 'negotiated_schema_v1'})
         scopes = [(rule.get('type_ref', rule.get('array_ref', rule.get('operation'))), rule['kind']) for rule in rules]
         self.assertEqual(scopes, sorted(set(scopes)))
-        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 61)
+        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 62)
         for item in doc['$defs'].values():
             if item.get('type') == 'object':
                 self.assertIs(item['additionalProperties'], False)
@@ -599,6 +599,9 @@ def consumer_scenarios():
             payload = {'requested': {'min': '2.0', 'max': '2.9'}, 'supported': {'min': '3.0', 'max': '3.0'}}
         elif kind == 'pin_mismatch':
             payload = {'field': 'build_id', 'required': 'f' * 64, 'actual': 'a' * 64}
+        elif kind == 'held_identity_unavailable':
+            payload = {'runtime_instance_id': 'held-runtime', 'build_id': 'a' * 64,
+                       'schema_digest': 'b' * 64}
         elif kind == 'revision_mismatch':
             payload = {'current_revision': '1', 'current_state': 'pending'}
         if api_class == 'admission':
@@ -606,7 +609,9 @@ def consumer_scenarios():
         error = p.api_error(compiled, kind, **payload)
         assert (error['code'], error['class'], error['remedy']) == (code, api_class, remedy)
         decode({'request_id': '2', 'error': error})
-        wrong = json.loads(json.dumps(error));wrong['remedy'] = 'unknown_remedy'
+        wrong = json.loads(json.dumps(error))
+        wrong['remedy'] = ('sign_in_again' if kind == 'held_identity_unavailable'
+                           else 'unknown_remedy')
         decode({'request_id': '2', 'error': wrong}, valid=False)
     for field, bad in [('schema_byte_count', str(artifact.byte_count + 1)), ('schema_digest', '0' * 64)]:
         wrong = json.loads(json.dumps(schema.response));wrong['result'][field] = bad
@@ -967,7 +972,7 @@ class TestGeneratedConsumers(unittest.TestCase):
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
             'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit',
             'seat.identify', 'session.doorbell-state', 'session.end',
-            'session.resume', 'session.sign-in',
+            'session.is-open', 'session.resume', 'session.sign-in',
         ])
         self.assertEqual(set(manifest['bindings']), {'api_3_0.rs', 'api_3_0.ts'})
         for name, digest in manifest['bindings'].items():

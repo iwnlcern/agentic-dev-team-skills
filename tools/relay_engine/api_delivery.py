@@ -1,7 +1,7 @@
-"""Delivery operations on the project named by a captured seat binding."""
+"""Delivery operations and the unsigned session-status read."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from time import monotonic
@@ -288,7 +288,107 @@ def _handle_doorbell_report(args, binding, port):
     return _handle(_doorbell_report, args, binding, port, None)
 
 
+def _handle_session_is_open(args, _principal, platform):
+    import sqlite3
+
+    from relay_engine import store_layout, store_steps
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+    from relay_engine.errors import EngineError
+
+    try:
+        project = store_layout._canonical_id(args['project_id'])
+    except ValueError:
+        return {'state': 'unknown-session'}
+
+    def read(connections):
+        with closing(connections[project].execute(
+                'SELECT ended_at, generation FROM seat_sessions WHERE id=?',
+                (args['session_id'],))) as cursor:
+            row = cursor.fetchone()
+        if row is None:
+            return 'unknown-session'
+        ended_at, generation = row
+        return 'open' if ended_at is None and str(generation) == args['generation'] else 'closed'
+
+    store = platform.delivery.store
+    try:
+        if store.read_catalogue(lambda conn: store_layout.route_state(conn, project)) != 'active':
+            return {'state': 'unknown-session'}
+        return {'state': store.read_declared(store_steps.Declared(None, {project: 'read'}), read)}
+    except (UndeclaredFile, WriterUnavailable, store_layout.LayoutFault, sqlite3.Error):
+        return _NOT_READY
+    except EngineError as refusal:
+        if refusal.code == 'E-SCHEMA-MISMATCH':
+            return _NOT_READY
+        raise
+
+
+@dataclass(frozen=True)
+class SessionState:
+    session_id: str
+    project_id: str
+    seat_id: str
+    generation: int
+    seat_address: str | None
+    host_kind: str
+    state: str | None
+    reason: str | None
+    state_at_ms: int | None
+
+
+def open_session_states(port: StorePort, project_ids: Sequence[str]) -> tuple[SessionState, ...]:
+    """Read the open sessions Console can observe in the given projects."""
+    import sqlite3
+
+    from relay_engine import addresses, store_layout
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+    from relay_engine.errors import EngineError
+
+    if not project_ids:
+        return ()
+    try:
+        memory = delivery_state.state_for(port.store_id())
+    except (WriterUnavailable, store_layout.LayoutFault, UndeclaredFile, sqlite3.Error):
+        return ()
+    except EngineError as refusal:
+        if refusal.code != 'E-SCHEMA-MISMATCH':
+            raise
+        return ()
+    # Beats and reports use the same injected clock as DeliveryState.
+    now = memory._clock() if memory is not None else 0
+
+    def read(conn):
+        with closing(conn.execute(
+            "SELECT ss.id, ss.seat_id, ss.generation, t.name, s.role, ss.host,"
+            " ss.doorbell_state, ss.doorbell_reason, ss.doorbell_at"
+            " FROM seat_sessions ss"
+            " LEFT JOIN seats s ON s.id=ss.seat_id"
+            " LEFT JOIN team_instances t ON t.id=s.team_instance_id AND t.closed_at IS NULL"
+            " WHERE ss.ended_at IS NULL"
+        )) as cursor:
+            return cursor.fetchall()
+
+    sessions = []
+    for project in project_ids:
+        try:
+            rows = port.read(project, read)
+        except (WriterUnavailable, store_layout.LayoutFault, UndeclaredFile, sqlite3.Error):
+            continue
+        except EngineError as refusal:
+            if refusal.code != 'E-SCHEMA-MISMATCH':
+                raise
+            continue
+        for session, seat, generation, team, role, host, state, reason, at_ms in rows:
+            address = addresses.render(addresses.Address(team=team, role=role)) if team is not None else None
+            heard = (delivery_state.Heard(None, None, None, None) if memory is None
+                     else memory.heard(project, session))
+            report = delivery_state.heard_state(state, reason, at_ms, heard, now)
+            sessions.append(SessionState(session, project, seat, generation, address, host, *report))
+    return tuple(sessions)
+
+
 def delivery_handlers():
     return {'delivery.acknowledge': _handle_acknowledge, 'delivery.claim': _handle_claim,
             'delivery.list': _handle_list, 'delivery.wait': _handle_wait,
-            'session.doorbell-state': _handle_doorbell_report}
+            'session.doorbell-state': _handle_doorbell_report,
+            'session.is-open': _handle_session_is_open}

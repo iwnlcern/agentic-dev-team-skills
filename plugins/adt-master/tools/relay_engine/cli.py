@@ -2,13 +2,17 @@
 
 import argparse
 import base64
+from collections import deque
+from datetime import datetime, timezone
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
 import sys
 import time
+import traceback
 
 from relay_engine import client, daemon, errors, header, migrate, rules, strings, version
 from relay_engine.ledger import open_ledger
@@ -37,17 +41,19 @@ def _command_root(args, fresh=False):
         return os.path.realpath(os.path.abspath(args.root or os.getcwd()))
     if args.root is not None:
         try:
-            return client.discover_root(args.root)
+            root_name = client.discover_root(args.root)
         except (OSError, ValueError) as exc:  # client.discover_root is platform's
             raise errors.error_for(
                 "E-ROOT-NOT-FOUND", directory=_shown_path(args.root, resolve=True),
                 reason=_root_failure(exc)) from exc
-    try:
-        root_name = client.discover_root()
-    except FileNotFoundError as exc:
-        raise errors.error_for("E-NO-ROOT", directory=os.path.realpath(os.getcwd())) from exc
-    if not Path(root_name, ".engine/ledger.db").is_file():
-        raise errors.error_for("E-NO-ROOT", variant="unstarted", directory=root_name)
+    else:
+        try:
+            root_name = client.discover_root()
+        except FileNotFoundError as exc:
+            raise errors.error_for("E-NO-ROOT", directory=os.path.realpath(os.getcwd())) from exc
+        if not Path(root_name, ".engine/ledger.db").is_file():
+            raise errors.error_for("E-NO-ROOT", variant="unstarted", directory=root_name)
+    args._diagnostic_root = root_name
     return root_name
 
 
@@ -599,8 +605,95 @@ def _report_command_error(exc):
     strings.emit("stderr", "explain-remedy", remedy=exc.remedy)
 
 
+_DIAGNOSTIC_NAME = "client-diagnostics.log"
+_DIAGNOSTIC_SOURCE = Path(__file__).resolve().parents[2]
+_DIAGNOSTIC_RECORD_CAP = 2048
+_DIAGNOSTIC_LOG_CAP = 65536
+
+
+def _diagnostic_line(command, kind, exc):
+    frames = deque(maxlen=20)
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        code = frame.f_code
+        path = Path(code.co_filename)
+        if not path.is_relative_to(_DIAGNOSTIC_SOURCE):
+            continue
+        relative = path.relative_to(_DIAGNOSTIC_SOURCE)
+        if ".." not in relative.parts:
+            frames.append({"file": relative.as_posix(), "line": line,
+                           "function": code.co_name})
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "command": command,
+        "exception": kind,
+        "frames": [],
+    }
+    while True:
+        record["frames"] = list(frames)
+        line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) +
+                "\n").encode("ascii")
+        if len(line) <= _DIAGNOSTIC_RECORD_CAP:
+            return line
+        frames.popleft()
+
+
+def _append_diagnostic(root_name, line):
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(root_name, directory_flags)
+    try:
+        engine_fd = os.open(".engine", directory_flags, dir_fd=root_fd)
+        try:
+            fd = os.open(_DIAGNOSTIC_NAME,
+                         os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK |
+                         os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=engine_fd)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                        stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    return "not-kept"
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(fd).st_size + len(line) > _DIAGNOSTIC_LOG_CAP:
+                    return "full"
+                return "kept" if os.write(fd, line) == len(line) else "not-kept"
+            finally:
+                os.close(fd)
+        finally:
+            os.close(engine_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _record_client_diagnostic(parsed, exc):
+    root_name = getattr(parsed, "_diagnostic_root", None)
+    if root_name is None:
+        return
+    outcome = "not-kept"
+    try:
+        kind = f"{type(exc).__module__}.{type(exc).__qualname__}"[:128]
+        if not strings._is_show_text(kind):
+            kind = ascii(kind)[:128]
+        path = str(Path(root_name, ".engine", _DIAGNOSTIC_NAME))
+        if not strings._is_show_absolute(path):
+            path = errors._rejected_identity(os.fsencode(path))
+        line = _diagnostic_line(parsed.command, kind, exc)
+        outcome = _append_diagnostic(root_name, line)
+    except Exception:
+        # Diagnostic failures cannot change the command's error or exit code.
+        pass
+    try:
+        if outcome == "kept":
+            strings.emit("stderr", "client-diagnostic-kept", kind=kind, path=path)
+        elif outcome == "full":
+            strings.emit("stderr", "client-diagnostic-full", path=path)
+        else:
+            strings.emit("stderr", "client-diagnostic-not-kept")
+    except (OSError, ValueError):
+        pass
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    parsed = None
     try:
         parsed = build_parser().parse_args(args)
         return parsed.handler(parsed)
@@ -609,6 +702,8 @@ def main(argv=None):
         if exc.code == "E-REQUEST-NOT-SENT":
             return 3
         if exc.code == "E-REQUEST-UNANSWERED":
+            if isinstance(exc, client.RemoteError) and exc.unreadable_reply:
+                _record_client_diagnostic(parsed, exc.__cause__)
             return 4
         return 1
     except SystemExit as exc:
@@ -616,4 +711,5 @@ def main(argv=None):
     except BaseException as exc:
         strings.report_diagnostic(exc)
         strings.emit("stderr", "unexpected-error")
+        _record_client_diagnostic(parsed, exc)
         return 1
