@@ -241,6 +241,7 @@ class RecordsCensusTests(unittest.TestCase):
             ("slips", "revoke", 0, 'conn.execute("COMMIT")'),
             ("submit", "_admit", 0, "conn.execute('COMMIT')"),
             ("records_support", "ActJobStandIn.act", 0, "conn.commit()"),
+            ("act_lookup", "ActJob.run", 0, "conn.commit()"),
             ("submit", "submit", 0, "conn.executescript('SELECT 1')"),
             ("api_submit", "_FollowUpJob.run", 0, "conn.commit()"),
             ("slips", "revoke", 1, "conn.commit()"),

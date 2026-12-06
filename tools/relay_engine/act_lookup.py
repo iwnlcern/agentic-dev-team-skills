@@ -1,8 +1,14 @@
 """Read a host session's ledger rows and decide whether one seat is bound."""
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass, replace
+import os
 import sqlite3
+import stat
 from typing import Literal
+
+from . import approvals, authority, slips, store_layout, strings
+from .api_writer import JobOutcome
 
 
 @dataclass(frozen=True)
@@ -124,3 +130,169 @@ def decide(reads: Sequence[LedgerRows], unread: frozenset[str],
     if record_seat_id is not None:
         return _not_current('record-without-row')
     return SeatFind('no-seat', None, None, None, None, None)
+
+
+@dataclass(frozen=True)
+class RouteMatch:
+    checkout_id: str
+    project_id: str
+    repository_id: str
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    code: str
+    reason: str
+    remedy: str
+    outcome: Literal['unavailable'] = 'unavailable'
+
+
+def match_checkout(catalogue: sqlite3.Connection, common_dir: str) -> RouteMatch | None:
+    try:
+        directory = os.open(common_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            identity = os.fstat(directory)
+            marker = os.open('adt-checkout-id', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=directory)
+            try:
+                if not stat.S_ISREG(os.fstat(marker).st_mode):
+                    return None
+                checkout_id = os.read(marker, 38).decode('ascii').removesuffix('\n')
+            finally:
+                os.close(marker)
+        finally:
+            os.close(directory)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    for route in store_layout.checkout_routes(catalogue, dev=identity.st_dev, ino=identity.st_ino):
+        if route.ended_at is None and route.checkout_id == checkout_id:
+            return RouteMatch(route.checkout_id, route.project_id, route.repository_id)
+    return None
+
+
+def _checkout_unregistered() -> slips.Answer:
+    return slips.Answer('deny', 'authority.checkout-unregistered',
+                        strings.render('error-authority-checkout-unregistered-cause'),
+                        'operator', None, None)
+
+
+def act_answer(found: SeatFind, route: RouteMatch | None, stopped: bool,
+               run_job: Callable[[], slips.Answer | Unavailable]) -> slips.Answer | Unavailable:
+    if route is None:
+        return _checkout_unregistered()
+    if found.project_id != route.project_id:
+        return slips.Answer('deny', 'authority.cross-project-commit',
+                            strings.render('error-authority-cross-project-commit-cause'),
+                            'operator', None, None)
+    if stopped:
+        return slips.project_stopped_answer()
+    return run_job()
+
+
+def _late_job() -> JobOutcome:
+    code = 'seat-found-unavailable'
+    return JobOutcome(False, Unavailable(code, *slips.unavailable_words(code)))
+
+
+def _current_cause(conn: sqlite3.Connection, host: str,
+                   host_session_id: str, seat_id: str | None) -> str | None:
+    with closing(conn.cursor()) as cursor:
+        cursor.row_factory = sqlite3.Row
+        rows = cursor.execute(
+            'SELECT seat_id, occupant_id, ended_at FROM seat_sessions'
+            ' WHERE host = ? AND host_session_id = ? AND ended_at IS NULL'
+            ' AND seat_id = ? LIMIT 2',
+            (host, host_session_id, seat_id),
+        ).fetchall()
+    if len(rows) > 1:
+        raise RuntimeError('multiple open host session rows in one ledger')
+    if not rows:
+        return 'ended'
+    return binding_current(conn, rows[0])
+
+
+def _rollback_interrupt(conn: sqlite3.Connection, interrupt: BaseException) -> None:
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+    except BaseException as cleanup:
+        # A callee must preserve the original interrupt. The writer owns
+        # cleanup and fencing for a connection still in a transaction.
+        interrupt.add_note('callee rollback failed: ' + type(cleanup).__name__)
+
+
+def _prompt_void(conn: sqlite3.Connection, attempt: approvals.AttemptToken) -> JobOutcome:
+    try:
+        conn.execute('BEGIN IMMEDIATE').close()
+        result = approvals.void_own_open(conn, attempt.project_id, occasion='prompt',
+                                         transaction=attempt.ordinal)
+        approvals.commit(conn)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        reason = strings.render('authority-act-outcome-unknown')
+    except BaseException as interrupt:
+        _rollback_interrupt(conn, interrupt)
+        raise
+    else:
+        reason = (strings.render('authority-act-not-bound-notice') if result == 'already-voided'
+                  else strings.render('authority-act-not-bound'))
+    return JobOutcome(False, slips.Answer('held', 'authority.check-unavailable',
+                                         reason, 'operator', None, None))
+
+
+@dataclass(frozen=True)
+class ActJob:
+    files: frozenset[str]
+    found: SeatFind
+    route: RouteMatch
+    effect: slips.Effect
+    host: str
+    host_session_id: str
+    deadline_at_ms: int
+    clock_ms: Callable[[], int]
+    now_ms: int
+
+    def run(self, conn: sqlite3.Connection) -> JobOutcome:
+        if self.clock_ms() > self.deadline_at_ms:
+            return _late_job()
+        attempt = None
+        act_called = False
+        try:
+            conn.execute('BEGIN IMMEDIATE').close()
+            with closing(conn.execute('SELECT 1 FROM repositories WHERE id = ?',
+                                      (self.route.repository_id,))) as cursor:
+                registered = cursor.fetchone() is not None
+            if not registered:
+                conn.rollback()
+                return JobOutcome(False, _checkout_unregistered())
+            cause = _current_cause(conn, self.host, self.host_session_id, self.found.seat_id)
+            if cause is not None:
+                conn.rollback()
+                reason, _ = slips.session_not_current_words(cause, None)
+                return JobOutcome(False, slips.Answer('held', 'authority.session-not-current',
+                                                     reason, 'operator', None, None))
+            effect = replace(self.effect, repository_id=self.route.repository_id)
+            act_called = True
+            answer = authority.act_entry(conn, self.found.seat_id, effect, self.now_ms)
+            attempt = approvals.reserved_attempt(conn)
+            late = self.clock_ms() > self.deadline_at_ms
+            if late or answer.outcome != 'allow':
+                conn.rollback()
+            else:
+                approvals.commit(conn)
+                return JobOutcome(True, answer)
+        except Exception:
+            if attempt is None and act_called and conn.in_transaction:
+                attempt = approvals.reserved_attempt(conn)
+            if conn.in_transaction:
+                conn.rollback()
+            if attempt is None:
+                raise
+            return _prompt_void(conn, attempt)
+        except BaseException as interrupt:
+            _rollback_interrupt(conn, interrupt)
+            raise
+        if attempt is not None:
+            return _prompt_void(conn, attempt)
+        return _late_job() if late else JobOutcome(False, answer)
