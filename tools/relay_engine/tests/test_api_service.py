@@ -3395,6 +3395,152 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                     child.kill()
                 child.wait(timeout=5)
 
+    def _stop_diagnostic_child(self, case, *, full_pipe=False):
+        tools = Path(__file__).resolve().parents[2]
+        script = r'''
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+import threading
+from relay_engine import api_service as m
+
+case = sys.argv[1]
+report = runpy.run_path(str(Path(m.__file__).resolve().parents[1] / 'adt'))['_report_incomplete_stop']
+svc = m.ApiService('/unused', clock=lambda: 1, stop_report=report)
+svc.arm_foreground()
+epoch = svc._foreground
+hard_seal = epoch.seal_at_hard_cutoff
+
+def record_hard_seal(attempt):
+    os.write(1, f'hard {time.monotonic() - attempt.origin:.6f}\n'.encode())
+    hard_seal(attempt)
+
+epoch.seal_at_hard_cutoff = record_hard_seal
+
+class Custody:
+    def begin_stop(self, attempt):
+        pass
+    def retire(self, deadline):
+        return False
+
+class Gate:
+    def retire(self):
+        pass
+    def wait_released(self, deadline):
+        return False
+
+class Writer:
+    def fence_for_stop(self, attempt):
+        return True
+    def cancel_startup_join_wait(self):
+        pass
+    def settle_service_stop(self, attempt):
+        return False
+
+if case == 'custody':
+    svc._notifier_custodian = Custody()
+elif case == 'gate':
+    epoch.notifier_gate = Gate()
+elif case == 'fence':
+    epoch.join_fencer = lambda attempt: False
+elif case == 'writer':
+    svc.writer = Writer()
+elif case == 'lost':
+    epoch.try_seal_clean = lambda receipt: False
+elif case == 'control':
+    svc._stop_owned = lambda attempt: threading.Event().wait()
+elif case == 'late':
+    def late(attempt):
+        threading.Event().wait(max(0, attempt.diagnostic + 0.04 - time.monotonic()))
+        os.write(1, b'late cause\n')
+        raise OSError('too late for the diagnostic gate')
+    svc._stop_owned = late
+elif case == 'bounded':
+    def long_message(attempt):
+        raise OSError('first\r\nsecond' + 'x' * 1000)
+    svc._stop_owned = long_message
+
+if sys.argv[2] == 'pipe':
+    class WitnessedStderr:
+        def write(self, data):
+            os.write(1, b'emitting\n')
+            os.write(2, data.encode())
+            return len(data)
+        def flush(self):
+            pass
+    sys.stderr = WitnessedStderr()
+
+raise SystemExit(svc.stop())
+'''
+        env = dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1')
+        args = [sys.executable, '-c', script, case, 'pipe' if full_pipe else 'capture']
+        if full_pipe:
+            read_fd, write_fd = os.pipe()
+            try:
+                os.set_blocking(write_fd, False)
+                for chunk in (b'x' * 4096, b'x'):
+                    try:
+                        while True:
+                            os.write(write_fd, chunk)
+                    except BlockingIOError:
+                        pass
+                os.set_blocking(write_fd, True)
+                result = subprocess.run(args, env=env, stdout=subprocess.PIPE,
+                                        stderr=write_fd, text=True, timeout=8)
+            finally:
+                os.close(write_fd)
+                os.close(read_fd)
+        else:
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        milestones = result.stdout.splitlines()
+        self.assertEqual(len([line for line in milestones if line.startswith('hard ')]), 1, milestones)
+        elapsed = float(milestones[-1].removeprefix('hard '))
+        self.assertGreaterEqual(elapsed, 4, result.stderr)
+        self.assertLess(elapsed, 5, result.stderr)
+        return result, elapsed, milestones[:-1]
+
+    def test_hard_cutoff_stop_names_its_cause(self):
+        control, control_elapsed, control_milestones = self._stop_diagnostic_child('control')
+        self.assertEqual((control.stderr, control_milestones), ('', []))
+        for case, kind, outstanding in (
+            ('lost', 'clean-seal-lost', None),
+            ('custody', 'OSError', 'notifier custody unresolved'),
+            ('gate', 'OSError', 'notifier writer retirement incomplete'),
+            ('fence', 'OSError', 'store fence incomplete'),
+            ('writer', 'OSError', 'store retirement incomplete'),
+        ):
+            with self.subTest(case=case):
+                run, elapsed, milestones = self._stop_diagnostic_child(case)
+                self.assertEqual(run.returncode, control.returncode, run.stderr)
+                self.assertAlmostEqual(elapsed, control_elapsed, delta=0.25, msg=run.stderr)
+                self.assertEqual(milestones, [])
+                lines = run.stderr.splitlines()
+                self.assertEqual(len(lines), 1, run.stderr)
+                self.assertIn(f' cause={kind} ', lines[0])
+                if outstanding is not None:
+                    self.assertIn(f' outstanding={outstanding}', lines[0])
+                offset = float(lines[0].split(' offset=', 1)[1].split(' ', 1)[0])
+                self.assertGreaterEqual(offset, 0)
+                self.assertLess(offset, 3.5)
+
+    def test_stop_line_not_attempted_after_diagnostic_cutoff(self):
+        run, _, milestones = self._stop_diagnostic_child('late')
+        self.assertEqual(milestones, ['late cause'])
+        self.assertEqual(run.stderr, '')
+
+    def test_stop_line_cannot_move_the_cutoff(self):
+        _, _, milestones = self._stop_diagnostic_child('custody', full_pipe=True)
+        self.assertEqual(milestones, ['emitting'])
+
+    def test_stop_line_is_bounded(self):
+        run, _, _ = self._stop_diagnostic_child('bounded')
+        lines = run.stderr.splitlines()
+        self.assertEqual(len(lines), 1, run.stderr)
+        self.assertEqual(lines[0].split(' outstanding=', 1)[1], 'first second' + 'x' * 188)
+
     def _check_stop_after_gate_eof(self, case):
         self.check_watchdog_child("""
 import runpy

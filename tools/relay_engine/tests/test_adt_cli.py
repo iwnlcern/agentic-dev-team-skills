@@ -709,6 +709,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
                     refusal = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
                     diagnostic = (r'adt engine serve: provisional stop instance=[0-9a-f]{32} '
                                   r'origin=\d+\.\d{6} holder=\(\d+, \d+\) '
+                                  r'cause=OSError offset=[0-3]\.\d{6} '
                                   r'outstanding=Store admission unresolved; original arm remains fenced\n')
                     self.assertRegex(err, r'\A' + re.escape(refusal) + diagnostic + r'\Z')
                     self.assertEqual(api_writer.read_stop_records(root), ())

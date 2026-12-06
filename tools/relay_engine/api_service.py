@@ -547,7 +547,7 @@ class ApiService:
                  notifier_mode=None, startup_socket=None,
                  writer_hooks: WriterHooks | None = None,
                  project_join: Callable[[JoinPort, str], None] | None = None,
-                 stop_report: Callable[[str | None, float, tuple[int, int] | None, str], None] | None = None):
+                 stop_report: Callable[[str | None, float, tuple[int, int] | None, str, float, str], None] | None = None):
         self._requested_store_root = Path(store_root)
         self.store_root = str(self._requested_store_root.resolve())
         self.clock = clock
@@ -1331,7 +1331,7 @@ class ApiService:
                 try:
                     receipt = self._stop_owned(attempt)
                 except Exception as error:
-                    report = error
+                    report = time.monotonic(), error
                     if writer is None:
                         writer = self.writer
                     if (not self._start_refused_after_writer and writer is not None
@@ -1354,9 +1354,16 @@ class ApiService:
                         if epoch._process_owner and exit_status:
                             raise SystemExit(exit_status)
                         return exit_status
+                    report = time.monotonic(), None
         if report is not None and self._stop_report is not None and time.monotonic() < attempt.diagnostic:
             try:
-                self._stop_report(self._instance_id, attempt.origin, epoch.holder, str(report))
+                observed, error = report
+                cause = type(error).__name__ if error is not None else 'clean-seal-lost'
+                outstanding = str(error) if error is not None else cause
+                # Preparing the diagnostic might consume its remaining budget.
+                if time.monotonic() < attempt.diagnostic:
+                    self._stop_report(self._instance_id, attempt.origin, epoch.holder,
+                                      cause, observed - attempt.origin, outstanding)
             except Exception:
                 pass
         # The original hard observer consumes an incomplete disposition.

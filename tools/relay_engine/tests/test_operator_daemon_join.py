@@ -418,7 +418,7 @@ const { chromium } = require(process.argv[1]);
                     daemon.send_signal(signal.SIGTERM)
                     _, stderr = daemon.communicate(timeout=3)
                     self.assertEqual(daemon.returncode, 75, stderr)
-                    self.assertLess(time.monotonic() - started, 3)
+                    self.assertLess(time.monotonic() - started, 3, f'daemon stderr={stderr!r}')
                     self.assertEqual(peer.recv(1), b'')
                 self.assertFalse(ready.parent.exists())
                 with self.assertRaises(OSError):
@@ -660,7 +660,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     _, stderr = daemon.communicate(timeout=5)
                     elapsed = time.monotonic() - sent
                     self.assertEqual(daemon.returncode, 75, stderr)
-                    self.assertLess(elapsed, 2 if expected_status == 0 else 5)
+                    self.assertLess(elapsed, 2 if expected_status == 0 else 5, f'daemon stderr={stderr!r}')
                     fcntl.flock(witness, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     after = (root / 'api-service.lock').stat()
                     self.assertEqual((after.st_dev, after.st_ino), (held.st_dev, held.st_ino))
@@ -758,8 +758,8 @@ time.sleep(15)
                 self.fail(f'{label} PID {pid} survived with matching birth')
             return 'different-birth'
 
-        def cleanup_facts(daemon, observed_stop):
-            self.assertIsNotNone(daemon.returncode, 'daemon was not reaped')
+        def cleanup_facts(daemon, observed_stop, stderr):
+            self.assertIsNotNone(daemon.returncode, f'daemon was not reaped; stderr={stderr!r}')
             saved = read_optional(custodian_identity)
             custody = json.loads(saved) if saved is not None else None
             self.assertIsNotNone(custody, 'missing custodian identity')
@@ -805,12 +805,13 @@ time.sleep(15)
                 before_status = observed_stop['daemon_status']
                 if end == 'daemon-exit':
                     self.assertIsNotNone(before_status, 'daemon exit was not observed before cleanup')
-                    self.assertEqual(before_status, daemon.returncode)
+                    self.assertEqual(before_status, daemon.returncode, f'daemon stderr={stderr!r}')
                 if phase == 'before_final':
                     self.assertIn(parked_outcome, (cleaned_release, fallback))
                 elif saved_exit is None:
                     self.assertEqual(end, 'daemon-exit', 'parked exit missing without foreground exit')
-                    self.assertEqual(before_status, 75, 'parked exit missing without foreground cutoff status')
+                    self.assertEqual(before_status, 75,
+                                     f'parked exit missing without foreground cutoff status; stderr={stderr!r}')
                     self.assertEqual(observed_stop['parked_entry_pid'], custody['pid'],
                                      'foreground was not observed parked on the recorded custodian')
                     self.assertFalse(custodian_reaped.exists(), 'foreground recorded a custodian reap')
@@ -998,6 +999,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon):
             parked_entry_pid = None
             observed_stop = None
+            stderr = None
             try:
                 ready = Path(lifecycle_paths.ready_file_path(admission.idle.store,
                              platform=sys.platform, environ=env, home=str(home)))
@@ -1030,8 +1032,8 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                         health = catalogue.execute('SELECT * FROM queue_notifier_health').fetchall()
                     self.assertTrue(pending)
                     daemon.kill()
-                    daemon.communicate(timeout=5)
-                    self.assertEqual(daemon.returncode, -signal.SIGKILL)
+                    _, stderr = daemon.communicate(timeout=5)
+                    self.assertEqual(daemon.returncode, -signal.SIGKILL, f'daemon stderr={stderr!r}')
                     release.touch()
                     self.wait_until(eof.exists)
                     self.assertFalse(issued.exists())
@@ -1066,7 +1068,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 _, stderr = daemon.communicate(timeout=5)
                 elapsed = time.monotonic() - sent
                 self.assertEqual(daemon.returncode, 0 if phase == 'pre_ready' else 75, stderr)
-                self.assertLess(elapsed, 2 if early else 5)
+                self.assertLess(elapsed, 2 if early else 5, f'daemon stderr={stderr!r}')
                 if early:
                     self.assertFalse(issued.exists())
                     saved_exit = read_optional(parked_exit)
@@ -1102,10 +1104,13 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 release.touch()
                 if daemon.poll() is None:
                     daemon.kill()
-                    daemon.communicate(timeout=3)
+                if stderr is None:
+                    _, stderr = daemon.communicate(timeout=3)
+                if prior_failure is not None:
+                    prior_failure.add_note(f'daemon stderr={stderr!r}')
                 if early:
                     try:
-                        cleanup = json.dumps(cleanup_facts(daemon, observed_stop))
+                        cleanup = json.dumps(cleanup_facts(daemon, observed_stop, stderr))
                         print(cleanup)
                         if prior_failure is not None:
                             prior_failure.add_note(f'cleanup evidence: {cleanup}')
@@ -1936,8 +1941,8 @@ store_layout.sqlite3.connect = connect
                 self.assertEqual(guard.read(), arm)
                 self.assertEqual(record.read_bytes(), frame)
             self.assertEqual(child.returncode, 75, diagnostic)
-            self.assertGreaterEqual(elapsed, 3.8)
-            self.assertLess(elapsed, 5)
+            self.assertGreaterEqual(elapsed, 3.8, f'daemon stderr={diagnostic!r}')
+            self.assertLess(elapsed, 5, f'daemon stderr={diagnostic!r}')
             print(json.dumps({'installed_stop': cut, 'status': child.returncode, 'seconds': round(elapsed, 3),
                               'protected_reads': immutable_reads, 'writable_opens': 0, 'same_inode_return': True,
                               'unchanged_arm': True, 'idle_receipt': False, 'ready_or_locator': False}))
@@ -2314,12 +2319,20 @@ class IsolatedParentTests(unittest.TestCase):
         self.assertNotIn(kwargs['stdout'], kwargs['pass_fds'])
         self.assertTrue(stat.S_ISFIFO(os.fstat(kwargs['stdout']).st_mode))
         tool = Path(api_client.__file__).resolve().parents[1] / 'adt'
-        return self.track(subprocess.Popen([sys.executable, str(tool), *argv], **kwargs))
+        return self._launch_captured([sys.executable, str(tool), *argv], **kwargs)
 
-    def track(self, child):
+    def _launch_captured(self, argv, **kwargs):
+        stderr = self.enterContext(tempfile.TemporaryFile(dir=self.base))
+        child = subprocess.Popen(argv, stderr=stderr, **kwargs)
+        child._fixture_stderr = stderr
         self.children.append(child)
         self.addCleanup(self.reap, child)
         return child
+
+    def _child_stderr(self, child=None):
+        child = self.children[-1] if child is None else child
+        fd = child._fixture_stderr.fileno()
+        return f'daemon stderr={os.pread(fd, os.fstat(fd).st_size, 0)!r}'
 
     @staticmethod
     def reap(child):
@@ -2347,12 +2360,12 @@ class IsolatedParentTests(unittest.TestCase):
 
     def test_first_start_births_serves_and_retains(self):
         self.assertEqual(self.run_parent(), 0)
-        self.assertEqual(self.children[-1].returncode, 0)
+        self.assertEqual(self.children[-1].returncode, 0, self._child_stderr())
         self.assertEqual(len(self.ready), 1)
         first, proof = store_layout._decode_idle_receipt(self.receipt_path().read_bytes())
         self.assertEqual((first.project, proof.kind), (P, 'retirement'))
         self.assertEqual(self.run_parent(initialize=False), 0)
-        self.assertEqual(self.children[-1].returncode, 0)
+        self.assertEqual(self.children[-1].returncode, 0, self._child_stderr())
         self.assertEqual(len(self.ready), 2)
         second, proof = store_layout._decode_idle_receipt(self.receipt_path().read_bytes())
         self.assertEqual((second.root, second.lock, second.store, second.project),
@@ -2393,7 +2406,7 @@ class IsolatedParentTests(unittest.TestCase):
             yield client, reply
 
     def _g12_cleanup(self, ready, child):
-        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(child.wait(timeout=5), 0, self._child_stderr(child))
         with self.assertRaises(ProcessLookupError):
             os.killpg(child.pid, 0)
         self.assertFalse(Path(ready.path).exists())
@@ -2415,9 +2428,9 @@ sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_
                                  launch=launch, show=lambda line: print(line, flush=True)))
 """
         env = dict(os.environ, PYTHONPATH=str(tools))
-        owner = self.track(subprocess.Popen(
+        owner = self._launch_captured(
             [sys.executable, '-B', '-c', program, str(other), P, str(tools / 'adt')],
-            env=env, stdout=subprocess.PIPE))
+            env=env, stdout=subprocess.PIPE)
         try:
             self.assertTrue(select.select([owner.stdout], [], [], TEST_PROGRESS_S)[0], 'other ready timed out')
             ready = api_client.read_ready_file(os.fsdecode(owner.stdout.readline().strip()))
@@ -2432,7 +2445,7 @@ sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_
             if owner.poll() is None:
                 owner.send_signal(signal.SIGTERM)
             owner.communicate(timeout=15)
-        self.assertEqual(owner.returncode, 0)
+        self.assertEqual(owner.returncode, 0, self._child_stderr(owner))
 
     def test_original_child_stop_and_reacquire(self):
         keys = {}
@@ -2534,7 +2547,7 @@ finally:
 
         def early_launch(_argv, **kwargs):
             script = 'import time; time.sleep(20)'
-            return self.track(subprocess.Popen([sys.executable, '-c', script], **kwargs))
+            return self._launch_captured([sys.executable, '-c', script], **kwargs)
 
         with (patch.object(self.parent, '_isolated_ready_path', side_effect=request_before_ready),
               patch.object(self.parent, '_observe_isolated', side_effect=AssertionError('unexpected handshake'))):
@@ -2542,7 +2555,7 @@ finally:
                 self.run_parent(launch=early_launch)
         early_detail = early.exception.detail
         self.assertEqual(early_detail['inner_reason'], 'startup-stopped')
-        self.assertEqual(early_detail['child_exit_status'], -signal.SIGTERM)
+        self.assertEqual(early_detail['child_exit_status'], -signal.SIGTERM, self._child_stderr())
         self.assertEqual(early_detail['retirement_bytes'], b'')
         self.assertNotIn('ready_path', early_detail)
         lock = store_layout._inode((self.root / store_layout._INCUMBENT_LOCK).stat())
@@ -2559,7 +2572,7 @@ finally:
             self.run_parent(initialize=False, show=kill_after_witness)
         failed = stopped.exception.detail
         self.assertEqual((failed['branch'], failed['child_exit_status']),
-                         ('child-nonzero-exit', -signal.SIGKILL))
+                         ('child-nonzero-exit', -signal.SIGKILL), self._child_stderr())
         self.assertEqual(failed['retirement_bytes'], b'')
         ready = self.ready[-1]
         self.assertEqual(failed['ready_path'], ready.path)
@@ -2569,7 +2582,7 @@ finally:
         self.assertTrue(Path(ready.path).is_file())
         self.assertTrue(Path(ready.socket).is_socket())
         with store_layout.IncumbentGuard.acquire(self.root, expected_lock=lock):
-            self.assertEqual(self.children[-1].returncode, -signal.SIGKILL)
+            self.assertEqual(self.children[-1].returncode, -signal.SIGKILL, self._child_stderr())
         print(json.dumps({'g12_incomplete_stop_witness': {
             'early': {'classification': early.exception.reason, 'native_exit': early_detail['child_exit_status'],
                       'inner_reason': early_detail['inner_reason'], 'endpoint': 'unpublished'},
@@ -2685,7 +2698,8 @@ finally:
                 with change, self.assertRaises(self.parent.StartupRefused) as failed:
                     self.run_parent(initialize=False)
                 self.assertEqual(failed.exception.reason, 'retirement-unproved')
-                self.assertEqual(self.children[-1].returncode, failed.exception.detail['child_exit_status'])
+                self.assertEqual(self.children[-1].returncode, failed.exception.detail['child_exit_status'],
+                                 self._child_stderr())
                 returned = failed.exception.detail['retirement_bytes']
                 self.assertEqual(store_layout._decode_idle_receipt(returned)[1].kind, 'retirement')
                 self.assertNotIn('witness', failed.exception.detail)
@@ -2718,8 +2732,8 @@ finally:
                        'os.write(int(os.environ["ADT_PRIVATE_RETIREMENT_FD"]),bytes.fromhex(sys.argv[1]));'
                        'sys.stdout.write(sys.argv[2]);'
                        'sys.exit(int(sys.argv[3]))')
-            return self.track(subprocess.Popen(
-                [sys.executable, '-c', program, retirement.hex(), stdout, str(status)], **kwargs))
+            return self._launch_captured(
+                [sys.executable, '-c', program, retirement.hex(), stdout, str(status)], **kwargs)
         return launch
 
     def assert_retained_failure(self, launch, reason, returned):
@@ -2732,8 +2746,9 @@ finally:
             self.run_parent(initialize=False, launch=launch)
         self.assertEqual(failed.exception.reason, reason)
         self.assertEqual(failed.exception.detail['retirement_bytes'], returned)
-        self.assertIsNotNone(self.children[-1].returncode)
-        self.assertEqual(failed.exception.detail['child_exit_status'], self.children[-1].returncode)
+        self.assertIsNotNone(self.children[-1].returncode, self._child_stderr())
+        self.assertEqual(failed.exception.detail['child_exit_status'], self.children[-1].returncode,
+                         self._child_stderr())
         self.assertEqual(len(self.ready), ready_count)
         self.assertEqual(path.read_bytes(), before)
         self.assertTrue(os.path.samestat(path.stat(), identity))
@@ -3047,7 +3062,7 @@ class ForegroundOwnerTests(unittest.TestCase):
         marker = self.base / 'child'
         pid = marker.read_bytes()
         attempt = subprocess.run(self._command('blocked-restart', False), capture_output=True, timeout=8)
-        self.assertNotEqual(attempt.returncode, 0)
+        self.assertNotEqual(attempt.returncode, 0, attempt.stderr)
         self.assertEqual(attempt.stdout, b'')
         self.assertFalse((self.base / 'ordinary-open').exists())
         self.assertEqual(marker.read_bytes(), pid)
@@ -3064,7 +3079,7 @@ class ForegroundOwnerTests(unittest.TestCase):
         accepted = self._receipt()
         wrong = subprocess.run(self._command('normal', False, str(uuid4())),
                                capture_output=True, timeout=8)
-        self.assertNotEqual(wrong.returncode, 0)
+        self.assertNotEqual(wrong.returncode, 0, wrong.stderr)
         self.assertEqual(self._receipt(), accepted)
         with self._owner('lost-return', False) as second:
             self.assertTrue(self._ready(second).exists())
@@ -3072,11 +3087,11 @@ class ForegroundOwnerTests(unittest.TestCase):
             self.assertNotEqual(next_arm.owner.epoch, arm.owner.epoch)
             self.assertEqual(next_arm.lock, arm.lock)
             second.terminate()
-            second.communicate(timeout=8)
-            self.assertNotEqual(second.returncode, 0)
+            _, error = second.communicate(timeout=8)
+            self.assertNotEqual(second.returncode, 0, error)
         self.assertEqual(self._receipt(), accepted)
         retry = subprocess.run(self._command('normal', False), capture_output=True, timeout=8)
-        self.assertNotEqual(retry.returncode, 0)
+        self.assertNotEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(retry.stdout, b'')
 
     def test_owner_retains_verified_retirement_without_ready(self):
@@ -3093,7 +3108,7 @@ class ForegroundOwnerTests(unittest.TestCase):
 
     def test_owner_missing_signer_reports_refusal_before_creation(self):
         result = subprocess.run(self._command('missing-signer'), capture_output=True, timeout=8)
-        self.assertEqual((result.returncode, result.stdout), (1, b''))
+        self.assertEqual((result.returncode, result.stdout), (1, b''), result.stderr)
         self.assertIn(b'Run adt operator install-check.', result.stderr)
         self.assertFalse(self.root.exists())
         self.assertEqual(list(self.receipts.iterdir()), [])

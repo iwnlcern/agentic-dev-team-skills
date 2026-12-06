@@ -88,6 +88,8 @@ INVENTORY = {
     "serve-runtime-unsafe": "adt engine serve: the private folder it made in {tmp} for the store at {path} is not private to you; set TMPDIR to a folder of your own and run it again",
     "serve-install-incomplete": "adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit",
     "serve-install-mismatch": "adt engine serve: this install's files do not match its roster ({cause}), so it will not serve the store at {path}; reinstall the kit",
+    "serve-provisional-stop": ("adt engine serve: provisional stop instance={instance} origin={origin} "
+                               "holder={holder} cause={cause} offset={offset} outstanding={outstanding}"),
     "engine-service-stop": ("adt engine: run {run_id} stopped, exit {status}, "
                             "{abandoned} abandoned, stop record {record_path}"),
     "submit-slip-recipient-count": "no single TO seat in the sender's project",
@@ -399,6 +401,13 @@ _VALIDATORS.update({
     ("serve-install-incomplete", "reason"): _is_show_text,
     ("serve-install-mismatch", "cause"): _is_show_text,
     ("serve-install-mismatch", "path"): _is_show_path_or_rejected,
+    ("serve-provisional-stop", "instance"): _is_show_text,
+    ("serve-provisional-stop", "origin"): _is_show_text,
+    ("serve-provisional-stop", "holder"): _is_show_text,
+    ("serve-provisional-stop", "cause"): _is_show_text,
+    ("serve-provisional-stop", "offset"): _is_show_text,
+    ("serve-provisional-stop", "outstanding"): lambda value: (
+        isinstance(value, str) and len(value) <= 200 and all(char.isprintable() for char in value)),
     ("engine-service-stop", "run_id"): _is_show_text,
     ("engine-service-stop", "status"): _is_count,
     ("engine-service-stop", "abandoned"): _is_count,
