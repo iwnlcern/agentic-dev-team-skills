@@ -620,20 +620,47 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                     service.stop()
 
     def test_request_project_create_timeout(self):
-        entered, release = threading.Event(), threading.Event()
+        entered, decided, release = (threading.Event() for _ in range(3))
 
         def hold_join(_port, project):
             if project == P:
                 return
             entered.set()
-            self.assertTrue(release.wait(4))
+            self.assertTrue(release.wait(30))
 
         _, service = self.guarded_service(project_join=hold_join)
         writer = service.writer
+        wait = api_writer._CreateReply.wait
+        publish = api_writer._CreateReply.publish
+        await_join = api_writer.JoinTicket._await_creation_join
+
+        def at_join(ticket):
+            decided.set()
+            return await_join(ticket)
+
+        def observe_reply(reply, **kwargs):
+            publish(reply, **kwargs)
+            if kwargs.get('answer') is not None or kwargs.get('error') is not None:
+                decided.set()
+
+        def expire_at_held_join(reply):
+            self.assertTrue(entered.wait(10), 'creation did not reach the join hook')
+            self.assertTrue(decided.wait(10), 'writer neither waited for join nor answered')
+            # Exercise the actual timeout reply with creation already published.
+            # No filesystem or join-start latency is part of the caller's deadline here.
+            with reply.condition:
+                reply.deadline = time.monotonic()
+            return wait(reply)
+
         try:
-            with mock.patch.object(api_writer, 'CREATE_WAIT_S', 0.2, create=True):
+            with mock.patch.object(api_writer, 'CREATE_WAIT_S', 30), \
+                 mock.patch.object(api_writer._CreateReply, 'wait',
+                                   autospec=True, side_effect=expire_at_held_join), \
+                 mock.patch.object(api_writer._CreateReply, 'publish',
+                                   autospec=True, side_effect=observe_reply), \
+                 mock.patch.object(api_writer.JoinTicket, '_await_creation_join',
+                                   autospec=True, side_effect=at_join):
                 answer = self.create(writer)
-            self.assertTrue(entered.is_set())
             project = answer.project_id
             self.assertIsNotNone(project)
             self.assert_answer(answer, project, 'created', 'timeout')
