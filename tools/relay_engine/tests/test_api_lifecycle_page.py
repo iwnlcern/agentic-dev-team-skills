@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
+from adapters import seat_record
 from relay_engine import api_client, api_service, api_writer, jcs, lifecycle_state, store_layout
 from relay_engine.tests import test_api_service as fixture
 
@@ -150,8 +151,12 @@ class LifecyclePageTests(unittest.TestCase):
             self.assertEqual(fixture.response(bare)['error']['cause']['kind'], 'handshake_required')
         with closing(fixture.Connection(self.ready.socket)) as native:
             self.assertEqual(native.call('service.status', {})['error']['cause']['kind'], 'unknown_operation')
-            self.assertIn('result', native.call('session.sign-in', dict(self.keys['planner'],
-                          host='codex', host_session_id='lifecycle', operation_key='lifecycle')))
+            key = self.keys['planner']
+            identified = native.call('seat.identify', key)['result']
+            with seat_record.transaction('codex', 'lifecycle') as tx:
+                tx.write(identified['seat_id'], identified['seat_address'], identified['project_id'])
+                self.assertIn('result', native.call('session.sign-in', dict(
+                    key, host='codex', host_session_id='lifecycle', operation_key='lifecycle')))
             rejected = native.call('engine.project-stop', {'project_id': P})
             self.assertEqual(rejected['error']['cause']['kind'], 'not_signed_in')
         ready = replace(self.ready, build_id='0' * 64)
