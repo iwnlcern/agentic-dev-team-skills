@@ -3395,7 +3395,7 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                     child.kill()
                 child.wait(timeout=5)
 
-    def _stop_diagnostic_child(self, case, *, full_pipe=False):
+    def _stop_diagnostic_child(self, case, *, full_pipe=False, timed_write=False):
         tools = Path(__file__).resolve().parents[2]
         script = r'''
 import os
@@ -3462,11 +3462,17 @@ elif case == 'bounded':
         raise OSError('first\r\nsecond' + 'x' * 1000)
     svc._stop_owned = long_message
 
-if sys.argv[2] == 'pipe':
+mode = sys.argv[2]
+if mode in ('pipe', 'timed'):
     class WitnessedStderr:
         def write(self, data):
-            os.write(1, b'emitting\n')
-            os.write(2, data.encode())
+            payload = data.encode()
+            if mode == 'timed':
+                offset = time.monotonic() - epoch.attempt.origin
+                os.write(1, f'emitting {offset!r}\n'.encode())
+            else:
+                os.write(1, b'emitting\n')
+            os.write(2, payload)
             return len(data)
         def flush(self):
             pass
@@ -3475,7 +3481,8 @@ if sys.argv[2] == 'pipe':
 raise SystemExit(svc.stop())
 '''
         env = dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1')
-        args = [sys.executable, '-c', script, case, 'pipe' if full_pipe else 'capture']
+        mode = 'pipe' if full_pipe else 'timed' if timed_write else 'capture'
+        args = [sys.executable, '-c', script, case, mode]
         if full_pipe:
             read_fd, write_fd = os.pipe()
             try:
@@ -3513,10 +3520,15 @@ raise SystemExit(svc.stop())
             ('writer', 'OSError', 'store retirement incomplete'),
         ):
             with self.subTest(case=case):
-                run, elapsed, milestones = self._stop_diagnostic_child(case)
+                run, elapsed, milestones = self._stop_diagnostic_child(case, timed_write=True)
                 self.assertEqual(run.returncode, control.returncode, run.stderr)
                 self.assertAlmostEqual(elapsed, control_elapsed, delta=0.25, msg=run.stderr)
-                self.assertEqual(milestones, [])
+                self.assertEqual(len(milestones), 1, (milestones, run.stderr))
+                label, write_offset = milestones[0].split()
+                self.assertEqual(label, 'emitting', milestones)
+                self.assertGreaterEqual(float(write_offset), 0, run.stderr)
+                self.assertLess(float(write_offset), 3.5, f'stderr write began after diagnostic cutoff: {run.stderr!r}')
+                self.assertTrue(run.stderr.endswith('\n'), f'incomplete diagnostic line: {run.stderr!r}')
                 lines = run.stderr.splitlines()
                 self.assertEqual(len(lines), 1, run.stderr)
                 self.assertIn(f' cause={kind} ', lines[0])
