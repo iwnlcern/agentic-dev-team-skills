@@ -885,9 +885,15 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         parked, release, interrupted = (threading.Event() for _ in range(3))
         phase = 'commit_permitted' if committing else 'finishing'
         real_interrupt = self.writer._interrupt
+        request = None
 
         def pause(site):
-            if site == phase and self.writer._active_request.kind == 'transfer':
+            if site != phase:
+                return
+            nonlocal request
+            active = self.writer._active_request
+            if active.kind == 'transfer':
+                request = active
                 parked.set()
                 self.assertTrue(release.wait(4))
 
@@ -915,6 +921,11 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
             finally:
                 release.set()
             fence.result(3)
+            # The stop fence can answer before the writer has finished the transfer.
+            with self.writer._changed:
+                self.assertTrue(self.writer._changed.wait_for(
+                    lambda: self.writer._active_request is not request, 3),
+                    'writer did not retire the transfer before restoring the epoch')
         if not committing:
             self.assertEqual(self.durable("SELECT id FROM relays WHERE submission_key='stop-False'"), [])
 
