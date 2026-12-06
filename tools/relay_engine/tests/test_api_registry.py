@@ -333,7 +333,7 @@ class TestErrorCatalog(unittest.TestCase):
             ('schema_digest', 'Digest', False),
         ])
         registry = p.discovery_registry()
-        self.assertEqual(len(registry.error_arms()), 62)
+        self.assertEqual(len(registry.error_arms()), 75)
         expected = {
             'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
             'cause': {'kind': 'held_identity_unavailable', 'runtime_instance_id': 'held-runtime',
@@ -391,6 +391,19 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_CONFLICT', 'conflict', 'claim_held', 'reread_deliverable'),
                 ('E_API_CONFLICT', 'conflict', 'claim_not_held', 'reread_deliverable'),
                 ('E_API_CONFLICT', 'conflict', 'not_a_recipient', 'resend_valid_request'),
+                ('E_API_AUTH', 'auth', 'not_top_seat', 'ask_top_seat'),
+                ('E_API_CONFLICT', 'conflict', 'seat_occupied', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'seat_vacant', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'seat_in_use', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'seat_claimed', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'team_exists', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'boot_relay_invalid', 'check_relay_id'),
+                ('E_API_CONFLICT', 'conflict', 'boot_file_mismatch', 'obtain_current_key'),
+                ('E_API_CONFLICT', 'conflict', 'key_file_invalid', 'check_key_file'),
+                ('E_API_CONFLICT', 'conflict', 'key_material_lost', 'obtain_current_key'),
+                ('E_API_CONFLICT', 'conflict', 'key_superseded', 'obtain_current_key'),
+                ('E_API_CONFLICT', 'conflict', 'top_role_mismatch', 'check_seat_address'),
+                ('E_API_CONFLICT', 'conflict', 'project_held', 'use_operator_surface'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'authority_unavailable', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_not_stored', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_unknown', 'retry_same_submission'),
@@ -499,6 +512,19 @@ class TestErrorCatalog(unittest.TestCase):
             ('E_API_CONFLICT', 'conflict', 'claim_held', 'reread_deliverable'),
             ('E_API_CONFLICT', 'conflict', 'claim_not_held', 'reread_deliverable'),
             ('E_API_CONFLICT', 'conflict', 'not_a_recipient', 'resend_valid_request'),
+            ('E_API_AUTH', 'auth', 'not_top_seat', 'ask_top_seat'),
+            ('E_API_CONFLICT', 'conflict', 'seat_occupied', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'seat_vacant', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'seat_in_use', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'seat_claimed', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'team_exists', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'boot_relay_invalid', 'check_relay_id'),
+            ('E_API_CONFLICT', 'conflict', 'boot_file_mismatch', 'obtain_current_key'),
+            ('E_API_CONFLICT', 'conflict', 'key_file_invalid', 'check_key_file'),
+            ('E_API_CONFLICT', 'conflict', 'key_material_lost', 'obtain_current_key'),
+            ('E_API_CONFLICT', 'conflict', 'key_superseded', 'obtain_current_key'),
+            ('E_API_CONFLICT', 'conflict', 'top_role_mismatch', 'check_seat_address'),
+            ('E_API_CONFLICT', 'conflict', 'project_held', 'use_operator_surface'),
         }
         observed = set()
         for arm in registry.error_arms():
@@ -808,7 +834,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 62)
+        self.assertEqual(len(self.compile().error_arms()), 75)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -891,7 +917,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 62)
+        self.assertEqual(len(registry.error_arms()), 75)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]
