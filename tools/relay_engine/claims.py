@@ -2,7 +2,7 @@
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from . import approvals, errors, header, queries, refs, restore_cancel, strings, submit
+from . import approvals, errors, header, queries, refs, restore_cancel, stamps, strings, submit
 
 WAIVABLE_KINDS = ('design', 'plan')
 CLAIM_KINDS = (*WAIVABLE_KINDS, 'implementation', 'merge')
@@ -17,6 +17,7 @@ CLAIM_CHECKS = {
               'required checks green on the combined result',),
 }
 CLAIM_WRITES = frozenset({'verification_requests', 'verification_answers', 'authority_events'})
+STAMP_WRITES = CLAIM_WRITES
 STANDING_VERDICTS_SQL = (
     'SELECT v.claim_relay_id, v.reviewer_seat_id, r.id, r.verdict, r.handle'
     ' FROM verification_requests v CROSS JOIN relays c ON c.id = v.claim_relay_id'
@@ -430,6 +431,20 @@ def waive(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: s
         if conn.in_transaction:
             conn.execute('ROLLBACK')
         raise
+
+
+def on_stamped(conn, stamp: stamps.Stamp, ctx: submit.SubmitContext) -> None:
+    """File the stamp's newly locked claim within the Engine hook transaction."""
+    if not stamp.locked_handles:
+        return
+    kind, = conn.execute('SELECT kind FROM relays WHERE id = ?',
+                         (stamp.request_relay_id,)).fetchone()
+    locks = tuple(ClaimLock(*row) for row in conn.execute(
+        'SELECT artifact, handle, relay_id, content_sha256 FROM snapshots'
+        ' WHERE relay_id = ? AND locked_by = ? ORDER BY handle',
+        (stamp.request_relay_id, stamp.notice_relay_id)))
+    if locks:
+        file_verification_request(conn, ctx, stamp.notice_relay_id, kind.lower(), locks, stamp.at_ms)
 
 
 def on_admitted_claims(conn, admitted, draft, ctx):
