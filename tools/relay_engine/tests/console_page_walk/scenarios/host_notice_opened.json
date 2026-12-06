@@ -1,0 +1,265 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "notice",
+              "state": "pending",
+              "revision": "7",
+              "project_id": null,
+              "answer_to": null,
+              "actor_address": null,
+              "raised_position": "1",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"sentence\": \"23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.\"}",
+              "pins": "{\"count\": 23, \"seats\": [{\"project_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\", \"seat_address\": null}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-01.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-02.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-03.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-04.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-05.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-06.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-07.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-08.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-09.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-10.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-11.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-12.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-13.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-14.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-15.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-16.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-17.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-18.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-19.planner\"}]}",
+              "choices": null,
+              "popup_text": null,
+              "fields": "{\"project_names\": {\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\": \"Payments\", \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\": \"Books\"}}",
+              "condition_key": "{\"host\": \"codex\", \"reason\": \"monitor-tool\"}",
+              "subkind": "host_unavailable"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "10",
+          "queue_event_position": "10"
+        }
+      }
+    }
+  ],
+  "queue.get": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000001",
+            "kind": "notice",
+            "state": "pending",
+            "revision": "7",
+            "project_id": null,
+            "answer_to": null,
+            "actor_address": null,
+            "raised_position": "1",
+            "raised_at_ms": "1793787120000",
+            "texts": "{\"sentence\": \"23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.\"}",
+            "pins": "{\"count\": 23, \"seats\": [{\"project_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\", \"seat_address\": null}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-01.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-02.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-03.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-04.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-05.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-06.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-07.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-08.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-09.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-10.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-11.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-12.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-13.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-14.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-15.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-16.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-17.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-18.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-19.planner\"}]}",
+            "choices": null,
+            "popup_text": null,
+            "fields": "{\"project_names\": {\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\": \"Payments\", \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\": \"Books\"}}",
+            "condition_key": "{\"host\": \"codex\", \"reason\": \"monitor-tool\"}",
+            "subkind": "host_unavailable"
+          },
+          "events": [],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "10",
+          "queue_event_position": "10"
+        }
+      }
+    }
+  ],
+  "queue.open": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "expected_revision": "7",
+        "operation_key": "00000000000040008000000000000001"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item_id": "22222222-2222-7222-8222-000000000001",
+          "revision": "8",
+          "state": "dismissed",
+          "receipt": "open",
+          "replayed": "false"
+        }
+      },
+      "after": {
+        "queue.list": [
+          {
+            "args": {
+              "scope": "machine",
+              "state": "pending",
+              "page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "items": [
+                  {
+                    "item_id": "22222222-2222-7222-8222-000000000002",
+                    "kind": "notice",
+                    "state": "pending",
+                    "revision": "7",
+                    "project_id": null,
+                    "answer_to": null,
+                    "actor_address": null,
+                    "raised_position": "1",
+                    "raised_at_ms": "1793787120000",
+                    "texts": "{\"sentence\": \"23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.\"}",
+                    "pins": "{\"count\": 23, \"seats\": [{\"project_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\", \"seat_address\": null}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-01.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-02.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-03.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-04.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-05.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-06.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-07.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-08.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-09.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-10.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-11.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-12.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-13.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-14.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-15.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-16.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-17.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-18.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-19.planner\"}]}",
+                    "choices": null,
+                    "popup_text": null,
+                    "fields": "{\"project_names\": {\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\": \"Books\"}}",
+                    "condition_key": "{\"host\": \"codex\", \"reason\": \"monitor-tool\"}",
+                    "subkind": "host_unavailable"
+                  }
+                ],
+                "continuation": null,
+                "store_id": "test-store",
+                "observed_revision": "11",
+                "queue_event_position": "11"
+              }
+            }
+          }
+        ],
+        "queue.get": [
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000001",
+                  "kind": "notice",
+                  "state": "dismissed",
+                  "revision": "8",
+                  "project_id": null,
+                  "answer_to": null,
+                  "actor_address": null,
+                  "raised_position": "1",
+                  "raised_at_ms": "1793787120000",
+                  "texts": "{\"sentence\": \"23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.\"}",
+                  "pins": "{\"count\": 23, \"seats\": [{\"project_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\", \"seat_address\": null}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-01.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-02.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-03.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-04.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-05.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-06.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-07.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-08.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-09.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-10.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-11.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-12.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-13.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-14.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-15.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-16.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-17.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-18.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-19.planner\"}]}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": "{\"project_names\": {\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\": \"Payments\", \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\": \"Books\"}}",
+                  "condition_key": "{\"host\": \"codex\", \"reason\": \"monitor-tool\"}",
+                  "subkind": "host_unavailable"
+                },
+                "events": [
+                  {
+                    "position": "11",
+                    "event_kind": "opened",
+                    "at_ms": "1793787120123"
+                  }
+                ],
+                "continuation": null,
+                "store_id": "test-store",
+                "observed_revision": "11",
+                "queue_event_position": "11"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000002",
+        "expected_revision": "7",
+        "operation_key": "00000000000040008000000000000002"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item_id": "22222222-2222-7222-8222-000000000002",
+          "revision": "8",
+          "state": "dismissed",
+          "receipt": "open",
+          "replayed": "false"
+        }
+      },
+      "after": {
+        "queue.list": [
+          {
+            "args": {
+              "scope": "machine",
+              "state": "pending",
+              "page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "items": [],
+                "continuation": null,
+                "store_id": "test-store",
+                "observed_revision": "12",
+                "queue_event_position": "12"
+              }
+            }
+          }
+        ],
+        "queue.get": [
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000002",
+                  "kind": "notice",
+                  "state": "dismissed",
+                  "revision": "8",
+                  "project_id": null,
+                  "answer_to": null,
+                  "actor_address": null,
+                  "raised_position": "1",
+                  "raised_at_ms": "1793787120000",
+                  "texts": "{\"sentence\": \"23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.\"}",
+                  "pins": "{\"count\": 23, \"seats\": [{\"project_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\", \"seat_address\": null}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-01.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-02.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-03.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-04.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-05.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-06.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-07.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-08.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-09.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-10.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-11.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-12.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-13.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-14.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-15.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-16.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-17.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-18.planner\"}, {\"project_id\": \"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\", \"seat_address\": \"team-19.planner\"}]}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": "{\"project_names\": {\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\": \"Books\"}}",
+                  "condition_key": "{\"host\": \"codex\", \"reason\": \"monitor-tool\"}",
+                  "subkind": "host_unavailable"
+                },
+                "events": [
+                  {
+                    "position": "12",
+                    "event_kind": "opened",
+                    "at_ms": "1793787120123"
+                  }
+                ],
+                "continuation": null,
+                "store_id": "test-store",
+                "observed_revision": "12",
+                "queue_event_position": "12"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

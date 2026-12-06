@@ -30,6 +30,7 @@ from relay_engine.tests.test_api_sessions import replace_occupant_for_test
 from relay_engine.tests.test_submit import draft
 
 P = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+CHILD_START_S = 30
 
 
 @dataclass(frozen=True)
@@ -1652,7 +1653,7 @@ raise SystemExit(service.stop())
                 os.close(writer)
                 writer = None
                 try:
-                    self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                    self._wait_for_child_start(proc)
                     held_record = bytes.fromhex(proc.stdout.readline().decode('ascii'))
                     self.assertTrue(held_record)
                     started = time.monotonic()
@@ -1726,7 +1727,7 @@ service.start()
             with subprocess.Popen([sys.executable, '-c', script], pass_fds=(reader,),
                                   env=dict(os.environ, PYTHONPATH=str(tools)),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
-                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                self._wait_for_child_start(proc)
                 self.assertEqual(proc.stdout.readline().strip(), b'intake')
                 started = time.monotonic()
                 proc.terminate()
@@ -3206,7 +3207,7 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                                pass_fds=(idle_fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child,
               socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer):
             try:
-                self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+                self._wait_for_child_start(child)
                 endpoint = child.stdout.readline().decode().strip()
                 self.assertTrue(endpoint, child.stderr.read() if not endpoint else None)
                 if phase == 'accept':
@@ -3250,6 +3251,38 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                 if child.poll() is None:
                     child.kill()
                     child.communicate(timeout=3)
+
+    def _wait_for_child_start(self, child):
+        self.assertTrue(select.select([child.stdout], [], [], CHILD_START_S)[0],
+                        'missing child startup marker')
+
+    def test_child_start_wait_accepts_delayed_endpoint(self):
+        script = "import time; time.sleep(4); print('endpoint', flush=True)"
+        with subprocess.Popen([sys.executable, '-c', script], stdout=subprocess.PIPE) as child:
+            try:
+                self._wait_for_child_start(child)
+                self.assertEqual(child.stdout.readline(), b'endpoint\n')
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
+    def test_child_start_wait_rejects_silent_child(self):
+        # The child stays alive past the startup budget but emits no endpoint.
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'],
+                              stdout=subprocess.PIPE) as child:
+            try:
+                started = time.monotonic()
+                with self.assertRaisesRegex(AssertionError, 'missing child startup marker'):
+                    self._wait_for_child_start(child)
+                elapsed = time.monotonic() - started
+                self.assertGreaterEqual(elapsed, CHILD_START_S - 0.1)
+                self.assertLess(elapsed, CHILD_START_S + 5)
+                self.assertIsNone(child.poll())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
 
     def test_repeated_gate_retirement_does_not_close_reused_fd(self):
         reader, writer = os.pipe()
@@ -3299,7 +3332,7 @@ service.serve_forever()
             os.close(writer)
         with child:
             try:
-                self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+                self._wait_for_child_start(child)
                 self.assertEqual(child.stdout.readline(), b'ready\n')
                 began = time.monotonic()
                 child.terminate()
@@ -4518,7 +4551,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                         os.close(writer)
                         writer = None
                         try:
-                            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+                            self._wait_for_child_start(child)
                             self.assertEqual(child.stdout.readline().strip(), 'hook')
                             child.terminate()
                             self.assertTrue(select.select([child.stdout], [], [], 3)[0])

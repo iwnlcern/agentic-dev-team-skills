@@ -292,6 +292,9 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
         return invalid
     if request.subkind == 'approval_seal_unusable' and not kinds.seal_key_valid(request.condition_key):
         return invalid
+    if request.subkind == 'host_unavailable' and not kinds.host_unavailable_args_valid(
+            request.condition_key, request.pins):
+        return invalid
     if request.subkind in ('seat_record_missing', 'seat_ambiguous'):
         if not kinds.act_lookup_args_valid(request.subkind, request.condition_key, request.pins):
             return invalid

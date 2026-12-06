@@ -213,7 +213,7 @@ class TestCatalogue(unittest.TestCase):
         conn = self.opened()
         definitions = conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name").fetchall()
         digest = hashlib.sha256('\n'.join(sql for (sql,) in definitions).encode()).hexdigest()
-        self.assertEqual(digest, '8a6a3a70caa688bdc3a16d0d4e7174db191ab8a10a0f8d8ee559540f530d2705')
+        self.assertEqual(digest, '862f1c46cbdc414c42a01062acfbd628ff207110070ae514ce641dfbd2200734')
 
     def test_store_operator_items_append_only(self):
         conn = self.opened()
@@ -342,7 +342,7 @@ NO_PROJECT_NOTICES = (
     'notifier_unhealthy', 'worker_stalled', 'bridge_refused', 'panel_key_enrolled',
     'engine_updated', 'engine_update_failed', 'instruction_carried',
     'seat_record_missing', 'seat_ambiguous', 'backup_missed',
-    'engine_stopped', 'engine_started', 'engine_was_down', 'approval_seal_backup_included',
+    'engine_stopped', 'engine_started', 'engine_was_down', 'approval_seal_backup_included', 'host_unavailable',
 )
 OTHER_NOTICES = (
     'seat_registered', 'seat_replaced', 'seat_stood_down', 'seat_unseated',
@@ -408,6 +408,12 @@ class TestQueueCatalogue(unittest.TestCase):
         for subkind, project in (('engine_stopped', P), ('seat_registered', None)):
             with self.assertRaises(sqlite3.IntegrityError):
                 self.item(conn, subkind, kind='notice', subkind=subkind, project_id=project)
+
+    def test_catalogue_admits_host_unavailable(self):
+        conn = self.opened()
+        self.item(conn, 'machine-host', kind='notice', subkind='host_unavailable', project_id=None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.item(conn, 'project-host', kind='notice', subkind='host_unavailable', project_id=P)
 
     def test_item_constraints(self):
         conn = self.opened()

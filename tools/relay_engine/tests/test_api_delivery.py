@@ -15,6 +15,7 @@ from unittest.mock import patch
 from relay_engine import api_delivery, api_keys, api_wire, api_writer, delivery_state, store_layout, store_steps
 from relay_engine import api_protocol as protocol
 from relay_engine import errors
+from relay_engine.operator_queue import kinds
 from relay_engine.tests import test_api_submit as admission, test_api_writer as writer_tests
 
 
@@ -272,6 +273,18 @@ class TestDelivery(unittest.TestCase):
             args["reason"] = reason
         return self.invoke("session.doorbell-state", args, state=self.states[role],
                            connection=instance)
+
+    def test_unavailable_reasons_match_the_ledger(self):
+        session_id = self.states['implementer'].binding.session_id
+        sql = ("UPDATE seat_sessions SET doorbell_state='unavailable', "
+               "doorbell_reason=?, doorbell_at=1 WHERE id=? RETURNING doorbell_reason")
+        with closing(store_layout.open_ledger(self.root, admission.P)) as conn:
+            self.assertEqual(kinds.UNAVAILABLE_REASONS, {'monitor-tool'})
+            for reason in kinds.UNAVAILABLE_REASONS:
+                self.assertEqual(conn.execute(sql, (reason, session_id)).fetchall(), [(reason,)])
+            for reason in ('backlog', 'window-gone'):
+                with self.subTest(reason=reason), self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(sql, (reason, session_id)).close()
 
     def test_open_sessions_only(self):
         self.success(self.report_at(10_000, "armed", reason="backlog"))

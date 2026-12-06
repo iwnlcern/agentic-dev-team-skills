@@ -177,6 +177,37 @@ async function dismissAllWalk(page, requests, n) {
 }
 
 const task5 = {
+  async host_notice_opened(page, requests) {
+    const sentence = '23 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, ' +
+      "often by updating itself. Reinstall your build, restart Codex's background service, then message each agent.";
+    await fixOperationKeys(page);
+    await page.goto(launchUrl());
+    await queueReady(page, 1);
+    assert.equal(await page.getByRole('combobox', { name: 'Project' }).inputValue(), 'machine');
+    const row = findRow(page, sentence);
+    assert.equal(await row.getByText('all projects', { exact: true }).count(), 1);
+    assert.equal(await button(row, 'Dismiss').count(), 1);
+    await button(row, 'Open').click();
+    await heading(page, "Agents on Codex can't be told when a relay arrives").waitFor();
+    assert.equal(await page.locator('.detail > .message').first().textContent(), sentence);
+    assert.equal(await page.getByRole('heading', { name: 'Listed when raised', exact: true }).count(), 1);
+    const listed = page.locator('.detail ul:not(.history) li');
+    assert.deepEqual(await listed.allTextContents(), Array.from({ length: 20 }, (_, i) => {
+      const project = i === 0 ? 'Payments' : 'Books';
+      return project + ': ' + (i ? 'team-' + String(i).padStart(2, '0') + '.planner' : 'an agent with no address yet');
+    }));
+    assert.equal(await page.getByText('and 3 more', { exact: true }).count(), 1);
+    assert.deepEqual(actNames(requests), ['queue.open']);
+    assert.match(await page.locator('.history li').first().textContent(), / · opened$/);
+    await button(page, 'Back to the list').click();
+    await queueReady(page, 1);
+    await button(findRow(page, sentence), 'Open').click();
+    await heading(page, "Agents on Codex can't be told when a relay arrives").waitFor();
+    assert.deepEqual(await listed.allTextContents(), Array.from({ length: 19 }, (_, i) =>
+      'Books: team-' + String(i + 1).padStart(2, '0') + '.planner'));
+    assert.equal(await page.getByText('and 4 more', { exact: true }).count(), 1);
+    assert.deepEqual(actNames(requests), ['queue.open', 'queue.open']);
+  },
   async notice_open_and_dismiss(page, requests) {
     await fixOperationKeys(page);
     await page.goto(launchUrl() + '&item=' + oldNotice);

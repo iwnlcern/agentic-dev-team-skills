@@ -138,7 +138,7 @@ ON checkout_routes (dev, ino) WHERE ended_at IS NULL""",
         'settlement_finished', 'settlement_undone', 'engine_stopped', 'engine_started',
         'project_stopped', 'project_started', 'engine_was_down', 'merge_target_changed',
         'approval_seal_unusable', 'approval_seal_backup_included',
-        'restore_command_started', 'report_awaiting_confirmation'))),
+        'restore_command_started', 'report_awaiting_confirmation', 'host_unavailable'))),
     project_id TEXT CHECK (
         subkind IS 'restore_command_started' OR subkind IS 'report_awaiting_confirmation' OR
         (project_id IS NULL) = (
@@ -148,7 +148,8 @@ ON checkout_routes (dev, ino) WHERE ended_at IS NULL""",
         subkind IS 'instruction_carried' OR subkind IS 'seat_record_missing' OR
         subkind IS 'seat_ambiguous' OR subkind IS 'backup_missed' OR
         subkind IS 'engine_stopped' OR subkind IS 'engine_started' OR
-        subkind IS 'engine_was_down' OR subkind IS 'approval_seal_backup_included')),
+        subkind IS 'engine_was_down' OR subkind IS 'approval_seal_backup_included' OR
+        subkind IS 'host_unavailable')),
     raiser TEXT NOT NULL,
     asking_seat_id TEXT,
     actor_address TEXT,

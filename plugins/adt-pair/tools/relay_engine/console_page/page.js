@@ -378,6 +378,43 @@ function answerStatus(item) {
   return '';
 }
 
+const hostNames = new Map([
+  ['codex', 'Codex'],
+  ['claude-code', 'Claude Code'],
+  ['frank', 'frank'],
+  ['other', 'their host'],
+]);
+
+function hostNoticeDetail(item, sentence) {
+  if (item.kind !== 'notice' || item.subkind !== 'host_unavailable') return null;
+  const host = hostNames.get(parsed(item.condition_key)?.host);
+  if (!host) return null;
+
+  const parts = [
+    element('h1', "Agents on " + host + " can't be told when a relay arrives"),
+    element('p', sentence, 'message'),
+    element('h2', 'Listed when raised'),
+  ];
+  const pins = parsed(item.pins);
+  const names = parsed(item.fields)?.project_names;
+  const list = element('ul');
+  if (Array.isArray(pins?.seats) && names && typeof names === 'object' && !Array.isArray(names)) {
+    for (const seat of pins.seats) {
+      const project = seat?.project_id;
+      if (typeof project !== 'string' || !Object.hasOwn(names, project) ||
+          typeof names[project] !== 'string' || !names[project]) continue;
+      const address = seat.seat_address;
+      if (address !== null && typeof address !== 'string') continue;
+      list.append(element('li', names[project] + ': ' + (address ?? 'an agent with no address yet')));
+    }
+  }
+  if (list.children.length) parts.push(list);
+  if (Number.isSafeInteger(pins?.count) && pins.count > list.children.length) {
+    parts.push(element('p', 'and ' + (pins.count - list.children.length) + ' more'));
+  }
+  return parts;
+}
+
 function detailView({ item, events }) {
   const section = element('section', undefined, 'detail');
   const back = button('Back to the list', () => {
@@ -390,8 +427,11 @@ function detailView({ item, events }) {
     status.setAttribute('role', 'status');
     section.append(status);
   }
-  section.append(metadata(item), element('h1', lines[0] || kindName(item)),
-    element('p', lines.slice(1).join('\n'), 'message'));
+  const hostDetail = hostNoticeDetail(item, lines[0]);
+  section.append(metadata(item), ...(hostDetail ?? [
+    element('h1', lines[0] || kindName(item)),
+    element('p', lines.slice(1).join('\n'), 'message'),
+  ]));
   const isQuestion = item.kind === 'question';
   const status = isQuestion ? answerStatus(item) : '';
   if (status) {

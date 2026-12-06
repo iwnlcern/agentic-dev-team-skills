@@ -114,9 +114,9 @@ class TestNoticeText(unittest.TestCase):
                                  {'row_id':str(self.counter)},str(self.counter))
         return records.raise_item(self.conn,records.InternalWriter(),req,100,enabled=kinds.ENABLED_TAGS)
 
-    def test_notice_subkinds_thirty(self):
-        self.assertEqual(len(kinds.NOTICE_SUBKINDS),30)
-        self.assertEqual(len(kinds.NO_PROJECT_SUBKINDS),14)
+    def test_notice_subkinds_match_catalogue(self):
+        self.assertEqual(len(kinds.NOTICE_SUBKINDS),31)
+        self.assertEqual(len(kinds.NO_PROJECT_SUBKINDS),15)
         sql=self.conn.execute("SELECT sql FROM sqlite_master WHERE name='queue_items'").fetchone()[0]
         import re
         block=sql.split('subkind IN (',1)[1].split(')))',1)[0]
@@ -126,6 +126,25 @@ class TestNoticeText(unittest.TestCase):
         self.assertEqual(kinds.EITHER_PROJECT_SUBKINDS,
                          {'restore_command_started','report_awaiting_confirmation'})
         self.assertTrue({'project_held_5d','project_held_new_folder'}.isdisjoint(kinds.NOTICE_SUBKINDS))
+
+    def test_host_sentences_cover_every_key(self):
+        hosts = ('claude-code', 'codex', 'frank', 'other')
+        self.assertEqual(set(self.n.HOST_NOTICE_SENTENCES),
+                         {(host, reason) for host in hosts for reason in kinds.UNAVAILABLE_REASONS})
+        for host, reason in self.n.HOST_NOTICE_SENTENCES:
+            with self.subTest(host=host, reason=reason):
+                text = self.n.host_notice_texts(host, reason, 999)['sentence']
+                self.assertTrue(text.startswith('999 agents '))
+                self.assertNotIn('<', text)
+                self.assertLessEqual(len(text.encode()), 200)
+        codex = self.n.host_notice_texts('codex', 'monitor-tool', 5)['sentence']
+        self.assertEqual(codex,
+            "5 agents on Codex cannot be told when a relay arrives: Codex lost its monitor tool, "
+            "often by updating itself. Reinstall your build, restart Codex's background service, "
+            "then message each agent.")
+        self.assertEqual(len(codex.encode()), 192)
+        claude = self.n.host_notice_texts('claude-code', 'monitor-tool', 999)['sentence']
+        self.assertEqual(len(claude.encode()), 183)
 
     def test_service_sentences_exact(self):
         self.assertEqual(self.n.SERVICE_SENTENCES,SERVICES)
