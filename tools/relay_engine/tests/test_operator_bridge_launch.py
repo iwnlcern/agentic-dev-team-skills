@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 from pathlib import Path
@@ -107,6 +108,40 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         self.addCleanup(bridge.stop)
         self.origin = bridge.start()
         return bridge
+
+    def test_bridge_bind_makes_no_name_lookup(self):
+        forbidden = AssertionError('loopback bind must not look up a name')
+        with patch.multiple(socket,
+                            getfqdn=Mock(side_effect=forbidden),
+                            gethostbyaddr=Mock(side_effect=forbidden),
+                            gethostbyname=Mock(side_effect=forbidden)):
+            with self.assertRaisesRegex(AssertionError, 'loopback bind must not look up a name'):
+                with HTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler):
+                    self.fail('the standard bind did not exercise the resolver')
+            bridge = self.fixture()
+            address = urlsplit(self.origin)
+            self.assertEqual(address.hostname, '127.0.0.1')
+            self.assertEqual(bridge._server.server_name, '127.0.0.1')
+            self.assertEqual(bridge._server.server_port, address.port)
+            connection = HTTPConnection(address.hostname, address.port, timeout=2)
+            self.addCleanup(connection.close)
+            connection.request('GET', '/')
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                response.read()
+
+    def test_bridge_start_with_slow_resolver(self):
+        def slow_lookup(_host):
+            time.sleep(5)
+            return 'localhost'
+
+        with patch.object(socket, 'getfqdn', side_effect=slow_lookup):
+            started = time.monotonic()
+            with HTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler):
+                self.assertGreaterEqual(time.monotonic() - started, 5)
+            started = time.monotonic()
+            self.fixture()
+            self.assertLess(time.monotonic() - started, 4, 'bridge startup waited for DNS')
 
     def page_bytes(self):
         contents = self.page.read_bytes()

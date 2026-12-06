@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+from socketserver import TCPServer
 import stat
 import sys
 import time
@@ -496,6 +497,11 @@ class _Server(ThreadingHTTPServer):
         host, port = self.server_address
         advertised = f'{host}:{port}'
         self.context = api_bridge.BridgeContext(advertised, f'http://{advertised}', open_backend)
+
+    def server_bind(self):
+        # HTTPServer resolves the bound host, but this listener is literal IPv4 loopback.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
     def create_session(self, launch):
         page = self.launch_page
