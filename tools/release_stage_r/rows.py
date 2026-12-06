@@ -29,6 +29,17 @@ class Row:
 
 
 FRANK_HANDOFF = "Frank runner path and flags"
+HARNESS_HANDOFF = "Harness copied workspace, r17 seam manifest and named mismatch witness"
+R6_DEFERRAL_AUTHORITY = "v3-run/SITREP-orchestrator-planner-20261113-230349.md item 1b"
+R14_GATES = (
+    "G12 isolated start (Packet A and first-project gate)",
+    "adt seat claim",
+    "adt seat issue",
+    "Adapter ringing doorbell (Task 7)",
+    "adt connect --list (Adapter Task 8)",
+    "Kit shipped setup and delivery text (Units 3 and 4)",
+    "Platform step 2 of Authority r22 section 1.10 with Kit's template edits",
+)
 
 # Product probes and row callbacks land with their separately granted tasks.
 # Until then the row implementation itself is a missing prerequisite.
@@ -36,15 +47,15 @@ FRANK_HANDOFF = "Frank runner path and flags"
 ROWS = (
     Row("R1", ("R1 consumer listing (Task 3)",), None),
     Row("R3", ("R3 migration comparison (Task 8)",), None),
-    Row("R4", ("R4 harness manifest refusal (Task 8)",), None),
+    Row("R4", (HARNESS_HANDOFF, "R4 harness manifest refusal (Task 8)"), None),
     Row("R5", (FRANK_HANDOFF, "R5 isolated Frank check (Task 10)"), None),
-    Row("R6", ("R6 Kit doc check (Task 9)",), None),
     Row("R7", ("R7 isolated corpus-root lint (Task 2)",), None),
     Row("R8", ("R8 start paths (Task 4)",), None),
     Row("R9", ("R9 restore with cancellation (Task 6)",), None),
     Row("R10", ("R10 operator migration and restore (Task 7)",), None),
     Row("R11", ("R11 batched delivery waits (Task 9)",), None),
     Row("R12", ("R12 Authority A-5 benchmark (Task 9)",), None),
+    Row("R14", R14_GATES, None),
 )
 
 

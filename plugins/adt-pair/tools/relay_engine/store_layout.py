@@ -873,7 +873,9 @@ class _IncumbentOwner:
     birth: str
     boot: str
     runtime: str
-    notifier: Literal['off', 'configured', 'unknown']
+    notifier: Literal['off', 'builtin', 'supplied', 'unknown', 'configured']
+    purpose: Literal['engine', 'birth'] | None = None
+    view: str | None = None
 
 
 @dataclass(frozen=True)
@@ -898,6 +900,18 @@ class IncumbentRecord:
     phase: Literal['idle', 'armed']
     owner: _IncumbentOwner | None
     disposition: _IncumbentDisposition | None
+
+
+@dataclass(frozen=True, eq=False)
+class AcquisitionToken:
+    frame: IncumbentRecord
+
+
+@dataclass(frozen=True)
+class AbandonedOwnerObservation:
+    token: AcquisitionToken
+    kind: Literal['absent', 'birth_differs', 'boot_differs', 'live', 'unknown']
+    prior_receipt_sha256: str
 
 
 @dataclass(frozen=True)
@@ -925,6 +939,8 @@ class IncumbentGuard:
         self._birth_idle = None
         self._birth_arm = None
         self._publication = None
+        self._recovery_token = None
+        self._recovery_token_issued = False
 
     @property
     def lock_identity(self):
@@ -935,6 +951,7 @@ class IncumbentGuard:
         root = Path(root).absolute()
         root_fd = lock_fd = None
         try:
+            root = root.parent.resolve(strict=True) / root.name
             root_fd = os.open(root, _DIRECTORY)
             root_identity = _owned_inode(os.fstat(root_fd), directory=True)
             lock_fd = os.open(_INCUMBENT_LOCK, os.O_RDWR | _NOFOLLOW | os.O_NONBLOCK,
@@ -953,7 +970,7 @@ class IncumbentGuard:
             guard._check_lock()
             root_fd = lock_fd = None
             return guard
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise LayoutFault('incumbent-invalid') from exc
         finally:
             for fd in (lock_fd, root_fd):
@@ -972,6 +989,7 @@ class IncumbentGuard:
             self._lock_fd = self._root_fd = None
             self._verified_idle = self._owned_arm = self._birth = None
             self._birth_idle = self._birth_arm = self._publication = None
+            self._recovery_token = None
             try:
                 os.close(lock_fd)
             finally:
@@ -1099,7 +1117,10 @@ class IncumbentGuard:
         owner = frame.owner
         if (not isinstance(owner, _IncumbentOwner) or type(owner.pid) is not int
                 or not 0 < owner.pid < 2**31
-                or owner.notifier not in ('off', 'configured', 'unknown')
+                or owner.notifier not in ('off', 'builtin', 'supplied', 'unknown', 'configured')
+                or owner.purpose not in (None, 'engine', 'birth')
+                or (owner.purpose is None and owner.view is not None)
+                or (owner.view is not None and not _bounded_text(owner.view))
                 or not all(_bounded_text(text) for text in (owner.birth, owner.boot, owner.runtime))):
             raise ValueError('owner')
         _canonical_id(owner.epoch)
@@ -1150,9 +1171,15 @@ class IncumbentGuard:
                                      self.lock_identity, prior_epoch, digest)
 
     def _publish_idle(self, expected, proof):
-        self._verified_idle = None
-        idle = IncumbentRecord(1, proof.root, _INCUMBENT_LOCK, proof.lock, proof.store,
+        return self._publish_idle_frame(expected, self._idle_frame(proof))
+
+    @staticmethod
+    def _idle_frame(proof):
+        return IncumbentRecord(1, proof.root, _INCUMBENT_LOCK, proof.lock, proof.store,
                                proof.project, 'idle', None, proof)
+
+    def _publish_idle_frame(self, expected, idle):
+        self._verified_idle = None
         self._replace(expected, idle)
         self._verified_idle = idle
         return idle
@@ -1417,6 +1444,75 @@ class IncumbentGuard:
         proof = self._retain('recovery', expected_arm.store, expected_arm.project,
                              expected_arm.owner.epoch, evidence)
         return self._publish_idle(expected_arm, proof.summary()), proof
+
+    def acquisition_token(self, frame: IncumbentRecord) -> AcquisitionToken:
+        """Issue one token for the current record under this guard's flock."""
+        if not isinstance(frame, IncumbentRecord) or self._recovery_token_issued:
+            raise LayoutFault('incumbent-invalid')
+        self._current(frame)
+        token = AcquisitionToken(frame)
+        self._recovery_token = token
+        self._recovery_token_issued = True
+        return token
+
+    def consume_acquisition_token(self, frame: IncumbentRecord, token: AcquisitionToken) -> None:
+        """Check the current record and spend its token before the recovery attempt."""
+        self._current(frame)
+        if token is None or self._recovery_token is not token or token.frame != frame:
+            raise LayoutFault('incumbent-invalid')
+        self._recovery_token = None
+
+    def clear_abandoned(
+        self, expected_arm: IncumbentRecord, observation: AbandonedOwnerObservation, *,
+        retain: Callable[[IncumbentRecord, '_RetainedIncumbentDisposition'], None],
+    ) -> tuple[IncumbentRecord, '_RetainedIncumbentDisposition']:
+        """Clear an engine arm after the owner has retained its recovery receipt."""
+        if (not isinstance(expected_arm, IncumbentRecord) or expected_arm.phase != 'armed'
+                or self._owned_arm == expected_arm
+                or not isinstance(observation, AbandonedOwnerObservation)):
+            raise LayoutFault('incumbent-invalid')
+        self.consume_acquisition_token(expected_arm, observation.token)
+        owner = expected_arm.owner
+        legacy_birth = (owner.purpose is None and owner.notifier == 'off'
+                        and self._runtime_is_store_parent(owner.runtime))
+        if owner.purpose == 'birth' or legacy_birth:
+            raise LayoutFault('not-engine-arm')
+        if owner.notifier not in ('off', 'builtin'):
+            raise LayoutFault('notifier-unresolved')
+        if observation.kind == 'live':
+            raise LayoutFault('owner-live')
+        if observation.kind not in ('absent', 'birth_differs', 'boot_differs'):
+            raise LayoutFault('owner-unknown')
+        digest = observation.prior_receipt_sha256
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise LayoutFault('incumbent-invalid')
+
+        evidence = _canonical_frame({
+            'arm': asdict(expected_arm),
+            'observation': observation.kind,
+            'prior_receipt_sha256': digest,
+            'nonce': uuid4().hex,
+        })
+        proof = self._retain('recovery', expected_arm.store, expected_arm.project,
+                             owner.epoch, evidence)
+        idle = self._idle_frame(proof.summary())
+        retain(idle, proof)
+        published = self._publish_idle_frame(expected_arm, idle)
+        self._owned_arm = None
+        return published, proof
+
+    def _runtime_is_store_parent(self, runtime: str) -> bool:
+        if runtime == str(self._path.parent):
+            return True
+        try:
+            runtime_info = os.stat(runtime)
+        except OSError:
+            return False
+        try:
+            parent_info = os.stat('..', dir_fd=self._root_fd)
+        except OSError as exc:
+            raise LayoutFault('incumbent-invalid') from exc
+        return os.path.samestat(runtime_info, parent_info)
 
     def _protected_identity(self, armed):
         self._observe_admission(armed)

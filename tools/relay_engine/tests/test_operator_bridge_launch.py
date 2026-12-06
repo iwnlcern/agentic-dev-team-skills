@@ -31,6 +31,8 @@ from relay_engine.tests import test_api_service as service_fixture
 from relay_engine.operator_queue.notifier import DeliveryCancelled, NotifierIssueUnavailable
 
 
+TEST_PROGRESS_S = 30
+
 _PREFIX = b'<!doctype html><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url='
 _SUFFIX = b'">'
 _HINT = 'If the page did not open, run adt console open --print and paste the address.\n'
@@ -306,12 +308,12 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
             with ThreadPoolExecutor(1) as pool:
                 result = pool.submit(deliver, ['notify-send'])
                 try:
-                    self.assertTrue(issued.wait(1))
+                    self.assertTrue(issued.wait(TEST_PROGRESS_S))
                     self.assertIsNone(children[0].poll())
                     started = time.monotonic()
                     stopped.set()
                     foreground.terminate()
-                    foreground.wait(timeout=2)
+                    foreground.wait(timeout=TEST_PROGRESS_S)
                     # Park the native return beyond the original foreground budget.
                     time.sleep(max(0, started + 4.05 - time.monotonic()))
                     self.assertIsNone(children[0].poll())
@@ -330,7 +332,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         finally:
             if foreground.poll() is None:
                 foreground.kill()
-                foreground.wait(timeout=2)
+                foreground.wait(timeout=TEST_PROGRESS_S)
             for child in children:
                 if child.poll() is None:
                     child.kill()

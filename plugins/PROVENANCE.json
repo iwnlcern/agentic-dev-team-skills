@@ -10982,7 +10982,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/approvals.py",
-    "sha256": "10b90d0d0688219ee9d412d8d3bc9bf0d86c1bb88b8214d61ebafa785ded4a0e",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -11462,7 +11462,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/store_layout.py",
-    "sha256": "018c5e43fafd0379b35bbd9e5684f452e9ccf0a0d641905c08e6e1a19a706163",
+    "sha256": "4fba2113868263e1f6d1fed3cbabef37143158cc73a7884bb459cb3e28aa4586",
     "source": "tools/relay_engine/store_layout.py"
   },
   {
@@ -22376,7 +22376,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/approvals.py",
-    "sha256": "10b90d0d0688219ee9d412d8d3bc9bf0d86c1bb88b8214d61ebafa785ded4a0e",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -22856,7 +22856,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/store_layout.py",
-    "sha256": "018c5e43fafd0379b35bbd9e5684f452e9ccf0a0d641905c08e6e1a19a706163",
+    "sha256": "4fba2113868263e1f6d1fed3cbabef37143158cc73a7884bb459cb3e28aa4586",
     "source": "tools/relay_engine/store_layout.py"
   },
   {
@@ -33674,7 +33674,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/approvals.py",
-    "sha256": "10b90d0d0688219ee9d412d8d3bc9bf0d86c1bb88b8214d61ebafa785ded4a0e",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -34154,7 +34154,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/store_layout.py",
-    "sha256": "018c5e43fafd0379b35bbd9e5684f452e9ccf0a0d641905c08e6e1a19a706163",
+    "sha256": "4fba2113868263e1f6d1fed3cbabef37143158cc73a7884bb459cb3e28aa4586",
     "source": "tools/relay_engine/store_layout.py"
   },
   {

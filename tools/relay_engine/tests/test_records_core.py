@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+from types import MappingProxyType
 import unittest
 from unittest import mock
 
@@ -14,6 +15,7 @@ from relay_engine import approval_seal, schema, seal_types
 
 PROJECT = "10000000-0000-4000-8000-000000000001"
 INSTANCE = "20000000-0000-4000-8000-000000000002"
+OTHER_PROJECT = "30000000-0000-4000-8000-000000000004"
 KINDS = {
     "chain-start": None, "void": None,
     "claim-recorded": "granting", "verification-approved": "granting",
@@ -108,6 +110,46 @@ class RecordsCoreTests(unittest.TestCase):
         self.assertEqual(self.approvals.events_after(self.conn, PROJECT, chain, 0), first[1:])
         with self.assertRaises(ValueError):
             self.approvals.events_after(self.conn, PROJECT, chain, -2)
+
+    def test_highest_number_public(self):
+        self.install()
+        chain = self.mint()
+        self.assertEqual(self.approvals.highest_number(self.conn, PROJECT, chain), 0)
+        self.begin()
+        self.record(value="first", declared=("slip-revoked", "verification-interrupted"))
+        self.record("verification-interrupted", value="second")
+        self.approvals.close_transaction(self.conn)
+        highest = self.approvals.highest_number(self.conn, PROJECT, chain)
+        self.assertEqual(highest, 2)
+        self.assertEqual(highest, self.approvals._highest(self.conn, PROJECT, chain))
+        self.assertIsNone(self.approvals.highest_number(self.conn, PROJECT, INSTANCE))
+        self.assertIsNone(self.approvals.highest_number(self.conn, OTHER_PROJECT, chain))
+
+    def test_event_subject_public(self):
+        event_subject = self.approvals.event_subject
+        for kind, field in self.approvals._SUBJECT_FIELDS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(event_subject(kind, {field: "subject"}), "subject")
+        self.assertEqual(event_subject("slip-revoked", {"slip_id": ""}), "")
+        self.assertIsNone(event_subject([], {}))
+        self.assertEqual(event_subject("slip-revoked", MappingProxyType({"slip_id": "x"})), "x")
+        for kind, payload in (
+            ("unmapped", {"slip_id": "subject"}),
+            ("slip-revoked", {}),
+            ("slip-revoked", {"slip_id": 42}),
+            ("slip-revoked", ["subject"]),
+        ):
+            with self.subTest(kind=kind, payload=payload):
+                self.assertIsNone(event_subject(kind, payload))
+
+    def test_subject_field_public(self):
+        subject_field = self.approvals.subject_field
+        for kind, field in self.approvals._SUBJECT_FIELDS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(subject_field(kind), field)
+        for kind in ("unmapped", 42, []):
+            with self.subTest(kind=kind):
+                self.assertIsNone(subject_field(kind))
 
     def test_close_transaction_refuses_owed_position(self):
         self.install()
