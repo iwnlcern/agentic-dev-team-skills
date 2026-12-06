@@ -165,14 +165,63 @@ class PrefixOnlySocket:
 
 
 class QuietStderrTestCase(unittest.TestCase):
-    def setUp(self):
-        super().setUp()
+    def _callSetUp(self):
+        # unittest reaches this hook when it runs a test, not on borrowed setUp calls.
         uncaptured = self.enterContext(redirect_stderr(StringIO()))
         # Registered before fixture cleanups and checked before stderr is restored.
         self.addCleanup(self._assert_no_runner_stderr, uncaptured)
+        super()._callSetUp()
 
     def _assert_no_runner_stderr(self, uncaptured):
         self.assertEqual(uncaptured.getvalue(), '', f'{self.id()} wrote to runner stderr')
+
+
+class StderrFixtureOwnershipTests(QuietStderrTestCase):
+    def test_only_the_running_test_owns_stderr_capture(self):
+        marker = 'stderr ownership witness'
+        setup_streams = []
+        body_streams = []
+        make_directory = tempfile.TemporaryDirectory
+
+        def observe_setup(*args, **kwargs):
+            setup_streams.append(sys.stderr)
+            return make_directory(*args, **kwargs)
+
+        class RunningApiTest(ApiServiceTests):
+            def runTest(self):
+                body_streams.append(sys.stderr)
+                self.addCleanup(lambda: sys.stderr.write(marker))
+
+        with patch.object(tempfile, 'TemporaryDirectory', side_effect=observe_setup):
+            with self.subTest(owner='runner'), redirect_stderr(StringIO()) as outside:
+                case = RunningApiTest()
+                result = case.run(unittest.TestResult())
+                self.assertEqual(len(body_streams), 1, result.errors)
+                self.assertIsNot(body_streams[0], outside)
+                self.assertIs(setup_streams[0], body_streams[0])
+                self.assertIs(sys.stderr, outside)
+                self.assertEqual(outside.getvalue(), '')
+                self.assertEqual(result.errors, [])
+                self.assertEqual(len(result.failures), 1)
+                failed, diagnostic = result.failures[0]
+                self.assertIs(failed, case)
+                self.assertIn(f'{case.id()} wrote to runner stderr', diagnostic)
+                self.assertIn(marker, diagnostic)
+
+            for owner, borrower in (('unbound', unittest.TestCase()),
+                                    ('instance', ApiServiceTests())):
+                with self.subTest(owner=owner), redirect_stderr(StringIO()) as outside:
+                    first = len(setup_streams)
+                    try:
+                        ApiServiceTests.setUp(borrower)
+                        self.assertIs(setup_streams[first], outside)
+                        self.assertIs(sys.stderr, outside)
+                        sys.stderr.write(marker)
+                    finally:
+                        cleaned = borrower.doCleanups()
+                    self.assertTrue(cleaned)
+                    self.assertIs(sys.stderr, outside)
+                    self.assertEqual(outside.getvalue(), marker)
 
 
 class NotifierHostEligibilityTests(QuietStderrTestCase):
@@ -243,7 +292,6 @@ class ApiServiceTests(QuietStderrTestCase):
         self.assertEqual(diagnostics.getvalue(), ''.join(expected))
 
     def setUp(self):
-        super().setUp()
         self.tmp = tempfile.TemporaryDirectory(prefix='as-', dir='/tmp')
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
