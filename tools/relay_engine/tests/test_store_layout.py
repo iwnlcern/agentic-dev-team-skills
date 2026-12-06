@@ -2,6 +2,7 @@
 import os
 import shutil
 import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -2294,3 +2295,372 @@ class TestIncumbentGuardRoot(unittest.TestCase):
             with self.assertRaises(store_layout.LayoutFault) as error:
                 check(root)
             self.assertEqual(error.exception.cause, 'incumbent-invalid')
+
+
+class TestAbandonedArm(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / 'store'
+        self.record = self.root / store_layout._INCUMBENT
+        self.receipt = hashlib.sha256(b'predecessor receipt').hexdigest()
+
+    def arm(self, *, purpose='engine', view='native-view', notifier='off', runtime=None):
+        guard, proof = store_layout.IncumbentGuard._create_new(self.root, _INCUMBENT_STORE_ID, P)
+        with guard:
+            idle, _ = guard.enroll_new(proof)
+            owner = store_layout._IncumbentOwner(
+                str(uuid.uuid4()), os.getpid(), 'birth', 'boot',
+                runtime or str(self.root / 'runtime'), notifier,
+            )
+            if purpose is not None:
+                self.assertTrue(hasattr(owner, 'purpose'), 'owner frame lacks purpose and view')
+                owner = replace(owner, purpose=purpose, view=view)
+            arm = guard.arm(idle, owner)
+        if purpose is None:
+            # Exercise pre-S bytes with both new keys absent.
+            raw = json.loads(self.record.read_bytes())
+            raw['owner'].pop('purpose', None)
+            raw['owner'].pop('view', None)
+            self.record.write_bytes(store_layout._canonical_frame(raw))
+        return arm
+
+    def guard(self):
+        return store_layout.IncumbentGuard.acquire(self.root)
+
+    def token(self, guard, frame):
+        self.assertTrue(hasattr(guard, 'acquisition_token'), 'guard cannot issue acquisition tokens')
+        return guard.acquisition_token(frame)
+
+    def observation(self, guard, arm, kind='absent'):
+        return store_layout.AbandonedOwnerObservation(self.token(guard, arm), kind, self.receipt)
+
+    def clear(self, guard, arm, kind='absent', *, retain=lambda *_: None):
+        self.assertTrue(hasattr(guard, 'clear_abandoned'), 'guard cannot clear an abandoned arm')
+        return guard.clear_abandoned(arm, self.observation(guard, arm, kind), retain=retain)
+
+    def refuses(self, cause, call):
+        original = self.record.read_bytes()
+
+        def unexpected_retain(*_):
+            self.fail('refusal called retain')
+
+        with self.assertRaises(store_layout.LayoutFault) as raised:
+            call(unexpected_retain)
+        self.assertEqual(raised.exception.cause, cause)
+        self.assertEqual(self.record.read_bytes(), original)
+
+    def test_birth_differs_observation_allows_clear(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            self.assertEqual(self.clear(guard, arm, 'birth_differs')[0].phase, 'idle')
+
+    def test_boot_differs_observation_allows_clear(self):
+        arm = self.arm(purpose=None)
+        with self.guard() as guard:
+            self.assertEqual(self.clear(guard, arm, 'boot_differs')[0].phase, 'idle')
+
+    def test_identity_mismatch_refuses(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            observation = self.observation(guard, arm)
+            for altered in (replace(arm, root=(0, 1)), replace(arm, lock=(0, 1)),
+                            replace(arm, owner=replace(arm.owner, pid=arm.owner.pid + 1))):
+                with self.subTest(altered=altered):
+                    self.refuses('incumbent-changed', lambda retain: guard.clear_abandoned(
+                        altered, observation, retain=retain))
+            record = store_layout._canonical_frame(store_layout.asdict(replace(arm, root=(0, 1))))
+            self.record.write_bytes(record)
+            self.refuses('incumbent-invalid', lambda retain: guard.clear_abandoned(
+                arm, observation, retain=retain))
+
+    def test_live_owner_keeps_its_arm(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            self.refuses('owner-live', lambda retain: self.clear(guard, arm, 'live', retain=retain))
+
+    def test_unknown_reading_refuses(self):
+        arm = self.arm()
+        for kind in ('unknown', 'malformed'):
+            with self.subTest(kind=kind), self.guard() as guard:
+                self.refuses('owner-unknown',
+                             lambda retain: self.clear(guard, arm, kind, retain=retain))
+
+    def test_observation_bound_to_acquisition(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            stale = self.observation(guard, arm)
+        with self.guard() as guard:
+            self.refuses('incumbent-invalid', lambda retain: guard.clear_abandoned(
+                arm, stale, retain=retain))
+            observation = self.observation(guard, arm, 'live')
+            self.refuses('owner-live', lambda retain: guard.clear_abandoned(
+                arm, observation, retain=retain))
+            self.refuses('incumbent-invalid', lambda retain: guard.clear_abandoned(
+                arm, replace(observation, kind='absent'), retain=retain))
+
+    def test_birth_arm_not_cleared(self):
+        for purpose in ('birth', None):
+            with self.subTest(purpose=purpose):
+                old_root = self.root
+                self.root = old_root.with_name(f'birth-{purpose}')
+                self.record = self.root / store_layout._INCUMBENT
+                runtime = None if purpose else str(self.root.parent)
+                arm = self.arm(purpose=purpose, runtime=runtime)
+                with self.guard() as guard:
+                    self.refuses('not-engine-arm',
+                                 lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_legacy_arm_purpose_from_runtime(self):
+        for notifier, parent, cause in (
+            ('off', True, 'not-engine-arm'), ('configured', True, 'notifier-unresolved'),
+            ('off', False, None),
+        ):
+            with self.subTest(notifier=notifier, parent=parent):
+                self.root = self.root.with_name(f'store-{notifier}-{parent}')
+                self.record = self.root / store_layout._INCUMBENT
+                arm = self.arm(purpose=None, notifier=notifier,
+                               runtime=str(self.root.parent) if parent else None)
+                with self.guard() as guard:
+                    if cause is None:
+                        self.assertEqual(self.clear(guard, arm, 'boot_differs')[0].phase, 'idle')
+                    else:
+                        self.refuses(cause, lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_clear_returns_retained_disposition(self):
+        arm = self.arm()
+        retained = []
+        with self.guard() as guard:
+            original = self.record.read_bytes()
+
+            def retain(idle, proof):
+                self.assertEqual(self.record.read_bytes(), original)
+                with self.assertRaisesRegex(store_layout.LayoutFault, 'store-locked'):
+                    self.guard()
+                retained.append(store_layout._encode_idle_receipt(idle, proof))
+
+            idle, proof = self.clear(guard, arm, retain=retain)
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(store_layout._decode_idle_receipt(retained[0]), (idle, proof))
+        with self.guard() as fresh:
+            self.assertEqual(fresh.verify_idle(idle, proof), idle)
+            new_owner = replace(arm.owner, epoch=str(uuid.uuid4()))
+            self.assertEqual(fresh.arm(idle, new_owner).owner, new_owner)
+
+    def test_retain_raise_publishes_nothing(self):
+        arm = self.arm()
+        original = self.record.read_bytes()
+        fault = OSError('retain failure')
+
+        def retain(*_):
+            raise fault
+
+        with self.guard() as guard:
+            with self.assertRaises(OSError) as raised:
+                self.clear(guard, arm, retain=retain)
+        self.assertIs(raised.exception, fault)
+        self.assertEqual(self.record.read_bytes(), original)
+
+    def test_crash_after_retain_clears_again(self):
+        arm = self.arm()
+        original = self.record.read_bytes()
+        retained = []
+
+        def retain(idle, proof):
+            retained.append(store_layout._encode_idle_receipt(idle, proof))
+
+        with self.guard() as guard:
+            with mock.patch.object(guard, '_replace', side_effect=OSError('replace interrupted')):
+                with self.assertRaisesRegex(OSError, 'replace interrupted'):
+                    self.clear(guard, arm, retain=retain)
+        self.assertEqual(self.record.read_bytes(), original)
+        self.assertEqual(len(retained), 1)
+        with self.guard() as fresh:
+            idle, proof = self.clear(fresh, arm, retain=retain)
+            self.assertEqual(fresh.read(), idle)
+        self.assertEqual(len(retained), 2)
+        self.assertEqual(store_layout._decode_idle_receipt(retained[-1]), (idle, proof))
+
+    def test_view_written_by_both_arms(self):
+        for purpose, view in (('engine', 'native-view'), ('birth', None)):
+            with self.subTest(purpose=purpose, view=view):
+                self.root = self.root.with_name(purpose)
+                self.record = self.root / store_layout._INCUMBENT
+                arm = self.arm(purpose=purpose, view=view)
+                with self.guard() as guard:
+                    self.assertEqual(guard.read(), arm)
+                    self.assertEqual((guard.read().owner.purpose, guard.read().owner.view),
+                                     (purpose, view))
+                owner = json.loads(self.record.read_bytes())['owner']
+                self.assertEqual((owner['purpose'], owner['view']), (purpose, view))
+
+    def test_builtin_notifier_arm_clears(self):
+        arm = self.arm(notifier='builtin')
+        with self.guard() as guard:
+            self.assertEqual(self.clear(guard, arm)[0].phase, 'idle')
+
+    def test_unresolved_notifier_refused(self):
+        for notifier in ('supplied', 'unknown', 'configured'):
+            with self.subTest(notifier=notifier):
+                self.root = self.root.with_name(notifier)
+                self.record = self.root / store_layout._INCUMBENT
+                arm = self.arm(notifier=notifier, purpose=None if notifier == 'configured' else 'engine')
+                with self.guard() as guard:
+                    self.refuses('notifier-unresolved',
+                                 lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_idle_token_bound_once(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            idle, _ = self.clear(guard, arm)
+        with self.guard() as guard:
+            stale = self.token(guard, idle)
+        with self.guard() as guard:
+            token = self.token(guard, idle)
+            self.assertEqual(token.frame, idle)
+            with self.assertRaisesRegex(store_layout.LayoutFault, 'incumbent-invalid'):
+                guard.consume_acquisition_token(idle, stale)
+            guard.consume_acquisition_token(idle, token)
+            with self.assertRaisesRegex(store_layout.LayoutFault, 'incumbent-invalid'):
+                guard.consume_acquisition_token(idle, token)
+
+    def test_recovery_evidence_carries_prior_receipt(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            _, proof = self.clear(guard, arm)
+        self.assertEqual(json.loads(proof.evidence)['prior_receipt_sha256'], self.receipt)
+
+    def test_publication_sync_fault_keeps_retained_idle(self):
+        arm = self.arm()
+        retained = []
+        native_fsync = os.fsync
+        fault = OSError('directory sync')
+
+        with self.guard() as guard:
+            def fsync(fd):
+                if fd == guard._root_fd:
+                    raise fault
+                native_fsync(fd)
+
+            def retain(idle, proof):
+                self.assertEqual(guard.read(), arm)
+                retained.append(store_layout._encode_idle_receipt(idle, proof))
+
+            with mock.patch.object(os, 'fsync', side_effect=fsync):
+                with self.assertRaises(OSError) as raised:
+                    self.clear(guard, arm, retain=retain)
+            self.assertIs(raised.exception, fault)
+        self.assertEqual(len(retained), 1)
+        idle, proof = store_layout._decode_idle_receipt(retained[0])
+        with self.guard() as fresh:
+            self.assertEqual(fresh.read(), idle)
+            self.assertEqual(fresh.verify_idle(idle, proof), idle)
+
+    def test_acquire_normalizes_parent_alias_for_legacy_birth(self):
+        alias = self.root.parent / 'link'
+        alias.symlink_to(self.root.parent, target_is_directory=True)
+        arm = self.arm(purpose=None, runtime=str(self.root.parent))
+        with store_layout.IncumbentGuard.acquire(alias / self.root.name) as guard:
+            self.assertEqual(guard._path, self.root)
+            self.refuses('not-engine-arm',
+                         lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_legacy_birth_runtime_matches_parent_by_identity(self):
+        alias = self.root.parent / 'runtime-alias'
+        alias.symlink_to(self.root.parent, target_is_directory=True)
+        arm = self.arm(purpose=None, runtime=str(alias))
+        with self.guard() as guard:
+            self.refuses('not-engine-arm',
+                         lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_acquire_parent_symlink_loop_is_incumbent_invalid(self):
+        loop = self.root.parent / 'loop'
+        loop.symlink_to(loop, target_is_directory=True)
+        with self.assertRaisesRegex(store_layout.LayoutFault, 'incumbent-invalid'):
+            store_layout.IncumbentGuard.acquire(loop / self.root.name)
+        # Older pathlib raises RuntimeError for the same loop.
+        with mock.patch.object(Path, 'resolve', side_effect=RuntimeError('symlink loop')):
+            with self.assertRaisesRegex(store_layout.LayoutFault, 'incumbent-invalid'):
+                store_layout.IncumbentGuard.acquire(loop / self.root.name)
+
+    def test_second_token_on_one_acquisition_refuses(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            self.token(guard, arm)
+            self.refuses('incumbent-invalid', lambda _: self.token(guard, arm))
+
+    def test_idle_token_refuses_later_arm_on_same_acquisition(self):
+        guard, proof = store_layout.IncumbentGuard._create_new(self.root, _INCUMBENT_STORE_ID, P)
+        with guard:
+            idle, _ = guard.enroll_new(proof)
+            token = self.token(guard, idle)
+            owner = store_layout._IncumbentOwner(
+                str(uuid.uuid4()), os.getpid(), 'birth', 'boot', str(self.root / 'runtime'), 'off',
+                purpose='engine',
+            )
+            arm = guard.arm(idle, owner)
+            self.refuses('incumbent-invalid',
+                         lambda _: guard.consume_acquisition_token(arm, token))
+
+    def test_malformed_prior_receipt_digest_refuses(self):
+        arm = self.arm()
+        with self.guard() as guard:
+            observation = replace(self.observation(guard, arm), prior_receipt_sha256='not a digest')
+            self.refuses('incumbent-invalid', lambda retain: guard.clear_abandoned(
+                arm, observation, retain=retain))
+
+    def test_clear_refuses_guards_own_arm(self):
+        guard, proof = store_layout.IncumbentGuard._create_new(self.root, _INCUMBENT_STORE_ID, P)
+        with guard:
+            idle, _ = guard.enroll_new(proof)
+            owner = store_layout._IncumbentOwner(
+                str(uuid.uuid4()), os.getpid(), 'birth', 'boot', str(self.root / 'runtime'), 'off',
+                purpose='engine',
+            )
+            arm = guard.arm(idle, owner)
+            self.refuses('incumbent-invalid',
+                         lambda retain: self.clear(guard, arm, retain=retain))
+
+    def test_temporary_frame_sync_failure_preserves_arm(self):
+        arm = self.arm()
+        original = self.record.read_bytes()
+        retained = []
+        fault = OSError('temporary frame sync')
+
+        def fsync(fd):
+            self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+            raise fault
+
+        with self.guard() as guard, mock.patch.object(os, 'fsync', side_effect=fsync):
+            with self.assertRaises(OSError) as raised:
+                self.clear(guard, arm, retain=lambda idle, proof: retained.append((idle, proof)))
+            self.assertIs(raised.exception, fault)
+            self.assertEqual(guard.read(), arm)
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(self.record.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(self.record.name + '.*.tmp')), [])
+
+    def test_publication_readback_fault_keeps_retained_idle(self):
+        arm = self.arm()
+        retained = []
+        fault = OSError('readback after replace')
+        with self.guard() as guard:
+            read_frame = guard._read_frame
+
+            def read(*, sync=False):
+                frame, data = read_frame(sync=sync)
+                if frame.phase == 'idle':
+                    raise fault
+                return frame, data
+
+            def retain(idle, proof):
+                retained.append(store_layout._encode_idle_receipt(idle, proof))
+
+            with mock.patch.object(guard, '_read_frame', side_effect=read):
+                with self.assertRaises(OSError) as raised:
+                    self.clear(guard, arm, retain=retain)
+            self.assertIs(raised.exception, fault)
+        self.assertEqual(len(retained), 1)
+        idle, proof = store_layout._decode_idle_receipt(retained[0])
+        with self.guard() as fresh:
+            self.assertEqual(fresh.verify_idle(idle, proof), idle)
