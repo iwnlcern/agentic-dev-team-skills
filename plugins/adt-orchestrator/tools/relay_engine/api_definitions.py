@@ -410,3 +410,58 @@ def platform_definitions(*, include_open_at: bool = False) -> DefinitionGraph:
     return DefinitionGraph(base.types + types + delivery.types,
                           base.operations + operations + (submit,) + delivery.operations,
                           base.error_ref)
+
+
+ENGINE_PROJECT_STOP_RESULTS = ('stopped', 'already_stopped', 'not_recorded', 'not_known')
+ENGINE_PROJECT_START_RESULTS = ('started', 'not_stopped', 'started_not_served', 'still_stopped', 'not_known')
+
+
+def lifecycle_definitions() -> DefinitionGraph:
+    ref = TypeRef
+
+    def record(name, pairs):
+        return TypeDef(name, Record(tuple(FieldDef(key, ref(node)) for key, node in pairs)))
+
+    types = (
+        TypeDef('EngineStatusState', LiteralSet(('running',))),
+        TypeDef('EngineHeldCause', LiteralSet((
+            'store_job_open', 'catalogue_unopenable', 'catalogue_faulted', 'start_fault', 'ingest_fault'))),
+        TypeDef('EngineHeldCauses', Array(ref('EngineHeldCause'), 5)),
+        TypeDef('EngineStatusText', String(r'(?:[^\x00]|\x00)*', 0, 262144)),
+        TypeDef('EngineStatusTextOrNull', Nullable(ref('EngineStatusText'))),
+        TypeDef('EngineStatusHolderOrNull', Nullable(ref('EngineStatusHolder'))),
+        TypeDef('EngineHolderKind', LiteralSet(('engine', 'command', 'unnamed'))),
+        TypeDef('EngineHolderPidOrNull', Nullable(ref('UInt64'))),
+        record('EngineStatusHolder', (('kind', 'EngineHolderKind'), ('name', 'EngineStatusTextOrNull'),
+                                      ('pid', 'EngineHolderPidOrNull'))),
+        TypeDef('EngineProjectState', LiteralSet(('served', 'stopped', 'not_served_yet'))),
+        record('EngineProjectStatus', (('project_id', 'OpaqueId'), ('name', 'EngineStatusText'),
+                                       ('state', 'EngineProjectState'),
+                                       ('stopped_since', 'EngineStatusTextOrNull'))),
+        TypeDef('EngineProjectStatuses', Array(ref('EngineProjectStatus'), 4096)),
+        record('EngineStatusResult', (('state', 'EngineStatusState'), ('pid', 'UInt64'),
+                                      ('held_causes', 'EngineHeldCauses'),
+                                      ('stopped_at', 'EngineStatusTextOrNull'),
+                                      ('stopped_by', 'EngineStatusTextOrNull'),
+                                      ('holder', 'EngineStatusHolderOrNull'),
+                                      ('projects', 'EngineProjectStatuses'))),
+        TypeDef('EngineStopping', LiteralSet(('stopping',))),
+        TypeDef('EngineProjectStopValue', LiteralSet(ENGINE_PROJECT_STOP_RESULTS)),
+        TypeDef('EngineProjectStartValue', LiteralSet(ENGINE_PROJECT_START_RESULTS)),
+        record('EngineStopResult', (('result', 'EngineStopping'),)),
+        record('EngineProjectArgs', (('project_id', 'OpaqueId'),)),
+        record('EngineProjectStopResult', (('result', 'EngineProjectStopValue'),)),
+        record('EngineProjectStartResult', (('result', 'EngineProjectStartValue'),)),
+    )
+    error = ref('ApiError')
+    operations = (
+        OperationDef('engine.status', ref('SchemaArgs'), ref('EngineStatusResult'), error,
+                     'unsigned', 'pure_observation', 'read_repeat', 'none'),
+        *(OperationDef(name, ref(args), ref(result), error, 'operator', 'operator_confirmed_act',
+                       'none', 'none') for name, args, result in (
+            ('engine.stop', 'SchemaArgs', 'EngineStopResult'),
+            ('engine.project-stop', 'EngineProjectArgs', 'EngineProjectStopResult'),
+            ('engine.project-start', 'EngineProjectArgs', 'EngineProjectStartResult'),
+        )),
+    )
+    return DefinitionGraph(types, operations, error)

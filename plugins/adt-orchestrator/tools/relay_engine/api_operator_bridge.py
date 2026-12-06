@@ -48,9 +48,10 @@ _PAGE_ASSETS = {
 _DISCOVERY = frozenset({'/api/connect', '/api/schema'})
 _PAGE_OPERATION_PREFIX = '/api/op/'
 _PAGE_OPERATIONS = frozenset({'queue.answer', 'queue.dismiss', 'queue.open',
-                             'queue.dismiss-all', 'project.settings.set'})
+                             'queue.dismiss-all', 'project.settings.set', 'engine.stop',
+                             'engine.project-stop', 'engine.project-start'})
 _PAGE_READ_PREFIX = '/api/read/'
-_PAGE_READS = frozenset({'queue.list', 'queue.get', 'project.settings.get'})
+_PAGE_READS = frozenset({'queue.list', 'queue.get', 'project.settings.get', 'engine.status'})
 PAGE_STATUS = {
     'wire': 400,
     'auth': 401,
@@ -366,6 +367,7 @@ class OperatorBridge:
     def __init__(self, *, port: int, run_id: str, store_id: str, clock_ms: Callable[[], int],
                  dispatch: OperatorDispatch, supervisor_post: Callable[[QueueEntry], bool] | None):
         self._port = port
+        self._after_page_reply = None
         self._run_id = run_id
         self._store_id = store_id
         self._clock_ms = clock_ms
@@ -458,7 +460,8 @@ def _new_operator_bridge(*, port: int, run_id: str, store_id: str, clock_ms: Cal
                          page_registry: FrozenApiRegistry | None = None,
                          page_state: Callable[[], ConnectionState] | None = None,
                          drain_seconds: float | None = None,
-                         admission: Callable[[], bool] | None = None) -> OperatorBridge:
+                         admission: Callable[[], bool] | None = None,
+                         after_page_reply: Callable[[], None] | None = None) -> OperatorBridge:
     bridge = OperatorBridge(port=port, run_id=run_id, store_id=store_id, clock_ms=clock_ms,
                             dispatch=dispatch, supervisor_post=supervisor_post)
     bridge._open_discovery_backend = open_backend
@@ -466,6 +469,7 @@ def _new_operator_bridge(*, port: int, run_id: str, store_id: str, clock_ms: Cal
     bridge._page_registry = page_registry
     bridge._page_state = page_state
     bridge._drain_seconds = drain_seconds
+    bridge._after_page_reply = after_page_reply
     if admission is not None:
         bridge._admission = admission
     return bridge
@@ -819,14 +823,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         request = ApiRequest('1', operation_name, args)
         try:
-            exchange = bridge._dispatch(new_state(), request, principal=OperatorPrincipal("page"))
-            if exchange.response is None:
-                raise ValueError('missing_page_response')
-            status, response = page_answer(exchange.response)
-        except Exception:
-            self.server.handle_error(self.request, self.client_address)
-            return self._reply(403, _REFUSED)
-        return self._reply(status, response)
+            try:
+                exchange = bridge._dispatch(new_state(), request, principal=OperatorPrincipal("page"))
+                if exchange.response is None:
+                    raise ValueError('missing_page_response')
+                status, response = page_answer(exchange.response)
+            except Exception:
+                self.server.handle_error(self.request, self.client_address)
+                return self._reply(403, _REFUSED)
+            return self._reply(status, response)
+        finally:
+            if bridge._after_page_reply is not None:
+                bridge._after_page_reply()
 
     def _page_get(self, operation_name, query):
         bridge = self.server.bridge
