@@ -1408,7 +1408,7 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(module.run_connect(args, env, open_client=open_client,
                                                     home=self.home, clock=clock), 0)
 
-        local_window = SimpleNamespace(key=WINDOW, host=HOST, pid=None)
+        local_window = monitor.window.Window(HOST, WINDOW, None, None, THREAD, "thread")
         with (
             patch.object(api_client, "read_key_file", return_value=api_client.SeatKey("id-b", "fixture")),
             patch.object(api_client, "read_ready_file", return_value=ready),

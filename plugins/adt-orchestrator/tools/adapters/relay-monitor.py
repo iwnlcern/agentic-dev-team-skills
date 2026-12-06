@@ -1554,9 +1554,12 @@ class _DeliveryRefused(Exception):
 class _DeliveryPage:
     answer: dict
     first: bool
+    wait_number: int
     offset: int = 0
     awaiting_ack: bool = False
     overflow_emitted: bool = False
+    ambiguous_ack: bool = False
+    ambiguous_overflow_emitted: bool = False
 
 
 class _ApiDoorbell:
@@ -1574,6 +1577,9 @@ class _ApiDoorbell:
         self.after_handle = None
         self.backlog = False
         self.last_wait = None
+        self.wait_number = 0
+        self.ambiguous_ack_after = None
+        self.overflow_announced = False
         self.pages: deque[_DeliveryPage] = deque()
         self.attempted: set[str] = set()
 
@@ -1616,7 +1622,8 @@ class _ApiDoorbell:
         if first:
             self.first = False
             self.after_handle = answer["newest_handle"]
-        self.pages.append(_DeliveryPage(answer, first))
+        self.wait_number += 1
+        self.pages.append(_DeliveryPage(answer, first, self.wait_number))
 
     def _acknowledge(self, args):
         self._call("delivery.acknowledge", args, skip=("not_a_recipient",))
@@ -1632,8 +1639,11 @@ class _ApiDoorbell:
             except _DeliveryRefused as error:
                 if error.reason != "claim_not_held":
                     raise
-                # The first acknowledgement may have been committed. No
-                # page fetched before this refusal can answer what is owed.
+                if page.first and self.after_handle is not None:
+                    # The first-read bound excludes this row from later offers.
+                    # Remember it until the other rows on this page are tried.
+                    page.ambiguous_ack = True
+                    return True
                 return False
             else:
                 return True
@@ -1645,6 +1655,25 @@ class _ApiDoorbell:
         page.awaiting_ack = True
         self._acknowledge(args)
         return True
+
+    def _reconcile_ambiguous_ack(self, page):
+        from delivery_lines import overflow_line
+
+        if self.ambiguous_ack_after is None or page.wait_number <= self.ambiguous_ack_after:
+            return
+        held = page.answer["held"]
+        if held is None:
+            return
+        if int(held) > 0:
+            if not self.overflow_announced:
+                self.emit(overflow_line(int(held)))
+                self.overflow_announced = True
+                page.ambiguous_overflow_emitted = True
+            if page.ambiguous_overflow_emitted:
+                self._check_current()
+                self.report("armed", "backlog")
+                self.backlog = True
+        self.ambiguous_ack_after = None
 
     def ring(self):
         from delivery_lines import overflow_line
@@ -1659,6 +1688,7 @@ class _ApiDoorbell:
                 self._check_current()
                 self.report("armed")
                 self.backlog = False
+            self._reconcile_ambiguous_ack(page)
             rows = page.answer["rows"]
             while page.offset < len(rows):
                 row = rows[page.offset]
@@ -1674,11 +1704,16 @@ class _ApiDoorbell:
                     self.attempted.add(relay_id)
                 page.offset += 1
                 page.awaiting_ack = False
+            if page.ambiguous_ack:
+                # A buffered heartbeat may still count this page's unrung rows.
+                self.ambiguous_ack_after = self.wait_number
+                page.ambiguous_ack = False
             more = int(page.answer["more"])
             if more > 0:
                 if not page.overflow_emitted:
                     self.emit(overflow_line(more))
                     page.overflow_emitted = True
+                    self.overflow_announced = True
                 if page.first:
                     self._check_current()
                     self.report("armed", "backlog")
@@ -1720,11 +1755,20 @@ def _serve_api_doorbell(
         emit(line)
 
     retry_reason = None
+    disarm_pending = False
+
+    def disarm():
+        nonlocal disarm_pending
+        disarm_pending = on_disarmed is not None and not on_disarmed()
 
     def update_retry(reason):
         nonlocal retry_reason
         if on_retry is not None and reason != retry_reason and on_retry(reason):
             retry_reason = reason
+
+    def retry(reason):
+        disarm()
+        update_retry(reason)
 
     def on_wait():
         if on_armed is not None and current():
@@ -1738,9 +1782,9 @@ def _serve_api_doorbell(
     try:
         while stop_reason() is None:
             candidate = current_record()
-            if candidate != record and on_disarmed is not None:
-                on_disarmed()
-            if candidate is None:
+            if candidate != record or disarm_pending:
+                disarm()
+            if disarm_pending or candidate is None:
                 pause()
                 continue
             if candidate != record:
@@ -1772,13 +1816,13 @@ def _serve_api_doorbell(
                     return exit_info
                 if current():
                     reason = error.reason
-                    update_retry(reason if isinstance(reason, str) and reason else error.value.code)
+                    retry(reason if isinstance(reason, str) and reason else error.value.code)
             except api.EndpointUnavailable as error:
                 if current():
-                    update_retry(error.outcome)
+                    retry(error.outcome)
             except api.LocalRefusal as error:
                 if current():
-                    update_retry(error.kind)
+                    retry(error.kind)
             except _DoorbellStopped:
                 pass
             finally:
@@ -1909,7 +1953,7 @@ def _follow(args, session: str) -> int:
             def publish_armed(armed):
                 nonlocal published_armed
                 if published_armed == armed:
-                    return
+                    return True
                 def update(note):
                     # A successor may already have taken the window and its note.
                     holder = note.get("leader") or {}
@@ -1920,8 +1964,9 @@ def _follow(args, session: str) -> int:
                 try:
                     store.update(update, timeout=WRITE_BUDGET)
                 except LockTimeout:
-                    return
+                    return False
                 published_armed = armed
+                return True
 
             reason, exit_line = _serve_api_doorbell(
                 connected_record(), me["instance"], emit, stop_reason, home=home, pause=pause,

@@ -3296,6 +3296,7 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
                         time.sleep(0.03)
                         status = self.rm.status_line(self.rm.NoteStore("psess"), None)
                     self.assertIn(cause, status, "delivery retry cause is missing from status")
+                    self.assertFalse(status.startswith("relay-monitor: armed "), status)
                     self.assertIsNone(proc.poll())
                     self.assertFalse(ack.exists(), "retry skipped its backoff")
                     self._await(proc, ack.exists, "a good answer after backoff was not served")
@@ -9532,6 +9533,136 @@ class ApiDoorbellTests(unittest.TestCase):
         self.assertEqual([args["relay_id"] for op, args, _ in self.calls
                           if op == "delivery.acknowledge"], ["relay-2"])
 
+    def _ambiguous_ack(self, *, committed=False, held_elsewhere=False,
+                       overflow=False, wait_fault=False, buffered=False, mid_page=False):
+        from relay_engine.api_client import EndpointUnavailable
+
+        owed = set(range(1, 22 if overflow else 4))
+        acknowledged = []
+        waits = 0
+        ack_attempts = 0
+        held_waits = []
+
+        def call(operation, args, *, deadline):
+            self.assertGreater(deadline, self.now)
+            self.calls.append((operation, dict(args), len(self.lines)))
+            if operation == "delivery.claim":
+                return {"claimed": "true"}
+            if operation == "delivery.acknowledge":
+                number = int(args["relay_id"].split("-")[-1])
+                if number == 2:
+                    nonlocal ack_attempts
+                    ack_attempts += 1
+                    if ack_attempts == 1:
+                        if committed:
+                            owed.discard(number)
+                        raise EndpointUnavailable("unknown")
+                    if mid_page:
+                        self.now += self.loop.interval
+                    return self.refusal("E_API_CONFLICT", "conflict",
+                                        {"kind": "claim_not_held"}, "retry")
+                acknowledged.append(number)
+                owed.discard(number)
+                return {"outcome": "first"}
+            if operation == "delivery.wait":
+                nonlocal waits
+                waits += 1
+                bound = args.get("after_handle")
+                if wait_fault and waits == 2:
+                    raise EndpointUnavailable("unknown")
+                eligible = sorted(n for n in owed if bound is None or n > int(bound))
+                # Engine excludes another holder only from eligible rows, not held.
+                if held_elsewhere and ack_attempts >= 2:
+                    eligible = [n for n in eligible if n != 2]
+                held = None if bound is None else str(sum(n <= int(bound) for n in owed))
+                held_waits.append((ack_attempts, held))
+                limit = int(args["limit"])
+                return self.answer([self.row(n) for n in eligible[:limit]],
+                                   more=str(max(0, len(eligible) - limit)),
+                                   bound=str(eligible[-1]) if eligible else None, held=held)
+            if operation == "session.doorbell-state":
+                return {"doorbell_at": "1"}
+            self.fail(operation)
+
+        self.loop.client.call = call
+        self.loop.arm()
+        with self.assertRaisesRegex(EndpointUnavailable, "unknown"):
+            self.loop.ring()
+        if buffered:
+            self.loop._read_page(0)
+        self.loop.ring()
+        return owed, acknowledged, held_waits
+
+    def _ambiguous_backlog_reports(self):
+        return [args.get("reason") for op, args, _ in self.calls
+                if op == "session.doorbell-state"]
+
+    def test_ambiguous_ack_keeps_page_and_rings_later_rows_once(self):
+        _, acknowledged, _ = self._ambiguous_ack()
+        self.assertEqual([line.split()[1] for line in self.lines],
+                         ["relay-1", "relay-2", "relay-3"])
+        self.assertEqual([args["relay_id"] for op, args, _ in self.calls if op == "delivery.claim"],
+                         ["relay-1", "relay-2", "relay-3"])
+        self.assertEqual(acknowledged, [1, 3])
+
+    def test_ambiguous_ack_held_zero_prints_nothing(self):
+        self._ambiguous_ack(committed=True)
+        self.loop.ring()
+        self.assertFalse(any(line.startswith("and ") for line in self.lines))
+        self.assertEqual(self._ambiguous_backlog_reports(), [None])
+
+    def test_ambiguous_ack_held_above_zero_prints_overflow(self):
+        owed, _, _ = self._ambiguous_ack()
+        self.loop.ring()
+        self.assertEqual(self.lines[-1], "and 1 more — run adt connect --list")
+        self.assertEqual(self._ambiguous_backlog_reports(), [None, "backlog"])
+        owed.remove(2)
+        self.loop.ring()
+        self.assertEqual(self._ambiguous_backlog_reports(), [None, "backlog", None])
+
+    def test_ambiguous_ack_held_elsewhere_counts_in_held(self):
+        _, _, held_waits = self._ambiguous_ack(held_elsewhere=True)
+        self.loop.ring()
+        self.assertEqual(held_waits[-1], (2, "1"))
+        self.assertEqual(self.lines[-1], "and 1 more — run adt connect --list")
+        self.assertEqual(self._ambiguous_backlog_reports(), [None, "backlog"])
+
+    def test_ambiguous_ack_after_overflow_prints_nothing_more(self):
+        self._ambiguous_ack(overflow=True)
+        self.loop.ring()
+        self.assertEqual([line for line in self.lines if line.startswith("and ")],
+                         ["and 1 more — run adt connect --list"])
+        self.assertEqual(self._ambiguous_backlog_reports(), [None, "backlog"])
+
+    def test_ambiguous_ack_survives_a_failed_wait(self):
+        from relay_engine.api_client import EndpointUnavailable
+
+        self._ambiguous_ack(wait_fault=True)
+        with self.assertRaisesRegex(EndpointUnavailable, "unknown"):
+            self.loop.ring()
+        self.loop.ring()
+        self.assertEqual(self.lines[-1], "and 1 more — run adt connect --list")
+        self.assertEqual(self._ambiguous_backlog_reports(), [None, "backlog"])
+
+    def test_ambiguous_ack_ignores_a_wait_buffered_before_refusal(self):
+        _, _, held_waits = self._ambiguous_ack(buffered=True)
+        self.assertEqual(held_waits[-1], (1, "2"))
+        self.assertFalse(any(line.startswith("and ") for line in self.lines))
+        self.loop.ring()
+        self.assertEqual(held_waits[-1], (2, "1"))
+        self.assertEqual(self.lines[-1], "and 1 more — run adt connect --list")
+
+    def test_ambiguous_ack_ignores_a_wait_made_mid_page(self):
+        _, acknowledged, held_waits = self._ambiguous_ack(committed=True, mid_page=True)
+        self.assertEqual(held_waits, [(0, None), (2, "1")])
+        self.assertEqual(acknowledged, [1, 3])
+        self.assertEqual([line.split()[1] for line in self.lines],
+                         ["relay-1", "relay-2", "relay-3"])
+        self.loop.ring()
+        self.assertEqual(held_waits[-1], (2, "0"))
+        self.assertFalse(any(line.startswith("and ") for line in self.lines))
+        self.assertEqual(self._ambiguous_backlog_reports(), [None])
+
     def test_blocked_write_reads_not_heard_without_a_replay_beat(self):
         self.answers.append(self.answer([self.row(1)], bound="1"))
         entered, release = threading.Event(), threading.Event()
@@ -9570,7 +9701,8 @@ class ApiFollowerTests(unittest.TestCase):
         self.replaced = self.api.ApiErrorValue("E_API_AUTH", "refused", {"kind": "session_replaced"}, "retry")
         self.ended = self.api.ApiErrorValue("E_API_AUTH", "refused", {"kind": "session_not_current"}, "retry")
 
-    def run_follower(self, responses, *, read_record=None, on_reply=None, on_pause=None, open_fault=None):
+    def run_follower(self, responses, *, read_record=None, on_reply=None, on_pause=None, open_fault=None,
+                     on_retry=None, on_disarmed=None):
         trace = self.trace
         replies = iter(responses)
 
@@ -9618,7 +9750,41 @@ class ApiFollowerTests(unittest.TestCase):
         ):
             return self.m._serve_api_doorbell(
                 self.record, "instance", lambda line: trace.append(("line", line)),
-                lambda: None, home=pathlib.Path("."), pause=pause, read_record=read_record)
+                lambda: None, home=pathlib.Path("."), pause=pause, read_record=read_record,
+                on_retry=on_retry, on_disarmed=on_disarmed)
+
+    def test_ambiguous_ack_wait_retry_disarms_and_preserves_backlog(self):
+        row = {"relay_id": "r1", "sender": "operator", "subject": "notice", "reoffer": "false"}
+        first = {"rows": [row], "more": "0", "newest_handle": "1", "held": None}
+        held = {"rows": [], "more": "0", "newest_handle": None, "held": "1"}
+        lost = self.api.EndpointUnavailable("unknown")
+        refusal = self.api.ApiErrorValue(
+            "E_API_CONFLICT", "conflict", {"kind": "claim_not_held"}, "retry")
+
+        def disarm():
+            self.trace.append(("disarm",))
+            # Simulate a busy note on the first publication attempt.
+            return sum(op == "disarm" for op, *_ in self.trace) > 1
+
+        def retry(reason):
+            self.trace.append(("retry", reason))
+            return True
+
+        result = self.run_follower([
+            {}, {}, first, {"claimed": "true"}, lost,
+            {}, {}, refusal, self.api.EndpointUnavailable("endpoint_mismatch"),
+            {}, {}, held, {}, self.ended, self.ended,
+        ], on_disarmed=disarm, on_retry=retry)
+        self.assertEqual(result[0], "session-not-current")
+        self.assertEqual([args.get("after_handle") for op, *values in self.trace
+                          if op == "delivery.wait" for args in values], [None, "1", "1", "1"])
+        self.assertEqual([item[1] for item in self.trace if item[0] == "retry"],
+                         ["unknown", "endpoint_mismatch", None])
+        disarms = [i for i, item in enumerate(self.trace) if item[0] == "disarm"]
+        opens = [i for i, item in enumerate(self.trace) if item[0] == "open"]
+        self.assertEqual(len(disarms), 3)
+        self.assertLess(disarms[1], opens[1], "disarm was not retried before reconnect")
+        self.assertIn(("line", "and 1 more — run adt connect --list"), self.trace)
 
     def test_engine_outage_does_not_exit_and_recovers_an_arrival(self):
         row = {"relay_id": "recovered", "sender": "operator", "subject": "notice"}
@@ -9726,33 +9892,6 @@ class ApiFollowerTests(unittest.TestCase):
         self.assertEqual(sum(t[0] == "line" for t in self.trace), 1)
         self.assertEqual(sum(t[0] == "delivery.acknowledge" for t in self.trace), 1)
         self.assertEqual(sum(t[0] == "replay-start" for t in self.trace), 1)
-
-    def test_lost_ack_reply_waits_again_before_reoffering(self):
-        row = {"relay_id": "r1", "sender": "operator", "subject": "retry", "reoffer": "false"}
-        second = {**row, "relay_id": "r2", "subject": "next"}
-        first = {"rows": [row, second], "more": "0", "newest_handle": "2", "held": "0"}
-        claim = {"claimed": "true"}
-        mark = {"outcome": "first"}
-        released = self.api.ApiErrorValue("E_API_CONFLICT", "conflict",
-                                          {"kind": "claim_not_held"}, "retry")
-        for still_owed in (False, True):
-            with self.subTest(still_owed=still_owed):
-                self.trace.clear()
-                fresh = {**first, "rows": first["rows"] if still_owed else [second],
-                         "newest_handle": "3"}
-                result = self.run_follower([
-                    {}, {}, first, claim, self.api.EndpointUnavailable("unknown"),
-                    {}, {}, released, fresh, *([claim, mark] if still_owed else []),
-                    claim, mark, self.ended, self.ended,
-                ])
-                self.assertEqual(result[0], "session-not-current")
-                rings = [t[1].split()[1] for t in self.trace if t[0] == "line"]
-                self.assertEqual(rings, ["r1", "r1", "r2"] if still_owed else ["r1", "r2"])
-                waits = [(i, args.get("after_handle")) for i, (op, *values) in enumerate(self.trace)
-                         if op == "delivery.wait" for args in values]
-                self.assertEqual([handle for _, handle in waits], [None, "2", "2"])
-                claims = [i for i, item in enumerate(self.trace) if item[0] == "delivery.claim"]
-                self.assertTrue(all(index > waits[1][0] for index in claims[1:]))
 
     def test_endpoint_identity_mismatch_retries_without_version_off(self):
         result = self.run_follower([{}, {}, self.ended, self.ended],
