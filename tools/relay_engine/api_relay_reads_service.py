@@ -56,6 +56,7 @@ def _project_envelope(conn, envelope):
         'needs': envelope['needs'],
         'created_at': str(envelope['created_at']),
         'imported': 'true' if envelope['imported'] else 'false',
+        **({'parent_project': envelope['parent_project']} if 'parent_project' in envelope else {}),
     }
 
 
@@ -105,10 +106,11 @@ def read_candidate(conn, relay_id: str, seat_id: str) -> ReadCandidate:
         'needs': needs, 'created_at': created_at,
         'imported': submission_key is None and sender_special != 'system',
     }
+    envelope.update(queries.foreign_parent(conn, relay_id))
     unopened = (queries.unopened_in_lineage(conn, relay_id, seat_id)
                 if needs == 'review' and seat_id in to else [])
     edges = [edge for edge in queries.points_to(conn, relay_id) if edge.kind == 'ref']
-    refs = [queries.RefLine(edge.ordinal, edge.spelling) for edge in edges]
+    refs = queries.ref_lines_for(conn, relay_id)
     ordinals = {edge.id: edge.ordinal for edge in edges}
     with closing(conn.execute(
         'SELECT handle, severity, status, summary, check_edge_id FROM findings'

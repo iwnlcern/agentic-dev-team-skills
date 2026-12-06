@@ -905,17 +905,25 @@ class RouteChanged(Exception):
 
 
 @dataclass(frozen=True)
+class ForeignTarget:
+    project_id: str
+    relay_id: str
+    handle: int
+    opened_at: int | None
+
+
+@dataclass(frozen=True)
 class ProjectChecks:
     project_id: str
     seats: tuple[tuple[str, str, str, SeatRef | header.AddressRefused], ...]
-    replies: Mapping[str, None]
+    replies: Mapping[str, ForeignTarget | None]
     stopped: bool = False
 
 
 def check_project(conn_x: GuardedConnection, project_id: str, reader_project_id: str,
                   seat_id: str, addresses: Sequence[tuple[str, str, str]],
                   spellings: Sequence[str], *, release) -> ProjectChecks:
-    """Prove seats in header order; foreign reply targets are unknown in Task 4."""
+    """Prove seats, then the addressed and released relay targets in this ledger."""
     directory = TableDirectory(conn_x, project_id)
     # Every address here is qualified; only the receiver's project is looked up.
     sender = SeatRef(seat_id, "", "", None, reader_project_id)
@@ -926,7 +934,42 @@ def check_project(conn_x: GuardedConnection, project_id: str, reader_project_id:
         except header.AddressRefused as refused:
             proof = refused
         seats.append((address, field, role, proof))
-    return ProjectChecks(project_id, tuple(seats), dict.fromkeys(spellings))
+    replies = {}
+    for spelling in spellings:
+        if spelling not in replies:
+            replies[spelling] = _foreign_target(conn_x, project_id, reader_project_id,
+                                                seat_id, spelling, release)
+    return ProjectChecks(project_id, tuple(seats), replies)
+
+
+def _foreign_target(conn, project_id, reader_project_id, seat_id, spelling, release):
+    from relay_engine import queries
+
+    value = spelling.partition("@")[0]
+    if value.startswith("#"):
+        predicate, value = "handle = ?", int(value[1:])
+    else:
+        predicate = "id = ?"
+    with closing(conn.execute(
+        "SELECT id, handle, body_sha256 FROM relays WHERE project_id = ? AND " + predicate,
+        (project_id, value),
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        return None
+    relay_id, handle, digest = row
+    reader = queries.ForeignReader(reader_project_id, seat_id)
+    recipient = queries._foreign_recipient(conn, relay_id, reader, digest)
+    if recipient is None:
+        return None
+    role, _, opened_at = recipient
+    target = queries.ForeignReadTarget(relay_id, digest, project_id, reader_project_id,
+                                       seat_id, role)
+    try:
+        queries._check_foreign_release(conn, target, release, in_turn=True)
+    except ValueError:
+        return None
+    return ForeignTarget(project_id, relay_id, handle, opened_at)
 
 
 def admit_in_turn(sender: GuardedConnection, ctx, data,
@@ -995,8 +1038,13 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
     reply_checks = {"foreign": ctx.directory.replies} if _turn else {}
     parent = (_notice_parent if _notice_parent is not None
               else _parent(conn, sender, draft, lines, before_lock=not _system, **reply_checks))
+    foreign_parent = parent if isinstance(parent, ForeignTarget) else None
+    local_parent = parent if foreign_parent is None else None
+    opens_import_bundle = opens_import_bundle and foreign_parent is None
     answers = _answers(conn, sender, draft, lines, parent, before_lock=not _system, **reply_checks)
     targets = _references(conn, ctx, draft, lines, before_lock=not _system)
+    if _turn:
+        _check_finding_refs(draft, lines, targets)
     transitions = _transitions(draft, lines)
     snapshot_plan = _snapshot_plan(draft, lines, targets)
     if not _system and not _turn:
@@ -1014,20 +1062,29 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
                 conn.execute("ROLLBACK")
             return replay
         if _authenticated_implementation_report(conn, checked, sender, draft):
-            _require_report_grant(conn, sender, draft, lines, parent)
+            if foreign_parent is not None:
+                raise errors.error_for("E-PARENT-UNKNOWN", variant="foreign",
+                                       line=lines.of("PARENT"), value=header._display(draft.parent))
+            _require_report_grant(conn, sender, draft, lines, local_parent)
         if opens_import_bundle:
-            parent = _parent(conn, sender, draft, lines, before_lock=False, **reply_checks)
-            _require_unbundled_import(conn, parent, draft, lines)
+            local_parent = _parent(conn, sender, draft, lines, before_lock=False, **reply_checks)
+            _require_unbundled_import(conn, local_parent, draft, lines)
         repository_id = None if _system else _repository(conn, sender, draft, lines)
         _check_findings(conn, sender, transitions)
-        locks = _lock_plan(conn, sender, draft, lines, parent, targets)
+        locks = _lock_plan(conn, sender, draft, lines, local_parent, targets)
         handle, created, relay_id = _identity(conn, sender.project_id, now)
         if opens_import_bundle:
             bundle_id = _bundle(conn, sender, draft.bundle, created, fresh_line=lines.of("BUNDLE"))
-        elif parent is not None:
-            bundle_id = parent[1]
-        else:
+        elif local_parent is not None:
+            bundle_id = local_parent[1]
+        elif draft.bundle is not None:
             bundle_id = _bundle(conn, sender, draft.bundle, created)
+        else:
+            bundle_id = None
+        local_parent_id = None if local_parent is None else local_parent[0]
+        parent_digest_id = foreign_parent.relay_id if foreign_parent is not None else local_parent_id
+        answer_digest_ids = tuple(a.relay_id if isinstance(a, ForeignTarget) else a
+                                  for a in answers)
         git_state_id = _write_git_state(conn, ctx.git_state, created)
         conn.execute(
             "INSERT INTO relays (id, handle, project_id, team_instance_id, bundle_id, kind,"
@@ -1037,9 +1094,9 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (relay_id, handle, sender.project_id, sender.team_instance_id, bundle_id,
              draft.kind, draft.verdict, draft.needs, draft.subject,
-             None if parent is None else parent[0], *party_columns(sender.seat_id),
+             local_parent_id, *party_columns(sender.seat_id),
              sender.role, created, hashlib.sha256(draft.body).hexdigest(),
-             meta_digest(draft, None if parent is None else parent[0], targets, answers,
+             meta_digest(draft, parent_digest_id, targets, answer_digest_ids,
                          repository_id=repository_id),
              len(draft.body),
              draft.header_bytes, git_state_id, repository_id, None if _system else ctx.submission_key,
@@ -1049,11 +1106,13 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
         conn.executemany(
             "INSERT INTO recipients (relay_id, seat_id, special, role) VALUES (?, ?, ?, ?)",
             [(relay_id, *party_columns(seat_id), role) for seat_id, role in local_recipients])
-        if parent is not None:
+        if local_parent_id is not None:
             conn.execute(
                 "INSERT INTO edges (id, from_relay_id, ordinal, kind, target_type, spelling,"
                 " target_relay_id) VALUES (?, ?, 1, 'parent', 'relay', ?, ?)",
-                (new_uuid7(created), relay_id, draft.parent, parent[0]))
+                (new_uuid7(created), relay_id, draft.parent, local_parent_id))
+        if foreign_parent is not None:
+            _write_foreign_edge(conn, relay_id, "parent", 1, foreign_parent, draft.parent)
         edge_ids = _write_references(conn, relay_id, created, targets)
         _write_snapshots(conn, ctx.store, relay_id, created, edge_ids, snapshot_plan)
         conn.executemany("UPDATE snapshots SET locked_by = ?, locked_at = ?"
@@ -1061,10 +1120,14 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
                          [(relay_id, created, h) for h in locks])
         _write_findings(conn, sender, draft, relay_id, bundle_id, edge_ids, created)
         _write_transitions(conn, sender, transitions, relay_id, created)
-        if parent is not None and _notice_parent is None:
-            _write_answered_by(conn, parent[0], sender.seat_id, relay_id)
-        for answered_id in answers:
-            _write_answered_by(conn, answered_id, sender.seat_id, relay_id)
+        if local_parent_id is not None and _notice_parent is None:
+            _write_answered_by(conn, local_parent_id, sender.seat_id, relay_id)
+        for ordinal, answer in enumerate(answers, 1):
+            if isinstance(answer, ForeignTarget):
+                _write_foreign_edge(conn, relay_id, "answers", ordinal, answer,
+                                    draft.answers[ordinal - 1])
+            else:
+                _write_answered_by(conn, answer, sender.seat_id, relay_id)
         # an admission is the sender's activity (PR-3 fold R6), committed with it;
         # a special (operator, system) is not a seat and records none, as in note_activity
         if sender.seat_id not in schema.SPECIALS:
@@ -1218,6 +1281,8 @@ def _find_relay(conn, project_id, spelling, *, before_lock: bool):
 
 def _local_reply_target(conn, sender, spelling, code, params, *, before_lock: bool, foreign=()):
     if spelling in foreign:
+        if (target := foreign[spelling]) is not None:
+            return target
         raise errors.error_for(code, variant="foreign", **params)
     target, qualified, project = spelling.partition("@")
     if qualified:
@@ -1230,26 +1295,42 @@ def _local_reply_target(conn, sender, spelling, code, params, *, before_lock: bo
 
 
 def _answers(conn, sender, draft, lines, parent, *, before_lock: bool,
-             foreign=()) -> tuple[str, ...]:
+             foreign=()) -> tuple[str | ForeignTarget, ...]:
     """Resolve addressed, opened and distinct answers before taking the write lock."""
     resolved = []
+
+    def key(value):
+        if isinstance(value, ForeignTarget):
+            return (value.project_id, value.relay_id)
+        return (sender.project_id, value)
+
+    seen = (set() if parent is None else
+            {key(parent if isinstance(parent, ForeignTarget) else parent[0])})
     for index, spelling in enumerate(draft.answers):
         params = {"line": lines.of("ANSWERS", index), "value": header._display(spelling)}
         row = _local_reply_target(conn, sender, spelling, "E-ANSWERS-UNKNOWN", params,
                                   before_lock=before_lock, foreign=foreign)
         if row is None:
             raise errors.error_for("E-ANSWERS-UNKNOWN", **params)
-        with _busy_answer() if before_lock else nullcontext():
-            recipient = conn.execute(
-                "SELECT opened_at FROM recipients WHERE relay_id = ? AND " + party_sql() + " = ?",
-                (row[0], sender.seat_id)).fetchone()
-        if recipient is None:
-            raise errors.error_for("E-ANSWERS-NOT-ADDRESSED", **params)
-        if recipient[0] is None and sender.seat_id != OPERATOR_SEAT_ID:
-            raise errors.error_for("E-ANSWERS-UNOPENED", **params)
-        if (parent is not None and row[0] == parent[0]) or row[0] in resolved:
+        if isinstance(row, ForeignTarget):
+            answer = row
+            if answer.opened_at is None:
+                raise errors.error_for("E-ANSWERS-UNOPENED", **params)
+        else:
+            answer = row[0]
+            with _busy_answer() if before_lock else nullcontext():
+                recipient = conn.execute(
+                    "SELECT opened_at FROM recipients WHERE relay_id = ? AND " + party_sql() + " = ?",
+                    (answer, sender.seat_id)).fetchone()
+            if recipient is None:
+                raise errors.error_for("E-ANSWERS-NOT-ADDRESSED", **params)
+            if recipient[0] is None and sender.seat_id != OPERATOR_SEAT_ID:
+                raise errors.error_for("E-ANSWERS-UNOPENED", **params)
+        canonical = key(answer)
+        if canonical in seen:
             raise errors.error_for("E-ANSWERS-REPEATED", **params)
-        resolved.append(row[0])
+        seen.add(canonical)
+        resolved.append(answer)
     return tuple(resolved)
 
 
@@ -1262,6 +1343,8 @@ def _parent(conn, sender, draft, lines, *, before_lock: bool, foreign=()):
                               before_lock=before_lock, foreign=foreign)
     if row is None:
         raise errors.error_for("E-PARENT-UNKNOWN", **params)
+    if isinstance(row, ForeignTarget):
+        return row
     with _busy_answer() if before_lock else nullcontext():
         member = conn.execute(
             "SELECT 1 FROM relays WHERE id = ? AND " + party_sql("sender_") + " = ?"
@@ -1351,17 +1434,42 @@ def _references(conn, ctx, draft, lines, *, before_lock: bool):
     return targets
 
 
+def _check_finding_refs(draft, lines, targets):
+    # Findings store local edge IDs. A foreign check must not be lost as NULL.
+    for index, finding in enumerate(draft.findings):
+        cited = finding.check_index
+        if cited is not None:
+            text, target = targets[cited - 1]
+            if "_foreign" in target:
+                raise errors.error_for("E-FINDING-NO-CHECK", variant="foreign",
+                                       line=lines.of("FINDING", index), cited=str(cited),
+                                       value=header._display(text))
+
+
 def _resolve(conn, ctx, spec, *, keep=0, before_lock: bool):
     if spec.kind == "relay":
         handle, _, project = spec.relay.partition("@")
         project_id = ctx.sender.project_id
         if project:
+            if isinstance(ctx.directory, TransferDirectory) and spec.relay in ctx.directory.replies:
+                target = ctx.directory.replies[spec.relay]
+                if target is not None:
+                    return {"target_type": "relay", "target_relay_id": target.relay_id,
+                            "_foreign": target}
+                raise errors.error_for("E-REF-UNRESOLVED", variant="foreign",
+                                       value=header._display(spec.text))
             with _busy_answer() if before_lock else nullcontext():
                 named = conn.execute("SELECT id FROM projects WHERE name = ?", (project,)).fetchone()
-            if named is None:
+            if ctx.sender_check is not None or isinstance(ctx.directory, TransferDirectory):
+                if named is None or named[0] != project_id:
+                    raise errors.error_for("E-REF-UNRESOLVED", variant="foreign",
+                                           value=header._display(spec.text))
+            elif named is None:
+                # Preserve the legacy shared-ledger lookup outside served admission.
                 raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
                                        reason="no project %s" % header._display(project, 40))
-            project_id = named[0]
+            else:
+                project_id = named[0]
         row = _find_relay(conn, project_id, handle, before_lock=before_lock)
         if row is None:
             raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
@@ -1406,9 +1514,21 @@ _EDGE_COLUMNS = ("target_type", "target_relay_id", "target_repository_name",
                  "digest_at_submit")
 
 
+def _write_foreign_edge(conn, relay_id, kind, ordinal, target, spelling):
+    conn.execute(
+        "INSERT INTO foreign_edges (relay_id, kind, ordinal, source_project_id,"
+        " target_relay_id, target_handle, spelling) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (relay_id, kind, ordinal, target.project_id, target.relay_id, target.handle, spelling),
+    ).close()
+
+
 def _write_references(conn, relay_id, created, targets):
     edge_ids = []
     for ordinal, (spelling, target) in enumerate(targets, start=1):
+        if (foreign := target.get("_foreign")) is not None:
+            _write_foreign_edge(conn, relay_id, "ref", ordinal, foreign, spelling)
+            edge_ids.append(None)
+            continue
         edge_id = new_uuid7(created)
         conn.execute(
             "INSERT INTO edges (id, from_relay_id, ordinal, kind, spelling, %s)"

@@ -1,4 +1,5 @@
 """Cross-project read contracts, using only isolated writer fixtures."""
+import base64
 from contextlib import closing
 from dataclasses import replace
 import sqlite3
@@ -6,14 +7,33 @@ import unittest
 from unittest import mock
 from uuid import UUID
 
-from relay_engine import api_keys, api_protocol, api_sessions, api_wire, api_writer
+from relay_engine import api_keys, api_protocol, api_sessions, api_submit, api_wire, api_writer
 from relay_engine import queries, store_layout, xproject
+from relay_engine import api_relay_reads_service as reads
 from relay_engine.api_relay_reads_service import RelayReadsService
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
+from relay_engine.tests.test_submit import draft
 
 
 P, Q = admission.P, admission.Q
+
+
+def remote_binding(fixture, clock, host_session):
+    def provision(conn):
+        conn.execute("UPDATE seats SET state='vacant' WHERE id=?", (Q,)).close()
+        return api_writer.JobOutcome(True, api_keys.issue_occupant_key(conn, Q, clock()))
+
+    writer = fixture.writer
+    key_id, secret = writer.submit(Q, Job(provision, frozenset({writer.ledger_file(Q)}))).value
+    with closing(store_layout.open_catalogue(fixture.root)) as catalogue, catalogue:
+        store_layout.add_key_route(catalogue, key_id, Q, clock())
+    sessions = api_sessions.SessionService(writer, clock)
+    result = sessions.run('session.sign-in', dict(
+        key_id=key_id, key_secret=secret, host='codex', host_session_id=host_session,
+        operation_key=host_session), None)
+    fixture.assertIsInstance(result, api_protocol.SessionOutcome)
+    return result.binding
 
 
 class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
@@ -182,20 +202,7 @@ class ForeignInboxTests(admission._SubmitServiceFixture, unittest.TestCase):
         return relay
 
     def binding(self):
-        def provision(conn):
-            conn.execute("UPDATE seats SET state='vacant' WHERE id=?", (Q,)).close()
-            return api_writer.JobOutcome(True, api_keys.issue_occupant_key(conn, Q, 20000))
-
-        key_id, secret = self.writer.submit(
-            Q, Job(provision, frozenset({self.writer.ledger_file(Q)}))).value
-        with closing(store_layout.open_catalogue(self.root)) as catalogue, catalogue:
-            store_layout.add_key_route(catalogue, key_id, Q, 20000)
-        sessions = api_sessions.SessionService(self.writer, lambda: 21000)
-        response = sessions.run('session.sign-in', dict(
-            key_id=key_id, key_secret=secret, host='codex', host_session_id='remote',
-            operation_key='fixture-session'), None)
-        self.assertIsInstance(response, api_protocol.SessionOutcome)
-        return response.binding
+        return remote_binding(self, lambda: 21000, 'remote')
 
     def listing(self, binding, *, limit=2, **kwargs):
         return RelayReadsService(self.context).inbox_foreign(dict(limit=str(limit), **kwargs), binding)
@@ -239,6 +246,99 @@ class ForeignInboxTests(admission._SubmitServiceFixture, unittest.TestCase):
         self.write(insert)
         self.catalogue_rows(insert=ids)
         return ids
+
+    def reply_setup(self):
+        target = self.first_relay()
+        handle = self.durable('SELECT handle FROM relays WHERE id=?', (target,))[0][0]
+        binding = self.binding()
+        return target, handle, '#' + str(handle) + '@project', binding
+
+    def reply(self, binding, key, **fields):
+        payload = draft(to='platform.planner@project', **fields)
+        outcome = api_submit.SubmitService(self.context).run({
+            'draft_base64': base64.b64encode(payload).decode(), 'submission_key': key,
+        }, binding)
+        self.assertNotIsInstance(outcome, api_protocol.ComponentRefusal, outcome)
+        return outcome['relay_id']
+
+    def allow_reply(self):
+        def allow(conn):
+            conn.execute(
+                "INSERT INTO cross_project_allows(receiver_project_id,revision,granted_at,granted_by)"
+                " VALUES (?,1,1,'operator')", (P,)).close()
+            return api_writer.JobOutcome(True, None)
+
+        self.assertTrue(self.writer.submit(Q, Job(
+            allow, frozenset({self.writer.ledger_file(Q)}))).commit)
+
+    def read_reply_foreign(self, relay):
+        return self.writer.submit_transfer(api_writer.TransferJob(
+            Q, lambda turn: api_writer.JobOutcome(True, queries.foreign_read(
+                turn, relay, queries.ForeignReader(P, 'planner'), 31000,
+                release=xproject.release)))).value
+
+    def test_reply_envelope_parent(self):
+        target, handle, spelling, binding = self.reply_setup()
+        self.allow_reply()
+        reply = self.reply(binding, 'parent', parent=spelling)
+        with closing(store_layout.open_ledger(self.root, Q)) as conn:
+            local = queries.read(conn, reply, Q, 30000)
+            candidate = reads.read_candidate(conn, reply, Q)
+            self.assertEqual(candidate.result['envelope']['parent_project'], 'project')
+        remote = self.read_reply_foreign(reply)
+        for result in (local, remote):
+            self.assertEqual({key: result.envelope[key]
+                              for key in ('parent', 'parent_id', 'parent_project')},
+                             dict(parent=handle, parent_id=target, parent_project='project'))
+
+    def test_listing_answered_after_reply(self):
+        target, _, spelling, binding = self.reply_setup()
+        row, = self.listing(binding)['rows']
+        self.assertEqual((row['relay_id'], row['state']), (target, 'unanswered'))
+        self.reply(binding, 'listing-reply', parent=spelling)
+        row, = self.listing(binding)['rows']
+        self.assertEqual((row['relay_id'], row['state']), (target, 'answered'))
+
+    def test_foreign_ref_read_lines(self):
+        _, _, spelling, binding = self.reply_setup()
+        self.allow_reply()
+        earlier = self.reply(binding, 'earlier')
+        refs = (earlier, spelling, '#1@receiver')
+        reply = self.reply(binding, 'mixed-ref', refs=refs)
+        expected = [dict(ordinal=str(i), spelling=value)
+                    for i, value in enumerate(refs, 1)]
+        remote = self.read_reply_foreign(reply)
+        with closing(store_layout.open_ledger(self.root, Q)) as conn:
+            local = queries.read(conn, reply, Q, 32000)
+            candidate = reads.read_candidate(conn, reply, Q)
+            reads.check_candidate(self.registry, candidate)
+            self.assertEqual(candidate.result['refs'], expected)
+            for result in (local, remote):
+                self.assertEqual(result.refs, tuple(queries.RefLine(i, value)
+                                                    for i, value in enumerate(refs, 1)))
+                wire = reads.project_read(conn, reply, replace(result, envelope=local.envelope))
+                self.assertEqual(wire['refs'], expected)
+                self.assertEqual(reads.answer_size(wire, 0),
+                                 reads.answer_size(candidate.result, candidate.body_bytes))
+
+    def test_foreign_ref_never_answers(self):
+        for i, control in enumerate(('parent', 'answers')):
+            with self.subTest(control=control):
+                if i:
+                    self.doCleanups()
+                    self.setUp()
+                target, _, spelling, binding = self.reply_setup()
+                self.reply(binding, 'ref-only', refs=(spelling,))
+                self.assertEqual(self.durable('SELECT opened_at FROM xproject_recipients'
+                                              ' WHERE relay_id=?', (target,)), [(None,)])
+                row, = self.listing(binding)['rows']
+                self.assertEqual(row['state'], 'unanswered')
+                if control == 'answers':
+                    ForeignReadTests.read(self, target)
+                self.reply(binding, 'reply-control',
+                           **{control: spelling if control == 'parent' else (spelling,)})
+                row, = self.listing(binding)['rows']
+                self.assertEqual(row['state'], 'answered')
 
     def test_listing_confirmed_only(self):
         relay = self.first_relay()

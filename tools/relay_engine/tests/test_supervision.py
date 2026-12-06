@@ -79,7 +79,8 @@ class SupervisorTests(unittest.TestCase):
         entered = Event()
 
         def tick(stop, _):
-            entered.set()
+            if current_thread().name == 'queue_reconcile':
+                entered.set()
             return stop.wait(3)
 
         stopped = self.make_supervisor(tick)
@@ -181,7 +182,12 @@ class SupervisorTests(unittest.TestCase):
         class SimulatedJoin(self.real_thread):
             def __init__(thread, **kwargs):
                 super().__init__(**kwargs)
-                threads.append(thread)
+                if thread.name in entered:
+                    threads.append(thread)
+
+            def start(thread):
+                if thread.name in entered:
+                    super().start()
 
             def join(thread, timeout=None):
                 case.assertTrue(all(flag.is_set() for flag in flags.values()))
@@ -240,12 +246,15 @@ class SupervisorTests(unittest.TestCase):
 
     def test_start_sets_row_dependencies_before_threads(self):
         seen = []
-        queue, alarm = object(), lambda *_: []
+        queue = SimpleNamespace(run=lambda *_: {}, clear_condition=lambda *_: None,
+                                open_condition_items=lambda *_: ())
+        alarm = lambda *_: []
         original = self.module.threading.Thread.start
 
         def immediate(thread):
             original(thread)
-            thread.target()
+            if thread.name == 'queue_reconcile':
+                thread.target()
 
         def tick(_flag, _seconds):
             seen.append((self.supervisor._queue, self.supervisor._alarm_argv))

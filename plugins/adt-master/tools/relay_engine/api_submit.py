@@ -2,12 +2,13 @@
 import base64
 from collections.abc import Callable, Mapping
 from contextlib import closing
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 import re
 import sqlite3
 from typing import Literal
 
-from relay_engine import addresses, approvals, errors, header, slips, store_layout, store_steps, submit
+from relay_engine import addresses, approvals, errors, header, refs, slips, store_layout, store_steps, submit
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding, seat_address
 from relay_engine.api_writer import JobOutcome, ReceiverRequired, StorePort, TransferJob, WriterUnavailable
@@ -20,7 +21,7 @@ class ServiceContext:
     port: StorePort
     clock: Callable[[], int]
     store_root: str
-    delivery_store_id: str | None = field(default=None, kw_only=True)
+    delivery_store_id: str | None = dataclass_field(default=None, kw_only=True)
 
     def submit_context(self, conn: sqlite3.Connection, project_id: str,
                        sender: SeatRef, submission_key: str, *,
@@ -154,7 +155,15 @@ def _classify(port, sender, data):
             name = addresses.parse_address(address).project
             if name:
                 by_name.setdefault(name, ([], []))[0].append((address, field, role))
-    for spelling in (draft.parent, *draft.answers):
+    relay_refs = []
+    for spelling in draft.refs:
+        try:
+            reference = refs.parse_ref(spelling)
+        except errors.EngineError:
+            continue  # Admission owns REF spelling errors and their order.
+        if reference.kind == 'relay':
+            relay_refs.append(spelling)
+    for spelling in (draft.parent, *draft.answers, *relay_refs):
         if spelling and (name := spelling.partition('@')[2]):
             by_name.setdefault(name, ([], []))[1].append(spelling)
     if not by_name:
