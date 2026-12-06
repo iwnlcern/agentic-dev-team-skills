@@ -3,9 +3,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -74,13 +76,6 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
             self.assertTrue(catalogue.with_name(catalogue.name + suffix).exists())
         guard, arm = service._guard, service._owned_arm
         observe = guard.runtime_members
-        checked = []
-
-        def members(armed, project, *, phase):
-            result = observe(armed, project, phase=phase)
-            if phase == 'initial' and project != P:
-                checked.append((project, result))
-            return result
 
         self.assertTrue(hasattr(guard, 'runtime_create'), 'guard runtime_create is missing')
         make = guard.runtime_create
@@ -88,15 +83,15 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
 
         def materialize(armed, project, connection):
             result = make(armed, project, connection)
+            self.assertEqual(result, observe(arm, project, phase='initial'))
             created.append((project, result))
             return result
 
-        with mock.patch.object(guard, 'runtime_members', side_effect=members), \
-             mock.patch.object(guard, 'runtime_create', side_effect=materialize):
+        with mock.patch.object(guard, 'runtime_create', side_effect=materialize):
             answer = self.create(writer)
         self.assert_answer(answer, answer.project_id, 'created', 'served')
         self.assertEqual(len(created), 1)
-        self.assertIn(created[0], checked)
+        self.assertEqual(created[0][0], answer.project_id)
         self.assertEqual(created[0][1], observe(arm, answer.project_id, phase='connected'))
         self.assert_job_admitted(writer, answer.project_id, root=root)
 
@@ -277,6 +272,236 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                 writer._submit_created(api_writer.DeclaredJob(shape, body))
         body.assert_not_called()
         self.assertFalse(store_layout.ledger_path(self.root, other).exists())
+
+    def test_created_turn_admission_guarded(self):
+        root, service = self.guarded_service()
+        writer, other = service.writer, writer_tests.Q
+        declared = store_steps.Declared
+        existing = store_layout.ledger_path(root, P)
+        before = existing.stat()
+        body = mock.Mock(side_effect=AssertionError('refused job ran'))
+        for shape in (declared('read', {P: 'created'}),
+                      declared('written', {other: 'created'}),
+                      declared('read', {other: 'created', P: 'written'}),
+                      declared('read', {other: 'created', P: 'created'})):
+            with self.subTest(shape=shape), self.assertRaises(api_writer.UndeclaredFile):
+                writer._submit_created(api_writer.DeclaredJob(shape, body))
+        after = existing.stat()
+        self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+        with closing(store_layout.open_catalogue(root)) as conn, conn:
+            store_layout.reserve_project(conn, other, NAME, NOW)
+            store_layout.activate_project(conn, other)
+        with self.assertRaises(store_layout.LayoutFault) as fault:
+            writer._submit_created(api_writer.DeclaredJob(declared('read', {other: 'created'}), body))
+        self.assertEqual(fault.exception.cause, 'member-unproved')
+        body.assert_not_called()
+        self.assertFalse(store_layout.ledger_path(root, other).exists())
+
+    def test_request_project_create_timeout_then_completes_guarded(self):
+        root, service = self.guarded_service()
+        writer = service.writer
+        enter, release, delivered = (threading.Event() for _ in range(3))
+        real_create, real_join = store_create.create_project, writer.join_project
+        real_publish = api_writer._CreateReply.publish
+        finished = []
+        tickets = []
+
+        def gate(*args, **kwargs):
+            enter.set()
+            self.assertTrue(release.wait(5), 'creation gate did not release')
+            return real_create(*args, **kwargs)
+
+        def join(project):
+            ticket = real_join(project)
+            tickets.append((project, ticket))
+            return ticket
+
+        def publish(reply, **kwargs):
+            real_publish(reply, **kwargs)
+            if kwargs.get('answer') is not None or kwargs.get('error') is not None:
+                finished.append(reply)
+                delivered.set()
+
+        with mock.patch.object(store_create, 'create_project', side_effect=gate), \
+             mock.patch.object(writer, 'join_project', side_effect=join), \
+             mock.patch.object(api_writer._CreateReply, 'publish', autospec=True, side_effect=publish), \
+             mock.patch.object(api_writer, 'CREATE_WAIT_S', 0.25):
+            try:
+                self.assert_answer(self.create(writer), None, None, 'timeout')
+                self.assertTrue(enter.is_set())
+                self.assertEqual(tickets, [])
+            finally:
+                release.set()
+            self.assertTrue(delivered.wait(5), 'creation did not finish')
+            self.assertEqual(len(tickets), 1)
+            project, ticket = tickets[0]
+            self.assertEqual(ticket.wait(time.monotonic() + 5).state, 'served')
+            self.assert_job_admitted(writer, project, root=root)
+            self.assertIsNone(finished[0].creation, 'receipt accepted a late creation')
+            self.assertIsNone(finished[0].answer, 'receipt accepted a late answer')
+            self.assertIsNone(finished[0].error)
+
+    def test_request_project_create_same_name_ordered_guarded(self):
+        _, service = self.guarded_service()
+        writer = service.writer
+        first_running, release, second_waiting = (threading.Event() for _ in range(3))
+        real_create, real_wait = store_create.create_project, api_writer._CreateReply.wait
+        second_ident = []
+        started = []
+
+        def gate(*args, **kwargs):
+            started.append(args[1])
+            if not first_running.is_set():
+                first_running.set()
+                self.assertTrue(release.wait(5), 'first creation did not receive release')
+            return real_create(*args, **kwargs)
+
+        def second():
+            second_ident.append(threading.get_ident())
+            return self.create(writer)
+
+        def wait(reply):
+            if second_ident and threading.get_ident() == second_ident[0]:
+                second_waiting.set()
+            return real_wait(reply)
+
+        with mock.patch.object(store_create, 'create_project', side_effect=gate), \
+             mock.patch.object(api_writer._CreateReply, 'wait', autospec=True, side_effect=wait), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.create, writer)
+            try:
+                self.assertTrue(first_running.wait(5))
+                jobs, _ = writer._creation_lane
+                later = pool.submit(second)
+                self.assertTrue(second_waiting.wait(5))
+                self.assertEqual(jobs.qsize(), 1, 'second request did not queue on the first lane')
+                self.assertEqual(started, [NAME])
+            finally:
+                release.set()
+            initial = first.result(5)
+            self.assert_answer(initial, initial.project_id, 'created', 'served')
+            self.assert_answer(later.result(5), initial.project_id, 'active', 'served')
+        self.assertEqual(tuple(self.route(writer, NAME)), (initial.project_id, 'active'))
+
+    def test_request_project_create_queued_at_close_answers_stopped(self):
+        second_name = NAME + '-queued'
+        real_create, real_wait = store_create.create_project, api_writer._CreateReply.wait
+        for admitted in (False, True):
+            with self.subTest(admitted_before_close=admitted):
+                root, service = self.guarded_service()
+                writer = service.writer
+                entered, release, posted, second_entered, second_release = (
+                    threading.Event() for _ in range(5))
+                second_ident = []
+
+                def gate(turns, name, **kwargs):
+                    if name == NAME:
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                    elif name == second_name:
+                        second_entered.set()
+                        self.assertTrue(second_release.wait(5))
+                    return real_create(turns, name, **kwargs)
+
+                def second():
+                    second_ident.append(threading.get_ident())
+                    return self.create(writer, second_name)
+
+                def wait(reply):
+                    if second_ident and threading.get_ident() == second_ident[0]:
+                        posted.set()
+                    return real_wait(reply)
+
+                with mock.patch.object(store_create, 'create_project', side_effect=gate), \
+                     mock.patch.object(api_writer._CreateReply, 'wait', autospec=True, side_effect=wait), \
+                     ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(self.create, writer)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        later = pool.submit(second)
+                        self.assertTrue(posted.wait(5))
+                        self.assertEqual(writer._creation_lane[0].qsize(), 1)
+                        if admitted:
+                            release.set()
+                            self.assertTrue(second_entered.wait(5))
+                        with writer._lock:
+                            writer._request_close()
+                    finally:
+                        release.set()
+                        second_release.set()
+                    self.assert_answer(later.result(5), None, None, 'stopped')
+                    first.result(5)
+                    self.assertEqual(second_entered.is_set(), admitted)
+                writer.close()
+                with closing(store_layout._immutable_incumbent_read(
+                        store_layout.catalogue_path(root))) as cat:
+                    self.assertIsNone(cat.execute(
+                        'SELECT project_id FROM project_routes WHERE name=?', (second_name,)).fetchone())
+                service.stop()
+
+    def test_request_project_create_commit_unknown_answers_indeterminate(self):
+        _, service = self.guarded_service()
+        writer = service.writer
+        self.addCleanup(writer.bind_service_owner, writer._holder, writer._epoch)
+        writer.bind_service_owner(writer._holder, SimpleNamespace(attempt=None, admission_closed=False))
+        submit_created = writer._submit_created
+        observed = []
+
+        def submit_with_deferred_violation(job):
+            project, = job.declared.ledgers
+
+            def insert(conns):
+                outcome = job.run(conns)
+                ledger = conns[project]
+                ledger.execute('CREATE TABLE commit_parent (id INTEGER PRIMARY KEY)').close()
+                ledger.execute(
+                    'CREATE TABLE commit_child (parent INTEGER REFERENCES commit_parent(id) '
+                    'DEFERRABLE INITIALLY DEFERRED)').close()
+                ledger.execute('INSERT INTO commit_child VALUES (42)').close()
+                return outcome
+
+            outcome = submit_created(api_writer.DeclaredJob(job.declared, insert))
+            observed.append(outcome)
+            return outcome
+
+        with mock.patch.object(writer, '_submit_created', side_effect=submit_with_deferred_violation), \
+             mock.patch.object(writer, 'join_project', wraps=writer.join_project) as join:
+            answer = self.create(writer)
+            join.assert_not_called()
+        project, state = tuple(self.route(writer, NAME))
+        self.assertEqual(state, 'creating')
+        self.assert_answer(answer, project, 'created', 'indeterminate')
+        outcome, = observed
+        self.assertEqual(outcome, api_writer.JobOutcome(False, outcome.value, True, 'commit_unknown'))
+        self.assertIsInstance(outcome.value, sqlite3.IntegrityError)
+        self.assertEqual(outcome.value.sqlite_errorname, 'SQLITE_CONSTRAINT_FOREIGNKEY')
+
+    def test_created_turn_catalogue_is_read_only(self):
+        root, service = self.guarded_service()
+        writer, project = service.writer, writer_tests.Q
+        catalogue = store_layout.catalogue_path(root)
+        with closing(store_layout.open_catalogue(root)) as conn, conn:
+            store_layout.reserve_project(conn, project, NAME, NOW)
+        before = catalogue.read_bytes()
+        attempted = threading.Event()
+
+        def body(conns):
+            conns[project].execute('INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)',
+                                   (project, NAME, NOW)).close()
+            attempted.set()
+            conns['catalogue'].execute('UPDATE project_routes SET name=? WHERE project_id=?',
+                                       (NAME + '-changed', project)).close()
+            return api_writer.JobOutcome(True, None)
+
+        with self.assertRaisesRegex(sqlite3.OperationalError, 'readonly'):
+            writer._submit_created(api_writer.DeclaredJob(
+                store_steps.Declared('read', {project: 'created'}), body))
+        self.assertTrue(attempted.is_set())
+        with closing(store_layout._immutable_incumbent_read(
+                store_layout.ledger_path(root, project))) as ledger:
+            self.assertEqual(ledger.execute('SELECT id FROM projects').fetchall(), [])
+        self.assertEqual(catalogue.read_bytes(), before)
+        self.assertEqual(tuple(self.route(writer, NAME)), (project, 'creating'))
 
     def test_request_project_create_serves(self):
         root, service = self.guarded_service()
