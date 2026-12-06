@@ -56,6 +56,12 @@ def local_midnight_ms(text: str) -> int:
     return int(midnight.timestamp()) * 1000
 
 
+def _status_command(args):
+    from relay_engine.lifecycle_cli import run_status
+
+    return run_status(args.store_root, as_json=args.json)
+
+
 def _parser(groups):
     parser = argparse.ArgumentParser(prog='adt')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -64,6 +70,10 @@ def _parser(groups):
     serve.add_argument('--store-root', required=True)
     serve.add_argument('--bridge-port', type=_bridge_port)
     serve.add_argument('--terminal-notifier', metavar='PATH')
+    status = engine.add_parser('status')
+    status.add_argument('--store-root', metavar='PATH')
+    status.add_argument('--json', action='store_true')
+    status.set_defaults(handler=_status_command)
     submit = commands.add_parser('submit')
     submit.add_argument('draft')
     submit.add_argument('--submission-key')
@@ -352,9 +362,27 @@ def read_draft(path):
 def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
          resolver: WindowResolver | None = None, queue_notifier: NotifierFactory | None = None,
          stop_report=None, installed_serve_process: bool = False) -> int:
-    retry = {}
     try:
         args = _parser(groups).parse_args(list(argv))
+    except SystemExit as error:
+        return int(error.code)
+    except Exception as error:
+        return _unexpected_error(error)
+    if getattr(args, 'handler', None) is _status_command:
+        # Status translates only its approved local refusals, not observer defects.
+        return _status_command(args)
+    return _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_process)
+
+
+def _unexpected_error(error):
+    strings.report_diagnostic(error)
+    strings.emit('stderr', 'unexpected-error')
+    return 1
+
+
+def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_process):
+    retry = {}
+    try:
         if hasattr(args, 'handler'):
             return args.handler(args)
         if args.command == 'engine':
@@ -441,6 +469,4 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
     except SystemExit as error:
         return int(error.code)
     except Exception as error:
-        strings.report_diagnostic(error)
-        strings.emit('stderr', 'unexpected-error')
-        return 1
+        return _unexpected_error(error)

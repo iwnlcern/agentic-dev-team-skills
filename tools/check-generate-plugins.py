@@ -195,6 +195,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/lifecycle_lock.py",
     "relay_engine/lifecycle_outbox.py",
     "relay_engine/lifecycle_paths.py",
+    "relay_engine/lifecycle_cli.py",
     "relay_engine/lifecycle_state.py",
     "relay_engine/migrate.py",
     "relay_engine/operator_check_install.py",
