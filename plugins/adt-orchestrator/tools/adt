@@ -21,6 +21,7 @@ import uuid
 from relay_engine import lifecycle_paths, store_layout, strings
 from relay_engine.adt_cli import CommandGroup, _bridge_port, main
 from relay_engine.api_client import ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal, read_ready_file
+from relay_engine.api_service import _poll_ready
 from relay_engine.api_operator_bridge import _private_launch_file, _read_launch_url
 from relay_engine.operator_queue.notifier import DeliveryCancelled, KnownNotifierFailure, NotifierIssueUnavailable
 
@@ -201,7 +202,7 @@ def _custody_loop(gate, channel, epoch, terminal_notifier, identity):
     last_number = 0
 
     def watch_gate():
-        select.select([gate], [], [])
+        _poll_ready(gate, select.POLLIN, None)
         cancelled.set()
 
     def run(exact_ticket, argv):
@@ -311,7 +312,7 @@ class _NotifierCustodian:
                     if left <= 0:
                         break
                     try:
-                        readable, _, _ = select.select([sock], [], [], min(0.05, left))
+                        readable = _poll_ready(sock, select.POLLIN, min(0.05, left))
                     except InterruptedError:
                         continue
                     if stopping() or time.monotonic() >= deadline:
@@ -830,4 +831,5 @@ if __name__ == '__main__':
                                                SIGN_IN_GROUP, CONNECT_GROUP,
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service)),
-                          queue_notifier=_queue_notifier, stop_report=_report_incomplete_stop, resolver=adapter_resolver))
+                          queue_notifier=_queue_notifier, stop_report=_report_incomplete_stop,
+                          resolver=adapter_resolver, installed_serve_process=True))

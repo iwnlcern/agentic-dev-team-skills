@@ -80,6 +80,8 @@ INVENTORY = {
     "adt-inbox-row-hidden": ("#{handle} {relay_id} {state} {needs} {sender} {stamp} "
                              "(subject not shown: over 16,384 characters or holding a character v3 cannot send)"),
     "adt-ready": "{path}",
+    "serve-open-file-soft-limit": "adt engine serve: open-file soft limit {limit}",
+    "serve-open-file-raise-failed": "adt engine serve: open-file limit raise failed",
     "serve-no-folder": "adt engine serve: no store at {path}: there is no folder there",
     "serve-no-catalogue": "adt engine serve: no store at {path}: the folder has no store catalogue",
     "serve-store-unreadable": "adt engine serve: the store at {path} cannot be opened ({cause})",
@@ -388,6 +390,7 @@ _VALIDATORS.update({
     ("adt-local-refusal", "result"): _is_machine_result,
     ("adt-unknown-outcome", "result"): _is_machine_result,
     ("adt-ready", "path"): _is_show_absolute,
+    ("serve-open-file-soft-limit", "limit"): lambda value: _is_count(value) or type(value) is int and value == -1,
     ("serve-no-folder", "path"): _is_show_path_or_rejected,
     ("serve-no-catalogue", "path"): _is_show_path_or_rejected,
     ("serve-store-unreadable", "path"): _is_show_path_or_rejected,

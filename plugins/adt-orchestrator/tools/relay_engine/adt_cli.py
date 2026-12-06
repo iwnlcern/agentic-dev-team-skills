@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import resource
 import sys
 import time
 import tempfile
@@ -305,9 +306,41 @@ def _private_store_channels():
     return channels
 
 
+def _darwin_open_file_ceiling():
+    import ctypes
+
+    query = ctypes.CDLL(None, use_errno=True).sysctlbyname
+    query.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                      ctypes.c_void_p, ctypes.c_size_t)
+    query.restype = ctypes.c_int
+    value = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    if query(b'kern.maxfilesperproc', ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
+        raise OSError(ctypes.get_errno(), 'could not read Darwin open-file ceiling')
+    if size.value != ctypes.sizeof(value) or value.value <= 0:
+        raise ValueError('invalid Darwin open-file ceiling')
+    return value.value
+
+
+def _raise_serve_open_file_limit():
+    limit = resource.RLIMIT_NOFILE
+    soft, hard = resource.getrlimit(limit)
+    failed = False
+    try:
+        target = hard
+        if sys.platform == 'darwin':
+            ceiling = _darwin_open_file_ceiling()
+            target = ceiling if hard == resource.RLIM_INFINITY else min(hard, ceiling)
+        if soft != resource.RLIM_INFINITY and (target == resource.RLIM_INFINITY or target > soft):
+            resource.setrlimit(limit, (target, hard))
+    except (OSError, ValueError):
+        failed = True
+    return resource.getrlimit(limit)[0], failed
+
+
 def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
          resolver: WindowResolver | None = None, queue_notifier: NotifierFactory | None = None,
-         stop_report=None) -> int:
+         stop_report=None, installed_serve_process: bool = False) -> int:
     retry = {}
     try:
         args = _parser(groups).parse_args(list(argv))
@@ -323,6 +356,7 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
             setup = None
             if use_notifier and queue_notifier is not None:
                 setup = lambda service: queue_notifier(args.terminal_notifier, service)
+            limits = _raise_serve_open_file_limit() if installed_serve_process else None
             service = api_service.ApiService(args.store_root,
                                              clock=lambda: time.time_ns() // 1000000,
                                              bridge_port=args.bridge_port, stop_report=stop_report,
@@ -337,6 +371,11 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
                 except (api_service.ServiceStartRefused, store_layout.LayoutFault, version.FingerprintError) as error:
                     return _serve_refusal(error, args.store_root)
                 if path is not None and not service.is_stopping():
+                    if limits is not None:
+                        limit, failed = limits
+                        strings.emit('stderr', 'serve-open-file-soft-limit', limit=limit)
+                        if failed:
+                            strings.emit('stderr', 'serve-open-file-raise-failed')
                     strings.emit('stdout', 'adt-ready', path=path)
                     service.serve_forever()
                 return 0

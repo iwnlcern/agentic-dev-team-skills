@@ -2,6 +2,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
+import errno
 import hashlib
 import io
 import json
@@ -377,8 +378,7 @@ class _ForegroundEpoch:
             if attempt is not None and not self._stopped.is_set():
                 self._stopped.set()
             remaining = None if attempt is None else max(0, attempt.hard - time.monotonic())
-            readable, _, _ = select.select([self.read_fd], [], [], remaining)
-            if readable:
+            if _poll_ready(self.read_fd, select.POLLIN, remaining):
                 os.read(self.read_fd, 4096)
             if not self._finished and attempt is not None and time.monotonic() >= attempt.hard:
                 self.seal_at_hard_cutoff(attempt)
@@ -440,6 +440,19 @@ class _DiscoveryConnection:
         self._socket.close()
 
 
+def _poll_ready(fd, event, timeout):
+    poller = select.poll()
+    poller.register(fd, event)
+    ready = poller.poll(None if timeout is None else timeout * 1000)
+    for _fd, flags in ready:
+        if flags & select.POLLNVAL:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        # Let the I/O operation handle EOF or the descriptor's own error.
+        if flags & (event | select.POLLHUP | select.POLLERR):
+            return True
+    return False
+
+
 def _read_idle_receipt(fd, *, deadline, stopping=lambda: False):
     with os.fdopen(fd, 'rb', buffering=0) as pipe:
         if not stat.S_ISFIFO(os.fstat(pipe.fileno()).st_mode):
@@ -450,7 +463,7 @@ def _read_idle_receipt(fd, *, deadline, stopping=lambda: False):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or stopping():
                 raise store_layout.LayoutFault('idle-receipt-expired')
-            if not select.select([fd], [], [], min(remaining, 0.05))[0]:
+            if not _poll_ready(fd, select.POLLIN, min(remaining, 0.05)):
                 continue
             part = os.read(fd, store_layout._IDLE_RECEIPT_LIMIT + 1 - len(data))
             if not part:
@@ -468,7 +481,7 @@ def _write_private_frame(fd, frame, deadline):
         pending = memoryview(frame)
         while pending:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [fd], [], max(0, remaining))[1]:
+            if remaining <= 0 or not _poll_ready(fd, select.POLLOUT, remaining):
                 raise store_layout.LayoutFault('private-output-expired')
             pending = pending[os.write(fd, pending):]
 

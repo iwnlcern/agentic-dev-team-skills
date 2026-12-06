@@ -71,6 +71,20 @@ def wait_for_served(service, project):
 
 
 @contextmanager
+def low_open_file_limit():
+    import resource
+
+    limit = resource.RLIMIT_NOFILE
+    original = resource.getrlimit(limit)
+    constrained = (256, original[1])
+    resource.setrlimit(limit, constrained)
+    try:
+        yield constrained
+    finally:
+        resource.setrlimit(limit, original)
+
+
+@contextmanager
 def private_idle(admission, environment=None):
     reader, writer = os.pipe()
     try:
@@ -902,18 +916,18 @@ class ApiServiceTests(QuietStderrTestCase):
                     service._notify_thread = None
 
     def test_partial_frame_makes_progress_and_honours_stop(self):
-        from types import SimpleNamespace
-
         with self._custodian_socket() as (custody, peer, ready):
             calls = []
             observed = threading.Event()
             stopping = threading.Event()
             result = []
 
+            poll_ready = custody.acknowledge.__globals__['_poll_ready']
+
             def wait(*args):
                 calls.append(time.monotonic())
                 observed.set()
-                return select.select(*args)
+                return poll_ready(*args)
 
             acknowledge_deadline = 0.0
 
@@ -923,7 +937,7 @@ class ApiServiceTests(QuietStderrTestCase):
                 result.append(custody.acknowledge(acknowledge_deadline, stopping.is_set))
 
             peer.sendall(ready[:len(ready) // 2])
-            with patch.dict(custody.acknowledge.__globals__, select=SimpleNamespace(select=wait)):
+            with patch.dict(custody.acknowledge.__globals__, _poll_ready=wait):
                 worker = threading.Thread(target=acknowledge, daemon=True)
                 worker.start()
                 try:
@@ -999,14 +1013,16 @@ class ApiServiceTests(QuietStderrTestCase):
             result = []
             custody._stopping = stopping.is_set
 
+            poll_ready = custody.acknowledge.__globals__['_poll_ready']
+
             def wait(*args):
                 entered.set()
                 if not release.wait(2):
-                    raise TimeoutError('test did not release select')
-                return select.select(*args)
+                    raise TimeoutError('test did not release poll')
+                return poll_ready(*args)
 
             diagnostics = io.StringIO()
-            with (patch.dict(custody.acknowledge.__globals__, select=SimpleNamespace(select=wait),
+            with (patch.dict(custody.acknowledge.__globals__, _poll_ready=wait,
                              time=SimpleNamespace(monotonic=lambda: elapsed[0])),
                   redirect_stderr(diagnostics)):
                 worker = threading.Thread(target=lambda: result.append(custody.acknowledge(2, stopping.is_set)),
@@ -1926,6 +1942,67 @@ service.start()
             observed = lifecycle_paths.console_target(str(self.root))
         opens.assert_not_called()
         self.assertIsInstance(observed, lifecycle_paths.ConsoleTargetUnavailable)
+
+    def test_in_process_start_leaves_limit_and_stderr(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import resource
+
+        with low_open_file_limit() as constrained:
+            with redirect_stderr(StringIO()) as stderr, patch.object(resource, 'setrlimit') as adjust:
+                self.start()
+            adjust.assert_not_called()
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), constrained)
+            self.assertEqual(stderr.getvalue(), '')
+
+    def test_connection_wait_past_fd_setsize(self):
+        code = """
+import fcntl, os, resource, select, sys, time
+from types import SimpleNamespace
+from unittest.mock import patch
+from relay_engine import api_service, store_layout
+
+limit = resource.RLIMIT_NOFILE
+soft, hard = resource.getrlimit(limit)
+if soft < 2048:
+    resource.setrlimit(limit, (2048, hard))
+r, w = os.pipe()
+new = fcntl.fcntl(w if sys.argv[1] == 'private-write' else r, fcntl.F_DUPFD, 1025)
+try:
+    select.select([new], [], [], 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError('select control accepted descriptor above FD_SETSIZE')
+
+if sys.argv[1] == 'idle-read':
+    os.write(w, b'idle')
+    os.close(w)
+    with patch.object(store_layout, '_decode_idle_receipt', return_value='receipt') as decode:
+        assert api_service._read_idle_receipt(new, deadline=time.monotonic() + 1) == 'receipt'
+        decode.assert_called_once_with(b'idle')
+elif sys.argv[1] == 'private-write':
+    api_service._write_private_frame(new, b'private', time.monotonic() + 1)
+    assert os.read(r, 7) == b'private'
+else:
+    os.write(w, b'wake')
+    epoch = SimpleNamespace(_finished=False, attempt=None, read_fd=new)
+    real_read = os.read
+
+    def finish(fd, size):
+        assert fd == new
+        assert real_read(fd, size) == b'wake'
+        epoch._finished = True
+
+    with patch.object(os, 'read', side_effect=finish) as read:
+        api_service._ForegroundEpoch._observe(epoch)
+        read.assert_called_once_with(new, 4096)
+"""
+        for wait in ('idle-read', 'private-write', 'stop-wake'):
+            with self.subTest(wait=wait):
+                result = subprocess.run([sys.executable, '-B', '-c', code, wait],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def start(self, service=None):
         service = service or self.service
