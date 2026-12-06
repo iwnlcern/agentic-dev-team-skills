@@ -613,7 +613,7 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
 ) STRICT""" % (_hex64("digest_at_submit"), _object_id("digest_at_submit")),
     """CREATE TABLE IF NOT EXISTS foreign_edges (
     relay_id TEXT NOT NULL REFERENCES relays (id),
-    kind TEXT NOT NULL CHECK (kind IN ('parent', 'answers')),
+    kind TEXT NOT NULL CHECK (kind IN ('parent', 'answers', 'ref')),
     ordinal INTEGER NOT NULL CHECK (ordinal > 0 AND (kind <> 'parent' OR ordinal = 1)),
     source_project_id TEXT NOT NULL,
     target_relay_id TEXT NOT NULL,

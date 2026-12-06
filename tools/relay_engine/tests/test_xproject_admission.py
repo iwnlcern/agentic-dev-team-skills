@@ -3,6 +3,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -10,8 +11,10 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+from uuid import uuid4
 
-from relay_engine import api_submit, api_writer, approval_seal, approvals, errors, header, schema, slips, store_layout, submit
+from relay_engine import api_submit, api_writer, approval_seal, approvals, claims, errors, header, schema, slips, store_layout, submit
+from relay_engine import api_protocol, queries, strings, xproject
 from relay_engine.tests import test_api_submit as fixtures
 from relay_engine.tests.test_api_writer import Job
 from relay_engine.tests.test_submit import draft
@@ -63,6 +66,8 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
                 conn.execute('INSERT INTO project_routes(project_id,name,state,created_at)'
                              ' VALUES (?,?,?,1)', (project, name, state)).close()
             conn.commit()
+        if self.writer._store_guard is not None:
+            store_layout.ledger_path(self.root, project).chmod(0o600)
         if served:
             serve_for_test(self.writer, project)
 
@@ -975,16 +980,412 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         self.assertEqual(checked_on, [False, True])
         self.assertEqual(self.durable('SELECT n FROM guard_witness'), [(1,)])
 
-    def test_foreign_reply_refused_before_replies(self):
+    def source_binding(self):
+        from relay_engine.tests.test_xproject_reads import remote_binding
+
         self.seed()
+        return remote_binding(self, lambda: next(self.tick), 'reply-source')
+
+    def source_write(self, callback):
+        def run(conn):
+            callback(conn)
+            return api_writer.JobOutcome(True, None)
+        self.assertTrue(self.writer.submit(Q, Job(run, frozenset({self.writer.ledger_file(Q)}))).commit)
+
+    def reply_source(self, *, allow=True, to='platform.planner@project', receiver=P):
+        binding = self.source_binding()
+        if allow:
+            self.source_write(lambda conn: conn.execute(
+                "INSERT INTO cross_project_allows(receiver_project_id,revision,granted_at,granted_by)"
+                " VALUES (?,1,1,'operator')", (receiver,)).close())
+        receipt = api_submit.SubmitService(self.context).run({
+            'draft_base64': base64.b64encode(draft(to=to)).decode(),
+            'submission_key': 'reply-source-relay',
+        }, binding)
+        self.assertNotIsInstance(receipt, api_protocol.ComponentRefusal, receipt)
+        return receipt['relay_id'], f"#{receipt['handle']}@receiver", int(receipt['handle'])
+
+    def source_bytes(self):
+        db = store_layout.ledger_path(self.root, Q)
+        return tuple(p.read_bytes() if p.exists() else None for p in (db, Path(str(db) + '-wal')))
+
+    def foreign_edges(self, relay):
+        return self.durable(
+            'SELECT kind,ordinal,source_project_id,target_relay_id,target_handle,spelling'
+            ' FROM foreign_edges WHERE relay_id=? ORDER BY ordinal', (relay,))
+
+    def test_foreign_parent_admitted(self):
+        target, spelling, handle = self.reply_source()
+        before = self.source_bytes()
+        relay = self.admitted(self.send(to='platform.implementer', parent=spelling))
+        self.assertEqual(self.foreign_edges(relay), [('parent', 1, Q, target, handle, spelling)])
+        self.assertEqual(self.durable(
+            'SELECT parent_id,bundle_id FROM relays WHERE id=?', (relay,)), [(None, None)])
+        child = self.admitted(self.send(to='platform.implementer', parent=relay, key='local-descendant'))
+        ledger = store_layout.ledger_path(self.root, P)
+        with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro', uri=True)) as conn:
+            with self.assertRaises(errors.EngineError) as err:
+                claims.relay_bundle(conn, child)
+        self.assertEqual(err.exception.code, 'E-AUTHORITY-NO-BUNDLE')
+        self.assertEqual(self.durable(
+            "SELECT 1 FROM edges WHERE from_relay_id=? AND kind='parent'", (relay,)), [])
+        self.assertEqual(self.source_bytes(), before)
+
+    def test_foreign_ref_admitted(self):
+        target, spelling, handle = self.reply_source()
+        before = self.source_bytes()
+        relay = self.admitted(self.send(to='platform.implementer', refs=(spelling,)))
+        self.assertEqual(self.foreign_edges(relay), [('ref', 1, Q, target, handle, spelling)])
+        self.assertEqual(self.durable(
+            "SELECT 1 FROM edges WHERE from_relay_id=? AND kind='ref'", (relay,)), [])
+        self.assertEqual(self.source_bytes(), before)
+
+    def test_foreign_ref_finding_check_refused(self):
+        _, spelling, _ = self.reply_source()
+        parent = self.admitted(self.send(to='platform.implementer', key='review-parent'))
+        baseline = self.counts()
+        source = self.source_bytes()
+        fields = dict(to='platform.implementer', parent=parent, verdict='must-revise',
+                      findings=('advisory 1 check this',))
         with self.intercept() as outcomes:
-            self.refused(self.send(to='platform.implementer', parent='#1@receiver'),
-                         'integrity', engine='E-PARENT-UNKNOWN')
-        self.assertEqual(len(outcomes), 1, 'foreign parent did not enter a transfer turn')
-        error = outcomes[0].value.error
-        self.assertEqual(error.cause, errors.error_for(
-            'E-PARENT-UNKNOWN', variant='foreign', **error.params).cause)
-        self.assertEqual(self.counts(), (0, 0, 0, 0, 0, 0, 1))
+            response = self.send(key='foreign-finding',
+                                 kind='PLAN-REVIEW', refs=(spelling,),
+                                 **fields)
+        code = 'E-FINDING-NO-CHECK'
+        self.refused(response, 'integrity', engine=code)
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0].value.error.cause_key,
+                         errors.ERROR_VARIANTS[(code, 'foreign')].cause_key)
+        self.assertEqual(self.counts(), (*baseline[:-1], baseline[-1] + 1))
+        self.assertEqual(self.durable('SELECT code FROM refusals'), [(code,)])
+        self.assertEqual(self.durable('SELECT 1 FROM findings'), [])
+        self.assertEqual(self.durable('SELECT 1 FROM foreign_edges'), [])
+        self.assertEqual(self.source_bytes(), source)
+        with self.intercept() as local_outcomes:
+            local_response = self.send(key='local-finding', kind='PLAN-REVIEW',
+                                       refs=(parent, spelling), **fields)
+        self.assertEqual(len(local_outcomes), 1)
+        admitted = self.admitted(local_response)
+        self.assertEqual(self.durable(
+            'SELECT e.ordinal,e.target_relay_id FROM findings f JOIN edges e ON e.id=f.check_edge_id'
+            ' WHERE f.raised_in=?', (admitted,)), [(1, parent)])
+
+    def test_foreign_ref_order_and_digest(self):
+        target, spelling, _ = self.reply_source()
+        parent = self.admitted(self.send(to='platform.implementer', key='parent'))
+        local = self.admitted(self.send(to='platform.implementer', key='local-ref-target'))
+        parent_handle, = self.durable('SELECT handle FROM relays WHERE id=?', (parent,))[0]
+        spellings = (f'#{parent_handle}', spelling, local)
+        payload = draft(to='platform.implementer', parent=parent, refs=spellings)
+        relay = self.admitted(self.call(payload, key='mixed').response)
+        rows = self.durable(
+            "SELECT ordinal,target_relay_id FROM edges WHERE kind='ref' AND from_relay_id=?"
+            " UNION ALL SELECT ordinal,target_relay_id FROM foreign_edges"
+            " WHERE kind='ref' AND relay_id=? ORDER BY ordinal", (relay, relay))
+        self.assertEqual(rows, [(1, parent), (2, target), (3, local)])
+        parsed = header.parse(payload)
+        targets = [(text, dict(target_type='relay', target_relay_id=rid))
+                   for text, rid in zip(spellings, (parent, target, local))]
+        actual, = self.durable('SELECT meta_sha256 FROM relays WHERE id=?', (relay,))[0]
+        self.assertEqual(actual, submit.meta_digest(parsed, parent_id=parent, targets=targets))
+        wrong = [targets[0], (spelling, dict(target_type='relay', target_relay_id=local)),
+                 targets[2]]
+        for control in (wrong, [targets[1], targets[0], targets[2]]):
+            self.assertNotEqual(actual, submit.meta_digest(parsed, parent_id=parent, targets=control))
+
+    def _reply_miss(self, kind):
+        if kind == 'wrong-project':
+            self.seed(R, 'other')
+            self.reply_source(receiver=R, to='remote.implementer@other')
+            self.assertEqual(self.source_rows('SELECT receiver_project_id FROM xproject_deliveries'),
+                             [(R,)])
+        else:
+            relay, spelling, _ = self.reply_source(allow=kind not in ('held', 'digest'))
+            self.assertEqual(spelling, '#1@receiver')
+            if kind == 'digest':
+                self.source_write(lambda conn: conn.execute(
+                    'INSERT INTO xproject_deliveries VALUES (?,?,?,?)',
+                    (relay, P, '0' * 64, 100)).close())
+
+    def source_rows(self, sql, params=()):
+        with closing(store_layout.open_ledger(self.root, Q)) as conn, \
+                closing(conn.execute(sql, params)) as cursor:
+            return cursor.fetchall()
+
+    def test_foreign_parent_unknown_never_member(self):
+        for i, kind in enumerate(('held', 'wrong-project')):
+            with self.subTest(kind=kind):
+                if i:
+                    self.doCleanups()
+                    self.setUp()
+                self._reply_miss(kind)
+                release = mock.Mock(wraps=xproject.release)
+                with (self.intercept() as outcomes, mock.patch.object(xproject, 'release', release),
+                      mock.patch.object(queries, '_foreign_recipient',
+                                        wraps=queries._foreign_recipient) as recipient):
+                    self.refused(self.send(to='platform.implementer', parent='#1@receiver'),
+                                 'integrity', engine='E-PARENT-UNKNOWN')
+                error = outcomes[0].value.error
+                self.assertEqual(error.cause, errors.error_for(
+                    error.code, variant='foreign', **error.params).cause)
+                self.assertEqual(self.durable('SELECT code FROM refusals'), [('E-PARENT-UNKNOWN',)])
+                release.assert_not_called()
+                # The refusal must follow the required-source proof, not the old
+                # blanket refusal before the reply-target check.
+                self.assertGreater(recipient.call_count, 0)
+
+    def test_foreign_ref_unknown_never_exists(self):
+        rendered = []
+        code = 'E-REF-UNRESOLVED'
+        spelling = '#1@receiver'
+        for i, kind in enumerate(('held', 'wrong-project', 'digest', 'unreleased', 'sqlite')):
+            with self.subTest(kind=kind):
+                if i:
+                    self.doCleanups()
+                    self.setUp()
+                self._reply_miss(kind)
+                patch = (mock.patch.object(xproject, 'release', return_value=False)
+                         if kind == 'unreleased' else mock.patch.object(
+                             xproject, 'release', side_effect=sqlite3.OperationalError('fixture fault'))
+                         if kind == 'sqlite' else nullcontext())
+                baseline = self.counts()
+                relays = self.durable('SELECT * FROM relays ORDER BY id')
+                foreign_edges = self.durable('SELECT * FROM foreign_edges ORDER BY relay_id,kind,ordinal')
+                with self.intercept() as outcomes, patch:
+                    response = self.send(to='platform.implementer', refs=(spelling,))
+                if kind == 'sqlite':
+                    self.refused(response, 'admission_not_stored')
+                    self.assertEqual(self.durable('SELECT code FROM refusals'), [])
+                    continue
+                self.refused(response, 'integrity', engine=code)
+                self.assertEqual(self.counts(), (*baseline[:-1], baseline[-1] + 1))
+                self.assertEqual(self.durable('SELECT * FROM relays ORDER BY id'), relays)
+                self.assertEqual(self.durable(
+                    'SELECT * FROM foreign_edges ORDER BY relay_id,kind,ordinal'), foreign_edges)
+                self.assertEqual(self.durable('SELECT code FROM refusals'), [(code,)])
+                self.assertEqual(len(outcomes), 1, "no required source read entered")
+                error = outcomes[0].value.error
+                spec = errors.ERROR_VARIANTS[(code, 'foreign')]
+                self.assertEqual(error.cause_key, spec.cause_key)
+                self.assertEqual(error.params['value'], spelling)
+                rendered.append((error.cause.encode(), strings.render(spec.explain_key).encode()))
+        self.assertEqual(rendered, [(
+            b'REF #1@receiver names no relay this seat has received from that project',
+            b"a seat can cite another project's relay only after it has received it; "
+            b'the engine does not say whether any other relay exists there',
+        )] * 4)
+
+    @contextmanager
+    def trace_reply_bindings(self):
+        steps = []
+        read = api_writer.TransferTurn.read_receiver
+        open_writes = api_writer.TransferTurn.open_sender_writes
+
+        def receiver(turn, project, kind, fn, *, route='served'):
+            steps.append((project, kind, route))
+            return read(turn, project, kind, fn, route=route)
+
+        def writes(turn):
+            steps.append('open_sender_writes')
+            return open_writes(turn)
+
+        with (mock.patch.object(api_writer.TransferTurn, 'read_receiver', receiver),
+              mock.patch.object(api_writer.TransferTurn, 'open_sender_writes', writes)):
+            yield steps
+
+    def guarded_setup(self):
+        """Reuse the signed-in fixture with a real Store guard for stopped reads."""
+        from relay_engine.tests.test_store_lifecycle import _incumbent_birth, _incumbent_boot
+
+        self.doCleanups()
+        open_catalogue = store_layout.open_catalogue
+        make_writer = api_writer.StoreWriter
+        store_id = str(uuid4())
+
+        def guarded_catalogue(root, *, kind=None):
+            if kind == 'isolated':
+                self.guard, proof = store_layout.IncumbentGuard._create_new(root, store_id, P)
+                self.addCleanup(self.guard.close)
+                idle, _ = self.guard.enroll_new(proof)
+                owner = store_layout._IncumbentOwner(
+                    str(uuid4()), os.getpid(), _incumbent_birth(os.getpid()),
+                    _incumbent_boot(), 'test', 'off')
+                self.arm = self.guard.arm(idle, owner)
+            conn = open_catalogue(root, kind=kind)
+            if kind == 'isolated':
+                conn.execute("UPDATE catalogue_identity SET store_id=?", (store_id,)).close()
+                conn.commit()
+                store_layout.catalogue_path(root).chmod(0o600)
+            return conn
+
+        def guarded_writer(root, **kwargs):
+            store_layout.ledger_path(root, P).chmod(0o600)
+            writer = make_writer(root, **kwargs)
+            writer.bind_store_arm(self.guard, self.arm, lambda: False,
+                                  self.guard._admit_members(self.arm))
+            return writer
+
+        with (mock.patch.object(store_layout, 'open_catalogue', side_effect=guarded_catalogue),
+              mock.patch.object(api_writer, 'StoreWriter', side_effect=guarded_writer)):
+            self.setUp()
+
+    def _shared_binding(self, field, *, stopped=False):
+        if stopped:
+            self.guarded_setup()
+        _, spelling, _ = self.reply_source()
+        self.seed(R, 'other')
+        if stopped:
+            self.assertEqual(self.writer.request_project_stop(Q, 'fixture'), 'stopped')
+        with self.trace_reply_bindings() as steps:
+            relay = self.admitted(self.send(to='remote.implementer@other, ' + REMOTE,
+                                            **{field: (spelling,) if field == 'refs' else spelling}))
+        self.assertEqual(steps, [(Q, 'required', 'stopped' if stopped else 'served'),
+                                 (R, 'required', 'served'), 'open_sender_writes'])
+        self.assertEqual(self.foreign_edges(relay)[0][0], 'ref' if field == 'refs' else 'parent')
+        transfers = self.durable(
+            'SELECT receiver_project_id,state FROM xproject_transfers'
+            ' WHERE relay_id=? ORDER BY receiver_project_id', (relay,))
+        self.assertEqual(transfers, [(Q, 'held'), (R, 'held')])
+
+    def test_shared_project_one_binding(self):
+        self._shared_binding('parent')
+
+    def test_shared_project_stopped(self):
+        self._shared_binding('parent', stopped=True)
+
+    def test_foreign_ref_shared_binding(self):
+        self._shared_binding('refs')
+
+    def test_foreign_ref_check_only_binding(self):
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                if stopped:
+                    self.guarded_setup()
+                target, spelling, _ = self.reply_source()
+                if stopped:
+                    self.assertEqual(self.writer.request_project_stop(Q, 'fixture'), 'stopped')
+                with (self.trace_reply_bindings() as steps,
+                      mock.patch.object(queries, '_mark_opened', wraps=queries._mark_opened) as opened,
+                      mock.patch.object(queries.held_relays, 'mark_opened',
+                                        wraps=queries.held_relays.mark_opened) as foreign_opened):
+                    reply = self.admitted(self.send(to='platform.implementer', refs=(spelling,)))
+                self.assertEqual(steps, [(Q, 'required', 'stopped' if stopped else 'served'),
+                                         'open_sender_writes'])
+                self.assertEqual(self.durable('SELECT 1 FROM xproject_transfers WHERE relay_id=?',
+                                             (reply,)), [])
+                self.assertEqual(self.source_rows(
+                    'SELECT opened_at FROM xproject_recipients WHERE relay_id=?', (target,)), [(None,)])
+                opened.assert_not_called()
+                foreign_opened.assert_not_called()
+
+    def test_reply_source_guard_keeps_writer_policy(self):
+        target, spelling, _ = self.reply_source()
+        release = xproject.release
+        observed = []
+
+        def checked(conn, witness):
+            self.assertEqual(witness.relay_id, target)
+            self.assertTrue(conn.in_transaction)
+            self.assertIsNotNone(conn._writer_authorizer)
+            self.assertEqual(len(conn._guards), 1)
+            observed.append(conn)
+            return release(conn, witness)
+
+        real = submit.check_project
+
+        def probe(conn, *args, **kwargs):
+            writer = conn._writer_authorizer
+            before = list(conn._guards)
+            result = real(conn, *args, **kwargs)
+            self.assertIs(conn._writer_authorizer, writer)
+            self.assertEqual(conn._guards, before)
+            return result
+
+        with (mock.patch.object(xproject, 'release', side_effect=checked),
+              mock.patch.object(submit, 'check_project', side_effect=probe)):
+            self.admitted(self.send(to='platform.implementer', parent=spelling))
+        self.assertEqual(len(observed), 1)
+
+    def test_foreign_ref_preserves_reported_slip(self):
+        _, spelling, _ = self.reply_source(to='v3.orchestrator-planner@project')
+        self.grants = {}
+        self.enterContext(approval_seal.install(self.approval_service))
+        self.prepare()
+        self.grants['a'] = self.grants['a'].replace(
+            b'\n\n', f'\nREF: {spelling}\n\n'.encode(), 1)
+        with self.intercept() as outcomes:
+            result = self.issued(self.issue())
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(result['slip']['kind'], 'live')
+        self.assertEqual(self.foreign_edges(result['relay_id'])[0][0], 'ref')
+
+    def test_foreign_ref_uuid_stays_local(self):
+        target, spelling, _ = self.reply_source()
+        refusal = []
+        resolve = submit._resolve
+
+        def observe(*args, **kwargs):
+            try:
+                return resolve(*args, **kwargs)
+            except errors.EngineError as error:
+                refusal.append(error)
+                raise
+
+        with mock.patch.object(submit, '_resolve', side_effect=observe), self.intercept() as outcomes:
+            result = self.send(to='platform.implementer', refs=(target, spelling))
+        self.refused(result, 'integrity', engine='E-REF-UNRESOLVED')
+        self.assertEqual(len(outcomes), 1)
+        self.assertTrue(refusal)
+        for error in refusal:
+            self.assertEqual(error.params['value'], target)
+            self.assertEqual(error.cause, errors.error_for(error.code, **error.params).cause)
+        local = self.send(to='platform.implementer', key='local-target')
+        self.admitted(local)
+        own = f"#{local['result']['handle']}@project"
+        self.admitted(self.send(to='platform.implementer', key='local-ref', refs=(own,)))
+
+    def test_foreign_answers_unopened_and_repeated(self):
+        target, spelling, _ = self.reply_source()
+        by_id = target + '@receiver'
+        self.refused(self.send(to='platform.implementer', answers=(spelling,), key='unopened'),
+                     'integrity', engine='E-ANSWERS-UNOPENED')
+        self.writer.submit_transfer(api_writer.TransferJob(
+            Q, lambda turn: api_writer.JobOutcome(True, queries.foreign_read(
+                turn, target, queries.ForeignReader(P, 'planner'), next(self.tick),
+                release=xproject.release))))
+        self.refused(self.send(to='platform.implementer', parent=spelling, answers=(by_id,),
+                               key='parent-repeat'), 'integrity', engine='E-ANSWERS-REPEATED')
+        self.refused(self.send(to='platform.implementer', answers=(spelling, by_id),
+                               key='answer-repeat'), 'integrity', engine='E-ANSWERS-REPEATED')
+        for key in ('first-answer', 'second-answer'):
+            relay = self.admitted(self.send(to='platform.implementer', answers=(spelling,), key=key))
+            self.assertEqual(self.foreign_edges(relay)[0][:4], ('answers', 1, Q, target))
+
+    def test_foreign_ref_no_route(self):
+        self.seed(creating=True)
+        make_error = errors.error_for
+        seen = []
+
+        def observe(code, *args, **kwargs):
+            error = make_error(code, *args, **kwargs)
+            if code == 'E-REF-UNRESOLVED':
+                seen.append((kwargs.get('variant'), error))
+            return error
+
+        with mock.patch.object(errors, 'error_for', side_effect=observe), self.intercept() as outcomes:
+            result = self.send(to='platform.implementer', refs=('#1@receiver',))
+        self.refused(result, 'integrity', engine='E-REF-UNRESOLVED')
+        self.assertEqual(outcomes, [])
+        self.assertTrue(seen)
+        self.assertTrue(all(variant == 'foreign' for variant, _ in seen), seen)
+
+    def test_reply_source_release_fault(self):
+        _, spelling, _ = self.reply_source()
+        with mock.patch.object(xproject, 'release',
+                               side_effect=sqlite3.OperationalError('required source read fault')):
+            result = self.send(to='platform.implementer', parent=spelling)
+        self.refused(result, 'admission_not_stored')
+        self.assertEqual(self.durable('SELECT code FROM refusals'), [])
 
     def call_notice(self, conn, event, kind='xproject-notice-held', *, restore=None, project=P):
         return submit.file_xproject_notice(conn, project, event, kind, 'Delivery notice',

@@ -479,6 +479,17 @@ class TestTask4Waiver(ClaimStore):
 
 
 class TestShape(Store):
+    def test_foreign_edges_ref_fixed(self):
+        conn = self.connect()
+        self.relay(conn, "reply", 1)
+        row = ("reply", "ref", 2, "elsewhere", "remote-id", 7, "#7@remote")
+        conn.execute("INSERT INTO foreign_edges VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+        self.refused(conn, "UPDATE foreign_edges SET target_handle=8")
+        self.refused(conn, "DELETE FROM foreign_edges")
+        self.refused(conn, "INSERT INTO foreign_edges VALUES (?, ?, ?, ?, ?, ?, ?)",
+                     ("reply", "unknown", 3, *row[3:]))
+        self.assertEqual(conn.execute("SELECT * FROM foreign_edges").fetchall(), [row])
+
     def test_foreign_edges_fixed(self):
         conn = self.connect()
         self.relay(conn, "reply", 1)

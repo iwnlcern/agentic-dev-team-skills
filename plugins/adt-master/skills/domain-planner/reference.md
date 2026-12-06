@@ -297,6 +297,9 @@ E-FINDING-NO-CHECK [integrity]
 E-FINDING-NO-CHECK, variant advisory [integrity]
   cause: line {line}: the finding starts with the number {cited}, read as a REF line, and the header has {count} REF lines
   remedy: cite an existing REF line by its number (1 for the first), or start the summary with a word
+E-FINDING-NO-CHECK, variant foreign [integrity]
+  cause: line {line}: the finding's check, REF line {cited}, names relay {value} from another project; a finding's check is a local path, a Git-pinned file, or a relay of this project
+  remedy: cite an existing REF line by its number (1 for the first), or start the summary with a word
 E-FINDING-NO-CHECK, variant relay [integrity]
   cause: line {line}: the finding's check, REF line {cited}, names relay {value}; a blocking finding's check is a local path or a Git-pinned file
   remedy: add a REF line naming the executed check's output and cite its number (1 for the first REF line), or mark the finding advisory
@@ -434,6 +437,9 @@ E-REF-UNRESOLVED [integrity]
   cause: REF {value} does not resolve: {reason}
   remedy: commit the file, or correct the repository, revision or path
   explanation: every reference target is checked when the relay is submitted
+E-REF-UNRESOLVED, variant foreign [integrity]
+  cause: REF {value} names no relay this seat has received from that project
+  remedy: commit the file, or correct the repository, revision or path
 E-REPLAY-MISMATCH [integrity]
   cause: submission id was replayed with changed content
   remedy: retry the original bytes or allocate a new submission id

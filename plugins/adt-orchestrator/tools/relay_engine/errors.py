@@ -315,6 +315,7 @@ _HEADER_TEXT = {
     "error-finding-no-check-remedy": "add a REF line naming the executed check's output and cite its number (1 for the first REF line), or mark the finding advisory",
     "error-finding-no-check-advisory-cause": "line {line}: the finding starts with the number {cited}, read as a REF line, and the header has {count} REF lines",
     "error-finding-no-check-relay-cause": "line {line}: the finding's check, REF line {cited}, names relay {value}; a blocking finding's check is a local path or a Git-pinned file",
+    "error-finding-no-check-foreign-cause": "line {line}: the finding's check, REF line {cited}, names relay {value} from another project; a finding's check is a local path, a Git-pinned file, or a relay of this project",
     "error-finding-no-check-advisory-remedy": "cite an existing REF line by its number (1 for the first), or start the summary with a word",
     "error-finding-no-check-explain": "a blocking finding cites the REF line that records its executed check",
 }
@@ -635,6 +636,8 @@ _REF_TEXT = {
     "error-ref-spelling-remedy": "write #<n>, #<n>@<project>, a lowercase UUID, <repo>@<rev>:<path>[#L<a>[-L<b>]] or file:<absolute or ~/ path>, exactly as it re-renders",
     "error-ref-spelling-explain": "a reference is accepted only when its parsed parts re-render to the same text",
     "error-ref-unresolved-cause": "REF {value} does not resolve: {reason}",
+    "error-ref-unresolved-foreign-cause": "REF {value} names no relay this seat has received from that project",
+    "error-ref-unresolved-foreign-explain": "a seat can cite another project's relay only after it has received it; the engine does not say whether any other relay exists there",
     "error-ref-unresolved-remedy": "commit the file, or correct the repository, revision or path",
     "error-ref-unresolved-explain": "every reference target is checked when the relay is submitted",
     "error-ref-ambiguous-cause": "REF {value} is ambiguous: an entry named {literal} also exists at commit {commit}",
@@ -951,6 +954,9 @@ ERRORS = {
 }
 
 ERROR_VARIANTS = {
+    ("E-REF-UNRESOLVED", "foreign"): ErrorSpec(
+        "error-ref-unresolved-foreign-cause", "error-ref-unresolved-remedy",
+        "error-ref-unresolved-foreign-explain", "integrity"),
     ("E-PARENT-UNKNOWN", "foreign"): ErrorSpec(
         "error-parent-unknown-foreign-cause", "error-parent-unknown-remedy",
         "error-parent-unknown-foreign-explain", "integrity"),
@@ -1002,6 +1008,9 @@ ERROR_VARIANTS = {
         "error-finding-no-check-explain", "integrity"),
     ("E-FINDING-NO-CHECK", "relay"): ErrorSpec(
         "error-finding-no-check-relay-cause", "error-finding-no-check-remedy",
+        "error-finding-no-check-explain", "integrity"),
+    ("E-FINDING-NO-CHECK", "foreign"): ErrorSpec(
+        "error-finding-no-check-foreign-cause", "error-finding-no-check-advisory-remedy",
         "error-finding-no-check-explain", "integrity"),
     ("E-FIELD-FORBIDDEN", "bundle"): ErrorSpec(
         "error-field-forbidden-cause", "error-field-forbidden-bundle-remedy",

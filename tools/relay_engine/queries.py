@@ -361,9 +361,8 @@ def _project_read_result(conn, row, seats, unopened, meta, read_state):
         "created_at": row[7],
         "imported": row[14] is None and row[15] != "system",
     }
-    ref_lines = tuple(RefLine(*item) for item in conn.execute(
-        "SELECT ordinal, spelling FROM edges WHERE from_relay_id = ? AND kind = 'ref'"
-        " ORDER BY ordinal", (relay_id,)))
+    envelope.update(foreign_parent(conn, relay_id))
+    ref_lines = ref_lines_for(conn, relay_id)
     raised_findings = tuple(RaisedFinding(*item) for item in conn.execute(
         "SELECT f.handle, f.severity, f.status, f.summary, e.ordinal"
         " FROM findings f LEFT JOIN edges e ON e.id = f.check_edge_id"
@@ -385,6 +384,28 @@ def _project_read_result(conn, row, seats, unopened, meta, read_state):
                                   (row[17],)).fetchone()[0]
     return ReadResult(bytes(row[8]), envelope, extra, unopened, ref_lines, raised_findings,
                       repository)
+
+
+def ref_lines_for(conn, relay_id: str) -> tuple[RefLine, ...]:
+    """Merge local and foreign REF spellings without visiting the target ledgers."""
+    with closing(conn.execute(
+        "SELECT ordinal, spelling FROM edges WHERE from_relay_id = ? AND kind = 'ref'"
+        " UNION ALL SELECT ordinal, spelling FROM foreign_edges WHERE relay_id = ? AND kind = 'ref'"
+        " ORDER BY ordinal", (relay_id, relay_id),
+    )) as cursor:
+        return tuple(RefLine(*item) for item in cursor)
+
+
+def foreign_parent(conn, relay_id: str) -> dict:
+    with closing(conn.execute(
+        "SELECT target_handle, target_relay_id, spelling FROM foreign_edges"
+        " WHERE relay_id = ? AND kind = 'parent' AND ordinal = 1", (relay_id,),
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        return {}
+    handle, target_id, spelling = row
+    return {"parent": handle, "parent_id": target_id, "parent_project": spelling.partition("@")[2]}
 
 
 def _foreign_recipient(conn, relay_id, reader, digest):
