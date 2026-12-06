@@ -452,7 +452,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/relay-monitor.py",
-    "sha256": "4908324561916fd1ae88696d7cb6e203e4ee76cc7423bceaa300a6e0e0811a5b",
+    "sha256": "e159691ee98e804821f6b5851b3580f7b681f1ac382ec977655741bc86fcd618",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -620,7 +620,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "5aa300e71c7df29331a910a223f7bc435ae39624d0ee66d70b80a165111bed1b",
+    "sha256": "7913e9b02bd88f4e12ec0673c49bf7b41f746ed1494d281e7910822de76ceb8b",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -11858,7 +11858,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/relay-monitor.py",
-    "sha256": "4908324561916fd1ae88696d7cb6e203e4ee76cc7423bceaa300a6e0e0811a5b",
+    "sha256": "e159691ee98e804821f6b5851b3580f7b681f1ac382ec977655741bc86fcd618",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -12026,7 +12026,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "5aa300e71c7df29331a910a223f7bc435ae39624d0ee66d70b80a165111bed1b",
+    "sha256": "7913e9b02bd88f4e12ec0673c49bf7b41f746ed1494d281e7910822de76ceb8b",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -23168,7 +23168,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/relay-monitor.py",
-    "sha256": "4908324561916fd1ae88696d7cb6e203e4ee76cc7423bceaa300a6e0e0811a5b",
+    "sha256": "e159691ee98e804821f6b5851b3580f7b681f1ac382ec977655741bc86fcd618",
     "source": "tools/adapters/relay-monitor.py"
   },
   {
@@ -23336,7 +23336,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "5aa300e71c7df29331a910a223f7bc435ae39624d0ee66d70b80a165111bed1b",
+    "sha256": "7913e9b02bd88f4e12ec0673c49bf7b41f746ed1494d281e7910822de76ceb8b",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {

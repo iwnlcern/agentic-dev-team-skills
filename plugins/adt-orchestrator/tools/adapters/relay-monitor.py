@@ -189,7 +189,7 @@ def record_exit(note: dict, *, reason: str, detail: str | None, instance: str) -
 
 
 def clear_exit(note: dict) -> None:
-    # Only the follower that has reached following clears its prior exit.
+    # Only the follower that has armed clears its prior exit.
     note["exit"] = None
     if note.get("reason") in FOLLOWER_EXIT | INDEX_UNAVAILABLE:
         note["reason"] = None
@@ -1632,19 +1632,19 @@ class _ApiDoorbell:
             except _DeliveryRefused as error:
                 if error.reason != "claim_not_held":
                     raise
-                # The service lost this claim, not the fixed first-read
-                # bound. The in-flight row can be reclaimed under this
-                # session without replaying the initial backlog.
-                page.awaiting_ack = False
+                # The first acknowledgement may have been committed. No
+                # page fetched before this refusal can answer what is owed.
+                return False
             else:
-                return
+                return True
         self._check_current()
         if self._call("delivery.claim", {**args, "holder_kind": "doorbell"},
                       skip=("claim_held",)) is None:
-            return
+            return True
         self.emit(arrival_line(row))
         page.awaiting_ack = True
         self._acknowledge(args)
+        return True
 
     def ring(self):
         from delivery_lines import overflow_line
@@ -1666,7 +1666,11 @@ class _ApiDoorbell:
                 if relay_id not in self.attempted:
                     if self.now() - self.last_wait >= self.interval:
                         self._read_page(0)
-                    self._ring_row(row, page)
+                    if not self._ring_row(row, page):
+                        # Keep the fixed first-read bound; the next wait
+                        # determines whether to offer this or any other row.
+                        self.pages.clear()
+                        return
                     self.attempted.add(relay_id)
                 page.offset += 1
                 page.awaiting_ack = False
@@ -1697,7 +1701,7 @@ _DELIVERY_EXITS = {
 
 def _serve_api_doorbell(
     record, instance_id, emit, stop_reason, *, home, pause, read_record=None, on_armed=None,
-    on_retry=None,
+    on_retry=None, on_disarmed=None,
 ):
     import pending_ends
 
@@ -1722,14 +1726,20 @@ def _serve_api_doorbell(
         if on_retry is not None and reason != retry_reason and on_retry(reason):
             retry_reason = reason
 
+    def on_wait():
+        if on_armed is not None and current():
+            on_armed()  # retry a publication that met a busy note lock
+        update_retry(None)
+
     def new_loop():
-        return _ApiDoorbell(None, instance_id, emit_current, can_deliver=current,
-                            on_wait=lambda: update_retry(None))
+        return _ApiDoorbell(None, instance_id, emit_current, can_deliver=current, on_wait=on_wait)
 
     loop = new_loop()
     try:
         while stop_reason() is None:
             candidate = current_record()
+            if candidate != record and on_disarmed is not None:
+                on_disarmed()
             if candidate is None:
                 pause()
                 continue
@@ -1760,8 +1770,9 @@ def _serve_api_doorbell(
                     with contextlib.suppress(_DeliveryRefused, api.EndpointUnavailable, api.LocalRefusal):
                         loop.report("off", exit_info[0])
                     return exit_info
-                if current() and error.reason in {"key_rejected", "runtime_not_ready", "project_not_served"}:
-                    update_retry(error.reason)
+                if current():
+                    reason = error.reason
+                    update_retry(reason if isinstance(reason, str) and reason else error.value.code)
             except api.EndpointUnavailable as error:
                 if current():
                     update_retry(error.outcome)
@@ -1893,17 +1904,29 @@ def _follow(args, session: str) -> int:
                     return False
                 return True
 
-            def clear_previous_exit():
+            published_armed = False
+
+            def publish_armed(armed):
+                nonlocal published_armed
+                if published_armed == armed:
+                    return
                 def update(note):
                     # A successor may already have taken the window and its note.
-                    if (note.get("leader") or {}).get("instance") == me["instance"]:
-                        clear_exit(note)
-                with contextlib.suppress(LockTimeout):
+                    holder = note.get("leader") or {}
+                    if holder.get("instance") == me["instance"]:
+                        holder["doorbell_armed"] = armed
+                        if armed:
+                            clear_exit(note)
+                try:
                     store.update(update, timeout=WRITE_BUDGET)
+                except LockTimeout:
+                    return
+                published_armed = armed
 
             reason, exit_line = _serve_api_doorbell(
                 connected_record(), me["instance"], emit, stop_reason, home=home, pause=pause,
-                read_record=connected_record, on_armed=clear_previous_exit, on_retry=delivery_retry)
+                read_record=connected_record, on_armed=lambda: publish_armed(True),
+                on_retry=delivery_retry, on_disarmed=lambda: publish_armed(False))
         if reason == "terminated":
             _test_stop_delay()
         if reason == "window-gone" and isinstance(win, window.Window):
@@ -1913,7 +1936,9 @@ def _follow(args, session: str) -> int:
         if reason in ("terminated", "window-gone"):
             stop_line(sys.stdout.fileno(), reason.replace("-", " "), end_partial=partial_write)
         elif exit_line is not None:
-            print(exit_line, flush=True)
+            prefix = "\n" if partial_write else ""
+            with contextlib.suppress(OSError):
+                os.write(sys.stdout.fileno(), f"{prefix}{exit_line}\n".encode("utf-8"))
         return 0
     except (TransportFailed, BrokenPipeError) as exc:
         store.update(
@@ -2805,14 +2830,10 @@ def readiness(store: NoteStore, _between=None, *, ps_timeout: float = 5.0):
     leader = note.get("leader")
     if not leader or leader.get("instance") != stamp["instance"]:
         return "starting", note
+    if leader.get("doorbell_armed") is True:
+        return "armed", note
     if note.get("phase") == "unavailable":
         return "unavailable", note
-    if (
-        note.get("phase") == "following"
-        and note.get("root")
-        and note["progress"].get(note["root"]) is not None
-    ):
-        return "armed", note
     return "waiting-for-binding", note
 
 
@@ -2922,7 +2943,7 @@ def status_line(store: NoteStore, plugin_root: str | None, *, end: float | None 
         f"daemon={daemon_txt} "
         f"{'engine=no-answer ' if ident == 'no-answer' else ''}"
         f"updated={note.get('updated') or '-'}{pending_cells}"
-        f"{' delivery-retry=' + note['delivery_retry'] if note.get('delivery_retry') else ''}"
+        f"{' delivery-retry=' + printable_text(note['delivery_retry']) if note.get('delivery_retry') else ''}"
         f"{' miss=' + miss if miss else ''}"
         f"{' last-bind=' + last_bind if last_bind else ''}"
         f"{' identity=mismatch' if ident == 'version-mismatch' else ''}"

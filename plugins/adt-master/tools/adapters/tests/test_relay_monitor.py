@@ -348,6 +348,8 @@ class LockHomeCensusTests(TmpEnv):
         source = pathlib.Path(__file__).read_text()
         findings, users = lock_home_census(source)
         self.assertEqual(findings, [])
+        for caller in ("DoorbellExitTests", "ExitRecordTests", "WindowDoorbellTests"):
+            self.assertIn(caller, users["FollowProcessMixin.spawn"])
         self.assertIn("DoorbellExitTests", users["FollowProcessMixin.spawn_api_follower"])
         self.assertIn("run_detached_shell", users)
         # Retain the actual transitive caller list in the run output.
@@ -699,7 +701,7 @@ class WindowLockTests(TmpEnv):
                          start_id=f"linux:{boot_id}:12345")
             # A wire-format fixture so the base can exercise its real stamp reader.
             lock._path.write_text(json.dumps(stamp))
-            store.update(lambda n: n.update(window=key, leader=stamp, phase="following",
+            store.update(lambda n: n.update(window=key, leader={**stamp, "doorbell_armed": True},
                                            root="/fixture", progress={"/fixture": {"file": "lane/r1.md"}}))
             clock[0] += 7
             self.assertEqual(rm.readiness(store)[0], "armed")
@@ -1942,7 +1944,9 @@ class FollowProcessMixin:
     def spawn_api_follower(self, pid, *, wait=True, release_row=None, ack_marker=None,
                            steady_marker=None, connected=True, claims_path=None,
                            skip_armed=False, accept_bytes=None, wait_fault=None,
-                           session="psess", first_wait_completed=None, extra_env=None):
+                           session="psess", first_wait_completed=None, resume_fault=None,
+                           unavailable_socket=None, full_pipe=False, fallback_marker=None,
+                           extra_env=None):
         window_start = utc_lstart(pid)
         env = {**os.environ, **(extra_env or {})}
         if connected:
@@ -1954,7 +1958,7 @@ class FollowProcessMixin:
         # Run the real CLI, its early and runtime handlers, and the real window
         # record and lock code. Only the keyed engine transport is a stand-in.
         code = f'''
-import json, os, runpy, sys, time
+import json, os, runpy, subprocess, sys, time
 from pathlib import Path
 sys.path[:0] = [{str(SCRIPT.parent)!r}, {str(SCRIPT.parent.parent)!r}]
 from relay_engine import api_client
@@ -1962,6 +1966,27 @@ from relay_engine import api_client
 shared = {str(claims_path) if claims_path else ""!r}
 fault = {wait_fault!r}
 attempted_fault = False
+resume_fault = {resume_fault!r}
+fallback = {str(fallback_marker) if fallback_marker else ""!r}
+if fallback:
+    import window
+    kernel_start = window._kernel_start_epoch
+    started = time.strftime(window.LSTART, time.gmtime(kernel_start(os.getpid()) or time.time()))
+    window._kernel_start_epoch = lambda pid: None if pid == os.getpid() else kernel_start(pid)
+    ps = Path(fallback + "-ps")
+    ps.write_text("#!/bin/sh\\nprintf '%s\\\\n' " + repr(f"{{os.getppid()}} {{started}} python3") + "\\n")
+    ps.chmod(0o700)
+    run = subprocess.run
+
+    def trace_ps(args, **kwargs):
+        if args[0] != "ps" or args[-1] != str(os.getpid()):
+            return run(args, **kwargs)
+        result = run([str(ps), *args[1:]], **kwargs)
+        if result.returncode == 0:
+            Path(fallback).write_text(result.stdout)
+        return result
+
+    window.subprocess.run = trace_ps
 
 def change_state(apply):
     path = Path(shared)
@@ -1988,12 +2013,25 @@ class Client:
                                       or claim[2] == instance}}
                 return {{}}
             return change_state(arm)
+        if operation == "session.resume" and resume_fault and not attempted_fault:
+            attempted_fault = True
+            Path({str(marker)!r}).touch()
+            return api_client.ApiErrorValue("E_API", "refused", {{"kind": resume_fault}}, "retry")
         if operation == "delivery.wait":
+            if {full_pipe!r}:
+                for chunk in (b"x" * 4096, b"x"):
+                    try:
+                        while True:
+                            os.write(sys.stdout.fileno(), chunk)
+                    except BlockingIOError:
+                        pass
+                Path({str(marker)!r}).touch()
+                return api_client.ApiErrorValue("E_API", "refused", {{"kind": "session_replaced"}}, "retry")
             self.waits += 1
             completed = {str(first_wait_completed) if first_wait_completed else ""!r}
             if completed and self.waits == 2:
                 Path(completed).touch()
-            if fault and not attempted_fault:
+            if fault and fault != "claim_not_held" and not attempted_fault:
                 attempted_fault = True
                 Path({str(marker)!r}).touch()
                 if fault == "endpoint_mismatch":
@@ -2040,6 +2078,9 @@ class Client:
                 return change_state(claim)
             return {{"claimed": "true"}}
         if operation == "delivery.acknowledge":
+            if fault == "claim_not_held" and not attempted_fault:
+                attempted_fault = True
+                return api_client.ApiErrorValue("E_API_CONFLICT", "conflict", {{"kind": fault}}, "retry")
             if shared:
                 def mark(state):
                     row = args["relay_id"]
@@ -2062,8 +2103,13 @@ class Client:
         pass
 
 api_client.read_key_file = lambda path: api_client.SeatKey("fixture-id", "fixture-secret")
-api_client.read_ready_file = lambda path: object()
-api_client.ApiClient.open = lambda *args, **kwargs: Client()
+missing_socket = {str(unavailable_socket) if unavailable_socket else ""!r}
+if missing_socket:
+    api_client.read_ready_file = lambda path: api_client.ReadyFile(
+        path, missing_socket, "fixture-store", "fixture-build", api_client._registry_and_digest()[1], 1)
+else:
+    api_client.read_ready_file = lambda path: object()
+    api_client.ApiClient.open = lambda *args, **kwargs: Client()
 sys.argv = {follow_argv(pid, window_start, session=session)[1:]!r}
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
@@ -2201,9 +2247,16 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         self.spawn_api_follower(os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window"))
         state, note = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
-        self.assertNotIn(state, ("starting", "not-started", "standby-only"))
+        self.assertEqual(state, "armed")
         line = bounded(lambda: self.rm.status_line(self.rm.NoteStore("psess"), None)).splitlines()[0]
+        self.assertTrue(line.startswith("relay-monitor: armed "), line)
         self.assertIn(" window=%s " % self.window_key(), line + " ")
+        output = io.StringIO()
+        with (mock.patch.object(self.rm, "read_payload", return_value={"source": "startup"}),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(self.rm.session_start(ns(session="psess", host="claude-code")), 0)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(context.splitlines()[0].startswith("relay-monitor: armed "), context)
 
     def test_readiness_never_takes_the_window_lock(self):
         # fold F2: a probe that takes the lock, even briefly, makes a doorbell starting then exit silently
@@ -2214,7 +2267,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
 
         with mock.patch.object(self.rm.WindowLock, "acquire", refuse):
             state, note = bounded(lambda: self.rm.readiness(self.rm.NoteStore("psess")))
-        self.assertNotEqual(state, "not-started")
+        self.assertEqual(state, "armed")
         self.assertEqual(note["window"], self.window_key())
 
     def test_doorbell_started_during_a_probe_keeps_running(self):
@@ -3225,13 +3278,15 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
 
     def test_retry_reasons_are_visible_and_clear_on_good_answer(self):
         for cause in ("endpoint_mismatch", "ready_file_invalid", "key_rejected",
-                      "runtime_not_ready", "project_not_served"):
+                      "runtime_not_ready", "project_not_served", "handler_fault", "claim_not_held"):
             with self.subTest(cause=cause):
                 gate = self.base / (cause + "-row")
                 ack = self.base / (cause + "-ack")
                 gate.touch()
                 proc = self.spawn_api_follower(os.getpid(), release_row=gate,
-                                               ack_marker=ack, wait_fault=cause)
+                                               ack_marker=ack,
+                                               wait_fault=None if cause == "handler_fault" else cause,
+                                               resume_fault=cause if cause == "handler_fault" else None)
                 try:
                     self.assertFalse(ack.exists(), "retry skipped its backoff")
                     status = self.rm.status_line(self.rm.NoteStore("psess"), None)
@@ -3244,10 +3299,43 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
                     self.assertIsNone(proc.poll())
                     self.assertFalse(ack.exists(), "retry skipped its backoff")
                     self._await(proc, ack.exists, "a good answer after backoff was not served")
+                    self.wait_note(lambda n: n.get("delivery_retry") is None)
                     self.assertNotIn(cause, self.rm.status_line(self.rm.NoteStore("psess"), None))
                 finally:
                     proc.terminate()
                     proc.communicate(timeout=8)
+
+    def test_unavailable_service_keeps_live_follower_and_reports_retry(self):
+        socket_path = self.base / "offline.sock"
+        proc = self.spawn_api_follower(os.getpid(), wait=False, unavailable_socket=socket_path)
+        store = self.rm.NoteStore("psess")
+        self.wait_note(lambda n: n.get("delivery_retry") == "not_performed")
+        status = self.rm.status_line(store, None).splitlines()[0]
+        self.assertTrue(status.startswith("relay-monitor: waiting-for-binding "), status)
+        self.assertIn(" delivery-retry=not_performed", status)
+        self.assertIsNone(proc.poll())
+
+    def test_replaced_follower_preserves_its_exit_with_full_pipe(self):
+        proc = self.spawn_api_follower(os.getpid(), full_pipe=True)
+        # Keep the sink full until the follower has attempted its exit line.
+        code = proc.wait(timeout=8)
+        output, error = proc.communicate()
+        self.assertTrue(output and set(output) == {ord("x")}, output[-100:])
+        self.assertEqual(code, 0, error)
+        note = self.rm.NoteStore("psess").load()
+        self.assertIsNone(note.get("leader"))
+        self.assertEqual(note["exit"]["reason"], "replaced")
+
+    def test_doorbell_starts_when_kernel_start_time_refused(self):
+        marker = self.base / "follower-ps"
+        proc = self.spawn_api_follower(os.getpid(), fallback_marker=marker)
+        note = self.wait_note(lambda n: (n.get("leader") or {}).get("pid") == proc.pid)
+        self.assertTrue(marker.is_file(), "follower never took the ps fallback")
+        observed = " ".join(marker.read_text().split()[1:6])
+        window = self.rm.window
+        self.assertEqual(window.lstart_epoch(note["leader"]["start_time"]),
+                         window.lstart_epoch(observed))
+        self.assertIsNone(proc.poll())
 
     def _replacement_after_stop(self, signum, *, skip_armed, root):
         shared, gate = root / "claims", root / "row"
@@ -4351,6 +4439,7 @@ report.write_text(json.dumps(state))
             "binding_source",
             "binding_gen",
             "phase",
+            "leader",
             "progress",
             "printed",
         )
@@ -4483,7 +4572,7 @@ report.write_text(json.dumps(state))
     def _bound_following(self):
         command = f"tools/relay submit d.md --key {self.key} --root {self.root}"
         self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-        leader = self.rm.leader_record()
+        leader = {**self.rm.leader_record(), "doorbell_armed": True}
         lock = self.rm.WindowLock("sess-sess")
         self.assertTrue(lock.acquire())
         self.addCleanup(lock.release)
@@ -4501,6 +4590,7 @@ report.write_text(json.dumps(state))
             "binding_source",
             "binding_gen",
             "phase",
+            "leader",
             "progress",
             "printed",
         )
@@ -5867,7 +5957,9 @@ else:
                         lines = bytes(sink.buf).decode().splitlines()
                         self.assertEqual([json.loads(line)["file"] for line in lines], [wanted_file] if expected else [])
                     state = self.rm.readiness(self.store)[0]
-                    expected_state = "not-started" if not has_leader else "waiting-for-binding" if case in ("unbound", "foreign") else "unavailable" if case in ("missing-index", "malformed-index", "lost") else "armed"
+                    expected_state = ("not-started" if not has_leader else "unavailable"
+                                      if case in ("missing-index", "malformed-index", "lost")
+                                      else "waiting-for-binding")
                     self.assertEqual(state, expected_state)
                     identity = "version-mismatch" if case == "mismatch" else "ok"
                     with mock.patch.object(self.rm, "check_identity", return_value=(identity, {}, {})):
@@ -5926,7 +6018,7 @@ else:
             with self.subTest(host=host):
                 self.store.path.unlink(missing_ok=True)
                 self.bind_and_rows(0)
-                leader = self.rm.leader_record()
+                leader = {**self.rm.leader_record(), "doorbell_armed": True}
                 lock = self.rm.WindowLock("sess-sess")
                 self.assertTrue(lock.acquire())
                 lock.stamp(leader["instance"])
@@ -6939,6 +7031,8 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
         self.assertTrue(lock.acquire())
         self.addCleanup(lock.release)
         me = self.rm.leader_record()
+        if phase == "following" and bound:
+            me["doorbell_armed"] = True
         lock.stamp(me["instance"])
         def seed(note):
             note.update(leader=me, phase=phase)
@@ -7071,6 +7165,7 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
     def test_refused_probe_never_reads_dead(self):
         rm = self.rm
         leader = rm.leader_record()
+        leader["doorbell_armed"] = True
         leader.pop("start_id", None)  # legacy stamp/leader pair exercises the old time comparison
         lock = rm.WindowLock("sess-sess")
         self.assertTrue(lock.acquire())
@@ -7122,6 +7217,9 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
                 n["progress"].__setitem__(str(self.root), {"file": "x", "position": 1}),
             )
         )
+        self.assertEqual(rm.readiness(self.store)[0], "waiting-for-binding")
+        me["doorbell_armed"] = True
+        self.store.update(lambda n: n.update(leader=me))
         self.assertEqual(rm.readiness(self.store)[0], "armed")
         self.assertEqual(
             rm.readiness(self.store, _between=lambda: self.store.update(
@@ -7827,7 +7925,7 @@ finally:
         lock.stamp(legacy["instance"])
         try:
             self.store.update(lambda n: n.update(leader=legacy, phase="following", reason=None))
-            self.assertIn("relay-monitor: armed", self._status())
+            self.assertIn("relay-monitor: waiting-for-binding", self._status())
             self.assertNotIn("follower-error", self._status())
             self._legacy_exit()
         finally:
@@ -9073,7 +9171,6 @@ class ApiIndexBoundaryTests(unittest.TestCase):
         "drain": {"read_index"},
         "_drain_locked": {"deliver_once"},
         "deliver_once": {"progress", "printed"},
-        "readiness": {"progress"},
         "status_line": {"progress"},
         "operator_scan": {"read_index", "progress"},
     }
@@ -9630,25 +9727,32 @@ class ApiFollowerTests(unittest.TestCase):
         self.assertEqual(sum(t[0] == "delivery.acknowledge" for t in self.trace), 1)
         self.assertEqual(sum(t[0] == "replay-start" for t in self.trace), 1)
 
-    def test_ack_after_service_restart_rings_again(self):
+    def test_lost_ack_reply_waits_again_before_reoffering(self):
         row = {"relay_id": "r1", "sender": "operator", "subject": "retry", "reoffer": "false"}
         second = {**row, "relay_id": "r2", "subject": "next"}
-        first = {"rows": [row, second], "more": "0", "newest_handle": "2", "held": None}
+        first = {"rows": [row, second], "more": "0", "newest_handle": "2", "held": "0"}
         claim = {"claimed": "true"}
+        mark = {"outcome": "first"}
         released = self.api.ApiErrorValue("E_API_CONFLICT", "conflict",
                                           {"kind": "claim_not_held"}, "retry")
-        self.run_follower([
-            {}, {}, first, claim, self.api.EndpointUnavailable("unknown"),
-            {}, {}, released, claim, {"outcome": "first"}, claim, {"outcome": "first"},
-            self.ended, self.ended,
-        ])
-        result = [t[1].split()[1] for t in self.trace if t[0] == "line"]
-        self.assertEqual(result, ["r1", "r1", "r2"])
-        ack_ids = [t[1]["relay_id"] for t in self.trace if t[0] == "delivery.acknowledge"]
-        self.assertEqual(ack_ids, ["r1", "r1", "r1", "r2"])
-        waits = [t[1] for t in self.trace if t[0] == "delivery.wait"]
-        self.assertEqual([args.get("after_handle") for args in waits], [None, "2"])
-
+        for still_owed in (False, True):
+            with self.subTest(still_owed=still_owed):
+                self.trace.clear()
+                fresh = {**first, "rows": first["rows"] if still_owed else [second],
+                         "newest_handle": "3"}
+                result = self.run_follower([
+                    {}, {}, first, claim, self.api.EndpointUnavailable("unknown"),
+                    {}, {}, released, fresh, *([claim, mark] if still_owed else []),
+                    claim, mark, self.ended, self.ended,
+                ])
+                self.assertEqual(result[0], "session-not-current")
+                rings = [t[1].split()[1] for t in self.trace if t[0] == "line"]
+                self.assertEqual(rings, ["r1", "r1", "r2"] if still_owed else ["r1", "r2"])
+                waits = [(i, args.get("after_handle")) for i, (op, *values) in enumerate(self.trace)
+                         if op == "delivery.wait" for args in values]
+                self.assertEqual([handle for _, handle in waits], [None, "2", "2"])
+                claims = [i for i, item in enumerate(self.trace) if item[0] == "delivery.claim"]
+                self.assertTrue(all(index > waits[1][0] for index in claims[1:]))
 
     def test_endpoint_identity_mismatch_retries_without_version_off(self):
         result = self.run_follower([{}, {}, self.ended, self.ended],
