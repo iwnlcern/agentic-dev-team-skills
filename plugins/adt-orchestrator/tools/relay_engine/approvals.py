@@ -204,6 +204,16 @@ _SUBJECT_FIELDS = {
 }
 
 
+def subject_field(kind: object) -> str | None:
+    """Return the payload field for a kind without reading the payload."""
+    if not isinstance(kind, str):
+        return None
+    try:
+        return _SUBJECT_FIELDS.get(kind)
+    except TypeError:
+        return None
+
+
 def event_subject(kind: str, payload: object) -> str | None:
     """Read a mapped string subject without applying the record fallback."""
     if not isinstance(kind, str) or not isinstance(payload, Mapping):

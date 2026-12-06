@@ -10982,7 +10982,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/approvals.py",
-    "sha256": "03647199569c334eb069f6f4e39949f2168d9542479053250ebe3709cf3e373f",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -22376,7 +22376,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/approvals.py",
-    "sha256": "03647199569c334eb069f6f4e39949f2168d9542479053250ebe3709cf3e373f",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
@@ -33674,7 +33674,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/approvals.py",
-    "sha256": "03647199569c334eb069f6f4e39949f2168d9542479053250ebe3709cf3e373f",
+    "sha256": "1bd44966ee3ac02eef08bf748b088d23bb7a734b2c9fb2ce013d8a64c42c9f53",
     "source": "tools/relay_engine/approvals.py"
   },
   {
