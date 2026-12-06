@@ -1,4 +1,5 @@
 """Evidence schema and object behavior, independent of the caller's admission."""
+import builtins
 from dataclasses import replace
 import hashlib
 import importlib
@@ -137,12 +138,31 @@ class TestEvidenceObjects(unittest.TestCase):
                 for p in self.root.rglob('*') if p.is_file()}
 
     def fallback(self):
-        patch = mock.patch.dict(sys.modules, {'compression': None, 'compression.zstd': None})
-        patch.start()
-        self.addCleanup(importlib.reload, self.evidence)
-        self.addCleanup(patch.stop)
-        importlib.reload(self.evidence)
+        spec = importlib.util.spec_from_file_location(
+            'relay_engine._store_evidence_test_fallback', self.evidence.__file__)
+        self.assertNotIn(spec.name, sys.modules)
+        private = importlib.util.module_from_spec(spec)
+
+        def without_compression(name, *args, **kwargs):
+            if name in {'compression', 'compression.zstd'}:
+                raise ModuleNotFoundError(name=name)
+            return builtins.__import__(name, *args, **kwargs)
+
+        private.__builtins__ = dict(vars(builtins), __import__=without_compression)
+        sys.modules[spec.name] = private
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(private)
+        self.evidence = private
         self.store = self.make_store()
+
+    def test_fallback_keeps_shared_module_identity(self):
+        module = sys.modules['relay_engine.store_evidence']
+        ledger, capture = module.LedgerEvidence, module.Capture
+        self.fallback()
+        self.assertIs(sys.modules['relay_engine.store_evidence'], module)
+        self.assertIs(module.LedgerEvidence, ledger)
+        self.assertIs(module.Capture, capture)
+        self.assertIsNot(self.evidence, module)
 
     def test_put_inside_admission_commits_with_it(self):
         # Breaks: rows committed on a second connection, or put committing the
