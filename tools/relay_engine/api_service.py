@@ -89,16 +89,38 @@ class _NotifierGate:
     def __init__(self, writer_fd):
         self._writer_fd = writer_fd
         self._closing = {}
-        self.released = False
+        self._outcome = None
+
+    @property
+    def released(self):
+        return self._outcome is True
 
     def retire(self):
+        # A Python signal handler can interrupt the close owner on its own
+        # thread. A second caller must never wait here, even to publish a wake.
         owner = object()
-        if self._closing.setdefault('owner', owner) is owner:
-            try:
-                os.close(self._writer_fd)
-            except OSError:
-                return
-            self.released = True
+        if self._closing.setdefault('owner', owner) is not owner:
+            return
+        try:
+            os.close(self._writer_fd)
+        except OSError:
+            self._outcome = False
+        else:
+            self._outcome = True
+
+    def wait_released(self, deadline):
+        # Only ordinary retirement callers wait. Polling keeps the publisher
+        # free of locks and avoids adding a descriptor to the signal path.
+        while True:
+            outcome = self._outcome
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if outcome is not None:
+                return outcome
+            if not self._closing:
+                return False
+            time.sleep(min(0.001, remaining))
 
 
 class _ForegroundRegistry:
@@ -1417,6 +1439,9 @@ class ApiService:
             self._notifier_custodian = None
         if attempt is not None:
             epoch = self._foreground
+            gate = epoch.notifier_gate
+            if gate is not None and not gate.wait_released(deadline):
+                raise OSError('notifier writer retirement incomplete')
             if not epoch.join_fencer(attempt):
                 raise OSError('store fence incomplete')
             if self.writer is not None:
@@ -1437,9 +1462,6 @@ class ApiService:
         elif self.writer is not None:
             if not self.writer.settle_private_io(None):
                 raise OSError('store retirement incomplete')
-        if (attempt is not None and self._foreground.notifier_gate is not None
-                and not self._foreground.notifier_gate.released):
-            raise OSError('notifier writer retirement incomplete')
         if deadline is not None and time.monotonic() >= deadline:
             raise OSError('retirement deadline reached')
         self.writer = None

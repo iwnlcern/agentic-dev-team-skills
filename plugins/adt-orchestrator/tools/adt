@@ -403,7 +403,7 @@ class _NotifierCustodian:
                 code = self._process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 return False
-            return code == 0 and self._gate.released and self._ticket is None
+            return code == 0 and self._ticket is None and self._gate.wait_released(deadline)
         finally:
             self._channel.close()
 

@@ -839,7 +839,7 @@ class ApiServiceTests(QuietStderrTestCase):
             custody._epoch = 'ack-fixture'
             custody._read_identity = [123, 456]
             custody._channel = module['_Control'](parent)
-            custody._gate = SimpleNamespace(released=True)
+            custody._gate = SimpleNamespace(wait_released=lambda deadline: True)
             custody._process = SimpleNamespace(wait=lambda timeout: 0)
             custody.program = 'fixture'
             custody.spawned_at = time.monotonic()
@@ -3394,6 +3394,135 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                 if child.poll() is None:
                     child.kill()
                 child.wait(timeout=5)
+
+    def _check_stop_after_gate_eof(self, case):
+        self.check_watchdog_child("""
+import runpy
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from relay_engine import api_service
+case = sys.argv[1]
+svc = service()
+svc.arm_foreground()
+gate_read, gate_write = os.pipe()
+gate = m._NotifierGate(gate_write)
+assert svc._foreground.install_notifier_gate(gate)
+closed, observed = threading.Event(), threading.Event()
+park_seconds = 0.3
+close = os.close
+
+def close_then_park(fd):
+    close(fd)
+    if fd == gate_write:
+        closed.set()
+        assert observed.wait(5)
+        time.sleep(park_seconds)
+
+os.close = close_then_park
+owner = threading.Thread(target=gate.retire, daemon=True)
+owner.start()
+assert closed.wait(2)
+assert os.read(gate_read, 1) == b'' and not gate.released
+close(gate_read)
+
+# Release the owner only after the success decision has actually entered
+# the settled-outcome path, not merely after the stop thread starts.
+if (wait_released := getattr(gate, 'wait_released', None)) is not None:
+    def witness(deadline):
+        if not observed.is_set():
+            assert not gate.released
+            if case == 'custody':
+                assert child.returncode == 0 and custody._ticket is None
+            started = time.monotonic()
+            observed.set()
+            result = wait_released(deadline)
+            if result:
+                assert gate.released, 'wait returned true before release publication'
+                assert time.monotonic() - started >= park_seconds
+            return result
+        return wait_released(deadline)
+    gate.wait_released = witness
+
+svc._stop_report = lambda *fields: print(fields[-1], file=sys.stderr, flush=True)
+if case == 'custody':
+    adt = runpy.run_path(str(Path(api_service.__file__).resolve().parents[1] / 'adt'))
+    parent, peer = socket.socketpair()
+    with peer:
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        custody = adt['_NotifierCustodian'].__new__(adt['_NotifierCustodian'])
+        custody._gate = gate
+        custody._ticket = None
+        custody._epoch = 'gate-stop-witness'
+        custody._channel = adt['_Control'](parent)
+        custody._process = child
+        svc._notifier_custodian = custody
+        try:
+            assert svc.stop() == 0 and child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+else:
+    assert svc.stop() == 0
+owner.join(2)
+assert not owner.is_alive() and observed.is_set() and gate.released
+""", case=case)
+
+    def test_gate_stop_waits_for_published_release(self):
+        self._check_stop_after_gate_eof('service')
+
+    def test_custody_waits_for_published_release(self):
+        self._check_stop_after_gate_eof('custody')
+
+    def test_gate_reentrant_handler_does_not_block(self):
+        self.check_watchdog_child("""
+svc = service()
+svc.arm_foreground()
+reader, writer = os.pipe()
+gate = m._NotifierGate(writer)
+assert svc._foreground.install_notifier_gate(gate)
+close = os.close
+closes = []
+def interrupt_close(fd):
+    if fd == writer:
+        closes.append(fd)
+        signal.raise_signal(signal.SIGTERM)
+        assert not gate.released
+    close(fd)
+os.close = interrupt_close
+gate.retire()
+assert gate.released and closes == [writer]
+assert os.read(reader, 1) == b''
+assert svc.stop() == 0 and closes == [writer]
+close(reader)
+""")
+
+    def test_gate_close_failure_leaves_failed(self):
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        try:
+            with patch.object(os, 'close', side_effect=OSError('fixture close failed')) as close:
+                gate.retire()
+                gate.retire()
+                close.assert_called_once_with(writer)
+                self.assertFalse(gate.released)
+                self.assertFalse(gate.wait_released(time.monotonic() + 2))
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    def test_release_after_work_cutoff_is_not_clean(self):
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        try:
+            with patch.object(self.m.time, 'monotonic', return_value=3.5):
+                gate.retire()
+                self.assertTrue(gate.released)
+                self.assertFalse(gate.wait_released(self.m._StopAttempt(0).work))
+        finally:
+            os.close(reader)
 
     def test_repeated_gate_retirement_does_not_close_reused_fd(self):
         reader, writer = os.pipe()
