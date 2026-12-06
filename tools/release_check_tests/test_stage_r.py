@@ -81,7 +81,7 @@ class StageR(unittest.TestCase):
             "G12 isolated start (Packet A and first-project gate)",
             "adt seat claim", "adt seat issue", "Adapter ringing doorbell (Task 7)",
             "adt connect --list (Adapter Task 8)", "Kit shipped setup and delivery text (Units 3 and 4)",
-            "operator submit command and template answer",
+            "Platform step 2 of Authority r22 section 1.10 with Kit's template edits",
         ])
 
     def test_explicit_r6_is_refused_without_creating_results(self):
