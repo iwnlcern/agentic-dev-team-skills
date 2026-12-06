@@ -213,7 +213,7 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
              mock.patch.object(api_writer, 'CREATE_WAIT_S', 0.2, create=True):
             try:
                 self.assert_answer(self.create(writer), None, None, 'timeout')
-                self.assertTrue(enter.is_set())
+                self.assertTrue(enter.wait(5))
                 self.assertFalse(joined.is_set())
             finally:
                 release.set()
@@ -254,6 +254,17 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
             self.assert_answer(later.result(5), initial.project_id, 'active', 'served')
         self.assertEqual(tuple(self.route(writer, NAME)), (initial.project_id, 'active'))
 
+    def assert_created_shape_refused_at_admission(self, writer, project, body):
+        declared = store_steps.Declared
+        # A later missing-route refusal must not mask admission of a malformed turn.
+        with mock.patch.object(writer, '_run_created_turn',
+                               side_effect=AssertionError('malformed declaration reached the created turn')):
+            for shape in (declared('read', {project: 'written'}),
+                          declared('read', {project: 'read'}),
+                          declared(None, {project: 'created'})):
+                with self.subTest(shape=shape), self.assertRaises(api_writer.UndeclaredFile):
+                    writer._submit_created(api_writer.DeclaredJob(shape, body))
+
     def test_created_turn_admission(self):
         writer, _ = self.start_writer()
         self.assertEqual(writer.join_project(P).wait(time.monotonic() + 5).state, 'served')
@@ -270,6 +281,7 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                       declared('read', {P: 'created', other: 'created'})):
             with self.subTest(shape=shape), self.assertRaises(api_writer.UndeclaredFile):
                 writer._submit_created(api_writer.DeclaredJob(shape, body))
+        self.assert_created_shape_refused_at_admission(writer, other, body)
         body.assert_not_called()
         self.assertFalse(store_layout.ledger_path(self.root, other).exists())
 
@@ -286,6 +298,7 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                       declared('read', {other: 'created', P: 'created'})):
             with self.subTest(shape=shape), self.assertRaises(api_writer.UndeclaredFile):
                 writer._submit_created(api_writer.DeclaredJob(shape, body))
+        self.assert_created_shape_refused_at_admission(writer, other, body)
         after = existing.stat()
         self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
         with closing(store_layout.open_catalogue(root)) as conn, conn:
@@ -328,7 +341,7 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
              mock.patch.object(api_writer, 'CREATE_WAIT_S', 0.25):
             try:
                 self.assert_answer(self.create(writer), None, None, 'timeout')
-                self.assertTrue(enter.is_set())
+                self.assertTrue(enter.wait(5))
                 self.assertEqual(tickets, [])
             finally:
                 release.set()
@@ -479,10 +492,10 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
     def test_created_turn_catalogue_is_read_only(self):
         root, service = self.guarded_service()
         writer, project = service.writer, writer_tests.Q
-        catalogue = store_layout.catalogue_path(root)
         with closing(store_layout.open_catalogue(root)) as conn, conn:
             store_layout.reserve_project(conn, project, NAME, NOW)
-        before = catalogue.read_bytes()
+        with closing(store_layout.open_catalogue_readonly(root)) as conn:
+            before = list(conn.iterdump())
         attempted = threading.Event()
 
         def body(conns):
@@ -500,7 +513,8 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         with closing(store_layout._immutable_incumbent_read(
                 store_layout.ledger_path(root, project))) as ledger:
             self.assertEqual(ledger.execute('SELECT id FROM projects').fetchall(), [])
-        self.assertEqual(catalogue.read_bytes(), before)
+        with closing(store_layout.open_catalogue_readonly(root)) as conn:
+            self.assertEqual(list(conn.iterdump()), before)
         self.assertEqual(tuple(self.route(writer, NAME)), (project, 'creating'))
 
     def test_request_project_create_serves(self):
