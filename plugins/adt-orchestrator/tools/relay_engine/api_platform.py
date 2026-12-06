@@ -22,6 +22,12 @@ class PlatformPort:
     provisioning: api_provisioning.ProvisioningPort
     open_at: Callable[[str], str] | None = None
 
+    def terminal_registrations(self):
+        def replace_top(principal, args):
+            return self.provisioning.replace_top(args, principal)
+
+        return (('seat_replace_top', replace_top, 65536),)
+
 
 @dataclass(frozen=True)
 class PlatformBuild:

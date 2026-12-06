@@ -11,6 +11,7 @@ from uuid import UUID
 
 from relay_engine import addresses, api_keys, api_sessions, errors, identity_import
 from relay_engine import lifecycle_outbox, provisioning_files as files, store_layout, store_steps
+from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_writer import DeclaredJob, JobOutcome, UndeclaredFile, WriterUnavailable
 from relay_engine.submit import new_uuid7
@@ -30,8 +31,8 @@ class Act(Enum):
 class ProvisionRequest:
     target: addresses.Address
     key_id: str
-    skill: str
-    boot_relay_id: str
+    skill: str | None = None
+    boot_relay_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,17 @@ def _issue_target(conn, request, binding):
         return _auth('seat_stood_down')
     if not boot_relay_addressed_to(conn, request.boot_relay_id, seat.seat_id):
         return _conflict('boot_relay_invalid')
+    return seat
+
+
+def _operator_target(conn, request):
+    seat = _target(conn, request.target)
+    if seat is None:
+        return _lookup('seat_unknown')
+    if seat.closed_at is not None or seat.state == 'stood-down':
+        return _auth('seat_stood_down')
+    if seat.role != identity_import.TOP_SEAT_ROLES.get(seat.level):
+        return _auth('not_top_seat')
     return seat
 
 
@@ -283,15 +295,18 @@ class ProvisionJob:
     def run(self, conn) -> JobOutcome:
         if self.act is Act.CLAIM:
             return _claim(conn, self.request, self.store_root, self.now_ms)
-        seat = _issue_target(conn, self.request, self.binding)
+        operator = self.act is Act.REPLACE_TOP
+        seat = (_operator_target(conn, self.request) if operator
+                else _issue_target(conn, self.request, self.binding))
         if isinstance(seat, ComponentRefusal):
             return JobOutcome(False, seat)
         key_id = self.request.key_id
         key_path = str(store_layout.key_path(self.store_root, seat.project_id, seat.seat_id, key_id))
-        boot_path = str(store_layout.boot_path(self.store_root, seat.project_id, seat.seat_id, key_id))
+        boot_path = None if operator else str(
+            store_layout.boot_path(self.store_root, seat.project_id, seat.seat_id, key_id))
         result = ProvisionResult(seat.address(), key_path, boot_path)
-        boot = files.boot_bytes(self.request.skill, result.seat_address, key_path,
-                               self.request.boot_relay_id)
+        boot = None if operator else files.boot_bytes(
+            self.request.skill, result.seat_address, key_path, self.request.boot_relay_id)
         key_row = _one(conn, 'SELECT seat_id,key_verifier,ended_at FROM seat_occupants WHERE key_id=?',
                        (key_id,))
         if key_row is not None:
@@ -305,29 +320,38 @@ class ProvisionJob:
                     return JobOutcome(False, _conflict('key_material_lost'))
             except files.KeyFileInvalid:
                 return JobOutcome(False, _conflict('key_material_lost'))
-            if not _check_boot(boot_path, boot):
+            if boot is not None and not _check_boot(boot_path, boot):
                 return JobOutcome(False, _conflict('boot_file_mismatch'))
             return JobOutcome(False, result)
 
-        if seat.state != 'vacant' or _one(conn,
-                'SELECT id FROM seat_occupants WHERE seat_id=? AND ended_at IS NULL',
-                (seat.seat_id,)) is not None:
+        old = _one(conn, 'SELECT id,key_id FROM seat_occupants WHERE seat_id=? AND ended_at IS NULL',
+                   (seat.seat_id,))
+        replacing = self.act in (Act.REPLACE, Act.REPLACE_TOP)
+        if replacing:
+            if seat.state != 'occupied' or old is None:
+                return JobOutcome(False, _conflict('seat_vacant'))
+        elif seat.state != 'vacant' or old is not None:
             return JobOutcome(False, _conflict('seat_occupied'))
         try:
             secret = _key_for_publication(self.store_root, seat, key_id, key_path)
         except files.KeyFileInvalid:
             return JobOutcome(False, _conflict('key_file_invalid'))
-        if not _check_boot(boot_path, boot):
+        if boot is not None and not _check_boot(boot_path, boot):
             return JobOutcome(False, _conflict('boot_file_mismatch'))
 
+        if replacing:
+            _end_occupant(conn, old[0], self.now_ms)
+            result = ProvisionResult(seat.address(), key_path, boot_path, old[1], seat.seat_id)
         occupant = new_uuid7(self.now_ms)
         conn.execute('INSERT INTO seat_occupants(id,seat_id,key_id,key_verifier,issued_at)'
                      ' VALUES (?,?,?,?,?)', (occupant, seat.seat_id, key_id,
                      api_keys.key_verifier(key_id, secret), self.now_ms)).close()
         conn.execute("UPDATE seats SET state='occupied' WHERE id=?", (seat.seat_id,)).close()
-        lifecycle_outbox.append_seat_row(conn, project_id=seat.project_id, subkind='seat_registered',
-            seat_id=seat.seat_id, old_occupant_id=None, new_occupant_id=occupant,
-            actor_kind='occupant', actor_occupant_id=self.binding.occupant_id,
+        lifecycle_outbox.append_seat_row(conn, project_id=seat.project_id,
+            subkind='seat_replaced' if replacing else 'seat_registered',
+            seat_id=seat.seat_id, old_occupant_id=old[0] if replacing else None,
+            new_occupant_id=occupant, actor_kind='operator' if operator else 'occupant',
+            actor_occupant_id=None if operator else self.binding.occupant_id,
             committed_at_ms=self.now_ms)
         return JobOutcome(True, result)
 
@@ -348,6 +372,20 @@ class ProvisioningService:
         return _FAULT if result.indeterminate or result.fault is not None else result.value
 
     def issue(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
+        return self._provision(args, Act.ISSUE, binding)
+
+    def replace(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
+        return self._provision(args, Act.REPLACE, binding)
+
+    def replace_top(self, args: Mapping, principal: OperatorPrincipal) -> Mapping | ComponentRefusal:
+        if not isinstance(principal, OperatorPrincipal) or principal.surface != 'terminal':
+            return _auth('not_signed_in')
+        if (set(args) != {'seat_address', 'key_id'}
+                or not all(isinstance(value, str) for value in args.values())):
+            return _INVALID
+        return self._provision(args, Act.REPLACE_TOP, None)
+
+    def _provision(self, args, act, binding):
         try:
             target = addresses.parse_address(args['seat_address'])
             key_id = args['key_id']
@@ -356,12 +394,15 @@ class ProvisioningService:
                 return _INVALID
         except ValueError:
             return _INVALID
-        project = binding.project_id
+        if binding is None and target.project is None:
+            return _lookup('project_unknown')
         port = self.context.port
+        root = str(store_layout.resolve_root(self.context.store_root))
         try:
-            with closing(store_layout.open_catalogue_readonly(self.context.store_root)) as catalogue:
+            with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
                 try:
-                    store_layout.route(catalogue, project_id=project)
+                    selector = {'name': target.project} if binding is None else {'project_id': binding.project_id}
+                    project = store_layout.route(catalogue, **selector).project_id
                 except store_layout.RouteUnavailable as error:
                     return _lookup('project_unknown') if error.cause == 'not-found' else _NOT_READY
         except (store_layout.LayoutFault, OSError, sqlite3.Error):
@@ -369,22 +410,18 @@ class ProvisioningService:
         try:
             if project not in port.served_projects():
                 return _NOT_READY
-            request = ProvisionRequest(target, key_id, args['skill'], args['boot_relay_id'])
+            request = ProvisionRequest(target, key_id, args.get('skill'), args.get('boot_relay_id'))
             now = self.context.clock()
             refusal = self._reserve(project, key_id, now)
             if refusal is not None:
                 return refusal
             outcome = port.submit(project, ProvisionJob(frozenset({port.ledger_file(project)}),
-                Act.ISSUE, request, binding, str(store_layout.resolve_root(self.context.store_root)), now))
+                act, request, binding, root, now))
         except (UndeclaredFile, WriterUnavailable):
             return _NOT_READY
         if outcome.indeterminate or outcome.fault is not None:
             return _FAULT
-        if isinstance(outcome.value, ProvisionResult):
-            result = outcome.value
-            return {'seat_address': result.seat_address, 'key_path': result.key_path,
-                    'boot_path': result.boot_path}
-        return outcome.value
+        return _public_result(outcome.value, root, project)
 
     def claim(self, args: Mapping) -> Mapping | ComponentRefusal:
         key_id = args['key_id']
@@ -422,13 +459,19 @@ class ProvisioningService:
             return _NOT_READY
         if outcome.indeterminate or outcome.fault is not None:
             return _FAULT
-        result = outcome.value
-        if not isinstance(result, ProvisionResult):
-            return result
-        if result.ended_key_id is not None:
-            try:
-                files.delete_occupant_files(root, project, result.seat_id, result.ended_key_id)
-            except OSError:
-                # The old occupant is already ended. Its files cannot undo the claim.
-                pass
-        return {'seat_address': result.seat_address, 'key_path': result.key_path}
+        return _public_result(outcome.value, root, project)
+
+
+def _public_result(result, root, project):
+    if not isinstance(result, ProvisionResult):
+        return result
+    if result.ended_key_id is not None:
+        try:
+            files.delete_occupant_files(root, project, result.seat_id, result.ended_key_id)
+        except OSError:
+            # The old occupant is already ended. Its files cannot undo the replacement.
+            pass
+    reply = {'seat_address': result.seat_address, 'key_path': result.key_path}
+    if result.boot_path is not None:
+        reply['boot_path'] = result.boot_path
+    return reply

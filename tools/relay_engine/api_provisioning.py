@@ -7,12 +7,15 @@ from typing import Protocol, TYPE_CHECKING
 from relay_engine import api_definitions as d
 
 if TYPE_CHECKING:
+    from relay_engine.api_principals import OperatorPrincipal
     from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 
 
 class ProvisioningPort(Protocol):
     def claim(self, args: Mapping) -> Mapping | ComponentRefusal: ...
     def issue(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal: ...
+    def replace(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal: ...
+    def replace_top(self, args: Mapping, principal: OperatorPrincipal) -> Mapping | ComponentRefusal: ...
 
 
 def provisioning_definitions() -> d.DefinitionGraph:
@@ -35,12 +38,18 @@ def provisioning_definitions() -> d.DefinitionGraph:
             d.FieldDef('key_id', ref('OpaqueId')),
         ))),
         record('SeatClaimResult', (('seat_address', 'OpaqueId'), ('key_path', 'Utf8'))),
+        record('SeatReplaceTopArgs', (('seat_address', 'OpaqueId'), ('key_id', 'OpaqueId'))),
+        record('SeatReplaceTopResult', (('seat_address', 'OpaqueId'), ('key_path', 'Utf8'))),
     )
     operations = (
         d.OperationDef('seat.issue', ref('SeatIssueArgs'), ref('SeatIssueResult'),
                        error, 'seat_session', 'seat_provision', 'read_repeat', 'none'),
         d.OperationDef('seat.claim', ref('SeatClaimArgs'), ref('SeatClaimResult'),
                        error, 'unsigned', 'seat_provision', 'read_repeat', 'none'),
+        d.OperationDef('seat.replace', ref('SeatIssueArgs'), ref('SeatIssueResult'),
+                       error, 'seat_session', 'seat_provision', 'read_repeat', 'none'),
+        d.OperationDef('seat.replace-top', ref('SeatReplaceTopArgs'), ref('SeatReplaceTopResult'),
+                       error, 'operator', 'seat_provision', 'read_repeat', 'none'),
     )
     return d.DefinitionGraph(types, operations, error)
 
@@ -53,5 +62,14 @@ def _claim(args, _principal, port):
     return port.provisioning.claim(args)
 
 
+def _replace(args, binding, port):
+    return port.provisioning.replace(args, binding)
+
+
+def _replace_top(args, principal, port):
+    return port.provisioning.replace_top(args, principal)
+
+
 def provisioning_handlers() -> Mapping[str, Callable]:
-    return {'seat.issue': _issue, 'seat.claim': _claim}
+    return {'seat.issue': _issue, 'seat.claim': _claim,
+            'seat.replace': _replace, 'seat.replace-top': _replace_top}

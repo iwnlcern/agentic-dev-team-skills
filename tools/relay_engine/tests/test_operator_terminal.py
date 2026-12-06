@@ -117,7 +117,7 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
         service = {
             'authority.release_restore', 'queue.answer', 'queue.open',
             'queue.dismiss', 'queue.dismiss_all', 'queue.go_ahead_without_review',
-            'queue.waive_verification',
+            'queue.waive_verification', 'seat_replace_top',
         }
         local = {
             'engine_start': (('engine', 'run'), 'owner_start.authorize_owner_start'),
