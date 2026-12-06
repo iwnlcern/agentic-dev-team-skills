@@ -40,6 +40,7 @@ class ProvisionResult:
     key_path: str
     boot_path: str | None = None
     ended_key_id: str | None = None
+    seat_id: str | None = None
 
 
 def _auth(cause):
@@ -118,6 +119,148 @@ def _issue_target(conn, request, binding):
     return seat
 
 
+@dataclass(frozen=True)
+class TopSeatState:
+    occupant_id: str | None
+    issued_at: int = 0
+    open_session: bool = False
+    signed_in: bool = False
+
+
+@dataclass(frozen=True)
+class OccupantRow:
+    seat_id: str
+    verifier: str
+    ended_at: int | None
+
+
+class ClaimDecision(Enum):
+    ISSUE = 'issue'
+    DONE = 'done'
+    REPLACE = 'replace'
+    IN_USE = 'seat_in_use'
+    RECENT = 'seat_claimed'
+
+
+def claim_rule(top_seat: TopSeatState, k_row: OccupantRow | None, now_ms: int) -> ClaimDecision:
+    if k_row is not None:
+        return ClaimDecision.DONE
+    if top_seat.occupant_id is None:
+        return ClaimDecision.ISSUE
+    if top_seat.open_session:
+        return ClaimDecision.IN_USE
+    if not top_seat.signed_in and now_ms - top_seat.issued_at < 600_000:
+        return ClaimDecision.RECENT
+    return ClaimDecision.REPLACE
+
+
+@dataclass(frozen=True)
+class ClaimRequest:
+    project: str
+    team: str
+    role: str
+    key_id: str
+    parent: str | None
+
+
+def _claim_target(conn, request):
+    levels = identity_import.TOP_SEAT_ROLES
+    row = _one(conn, 'SELECT p.id,p.name,t.name,t.id,t.level,t.closed_at'
+               ' FROM team_instances t JOIN projects p ON p.id=t.project_id'
+               ' WHERE p.name=? AND t.name=?'
+               ' ORDER BY t.closed_at IS NOT NULL,t.opened_at DESC LIMIT 1',
+               (request.project, request.team))
+    if row is None:
+        return _lookup('seat_unknown')
+    role = levels.get(row[4])
+    if role != request.role:
+        return _conflict('top_role_mismatch')
+    if row[5] is not None:
+        return _auth('seat_stood_down')
+    if request.parent is not None and _one(conn,
+            'SELECT 1 FROM team_instances WHERE project_id=? AND name=? AND closed_at IS NULL',
+            (row[0], request.parent)) is None:
+        return _lookup('seat_unknown')
+    seat = _one(conn, 'SELECT id,role,state FROM seats WHERE team_instance_id=? AND role=?',
+                (row[3], role))
+    if seat is None:
+        return _lookup('seat_unknown')
+    if seat[2] == 'stood-down':
+        return _auth('seat_stood_down')
+    return _Seat(*row, *seat)
+
+
+def _key_for_publication(root, seat, key_id, key_path):
+    files.seat_folder(root, seat.project_id, seat.seat_id)
+    secret = files.read_key_secret(key_path, key_id)
+    if secret is None:
+        secret = api_keys.new_key_secret()
+        key = f'{api_keys.KEY_FORMAT} {key_id} {secret}\n'.encode('ascii')
+        if not files.publish_file(key_path, key):
+            secret = files.read_key_secret(key_path, key_id)
+            if secret is None:
+                raise files.KeyFileInvalid()
+    return secret
+
+
+def _end_occupant(conn, occupant, now_ms):
+    conn.execute('UPDATE seat_sessions SET ended_at=? WHERE occupant_id=? AND ended_at IS NULL',
+                 (now_ms, occupant)).close()
+    conn.execute('UPDATE seat_occupants SET ended_at=? WHERE id=?', (now_ms, occupant)).close()
+
+
+def _claim(conn, request, root, now_ms):
+    seat = _claim_target(conn, request)
+    if isinstance(seat, ComponentRefusal):
+        return JobOutcome(False, seat)
+    key_id = request.key_id
+    key_path = str(store_layout.key_path(root, seat.project_id, seat.seat_id, key_id))
+    key_record = _one(conn, 'SELECT seat_id,key_verifier,ended_at FROM seat_occupants WHERE key_id=?',
+                      (key_id,))
+    key_row = None if key_record is None else OccupantRow(*key_record)
+    result = ProvisionResult(seat.address(), key_path)
+    old = None
+    if key_row is None:
+        old = _one(conn, 'SELECT o.id,o.key_id,o.issued_at,'
+                   ' EXISTS(SELECT 1 FROM seat_sessions WHERE occupant_id=o.id AND ended_at IS NULL),'
+                   ' EXISTS(SELECT 1 FROM seat_sessions WHERE occupant_id=o.id)'
+                   ' FROM seat_occupants o WHERE o.seat_id=? AND o.ended_at IS NULL', (seat.seat_id,))
+    state = TopSeatState(None) if old is None else TopSeatState(old[0], old[2], old[3], old[4])
+    decision = claim_rule(state, key_row, now_ms)
+    if decision is ClaimDecision.DONE:
+        if key_row.seat_id != seat.seat_id:
+            return JobOutcome(False, _conflict('key_file_invalid'))
+        if key_row.ended_at is not None:
+            return JobOutcome(False, _conflict('key_superseded'))
+        try:
+            secret = files.read_key_secret(key_path, key_id)
+        except files.KeyFileInvalid:
+            secret = None
+        if secret is None or not api_keys.verifier_matches(key_row.verifier, key_id, secret):
+            return JobOutcome(False, _conflict('key_material_lost'))
+        return JobOutcome(False, result)
+
+    if decision in (ClaimDecision.IN_USE, ClaimDecision.RECENT):
+        return JobOutcome(False, _conflict(decision.value))
+    try:
+        secret = _key_for_publication(root, seat, key_id, key_path)
+    except files.KeyFileInvalid:
+        return JobOutcome(False, _conflict('key_file_invalid'))
+    if decision is ClaimDecision.REPLACE:
+        _end_occupant(conn, old[0], now_ms)
+        result = ProvisionResult(seat.address(), key_path, ended_key_id=old[1], seat_id=seat.seat_id)
+    occupant = new_uuid7(now_ms)
+    conn.execute('INSERT INTO seat_occupants(id,seat_id,key_id,key_verifier,issued_at)'
+                 ' VALUES (?,?,?,?,?)',
+                 (occupant, seat.seat_id, key_id, api_keys.key_verifier(key_id, secret), now_ms)).close()
+    conn.execute("UPDATE seats SET state='occupied' WHERE id=?", (seat.seat_id,)).close()
+    lifecycle_outbox.append_seat_row(conn, project_id=seat.project_id,
+        subkind='seat_registered' if old is None else 'seat_replaced',
+        seat_id=seat.seat_id, old_occupant_id=state.occupant_id, new_occupant_id=occupant,
+        actor_kind='occupant', actor_occupant_id=occupant, committed_at_ms=now_ms)
+    return JobOutcome(True, result)
+
+
 def _check_boot(path, expected):
     try:
         existing = files.read_boot_file(path, expected)
@@ -132,12 +275,14 @@ def _check_boot(path, expected):
 class ProvisionJob:
     files: frozenset[str]
     act: Act
-    request: ProvisionRequest
-    binding: SeatBinding
+    request: ProvisionRequest | ClaimRequest
+    binding: SeatBinding | None
     store_root: str
     now_ms: int
 
     def run(self, conn) -> JobOutcome:
+        if self.act is Act.CLAIM:
+            return _claim(conn, self.request, self.store_root, self.now_ms)
         seat = _issue_target(conn, self.request, self.binding)
         if isinstance(seat, ComponentRefusal):
             return JobOutcome(False, seat)
@@ -169,15 +314,7 @@ class ProvisionJob:
                 (seat.seat_id,)) is not None:
             return JobOutcome(False, _conflict('seat_occupied'))
         try:
-            files.seat_folder(self.store_root, seat.project_id, seat.seat_id)
-            secret = files.read_key_secret(key_path, key_id)
-            if secret is None:
-                secret = api_keys.new_key_secret()
-                key = f'{api_keys.KEY_FORMAT} {key_id} {secret}\n'.encode('ascii')
-                if not files.publish_file(key_path, key):
-                    secret = files.read_key_secret(key_path, key_id)
-                    if secret is None:
-                        return JobOutcome(False, _conflict('key_file_invalid'))
+            secret = _key_for_publication(self.store_root, seat, key_id, key_path)
         except files.KeyFileInvalid:
             return JobOutcome(False, _conflict('key_file_invalid'))
         if not _check_boot(boot_path, boot):
@@ -248,3 +385,50 @@ class ProvisioningService:
             return {'seat_address': result.seat_address, 'key_path': result.key_path,
                     'boot_path': result.boot_path}
         return outcome.value
+
+    def claim(self, args: Mapping) -> Mapping | ComponentRefusal:
+        key_id = args['key_id']
+        try:
+            parsed = UUID(key_id)
+            if parsed.version != 7 or str(parsed) != key_id:
+                return _INVALID
+            addresses.validate_name('project', args['project'])
+            addresses.validate_name('team', args['team'])
+            if 'parent' in args:
+                addresses.validate_name('team', args['parent'])
+        except ValueError:
+            return _INVALID
+        port = self.context.port
+        root = str(store_layout.resolve_root(self.context.store_root))
+        try:
+            with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
+                route = _one(catalogue, 'SELECT project_id,state,held_by_job FROM project_routes WHERE name=?',
+                             (args['project'],))
+            if route is None:
+                return _lookup('project_unknown')
+            project, state, holder = route
+            if state == 'creating':
+                return _conflict('project_held') if holder else _lookup('project_unknown')
+            if project not in port.served_projects():
+                return _NOT_READY
+            now = self.context.clock()
+            refusal = self._reserve(project, key_id, now)
+            if refusal is not None:
+                return refusal
+            request = ClaimRequest(args['project'], args['team'], args['role'], key_id, args.get('parent'))
+            outcome = port.submit(project, ProvisionJob(frozenset({port.ledger_file(project)}),
+                                        Act.CLAIM, request, None, root, now))
+        except (store_layout.LayoutFault, OSError, sqlite3.Error, UndeclaredFile, WriterUnavailable):
+            return _NOT_READY
+        if outcome.indeterminate or outcome.fault is not None:
+            return _FAULT
+        result = outcome.value
+        if not isinstance(result, ProvisionResult):
+            return result
+        if result.ended_key_id is not None:
+            try:
+                files.delete_occupant_files(root, project, result.seat_id, result.ended_key_id)
+            except OSError:
+                # The old occupant is already ended. Its files cannot undo the claim.
+                pass
+        return {'seat_address': result.seat_address, 'key_path': result.key_path}

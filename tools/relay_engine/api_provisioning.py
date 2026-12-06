@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 
 class ProvisioningPort(Protocol):
+    def claim(self, args: Mapping) -> Mapping | ComponentRefusal: ...
     def issue(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal: ...
 
 
@@ -25,8 +26,22 @@ def provisioning_definitions() -> d.DefinitionGraph:
     types = (d.TypeDef('ProvisioningSkill',
                        d.String('[a-z0-9][a-z0-9-]{0,63}:[a-z0-9][a-z0-9-]{0,63}', 3, 129)),
              record('SeatIssueArgs', request), record('SeatIssueResult', result))
-    operations = (d.OperationDef('seat.issue', ref('SeatIssueArgs'), ref('SeatIssueResult'),
-                                 error, 'seat_session', 'seat_provision', 'read_repeat', 'none'),)
+    types += (
+        d.TypeDef('SeatClaimRole', d.LiteralSet((
+            'master-planner', 'domain-planner', 'orchestrator-planner', 'planner'))),
+        d.TypeDef('SeatClaimArgs', d.Record((
+            d.FieldDef('role', ref('SeatClaimRole')), d.FieldDef('project', ref('OpaqueId')),
+            d.FieldDef('team', ref('OpaqueId')), d.FieldDef('parent', ref('OpaqueId'), optional=True),
+            d.FieldDef('key_id', ref('OpaqueId')),
+        ))),
+        record('SeatClaimResult', (('seat_address', 'OpaqueId'), ('key_path', 'Utf8'))),
+    )
+    operations = (
+        d.OperationDef('seat.issue', ref('SeatIssueArgs'), ref('SeatIssueResult'),
+                       error, 'seat_session', 'seat_provision', 'read_repeat', 'none'),
+        d.OperationDef('seat.claim', ref('SeatClaimArgs'), ref('SeatClaimResult'),
+                       error, 'unsigned', 'seat_provision', 'read_repeat', 'none'),
+    )
     return d.DefinitionGraph(types, operations, error)
 
 
@@ -34,5 +49,9 @@ def _issue(args, binding, port):
     return port.provisioning.issue(args, binding)
 
 
+def _claim(args, _principal, port):
+    return port.provisioning.claim(args)
+
+
 def provisioning_handlers() -> Mapping[str, Callable]:
-    return {'seat.issue': _issue}
+    return {'seat.issue': _issue, 'seat.claim': _claim}

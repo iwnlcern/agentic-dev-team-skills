@@ -355,7 +355,7 @@ class SessionTests(unittest.TestCase):
     def test_capabilities_are_exactly_the_handled_operations(self):
         names = ('delivery.acknowledge', 'delivery.claim', 'delivery.list', 'delivery.wait', 'project.settings.get',
                  'project.settings.set', 'protocol.connect', 'protocol.schema', 'relay.inbox', 'relay.inbox-foreign',
-                 'relay.read', 'relay.submit', 'seat.identify', 'seat.issue', 'session.doorbell-state', 'session.end',
+                 'relay.read', 'relay.submit', 'seat.claim', 'seat.identify', 'seat.issue', 'session.doorbell-state', 'session.end',
                  'session.is-open', 'session.resume', 'session.sign-in')
         queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
                  'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
