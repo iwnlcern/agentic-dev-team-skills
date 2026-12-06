@@ -22,6 +22,8 @@ Q = '10000000-0000-4000-8000-000000000002'
 C = '20000000-0000-4000-8000-000000000002'
 D = '30000000-0000-4000-8000-000000000003'
 R = '40000000-0000-4000-8000-000000000004'
+TEST_PROGRESS_S = 30
+CHILD_CLEANUP_S = 60
 
 
 def _replace_final_name(source, target, directory, *, link, between=None):
@@ -389,7 +391,7 @@ class SealRendererTests(unittest.TestCase):
                 results.append(renderer.drain(P, D, through=1))
             except BaseException as exc:
                 errors.append(exc)
-        thread = threading.Thread(target=later); thread.start(); thread.join(30)
+        thread = threading.Thread(target=later); thread.start(); thread.join(TEST_PROGRESS_S)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [], 'later C2 drain must preserve the reader generation')
         self.assertEqual(results, [1])
@@ -1233,7 +1235,7 @@ class SealRendererTests(unittest.TestCase):
                         pipe.close()
                     exits = []
                     for process in children:
-                        process.join(60)
+                        process.join(CHILD_CLEANUP_S)
                         if process.is_alive():
                             process.kill()
                             process.join(5)

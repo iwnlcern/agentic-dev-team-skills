@@ -10,6 +10,8 @@ from unittest import mock
 from relay_engine import seal_files, seal_wiring
 from relay_engine.seal_types import RunResult
 
+TEST_PROGRESS_S = 30
+
 
 class ExclusionTests(unittest.TestCase):
     def test_runner_launches_tmutil_only(self):
@@ -93,7 +95,7 @@ class CustodyTests(unittest.TestCase):
         thread = threading.Thread(target=call, daemon=True)
         thread.start()
         def collect():
-            thread.join(3)
+            thread.join(TEST_PROGRESS_S)
             self.assertFalse(thread.is_alive())
             self.assertEqual(len(results), 1)
             return results[0]

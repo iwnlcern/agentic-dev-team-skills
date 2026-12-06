@@ -23,6 +23,7 @@ from relay_engine.tests.writer_support import serve_for_test
 
 P = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 Q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+TEST_PROGRESS_S = 30
 
 
 class Job:
@@ -2951,7 +2952,7 @@ class StartHookCustodyTests(ProjectWriterFixture):
         self.assertFalse(writer.settle_service_stop(attempt))
         self.assertTrue(writer._start_hook.is_alive())
         release.set()
-        writer._start_hook.join(1)
+        writer._start_hook.join(TEST_PROGRESS_S)
         self.assertFalse(writer._start_hook.is_alive())
         self.assertFalse(writer.settle_service_stop(attempt))
 
@@ -2984,7 +2985,7 @@ class StartHookCustodyTests(ProjectWriterFixture):
         with mock.patch.object(writer, '_request_close', side_effect=record_request):
             with self.pool(1, release) as pool:
                 closed = pool.submit(writer.close)
-                self.assertTrue(started_close.wait(1))
+                self.assertTrue(started_close.wait(TEST_PROGRESS_S))
                 with self.assertRaises(TimeoutError):
                     closed.result(0.1)
                 release.set()

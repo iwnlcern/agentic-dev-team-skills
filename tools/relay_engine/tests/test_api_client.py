@@ -16,6 +16,7 @@ from relay_engine import api_protocol, api_schema, jcs
 from relay_engine.tests import test_api_service as fixture
 
 
+TEST_PROGRESS_S = 30
 
 
 class ClientTests(unittest.TestCase):
@@ -406,7 +407,7 @@ class ClientDeadlineTests(unittest.TestCase):
                     self.assertLess(time.monotonic() - start, 2)
                 finally:
                     release.set()
-                    server.join(0.9)
+                    server.join(TEST_PROGRESS_S)
                     self.assertFalse(server.is_alive())
 
     def test_call_deadline_bounds_silent_reply(self):

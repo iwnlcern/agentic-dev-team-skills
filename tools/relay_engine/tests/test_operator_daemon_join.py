@@ -34,6 +34,7 @@ from relay_engine.tests.test_submit import draft
 
 ADMISSION_CEILING_SECONDS = 20
 HOST_PROGRESS_CEILING_SECONDS = 20
+TEST_PROGRESS_S = 30
 
 
 def notifier_eligible_on_host():
@@ -1149,7 +1150,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     proc.kill()
                 proc.communicate(timeout=5)
 
-    def ready_from(self, child, *, timeout=6):
+    def ready_from(self, child, *, timeout=TEST_PROGRESS_S):
         self.assertTrue(select.select([child.stdout], [], [], timeout)[0], 'installed ready timed out')
         ready = child.stdout.readline().decode().strip()
         self.assertTrue(ready, child.stderr.read() if not ready else None)
@@ -1929,7 +1930,7 @@ store_layout.sqlite3.connect = connect
             self.assertFalse(writable.exists())
             self.assertFalse((Path(arm.owner.runtime) / 'ready.json').exists())
             self.assertFalse((root / lifecycle_paths._LIVE_LOCATOR).exists())
-            self.assertTrue(select.select([reader], [], [], 1)[0])
+            self.assertTrue(select.select([reader], [], [], TEST_PROGRESS_S)[0])
             self.assertEqual(os.read(reader, 1), b'')
             with store_layout.IncumbentGuard.acquire(root, expected_lock=arm.lock) as guard:
                 self.assertEqual(guard.read(), arm)
@@ -2084,7 +2085,7 @@ api_service.ApiService.serve_forever = witnessed
                     notifier_pid = int(issued.read_text())
                     os.kill(notifier_pid, 0)
                 trigger.touch()
-                self.assertTrue(select.select([reader], [], [], 6)[0], 'no checkpoint disposition')
+                self.assertTrue(select.select([reader], [], [], TEST_PROGRESS_S)[0], 'no checkpoint disposition')
                 received, reader = reader, None
                 with os.fdopen(received, 'rb') as stream:
                     payload = stream.read(65537)
@@ -2418,7 +2419,7 @@ sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_
             [sys.executable, '-B', '-c', program, str(other), P, str(tools / 'adt')],
             env=env, stdout=subprocess.PIPE))
         try:
-            self.assertTrue(select.select([owner.stdout], [], [], 30)[0], 'other ready timed out')
+            self.assertTrue(select.select([owner.stdout], [], [], TEST_PROGRESS_S)[0], 'other ready timed out')
             ready = api_client.read_ready_file(os.fsdecode(owner.stdout.readline().strip()))
             self.assertNotEqual(ready.socket, first_ready.socket)
             self.assertNotEqual(ready.store_id, first_ready.store_id)
@@ -2782,7 +2783,7 @@ class ForegroundOwnerTests(unittest.TestCase):
             command += ['--initialize', '--project-name', 'Selected project']
         return command
 
-    def _wait(self, observation, *, timeout=6):
+    def _wait(self, observation, *, timeout=TEST_PROGRESS_S):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             result = observation()

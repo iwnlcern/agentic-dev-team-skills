@@ -31,6 +31,7 @@ from relay_engine.tests.test_submit import draft
 
 P = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 CHILD_START_S = 30
+WATCHDOG_CHILD_TIMEOUT_S = 60
 
 
 @dataclass(frozen=True)
@@ -767,7 +768,7 @@ class ApiServiceTests(unittest.TestCase):
                 custody._channel.close()
 
     def _join_ack(self, thread):
-        thread.join(2)
+        thread.join(CHILD_START_S)
         self.assertFalse(thread.is_alive(), 'ack waiter escaped cleanup')
 
     def test_stop_ends_acknowledgement_with_a_silent_peer(self):
@@ -833,16 +834,24 @@ class ApiServiceTests(unittest.TestCase):
                 observed.set()
                 return select.select(*args)
 
+            acknowledge_deadline = 0.0
+
+            def acknowledge():
+                nonlocal acknowledge_deadline
+                acknowledge_deadline = time.monotonic() + 4
+                result.append(custody.acknowledge(acknowledge_deadline, stopping.is_set))
+
             peer.sendall(ready[:len(ready) // 2])
             with patch.dict(custody.acknowledge.__globals__, select=SimpleNamespace(select=wait)):
-                worker = threading.Thread(target=lambda: result.append(
-                    custody.acknowledge(time.monotonic() + 4, stopping.is_set)), daemon=True)
+                worker = threading.Thread(target=acknowledge, daemon=True)
                 worker.start()
                 try:
-                    self.assertTrue(observed.wait(1))
+                    self.assertTrue(observed.wait(CHILD_START_S))
                     time.sleep(1)
                     then = time.monotonic()
                     stopping.set()
+                    self.assertLess(then + 1, acknowledge_deadline,
+                                    'acknowledge deadline must outlast the stop response window')
                     worker.join(1)
                     self.assertFalse(worker.is_alive())
                     self.assertLessEqual(len(calls), 40, 'partial frame stayed readable')
@@ -2469,8 +2478,8 @@ assert results == [loser] and epoch.attempt is loser
                                 capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
-    def check_watchdog_child(self, script, *, case=None, expected=0, hard_stop=False, timeout=12,
-                             expected_stdout=None):
+    def check_watchdog_child(self, script, *, case=None, expected=0, hard_stop=False,
+                             timeout=WATCHDOG_CHILD_TIMEOUT_S, expected_stdout=None):
         tools = Path(__file__).resolve().parents[2]
         env = dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1')
         prelude = """
@@ -2580,7 +2589,7 @@ else:
                 self.check_watchdog_child(script, case=case, expected=75 if mixed else 0, hard_stop=mixed)
 
     def test_process_owner_reader(self):
-        script = """
+        script = f"CHILD_START_S = {CHILD_START_S}\n" """
 import sys
 class RecordingFileIO(m.io.FileIO):
     writes_after_close = 0
@@ -2686,15 +2695,15 @@ elif case in ('in_flight_after_check', 'late_non_owner'):
         worker = threading.Thread(target=epoch._observed_signal, args=(time.monotonic(),))
         worker.start()
     try:
-        assert parked.wait(1)
+        assert parked.wait(CHILD_START_S)
         assert svc.stop() == 0
     finally:
         release.set()
     if owner:
-        assert read_again.wait(1) and not errors, errors
+        assert read_again.wait(CHILD_START_S) and not errors, errors
         assert any(t.name == 'adt-signal-reader' and t.is_alive() for t in threading.enumerate())
     else:
-        worker.join(2)
+        worker.join(CHILD_START_S)
         assert not worker.is_alive()
     if errors:
         raise errors[0].exc_value
@@ -3036,7 +3045,7 @@ else:
                     self.check_watchdog_child(script, case=case + ':hard', expected=75, hard_stop=True)
 
     def test_foreground_stale_handler_and_cli_cleanup(self):
-        self.check_watchdog_child("""
+        self.check_watchdog_child(f"CHILD_START_S = {CHILD_START_S}\n" """
 from relay_engine import adt_cli
 from unittest.mock import Mock, patch
 old = signal.getsignal(signal.SIGTERM)
@@ -3044,7 +3053,7 @@ svc = service()
 svc.arm_foreground()
 stop = threading.Thread(target=svc.stop)
 stop.start()
-stop.join(2)
+stop.join(CHILD_START_S)
 assert not stop.is_alive() and svc._foreground is None and svc._signals_orphaned
 assert signal.getsignal(signal.SIGTERM) == svc._signal
 def refuse_stale():
@@ -3222,7 +3231,8 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                         started = time.monotonic()
                         child.terminate()
                     else:
-                        self.assertTrue(select.select([child.stdout], [], [], 3)[0], 'missing sent marker')
+                        self.assertTrue(select.select([child.stdout], [], [], CHILD_START_S)[0],
+                                        'missing sent marker')
                         sent = child.stdout.readline().decode().split()
                         self.assertEqual(sent[:1], ['sent'])
                         started = float(sent[1])

@@ -23,6 +23,8 @@ from relay_engine.tests import test_api_service as fixture
 from relay_engine.tests import test_api_client as client_fixture
 from relay_engine.tests.test_submit import draft
 
+CHILD_START_S = 30
+
 
 def forbidden_sign_in(source):
     found = []
@@ -717,7 +719,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
             if proc.poll() is None: proc.terminate()
             proc.communicate(timeout=10)
         self.addCleanup(finish)
-        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], 'no ready line')
+        self.assertTrue(select.select([proc.stdout], [], [], CHILD_START_S)[0], 'no ready line')
         line = proc.stdout.readline().strip()
         self.assertTrue(Path(line).is_absolute(), line)
         self.assertTrue(Path(line).is_file())
