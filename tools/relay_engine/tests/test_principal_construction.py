@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 PACKAGE = Path(__file__).parents[1]
-CONSTRUCTION_SITES = {'ServicePrincipal': {'approval_seal': 'seal_worker.py'},
+CONSTRUCTION_SITES = {'ServicePrincipal': {'approval_seal': 'seal_worker.py',
+                                           'supervision': 'supervision.py'},
                       'OperatorPrincipal': {'page': 'api_operator_bridge.py',
                                             'terminal': 'operator_terminal.py'}}
 
@@ -73,15 +74,22 @@ class TestPrincipalConstruction(unittest.TestCase):
 
     def test_only_seal_worker_constructs_approval_seal(self):
         self.assertEqual(violations(PACKAGE), [])
-        sites=[(p,k,v) for p,n,k,v in constructions(PACKAGE)]
-        self.assertCountEqual(sites, [
-            ('api_operator_bridge.py', 'OperatorPrincipal', 'page'),
-            ('operator_terminal.py', 'OperatorPrincipal', 'terminal'),
-            ('seal_worker.py', 'ServicePrincipal', 'approval_seal'),
-        ])
+        sites = [p for p, _, kind, principal in constructions(PACKAGE)
+                 if kind == 'ServicePrincipal' and principal == 'approval_seal']
+        self.assertEqual(sites, ['seal_worker.py'])
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'other.py';p.write_text("ServicePrincipal('approval_seal')\nServicePrincipal(name)\n")
             self.assertEqual(len(violations(d)),2)
+
+    def test_landed_construction_sites_exist_exactly_once(self):
+        expected = [(path, kind, principal)
+                    for kind, principals in CONSTRUCTION_SITES.items()
+                    for principal, path in principals.items()
+                    if path != 'supervision.py']
+        actual = [(path, kind, principal)
+                  for path, _, kind, principal in constructions(PACKAGE)
+                  if path != 'supervision.py']
+        self.assertCountEqual(actual, expected)
 
     def test_construction_scan_recursive(self):
         with tempfile.TemporaryDirectory() as d:
@@ -98,8 +106,39 @@ class TestPrincipalConstruction(unittest.TestCase):
             self.assertEqual({r[0] for r in got},set(fixtures)-{'seal_worker.py'})
             self.assertEqual(len(got),5)
         self.assertEqual(violations(PACKAGE),[])
-        self.assertEqual(len(constructions(PACKAGE)), 3)
+        self.assertEqual([p for p, _, kind, principal in constructions(PACKAGE)
+                          if kind == 'ServicePrincipal' and principal == 'approval_seal'],
+                         ['seal_worker.py'])
 
+
+    def test_construction_scan_by_module(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'supervision.py').write_text("ServicePrincipal('supervision')\n")
+            (root / 'wrong.py').write_text("ServicePrincipal('supervision')\n")
+            self.assertEqual([r[0] for r in violations(root)], ['wrong.py'])
+            # A policy keyed only by principal name cannot tell these sites apart.
+            self.assertEqual({(r[2], r[3]) for r in constructions(root)},
+                             {('ServicePrincipal', 'supervision')})
+
+    def test_scan_controls(self):
+        fixtures = {
+            'supervision.py': "ServicePrincipal('supervision')\n",
+            'wrong.py': "ServicePrincipal('supervision')\n",
+            'aliased.py': (
+                "from relay_engine.api_principals import ServicePrincipal as SP\n"
+                "alias = SP\nalias('supervision')\n"
+            ),
+            'dynamic.py': "ServicePrincipal(name)\n",
+            'operator.py': "OperatorPrincipal('page')\n",
+            'second_seal.py': "ServicePrincipal('approval_seal')\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, text in fixtures.items():
+                (root / name).write_text(text)
+            self.assertCountEqual([r[0] for r in violations(root)],
+                                  set(fixtures) - {'supervision.py'})
 
     def test_construction_scan_ends_on_rebinding(self):
         from relay_engine.tests.test_principal_construction import alias_kinds

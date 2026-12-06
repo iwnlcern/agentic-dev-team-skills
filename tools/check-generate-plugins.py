@@ -240,6 +240,7 @@ LOCKED_ENGINE_SET = (
     "relay_engine/store_steps.py",
     "relay_engine/strings.py",
     "relay_engine/submit.py",
+    "relay_engine/supervision.py",
     "relay_engine/supersede.py",
     "relay_engine/version.py",
     "relay_engine/xproject.py",
