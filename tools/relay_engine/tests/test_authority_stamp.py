@@ -66,6 +66,49 @@ class AuthorityStampTests(StampFixture, RecordsStore):
         self.assertIsNone(self.request(self.claim(second)))
         self.assertEqual(self.claim_events(), [event])
 
+    def test_repeated_artifact_uses_highest_handle_like_relay_approve(self):
+        twin = self.make_request('PLAN', self.plan, self.plan)
+        approved = self.answer(twin, 'approve', self.plan)
+        twin_handles = self.conn.execute(
+            'SELECT handle FROM snapshots WHERE relay_id=? ORDER BY handle',
+            (twin.relay_id,)).fetchall()
+        self.assertEqual(len(twin_handles), 2)
+        relay_lock, = claims.claim_locks(self.conn, approved.relay_id)
+        self.assertEqual(relay_lock.snapshot_handle, twin_handles[-1][0])
+
+        request = self.make_request('PLAN', self.plan, self.plan)
+        stamp = self.stamp_request(request)
+        self.assertEqual(len(stamp.locked_handles), 2)
+        stamp_lock, = claims.claim_locks(self.conn, stamp.notice_relay_id)
+        self.assertEqual(stamp_lock, replace(relay_lock, snapshot_handle=max(stamp.locked_handles),
+                                             request_relay_id=request.relay_id))
+
+    def test_stamp_claim_only_holds_locks_left_by_earlier_relay_approve(self):
+        request = self.make_request('PLAN', self.plan, self.design,
+                                    to=', '.join((IMPL.address, REVIEWER.address)))
+        approved = self.answer(request, 'approve', self.plan)
+        prior_lock, = claims.claim_locks(self.conn, approved.relay_id)
+        self.assertEqual(prior_lock.artifact, str(self.plan))
+
+        stamp = self.stamp_request(request, REVIEWER)
+        locks = claims.claim_locks(self.conn, stamp.notice_relay_id)
+        self.assertEqual([lock.artifact for lock in locks], [str(self.design)])
+        stamp_lock, = locks
+        self.assertEqual(stamp.locked_handles, (stamp_lock.snapshot_handle,))
+        self.assertEqual(claims.claim_locks(self.conn, approved.relay_id), (prior_lock,))
+
+    def test_stamp_verification_and_claim_event_keep_request_kind(self):
+        for kind, artifact in (('DESIGN', self.design), ('PLAN', self.plan)):
+            with self.subTest(kind=kind):
+                stamp = self.stamp_request(self.make_request(kind, artifact))
+                rows = self.conn.execute(
+                    'SELECT kind FROM verification_requests WHERE claim_relay_id=?',
+                    (stamp.notice_relay_id,)).fetchall()
+                self.assertEqual(rows, [(kind.lower(),)])
+                event, = [event for event in self.claim_events()
+                          if event.payload['claim_relay_id'] == stamp.notice_relay_id]
+                self.assertEqual(event.payload['kind'], kind.lower())
+
     def test_stamped_plan_needs_a_normal_review_then_issues_and_act_allows(self):
         go = self.go()
         request = self.make_request('PLAN', self.plan, parent=go)

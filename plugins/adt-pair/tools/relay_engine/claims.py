@@ -439,12 +439,17 @@ def on_stamped(conn, stamp: stamps.Stamp, ctx: submit.SubmitContext) -> None:
         return
     kind, = conn.execute('SELECT kind FROM relays WHERE id = ?',
                          (stamp.request_relay_id,)).fetchone()
-    locks = tuple(ClaimLock(*row) for row in conn.execute(
+    # Match relay approvals: one verification per artifact, keeping its latest lock.
+    locks = {}
+    for row in conn.execute(
         'SELECT artifact, handle, relay_id, content_sha256 FROM snapshots'
         ' WHERE relay_id = ? AND locked_by = ? ORDER BY handle',
-        (stamp.request_relay_id, stamp.notice_relay_id)))
+        (stamp.request_relay_id, stamp.notice_relay_id),
+    ):
+        locks[row[0]] = ClaimLock(*row)
     if locks:
-        file_verification_request(conn, ctx, stamp.notice_relay_id, kind.lower(), locks, stamp.at_ms)
+        file_verification_request(conn, ctx, stamp.notice_relay_id, kind.lower(),
+                                  tuple(locks.values()), stamp.at_ms)
 
 
 def on_admitted_claims(conn, admitted, draft, ctx):
