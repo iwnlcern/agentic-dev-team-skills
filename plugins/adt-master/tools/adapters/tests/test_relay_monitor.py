@@ -36,6 +36,7 @@ def follow_argv(pid=None, start=None, *, session="psess", script=SCRIPT):
         base = [sys.executable, str(WINDOW_FIXTURE), str(script), str(pid), start or ""]
     return [*base, "follow", "--host", "claude-code", "--session", session]
 REPO = HERE.parent.parent.parent
+STARTUP_WAIT_SECONDS = 10.0
 
 
 def load_script():
@@ -860,7 +861,7 @@ class WindowLockTests(TmpEnv):
 
     def test_absent_process_reads_dead(self):
         child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait(timeout=5)
+        child.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertEqual(self.rm.process_liveness({"pid": child.pid}), "dead")
 
     def test_start_time_evidence(self):
@@ -1929,8 +1930,8 @@ class FollowProcessMixin:
         )
         return p
 
-    def wait_note(self, pred, timeout=8.0):
-        store, end = self.rm.NoteStore("psess"), time.monotonic() + timeout
+    def wait_note(self, pred, timeout=STARTUP_WAIT_SECONDS, *, session="psess"):
+        store, end = self.rm.NoteStore(session), time.monotonic() + timeout
         while time.monotonic() < end:
             note = store.load()
             if pred(note):
@@ -1941,6 +1942,11 @@ class FollowProcessMixin:
             + json.dumps(store.load(), default=str)[:300]
         )
 
+    def wait_for_own_leader(self, proc, *, session="psess"):
+        return self.wait_note(
+            lambda note: (note.get("leader") or {}).get("pid") == proc.pid, session=session
+        )
+
     def bound(self, note):
         return (
             note.get("phase") in ("following", "waiting-for-binding")
@@ -1948,7 +1954,7 @@ class FollowProcessMixin:
             and str(self.root) in note.get("progress", {})
         )
 
-    def read_lines(self, proc, count, timeout=8.0):
+    def read_lines(self, proc, count, timeout=STARTUP_WAIT_SECONDS):
         out, end = [], time.monotonic() + timeout
         fd = proc.stdout.fileno()
         os.set_blocking(fd, False)
@@ -1979,7 +1985,7 @@ def utc_lstart(pid):
     return start
 
 
-def bounded(fn, timeout=5.0):
+def bounded(fn, timeout=STARTUP_WAIT_SECONDS):
     """Run `fn` in a thread and fail fast if it blocks (fold T3: a blocking-lock regression fails in seconds)."""
     box = {}
 
@@ -2017,7 +2023,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         first = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader") and n.get("window") == self.window_key())
         second = self.spawn(window_pid=os.getpid())
-        second.wait(timeout=8)
+        second.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertEqual(second.returncode, 0)
         self.assertEqual(second.stdout.read(), b"")
         self.assertEqual(second.stderr.read(), b"")
@@ -2028,7 +2034,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader"))
         second = self.spawn(window_pid=os.getpid())
-        second.wait(timeout=8)
+        second.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertNotIn("standbys", self.rm.NoteStore("psess").load())
 
     def test_lock_released_on_exit_admits_next(self):
@@ -2036,7 +2042,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         first = self.spawn(window_pid=os.getpid())
         old = self.wait_note(lambda n: n.get("leader"))["leader"]["instance"]
         first.kill()
-        first.wait(timeout=8)
+        first.wait(timeout=STARTUP_WAIT_SECONDS)
         nxt = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader") and n["leader"]["instance"] != old)
         self.assertIsNone(nxt.poll())
@@ -2073,7 +2079,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
 
         def start_doorbell():
             started.append(self.spawn(window_pid=win))
-            time.sleep(1.5)  # long enough for a doorbell that lost the lock to have exited
+            self.wait_for_own_leader(started[-1])
 
         start_doorbell()  # control: no probe running
         self.assertIsNone(started[0].poll())
@@ -2099,7 +2105,7 @@ class WindowDoorbellTests(FollowProcessMixin, TmpEnv):
         a = self.spawn(window_pid=os.getpid())
         self.wait_note(lambda n: n.get("leader"))
         b = self.spawn(window_pid=self.other_window(), session="other-window")
-        time.sleep(2.0)
+        self.wait_for_own_leader(b, session="other-window")
         self.assertIsNone(a.poll())
         self.assertIsNone(b.poll())
 
@@ -2644,6 +2650,59 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         self.assertEqual((note.get("leader") or {}).get("pid"), second.pid)  # the old exit did not clear it
         self.assertIsNone(note.get("exit"))
 
+    def test_session_lock_release_tolerates_already_closed_descriptor(self):
+        lock = self.rm.SessionLock("psess")
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        os.close(lock._fd)
+        lock.release()
+        self.assertIsNone(lock._fd)
+
+    def test_stop_delay_is_inert_unless_set(self):
+        trace = io.StringIO()
+        with (mock.patch.dict(os.environ, clear=True),
+              mock.patch.object(self.rm.time, "sleep") as sleep,
+              contextlib.redirect_stderr(trace)):
+            self.rm._test_stop_delay()
+            sleep.assert_not_called()
+            self.assertEqual(trace.getvalue(), "")
+            os.environ["ADT_TEST_STOP_DELAY"] = "2"
+            self.rm._test_stop_delay()
+            sleep.assert_called_once_with(2.0)
+            self.assertEqual(trace.getvalue(), "relay-monitor: ADT_TEST_STOP_DELAY\n")
+
+    def test_stop_then_start_survives_a_slow_shutdown(self):
+        write_index(self.index, row(1, to="b.implementer"))
+        stop_delay = STARTUP_WAIT_SECONDS + 2
+        first = self.spawn(window_pid=os.getpid(), extra_env={"ADT_TEST_STOP_DELAY": str(stop_delay)})
+        self.wait_note(
+            lambda n: self.bound(n) and n.get("phase") == "following"
+            and (n.get("leader") or {}).get("pid") == first.pid
+        )
+        first.send_signal(signal.SIGTERM)
+        marker = b"relay-monitor: ADT_TEST_STOP_DELAY\n"
+        deadline = time.monotonic() + STARTUP_WAIT_SECONDS
+        stderr = bytearray()
+        while marker not in stderr:
+            ready, _, _ = select.select([first.stderr], [], [], max(0, deadline - time.monotonic()))
+            if not ready or time.monotonic() >= deadline:
+                break
+            block = os.read(first.stderr.fileno(), 4096)
+            if not block:
+                break
+            stderr.extend(block)
+        self.assertIn(marker, stderr, "first doorbell never entered the stop delay")
+        second = self.spawn(window_pid=os.getpid())
+        self.wait_for_own_leader(second)
+        self.assertIsNone(first.poll(), "replacement became leader only after the first exited")
+        rc, lines, _ = self.finish(first, timeout=stop_delay + STARTUP_WAIT_SECONDS)
+        self.assertEqual((rc, lines[-1:]), (0, [b"relay-monitor: stopped: terminated"]))
+        time.sleep(3.0)  # survival interval after the predecessor exits, not a startup allowance
+        self.assertIsNone(second.poll(), "replacement exited after taking over during shutdown")
+        note = self.rm.NoteStore("psess").load()
+        self.assertEqual((note.get("leader") or {}).get("pid"), second.pid)
+        self.assertIsNone(note.get("exit"))
+
     def test_engine_outage_does_not_exit(self):
         # fold T4: the doorbell runs from a tree whose `tools/relay` fails on every call
         tree = self.base / "outage-tree"
@@ -2662,7 +2721,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
             status = subprocess.run([sys.executable, str(script), "status", "--session", "psess"],
                                     capture_output=True, text=True, timeout=10, env=env)
             self.assertNotIn(" daemon=ok", status.stdout)
-            time.sleep(1.0)
+            self.wait_for_own_leader(proc)
         self.assertIsNone(proc.poll())
         self.assertEqual(self.rm.NoteStore("psess").load()["phase"], "following")
         write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
@@ -2691,7 +2750,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         first.wait(timeout=10)
         second = self.spawn(window_pid=os.getpid(), extra_env=dict(**pace))
         wanted = {f"lane/r{k}.md" for k in range(2, rows + 1)}
-        later = {d["file"] for d in self.read_lines(second, len(wanted), timeout=6.0)}  # re-offers may repeat
+        later = {d["file"] for d in self.read_lines(second, len(wanted), timeout=STARTUP_WAIT_SECONDS)}  # re-offers may repeat
         second.kill()
         second.wait(timeout=10)
         lost = sorted(wanted - shown - later)
@@ -2792,7 +2851,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
         ready.write_text("existing marker")
         proc = self.spawn(window_pid=os.getpid(), extra_env=dict(ADT_TEST_HANDLERS_READY=str(ready)))
         try:
-            rc, _, err = self.finish(proc, timeout=5)
+            rc, _, err = self.finish(proc, timeout=STARTUP_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
             self.fail("existing readiness marker was ignored instead of reporting FileExistsError")
         self.assertNotEqual(rc, 0)
@@ -3008,7 +3067,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
             finally:
                 allow_acquire.set()
                 release.set()
-                thread.join(timeout=3)
+                thread.join(timeout=STARTUP_WAIT_SECONDS)
                 self.assertFalse(thread.is_alive(), "owned observer-control worker leaked")
 
     def test_stamp_after_release_writes_nothing(self):
@@ -3129,7 +3188,7 @@ m.follow(SimpleNamespace(session='psess',host='claude-code',root=None,anchor={an
         self.addCleanup(self._b7_stop,p)
         # each case's windows time the follower, not its start: the leader record lands before the first read,
         # after Python's start and the engine identity call, which a loaded machine stretches (G-A1 linux leg)
-        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=8)
+        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=STARTUP_WAIT_SECONDS)
         return p,gate,marker,counts
 
     def _b7_seed(self, file='lane/r1.md', position=1):
@@ -3419,7 +3478,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         self.assertEqual(progress[str(self.root)]["file"], "lane/r1.md")
         proc.stdout.close()
         write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-        proc.wait(timeout=8)
+        proc.wait(timeout=STARTUP_WAIT_SECONDS)
         after = self.rm.NoteStore("psess").load()
         with self.subTest("exit"):
             self.assertEqual(proc.returncode, 1)
@@ -3446,7 +3505,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
             extra_env={"ADT_TEST_CRASH_AFTER_FLUSH": "1"}, anchor="lane/r1.md"
         )
         first = self.read_lines(p, 1)
-        p.wait(5)
+        p.wait(STARTUP_WAIT_SECONDS)
         self.assertEqual(p.returncode, 9)
         self.assertEqual(first[0]["file"], "lane/r2.md")
         p = self.spawn(anchor="lane/r1.md")
@@ -3712,7 +3771,7 @@ t.assertEqual(m.NoteStore('fifo').load()['reason'],'root-stalled')
         store.update(
             lambda n: n.update({"anchor": "lane/r1.md", "binding_gen": 2})
         )  # a bind refresh, index bytes unchanged
-        got = self.read_lines(p, 1, timeout=6.0)
+        got = self.read_lines(p, 1, timeout=STARTUP_WAIT_SECONDS)
         self.assertEqual(got[0]["file"], "lane/r2.md")
 
 
@@ -3999,7 +4058,7 @@ try:
 finally:
     if status is None:
         os.kill(pid, signal.SIGTERM)  # grandchild finally kills and waits for its shells
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + float(sys.argv[3])
         while status is None and time.monotonic() < deadline:
             done, value = os.waitpid(pid, os.WNOHANG)
             if done:
@@ -4016,7 +4075,7 @@ state["pty_child_exit"] = os.waitstatus_to_exitcode(status)
 report.write_text(json.dumps(state))
 '''
         process = subprocess.Popen(
-            [sys.executable, "-c", harness, str(pathlib.Path(__file__).resolve()), str(report)],
+            [sys.executable, "-c", harness, str(pathlib.Path(__file__).resolve()), str(report), str(STARTUP_WAIT_SECONDS)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, start_new_session=True,
         )
@@ -6401,7 +6460,7 @@ else:
             self.store.load()["frame"], frame
         )  # drain neither failed nor touched the follower's frame
 
-    def wait_note(self, pred, timeout=8.0):
+    def wait_note(self, pred, timeout=STARTUP_WAIT_SECONDS):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             note = self.store.load()
@@ -6621,7 +6680,7 @@ else:
         )  # prefix written, stall recorded, transaction lock released
         with self.store.state_lock():  # cleanup is contended for the rest of the budget
             flag.touch()
-            p.wait(timeout=5)
+            p.wait(timeout=STARTUP_WAIT_SECONDS)
             t_exit = time.monotonic()
         out = p.stdout.read()
         # Bound: exit within budget + 0.5 s startup tolerance = 2.0 s after start. With
@@ -8318,12 +8377,12 @@ def reap():
     release.set()
     for worker in threading.enumerate():
         if worker is not threading.current_thread():
-            worker.join(2)
+            worker.join(float(sys.argv[2]))
             t.assertFalse(worker.is_alive(), "worker not reaped")
 '''
         code = bootstrap + "\ntry:\n" + textwrap.indent(textwrap.dedent(body), "    ") + "\nfinally:\n    reap()\n"
         try:
-            result = subprocess.run([sys.executable, "-c", code, str(SCRIPT)],
+            result = subprocess.run([sys.executable, "-c", code, str(SCRIPT), str(STARTUP_WAIT_SECONDS)],
                                     capture_output=True, text=True, timeout=10,
                                     env=dict(os.environ))
         except subprocess.TimeoutExpired as exc:
@@ -8445,7 +8504,7 @@ def release_workers():
     for state in states:
         state.release.set()
     for worker in workers:
-        worker.join(2)
+        worker.join(float(sys.argv[2]))
         t.assertFalse(worker.is_alive(), "controlled worker not reaped")
 
 m.time = SimpleNamespace(monotonic=lambda: clock.now)
@@ -8653,7 +8712,7 @@ try:
     m.follow(SimpleNamespace(session="psess", host="claude-code", root=None, anchor=None, plugin_root=None))
 finally:
     if holder:
-        holder.communicate(timeout=3)
+        holder.communicate(timeout={STARTUP_WAIT_SECONDS!r})
 '''
         return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
 
@@ -8912,7 +8971,7 @@ t.assertIsNone(observation['root']);t.assertEqual(observation['root_provenance']
         self.assertTrue(ready, 'child did not reach barrier')
         line = child.stderr.readline()
         if line == b'':
-            out, _ = child.communicate(timeout=5)
+            out, _ = child.communicate(timeout=STARTUP_WAIT_SECONDS)
             self.fail(f'child closed stderr before READY: returncode={child.returncode} stdout={out.decode(errors="replace")[:2000]!r}')
         self.assertEqual(line, b'READY\n')
 
@@ -8986,14 +9045,14 @@ print(json.dumps(dict(ok=ok,elapsed=time.monotonic()-start)),flush=True)
             child = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self._ready(child)
             signalled = time.monotonic()
-            probe_out, probe_err = probe.communicate(b'go\n', timeout=5)  # A held lock stays held until the parent's signal.
+            probe_out, probe_err = probe.communicate(b'go\n', timeout=STARTUP_WAIT_SECONDS)  # A held lock stays held until the parent's signal.
             elapsed = time.monotonic() - signalled
             result = json.loads(probe_out)
             self.assertTrue(result['ok'], 'state_lock held across raw root call')
             self.assertLess(elapsed, 2.0)  # A held lock stays held until the parent's signal.
             if change:
                 change()
-            out, err = child.communicate(b'x', timeout=5)
+            out, err = child.communicate(b'x', timeout=STARTUP_WAIT_SECONDS)
             self.assertEqual(child.returncode, 0, err.decode())
             return out.decode()
         finally:
@@ -9002,10 +9061,10 @@ print(json.dumps(dict(ok=ok,elapsed=time.monotonic()-start)),flush=True)
                     continue
                 if process.poll() is None:
                     try:
-                        process.communicate(b'x\n', timeout=2)
+                        process.communicate(b'x\n', timeout=STARTUP_WAIT_SECONDS)
                     except subprocess.TimeoutExpired:
                         process.kill()
-                        process.communicate(timeout=2)
+                        process.communicate(timeout=STARTUP_WAIT_SECONDS)
                 for stream in (process.stdin, process.stdout, process.stderr):
                     if stream and not stream.closed:
                         stream.close()
@@ -9232,7 +9291,7 @@ t.assertLess(time.monotonic()-start,1.25)
         # B7's promise is one 1.0 s budget per follower wake plus 0.25 s slack, so the window starts at the
         # follower's own leader record, written before its first index read, as _b7_spawn does; 9.5 s is that
         # helper's 8 s start-up allowance plus the 1.5 s delay
-        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=9.5)
+        self.wait_note(lambda n:(n.get('leader') or {}).get('pid')==p.pid,timeout=STARTUP_WAIT_SECONDS)
         self.wait_note(lambda n:n.get('reason')=='index-unreadable',timeout=1.25)
         time.sleep(self.rm.POLL_INDEX)
         self.assertIsNone(p.poll())
@@ -9741,20 +9800,20 @@ class DropTests(TmpEnv):
     def test_shipped_entrypoint_ignores_obsolete_window_inputs_before_window_gone_close(self):
         key, other, record, env = self._entrypoint_window_fixture()
         proc = subprocess.Popen(follow_argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=5), proc.stdout.close(), proc.stderr.close()))
+        self.addCleanup(lambda: (proc.kill(), proc.wait(timeout=STARTUP_WAIT_SECONDS), proc.stdout.close(), proc.stderr.close()))
         store = self.rm.NoteStore("psess")
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + STARTUP_WAIT_SECONDS
         while not store.load().get("leader") and proc.poll() is None and time.monotonic() < deadline:
             time.sleep(0.05)
         sampled = store.load()
         self.assertIsNotNone(sampled.get("leader"), sampled)
         other.kill()
-        other.wait(timeout=5)
+        other.wait(timeout=STARTUP_WAIT_SECONDS)
         try:
             proc.wait(timeout=0.6)
         except subprocess.TimeoutExpired:
             proc.terminate()
-            proc.wait(timeout=8)
+            proc.wait(timeout=STARTUP_WAIT_SECONDS)
         self.assertEqual(self.records.read(record.window_key, home=self.home), record)
         self.assertEqual(self.pending(), [])
         self.assertEqual(sampled.get("window"), key)

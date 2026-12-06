@@ -418,7 +418,8 @@ class SessionLock:
     def release(self):
         fd, self._fd = self._fd, None
         if fd is not None:
-            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 class WindowLock:
@@ -506,12 +507,13 @@ class WindowLock:
 
 _STOP_SIGNAL: list[int] = []
 _STOP_RELEASE: list["WindowLock"] = []
+_STOP_SESSION_LOCK: SessionLock | None = None
 _STOP_WAKE: tuple[int, int] | None = None
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)  # SIGINT stops as SIGTERM does (fold F7)
 
 
 def _request_stop(signum, _frame) -> None:
-    """Free the window at once, so a doorbell started right after the stop takes it (final review I1).
+    """Free the window and session locks so a successor can start during shutdown.
 
     The loop acts on the stop at its next check; until then nothing more is delivered, because
     `deliver_once` checks the stop under the state lock before each row and after each write (fold F1),
@@ -520,9 +522,19 @@ def _request_stop(signum, _frame) -> None:
     _STOP_SIGNAL.append(signum)
     for lock in _STOP_RELEASE:
         lock.release()
+    if _STOP_SESSION_LOCK is not None:
+        _STOP_SESSION_LOCK.release()
     if _STOP_WAKE is not None:
         with contextlib.suppress(OSError):
             os.write(_STOP_WAKE[1], b"!")
+
+
+def _test_stop_delay() -> None:
+    # Test-only: keep a stopped doorbell in shutdown after its signal handler returns.
+    delay = os.environ.get("ADT_TEST_STOP_DELAY")
+    if delay:
+        print("relay-monitor: ADT_TEST_STOP_DELAY", file=sys.stderr, flush=True)
+        time.sleep(float(delay))
 
 
 def _follow_wait(delay: float):
@@ -1503,7 +1515,7 @@ def index_signature(path: Path):
 
 
 def follow(args) -> int:
-    global _STOP_WAKE
+    global _STOP_SESSION_LOCK, _STOP_WAKE
     session = resolve_session(args)
     if not valid_session_id(session):
         print("relay-monitor: invalid-session-id", file=sys.stderr)
@@ -1519,6 +1531,7 @@ def follow(args) -> int:
         session_lock = SessionLock(session)
         if not session_lock.acquire():
             return 0
+        _STOP_SESSION_LOCK = session_lock
         if previous:
             _STOP_WAKE = os.pipe()
             os.set_blocking(_STOP_WAKE[1], False)
@@ -1531,6 +1544,7 @@ def follow(args) -> int:
             _STOP_RELEASE.clear()
             if session_lock is not None:
                 session_lock.release()
+            _STOP_SESSION_LOCK = None
             wake, _STOP_WAKE = _STOP_WAKE, None
             if wake is not None:
                 for fd in wake:
@@ -1610,6 +1624,8 @@ def _follow(args, session: str) -> int:
         while True:
             stop = "terminated" if _STOP_SIGNAL else "window gone" if watch is not None and watch.gone() else None
             if stop:
+                if stop == "terminated":
+                    _test_stop_delay()
                 if stop == "window gone" and isinstance(win, window.Window):
                     _finish_window_session(win.key, "claude-code", end=time.monotonic() + STATUS_BUDGET)
                 store.update(
