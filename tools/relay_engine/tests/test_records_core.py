@@ -109,6 +109,34 @@ class RecordsCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.approvals.events_after(self.conn, PROJECT, chain, -2)
 
+    def test_highest_number_public(self):
+        self.install()
+        chain = self.mint()
+        self.assertEqual(self.approvals.highest_number(self.conn, PROJECT, chain), 0)
+        self.begin()
+        self.record(value="first", declared=("slip-revoked", "verification-interrupted"))
+        self.record("verification-interrupted", value="second")
+        self.approvals.close_transaction(self.conn)
+        highest = self.approvals.highest_number(self.conn, PROJECT, chain)
+        self.assertEqual(highest, 2)
+        self.assertEqual(highest, self.approvals._highest(self.conn, PROJECT, chain))
+        self.assertIsNone(self.approvals.highest_number(self.conn, PROJECT, INSTANCE))
+
+    def test_event_subject_public(self):
+        event_subject = self.approvals.event_subject
+        for kind, field in self.approvals._SUBJECT_FIELDS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(event_subject(kind, {field: "subject"}), "subject")
+        self.assertEqual(event_subject("slip-revoked", {"slip_id": ""}), "")
+        for kind, payload in (
+            ("unmapped", {"slip_id": "subject"}),
+            ("slip-revoked", {}),
+            ("slip-revoked", {"slip_id": 42}),
+            ("slip-revoked", ["subject"]),
+        ):
+            with self.subTest(kind=kind, payload=payload):
+                self.assertIsNone(event_subject(kind, payload))
+
     def test_close_transaction_refuses_owed_position(self):
         self.install()
         chain = self.mint()

@@ -204,6 +204,17 @@ _SUBJECT_FIELDS = {
 }
 
 
+def event_subject(kind: str, payload: object) -> str | None:
+    """Read a mapped string subject without applying the record fallback."""
+    if not isinstance(kind, str) or not isinstance(payload, Mapping):
+        return None
+    field = _SUBJECT_FIELDS.get(kind)
+    if field is None:
+        return None
+    subject = payload.get(field)
+    return subject if isinstance(subject, str) else None
+
+
 def _missing_number(conn, turn):
     return any(_fetchone(conn, 'SELECT 1 FROM authority_events'
                                ' WHERE project_id = ? AND chain_id = ? AND number = ?',
@@ -273,6 +284,11 @@ def _highest(conn, project_id, chain_id):
     return _fetchone(conn, 'SELECT max(number) FROM authority_events'
                           ' WHERE project_id = ? AND chain_id = ?',
                      (project_id, chain_id))[0]
+
+
+def highest_number(conn, project_id, chain_id) -> int | None:
+    """Return the highest event number for the chain, or None if empty."""
+    return _highest(conn, project_id, chain_id)
 
 
 def _event_kind(conn, project_id, chain_id, number):
