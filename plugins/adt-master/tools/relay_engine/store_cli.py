@@ -485,6 +485,7 @@ def _cancel_refusal(error, stdout, *, command_job):
             strings.emit('stdout', 'store-cancel-in-progress', job=job, output=stdout)
         case 'first-v3-write':
             strings.emit('stdout', 'store-cancel-first-write', project=details['project'], output=stdout)
+            strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
         case 'root-drift':
             strings.emit('stdout', 'store-cancel-root-drift', path=details['path'],
                          detail=strings.refusal_text(error.__cause__, 'store-cancel-root-unverified'),
@@ -547,6 +548,7 @@ def _undo(root, job, turns, check, stdout):
         else:
             for kind in error.items:
                 strings.emit('stdout', 'store-undo-first-write', kind=field(kind), output=stdout)
+            strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
         return 1
     for path in result.restored_roots:
         strings.emit('stdout', 'store-undo-root-back', path=field(path), output=stdout)

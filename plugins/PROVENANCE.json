@@ -11510,7 +11510,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/store_cli.py",
-    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
+    "sha256": "a352b49e6d39b562b76d52d8a1ef25ff425146934c835d248bc0a28b04490118",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -11564,7 +11564,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/strings.py",
-    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
+    "sha256": "f1be4b5c194144d795e3ccce2362244842799cb40791a247eb217737ef19d03f",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -22988,7 +22988,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/store_cli.py",
-    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
+    "sha256": "a352b49e6d39b562b76d52d8a1ef25ff425146934c835d248bc0a28b04490118",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -23042,7 +23042,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/strings.py",
-    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
+    "sha256": "f1be4b5c194144d795e3ccce2362244842799cb40791a247eb217737ef19d03f",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -34370,7 +34370,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/store_cli.py",
-    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
+    "sha256": "a352b49e6d39b562b76d52d8a1ef25ff425146934c835d248bc0a28b04490118",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -34424,7 +34424,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/strings.py",
-    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
+    "sha256": "f1be4b5c194144d795e3ccce2362244842799cb40791a247eb217737ef19d03f",
     "source": "tools/relay_engine/strings.py"
   },
   {

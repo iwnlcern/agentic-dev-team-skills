@@ -1079,6 +1079,21 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], f'Cancel cannot set aside {source} safely. '
                          'Permission to read or verify the file was denied. Nothing was changed.')
 
+    def test_cancel_first_write_prints_full_release_restore_line(self):
+        from unittest.mock import patch
+
+        migrate, root, _, _, job = self.fixtures._cancel_cutover('s18-l1-cancel', 'cutover-activate')
+        with patch.object(migrate, 'cancel',
+                          side_effect=migrate.CancelRefused('first-v3-write', project='fixture')):
+            status, out = self.command(root, 'cancel', job)
+        alpha = 'This job cannot be put back with migration cancel. The store restore comes with the full release.'
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-2:], [
+            'Project fixture has v3 work since the move, so cancel cannot put it back.',
+            alpha,
+        ])
+        self.assertEqual(out.splitlines().count(alpha), 1)
+
     def test_cancel_refusal_reasons_have_exact_lines(self):
         from unittest.mock import patch
         from relay_engine import store_cli, store_migrate
@@ -1094,7 +1109,8 @@ class TestMigrationCommands(unittest.TestCase):
             'already-undone': ({}, f'Migration {JOB} was already undone; there is nothing to cancel.'),
             'cancel-in-progress': ({}, f'Cancellation of {JOB} has started; run adt store migrate cancel {JOB} again.'),
             'first-v3-write': ({'project': 'fixture'}, 'Project fixture has v3 work since the move, '
-                               'so cancel cannot put it back; the way back is restoring the backup taken just before the move.'),
+                               'so cancel cannot put it back.\n'
+                               'This job cannot be put back with migration cancel. The store restore comes with the full release.'),
             'root-drift': ({'path': source, 'detail': "'private info'"}, f'v3 cannot put back {source} safely. '
                            'The original folder could not be verified. Nothing was changed.\n'
                            f'Once the cause above is cleared, run adt store migrate cancel {JOB} again.'),
@@ -1122,6 +1138,22 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(status, 1, out)
         self.assertEqual(out.splitlines()[-1], f'Migration {job} was already undone; '
                          'there is nothing to cancel.')
+
+    def test_undo_first_write_prints_full_release_restore_line_once(self):
+        from unittest.mock import patch
+
+        migrate, root, _, _, job, _, _ = self.fixtures._undo_fixture('s18-l1-undo')
+        with patch.object(migrate, 'undo',
+                          side_effect=migrate.UndoRefused('first-v3-write', ('relay', 'seat'))):
+            status, out = self.command(root, 'undo', job)
+        alpha = 'This job cannot be put back with migration cancel. The store restore comes with the full release.'
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-3:], [
+            'This project has its first v3 write (relay); the move cannot be undone.',
+            'This project has its first v3 write (seat); the move cannot be undone.',
+            alpha,
+        ])
+        self.assertEqual(out.splitlines().count(alpha), 1)
 
     def test_undo_command_binds_console_step(self):
         from unittest.mock import patch

@@ -688,7 +688,7 @@ INVENTORY.update({
     'store-cancel-already-undone': 'Migration {job} was already undone; there is nothing to cancel.',
     'store-cancel-in-progress': 'Cancellation of {job} has started; run adt store migrate cancel {job} again.',
     'store-cancel-first-write': ('Project {project} has v3 work since the move, so cancel cannot put it '
-                                 'back; the way back is restoring the backup taken just before the move.'),
+                                 'back.'),
     'store-cancel-root-drift': 'v3 cannot put back {path} safely. {detail} Nothing was changed.',
     'store-cancel-root-unverified': 'The original folder could not be verified.',
     'store-cancel-root-retry': 'Once the cause above is cleared, run adt store migrate cancel {job} again.',
