@@ -2,7 +2,7 @@
 """relay-monitor: kit-side relay auto-delivery adapter (DD-v295-b2 r7).
 
 Modes: follow, drain, session-start, session-end, status, operator.
-The follower uses the engine API. The legacy Stop drain and operator still read INDEX.md.
+The follower and the Stop drain use the engine API, and only operator mode reads the local INDEX.md for operator notices.
 """
 
 from __future__ import annotations
