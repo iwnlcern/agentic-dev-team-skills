@@ -26,7 +26,6 @@ _TABLES = {name for name, owner in schema.TABLE_OWNERS.items()
 # Remove each table when its first writer and census turn land together.
 # Task 11 removes this staging set and restores the full equality.
 _TABLES_WITHOUT_WRITERS = {
-    "merge_requests", "merge_intents",
     "waiver_findings", "apply_outcomes", "merge_alarms",
 }
 
@@ -212,7 +211,12 @@ class RecordsCensusTests(unittest.TestCase):
             with turn(case, ("claim-recorded",), "merge_claims", "verification_requests"):
                 claim = case.merge_claim()
             from relay_engine import merges
-            with turn(case, ("merge-claim-closed",), "merge_claims"):
+            with turn(case, ("merge-requested",), "merge_requests", "merge_intents", "slips", "slip_events"):
+                case.request_merge(claim)
+            pending = case.merge_claim(pr=case.pr + 1, target="main")
+            with turn(case, ("merge-requested",), "merge_requests"):
+                case.request_merge(pending)
+            with turn(case, ("merge-claim-closed",), "merge_claims", "slips", "slip_events"):
                 merges.pr_closed(case.conn, ORCH.seat_id, claim, case.clock)
             case.doCleanups()
 
