@@ -11300,7 +11300,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "09bf8b16ef469bd9e08f13c0b72f0d673e1b8d878b15eb02480056c66482d6d3",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {
@@ -22760,7 +22760,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "09bf8b16ef469bd9e08f13c0b72f0d673e1b8d878b15eb02480056c66482d6d3",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {
@@ -34124,7 +34124,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "09bf8b16ef469bd9e08f13c0b72f0d673e1b8d878b15eb02480056c66482d6d3",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {

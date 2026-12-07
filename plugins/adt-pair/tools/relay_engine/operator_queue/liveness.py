@@ -3,7 +3,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 import sqlite3
 
-from relay_engine import api_writer, queries, store_layout
+from relay_engine import api_writer, errors, queries, store_layout
 from relay_engine.operator_queue import records
 
 
@@ -57,7 +57,7 @@ def _confirm_sources(project_id, by_source, read_source):
             confirmed = read_source(source, lambda conn: queries.confirm_foreign_candidates(
                 conn, project_id, keys)).confirmed
         except (sqlite3.Error, records.JobUnavailable, api_writer.WriterUnavailable,
-                store_layout.LayoutFault, OSError, ValueError):
+                store_layout.LayoutFault, errors.EngineError, OSError, ValueError):
             # An indeterminate confirmation is not proof that the candidate went stale.
             unavailable.update(seat for _, _, seat in keys)
             continue
@@ -70,6 +70,8 @@ def p9_flags(catalogue_conn, ledger_conn, project_id: str, now_ms: int, *,
              read_source, **unopened_flags_options) -> P9Result | Unavailable:
     try:
         cursor, foreign_waiting, sources, clipped = _catalogue_inputs(catalogue_conn, project_id)
+        if ledger_conn.in_transaction:
+            return Unavailable('ledger transaction already open')
     except (sqlite3.Error, records.JobUnavailable) as exc:
         return Unavailable(str(exc))
 
@@ -78,8 +80,6 @@ def p9_flags(catalogue_conn, ledger_conn, project_id: str, now_ms: int, *,
     highwater, anchor = cursor.position, cursor.anchor_id
     ledger_started = False
     try:
-        if ledger_conn.in_transaction:
-            return Unavailable('ledger transaction already open')
         ledger_conn.execute('BEGIN').close()
         ledger_started = True
         if highwater > 0:

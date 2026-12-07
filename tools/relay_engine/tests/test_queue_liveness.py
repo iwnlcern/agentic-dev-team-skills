@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from relay_engine import api_writer, queries, store_layout, submit
+from relay_engine import api_writer, errors, queries, store_layout, submit
 from relay_engine.operator_queue import ingest, liveness, operations, records
 from relay_engine.tests.test_queue_ingest import QueueFixture, Port, P, Q
 from relay_engine.tests import test_submit as engine
@@ -182,11 +182,15 @@ class TestQueueLiveness(unittest.TestCase):
         old = self.foreign_work('old-work', self.f.clock - 200)
         self.inbox(old)
         self.inbox('cc-projection', source='cc-only', role='cc')
-        def stopped(project, callback):
-            self.assertEqual(project, P)
-            raise api_writer.WriterUnavailable('project_stopped')
-        result, flags = self.foreign_flags(read_source=stopped)
-        self.assertEqual((result.incomplete, flags), (frozenset({self.f.foreign.seat_id}), []))
+        refusals = (api_writer.WriterUnavailable('project_stopped'),
+                    errors.error_for('E-SCHEMA-MISMATCH', found='changed source ledger'))
+        for refusal in refusals:
+            with self.subTest(refusal=type(refusal).__name__):
+                def refused(project, callback):
+                    self.assertEqual(project, P)
+                    raise refusal
+                result, flags = self.foreign_flags(read_source=refused)
+                self.assertEqual((result.incomplete, flags), (frozenset({self.f.foreign.seat_id}), []))
         result, flags = self.foreign_flags()
         self.assertEqual(result.incomplete, frozenset())
         self.assertEqual([(f.rule, f.relay_id) for f in flags], [('idle', old)])
@@ -250,12 +254,14 @@ class TestQueueLiveness(unittest.TestCase):
             self.c.set_trace_callback(None)
             self.f.ledger.set_trace_callback(None)
         self.assertEqual(flags, [])
+        ledger_begin = trace.index(('ledger', 'BEGIN'))
+        self.assertEqual([sql for origin, sql in trace[ledger_begin:] if origin == 'catalogue'], [])
         catalogue = [sql for origin, sql in trace if origin == 'catalogue']
         self.assertEqual(catalogue.count('BEGIN'), 1)
         waiting = [sql for sql in catalogue if 'FROM QUEUE_ITEMS' in sql]
         self.assertEqual(len(waiting), 1)
         self.assertNotIn('WHERE PROJECT_ID=', waiting[0])
-        self.assertLess(trace.index(('catalogue', 'ROLLBACK')), trace.index(('ledger', 'BEGIN')))
+        self.assertEqual(catalogue.count('ROLLBACK'), 1)
         self.assertFalse(self.c.in_transaction)
         self.assertFalse(self.f.ledger.in_transaction)
 
@@ -264,11 +270,14 @@ class TestQueueLiveness(unittest.TestCase):
         root = self.f.root / 'store'
         self.c.execute("INSERT INTO project_routes (project_id, name, state, created_at) "
                        "VALUES (?, 'third', 'active', 1)", (third,)).close()
-        # Reverse insertion order and two projections from P test sort and grouping.
-        self.inbox('third-stale', source=third)
+        # Newest-first inbox traversal sees the lexically later source first.
         self.inbox('p-stale-a')
         self.inbox('p-stale-b')
+        self.inbox('third-stale', source=third)
         self.c.commit()
+        inbox = records._rows(self.c, 'SELECT source_project_id FROM xproject_inbox '
+                              'WHERE receiver_project_id=? ORDER BY inbox_seq DESC', (Q,))
+        self.assertEqual(inbox, [(third,), (P,), (P,)])
         for project, name in ((P, 'p'), (Q, 'q'), (third, 'third')):
             with closing(store_layout.open_ledger(root, project, create=True)) as conn:
                 conn.execute('INSERT INTO projects (id, name, created_at) VALUES (?, ?, 1)',
@@ -282,15 +291,30 @@ class TestQueueLiveness(unittest.TestCase):
                 store_layout.ledger_path(root, project) for project in (P, Q, third)]
             before = [path.read_bytes() for path in paths]
             seen = []
-            def read_source(project, callback):
-                seen.append(project)
-                return writer.read(project, callback)
+            def evaluate(catalogue, ledger):
+                def read_source(project, callback):
+                    self.assertFalse(ledger.in_transaction)
+                    seen.append(project)
+                    return writer.read(project, callback)
+                return liveness.p9_flags(catalogue, ledger, Q, self.f.clock, read_source=read_source)
             result = writer.read_catalogue(lambda catalogue: writer.read(Q, lambda ledger:
-                liveness.p9_flags(catalogue, ledger, Q, self.f.clock, read_source=read_source)))
+                evaluate(catalogue, ledger)))
             self.assertEqual(seen, [P, third])
             self.assertIsInstance(result, liveness.P9Result)
             self.assertEqual((result.flags, result.incomplete), ([], frozenset()))
             self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_open_ledger_transaction_skips_source_reads(self):
+        self.inbox(self.foreign_work('open-transaction-work', self.f.clock - 100))
+        reader = mock.Mock(wraps=self.read_source)
+        self.f.ledger.execute('BEGIN').close()
+        try:
+            result = self.flags(project=Q, read_source=reader)
+            self.assertIsInstance(result, liveness.Unavailable)
+            self.assertTrue(self.f.ledger.in_transaction)
+            reader.assert_not_called()
+        finally:
+            self.f.ledger.rollback()
 
     def test_ledger_fault_returns_unavailable(self):
         self.assert_flagged(self.flags())
@@ -309,7 +333,18 @@ class TestQueueLiveness(unittest.TestCase):
     def test_evaluation_writes_nothing(self):
         self.f.admit();self.run_pass();self.c.commit()
         before = self.c.total_changes, self.f.ledger.total_changes
-        self.flags()
+        paths = (store_layout.catalogue_path(self.f.root / 'store'), self.f.path)
+        with (closing(sqlite3.connect(paths[0])) as catalogue_witness,
+              closing(sqlite3.connect(paths[1])) as ledger_witness):
+            witnesses = catalogue_witness, ledger_witness
+
+            def versions():
+                return tuple(records._one(conn, 'PRAGMA data_version', ())[0] for conn in witnesses)
+
+            before_versions = versions()
+            result = self.flags()
+            self.assertEqual(versions(), before_versions)
+            self.assertIsInstance(result, liveness.P9Result)
         self.assertEqual((self.c.total_changes, self.f.ledger.total_changes), before)
         self.assertFalse(self.c.in_transaction)
         self.assertFalse(self.f.ledger.in_transaction)
