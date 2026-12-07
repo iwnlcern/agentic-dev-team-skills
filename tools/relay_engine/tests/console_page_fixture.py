@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import secrets
 import socket
+from socketserver import TCPServer
 import threading
 from urllib.parse import urlsplit
 
@@ -71,6 +72,13 @@ def _unique(pairs):
     return result
 
 
+class _FixtureServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # Use the literal endpoint without HTTPServer's reverse name lookup.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class FixtureService:
     """Serve fixture page bytes and scripted operations, with disposable sessions."""
 
@@ -127,7 +135,7 @@ class FixtureService:
             path = self._page_dir / name
             if path.is_file():
                 self._pages[route] = (path.read_bytes(), mime + '; charset=utf-8')
-        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self._server = _FixtureServer(('127.0.0.1', 0), Handler)
         self._thread = threading.Thread(target=self._server.serve_forever,
                                         kwargs={'poll_interval': 0.02}, daemon=True)
         self._thread.start()
