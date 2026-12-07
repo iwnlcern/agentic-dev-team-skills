@@ -1,9 +1,11 @@
 """Offline report-confirmation command against real local locks and journals."""
 from contextlib import closing, redirect_stdout
+import errno
 import hashlib
 import io
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -308,6 +310,28 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertIn(str(legacy), out)
         self.assertIn('copy', out)
         self.assertEqual(journal.read_bytes(), before)
+
+    def test_migration_command_error_names_cause(self):
+        from unittest.mock import patch
+
+        for index, (failure, expected) in enumerate((
+                (PermissionError(errno.EACCES, 'Permission denied', 'marker-stage'),
+                 "PermissionError: [Errno 13] Permission denied: 'marker-stage'"),
+                (sqlite3.OperationalError('database is locked'),
+                 'OperationalError: database is locked'),
+                (store_layout.LayoutFault('member-changed'),
+                 'LayoutFault: member-changed'),
+        )):
+            with self.subTest(failure=type(failure).__name__):
+                migrate, root, _, _, job = self.fixtures._cutover_fixture(f'command-error-{index}')
+                before = self.fixtures.checkpoint(root, job)
+                with patch.object(migrate, 'cutover', side_effect=failure) as cutover:
+                    status, out = self.command(root, 'continue', job, answers='yes\n')
+                cutover.assert_called_once()
+                self.assertEqual(status, 1, out)
+                self.assertEqual(self.fixtures.checkpoint(root, job), before)
+                self.assertEqual(out.splitlines()[-1],
+                                 f'Cannot continue migration in store {root} ({expected}).')
 
     def test_migration_rejects_invalid_returned_principals(self):
         _, root, _, _legacy, job = self.fixtures._check_fixture('invalid-principal')
