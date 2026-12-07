@@ -943,7 +943,7 @@ fi
 cat "$adapter_client_log" >&2
 
 hook_files_log="$tmp/hook-files-unittest.log"
-if (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_hook_files >"$hook_files_log" 2>&1) &&
+if (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_hook_files tools.adapters.tests.test_hooks_cli >"$hook_files_log" 2>&1) &&
   awk '
     /^Ran / {
       waiting = ran = ($0 ~ /^Ran [1-9][0-9]* tests? in [0-9]+([.][0-9]+)?s$/)

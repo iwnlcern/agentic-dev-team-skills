@@ -392,7 +392,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
+    "sha256": "7ddf98b2afb9af12ddd23ab5dbd2eec07a72ab5e1149fa428d9c81353c2bdda9",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -11882,7 +11882,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
+    "sha256": "7ddf98b2afb9af12ddd23ab5dbd2eec07a72ab5e1149fa428d9c81353c2bdda9",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -23276,7 +23276,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
+    "sha256": "7ddf98b2afb9af12ddd23ab5dbd2eec07a72ab5e1149fa428d9c81353c2bdda9",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
