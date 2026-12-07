@@ -736,7 +736,8 @@ INDEX: .relays/<RUN_ID>/INDEX.md
 Current authority: report-only onboarding. This boot relay grants no AUDIT, DESIGN, PLAN, IMPL, REVIEW-FOLD, MERGE, or LIVE-VERIFY work authority.
 Acknowledge identity, loaded skill, reachable relay root, and the delivery state measured immediately before filing by `status` in `tools/adapters/relay-monitor.py`; on Codex, also inspect the monitor list.
 Copy the measured state returned by `readiness` in `tools/adapters/relay-monitor.py`, rather than predicting that the acknowledgment will bind or arm the watcher.
-After filing, measure status again: `bind` in `tools/adapters/relay-monitor.py` may leave the binding unchanged.
+After filing, measure status again.
+Filing does not connect the window.
 Carry this relay's own `DISPATCH_ID` (`<run>-boot-<owner>-<role>`), not its parent id or directory name, and set `IN_REPLY_TO` to this relay's path; submit with `--admits-against` this relay's root-relative path as the hand-off pointer or INDEX row names it.
 Orchestrator Reviewer boot grants visibility/review context only, not approval authority.
 FINAL_GIT_STATUS_SHORT: <paste git status --short or unavailable — reason>

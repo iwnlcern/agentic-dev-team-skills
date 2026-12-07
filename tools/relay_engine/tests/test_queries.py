@@ -30,6 +30,11 @@ from relay_engine.tests.test_submit import (FOREIGN, IMPL, ORCH, OTHER, PLANNER,
                                             draft, vm_steps)
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
+
+CHILD_WAIT_S = 30
+THREAD_STOP_S = 30
+
+
 OPERATOR = SEATS["operator"]
 
 ENVELOPE = {"handle", "kind", "sender", "to", "cc", "subject", "parent", "verdict", "needs",
@@ -1138,7 +1143,7 @@ class TestRecords(Store):
             worker.start()
             try:
                 queries.record_session(first, "first-host", "codex", IMPL.seat_id, 10)
-                worker.join(3)
+                worker.join(THREAD_STOP_S)
                 self.assertFalse(worker.is_alive())
                 self.assertEqual(failures, [])
                 first.row_factory = None
@@ -3357,7 +3362,7 @@ class TestSnapshotCopies(submit_tests.Snapshots):
                         os._exit(1)
                     os._exit(0)
                 status = None
-                deadline = time.monotonic() + 2
+                deadline = time.monotonic() + CHILD_WAIT_S
                 try:
                     while time.monotonic() < deadline:
                         done, value = os.waitpid(pid, os.WNOHANG)

@@ -245,9 +245,10 @@ class StoreLocksTests(unittest.TestCase):
         keys = []
         transport = self.rm._send_window_end
 
-        def observe(record, pending, *, end):
+        def observe(record, pending, *, end, drop):
+            self.assertFalse(drop, "a Codex teardown is not a Claude conversation drop")
             keys.append(pending.operation_key)
-            return transport(record, pending, end=end)
+            return transport(record, pending, end=end, drop=drop)
 
         with mock.patch.object(self.rm, "_send_window_end", side_effect=observe):
             self.assertTrue(self.claim())

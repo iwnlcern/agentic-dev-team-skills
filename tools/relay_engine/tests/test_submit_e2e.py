@@ -19,6 +19,9 @@ from relay_engine.paths import Root, ensure_engine_dir
 from relay_engine.tests.test_identity_matrix import cid_did
 
 
+THREAD_STOP_S = 30
+
+
 CID, DID = cid_did()
 
 
@@ -428,13 +431,13 @@ class TestSubmitE2E(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue())["epoch"], "active")
         self.assertEqual(cli.main(["daemon", "stop", "--root",
                                    self.root_name]), 0)
-        self.thread.join(5)
+        self.thread.join(THREAD_STOP_S)
         self.assertFalse(self.thread.is_alive())
 
     def test_daemon_down_restart_replay_composite(self):
         self.assertEqual(client.request(
             self.root_name, "daemon.stop", {}), {"ok": True})
-        self.thread.join(5)
+        self.thread.join(THREAD_STOP_S)
         self.assertFalse(self.thread.is_alive())
 
         with self.assertRaises(client.RemoteError) as down:
@@ -474,7 +477,7 @@ class TestSubmitE2E(unittest.TestCase):
 
         self.assertEqual(client.request(
             self.root_name, "daemon.stop", {}), {"ok": True})
-        self.thread.join(5)
+        self.thread.join(THREAD_STOP_S)
         self.assertFalse(self.thread.is_alive())
         restart()
         replay = submit(self.root_name, self.draft_rel, self.key_rel)

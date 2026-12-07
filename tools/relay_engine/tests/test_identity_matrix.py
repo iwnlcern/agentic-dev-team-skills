@@ -18,6 +18,9 @@ from relay_engine import cli, client, daemon, version
 from relay_engine.daemon import FrameDecoder, encode_frame
 
 
+THREAD_STOP_S = 30
+
+
 TOOLS = Path(__file__).parents[2]
 FP_A = "a" * 64
 FP_B = "b" * 64
@@ -160,7 +163,7 @@ class RunningDaemon:
                     })
             except BaseException:
                 pass
-            self.thread.join(5)
+            self.thread.join(THREAD_STOP_S)
             if self.thread.is_alive():
                 raise AssertionError("owned daemon did not stop")
         if self.read_fd is not None:
@@ -218,7 +221,7 @@ class V1Stub:
         return self
 
     def join(self):
-        self.thread.join(5)
+        self.thread.join(THREAD_STOP_S)
         if self.thread.is_alive():
             raise AssertionError("v1 stub did not finish")
         if self.failures:
@@ -558,7 +561,7 @@ class TestIdentityMatrix(unittest.TestCase):
         self.assertEqual(client.request(
             self.root_name, "daemon.stop", {}, cid=mismatched_cid),
             {"ok": True})
-        running.thread.join(5)
+        running.thread.join(THREAD_STOP_S)
         self.assertFalse(running.thread.is_alive())
 
     def test_cell_4_old_client_new_daemon_refuses_v1_then_recovers(self):

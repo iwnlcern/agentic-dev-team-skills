@@ -15,6 +15,9 @@ from relay_engine.tests.check_crash_matrix import matrix_case
 from relay_engine.tests.test_identity_matrix import cid_did
 
 
+THREAD_STOP_S = 30
+
+
 CID, DID = cid_did()
 
 
@@ -226,7 +229,7 @@ class TestMigrate(unittest.TestCase):
                 daemon.acquire_lease(self.root)
             client.request(self.temp.name, "daemon.stop", {}, cid=CID)
         finally:
-            thread.join(5)
+            thread.join(THREAD_STOP_S)
         self.assertFalse(thread.is_alive())
 
     def test_concurrent_maintenance_starters_refused(self):

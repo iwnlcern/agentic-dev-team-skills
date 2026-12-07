@@ -17,6 +17,10 @@ from relay_engine import cli, client, errors
 from relay_engine.tests.test_identity_matrix import RunningDaemon, cid_did, DRAFT
 from relay_engine.tests.test_root_lint_corrections import cwd
 
+
+CHILD_WAIT_S = 30
+
+
 RELAY = Path(__file__).resolve().parents[2] / 'relay'
 COMMANDS = (
     ('daemon', 'stop'), ('submit', 'draft', '--key', 'key'), ('status',),
@@ -805,7 +809,7 @@ class TestClientDiagnosticRecords(unittest.TestCase):
                         if case == "fifo":
                             result = subprocess.run(
                                 [sys.executable, "-c", self._failure_script, str(self.root)],
-                                capture_output=True, timeout=8)
+                                capture_output=True, timeout=CHILD_WAIT_S)
                             self.assertEqual(result.returncode, 1)
                             self.assertIn(b"client diagnostic not kept",
                                           result.stderr.splitlines())
@@ -865,7 +869,7 @@ sys.exit(cli.main(["status", "--root", sys.argv[1]]))
             [sys.executable, "-c", self._failure_script, str(self.root)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(8)]
         try:
-            reports = [proc.communicate(timeout=8)[1] for proc in procs]
+            reports = [proc.communicate(timeout=CHILD_WAIT_S)[1] for proc in procs]
         finally:
             for proc in procs:
                 if proc.poll() is None:

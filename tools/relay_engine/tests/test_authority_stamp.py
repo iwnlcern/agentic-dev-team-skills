@@ -1,6 +1,7 @@
 """Authority's consumer of real Engine approval stamps."""
 
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,7 +11,8 @@ from relay_engine import approval_seal, approvals, claims, errors, queries, slip
 from relay_engine.tests.records_support import RecordsStore
 from relay_engine.tests.test_claims import REVIEWER
 from relay_engine.tests import test_slips, test_submit
-from relay_engine.tests.test_submit import FOREIGN, IMPL, PROJECT, draft
+from relay_engine.tests.test_refs import Repo, clean_git_environment, git
+from relay_engine.tests.test_submit import FOREIGN, IMPL, PLANNER, PROJECT, draft
 
 
 class StampFixture:
@@ -96,6 +98,43 @@ class AuthorityStampTests(StampFixture, RecordsStore):
         stamp_lock, = locks
         self.assertEqual(stamp.locked_handles, (stamp_lock.snapshot_handle,))
         self.assertEqual(claims.claim_locks(self.conn, approved.relay_id), (prior_lock,))
+
+    def test_stamp_keeps_its_own_older_revision_lock(self):
+        clean_git_environment(self)
+        older, newer = 'older plan\n', 'newer plan\n'
+        repo = Repo({'plan.md': older})
+        self.addCleanup(repo.close)
+        self.directory.checkouts['bivpak'] = repo.path
+        older_ref = f"bivpak@{git(repo.path, 'rev-parse', 'HEAD')}:plan.md"
+        repo.commit_files({'plan.md': newer})
+        newer_ref = f"bivpak@{git(repo.path, 'rev-parse', 'HEAD')}:plan.md"
+
+        request = self.submit(draft(kind='PLAN', needs='review', refs=(older_ref, newer_ref),
+                                    to=', '.join((IMPL.address, REVIEWER.address))))
+        older_handle, newer_handle = (row[0] for row in self.conn.execute(
+            'SELECT handle FROM snapshots WHERE relay_id=? ORDER BY handle', (request.relay_id,)))
+        artifact = 'repo-1:plan.md'
+        older_digest, newer_digest = (sha256(body.encode()).hexdigest() for body in (older, newer))
+        older_lock = claims.ClaimLock(artifact, older_handle, request.relay_id, older_digest)
+        newer_lock = claims.ClaimLock(artifact, newer_handle, request.relay_id, newer_digest)
+
+        approved = self.submit(draft(kind='PLAN-REVIEW', verdict='approve', parent=request.relay_id,
+                                     to=PLANNER.address, cc=self.issuers, refs=(newer_ref,)), IMPL)
+        self.assertEqual(claims.claim_locks(self.conn, approved.relay_id), (newer_lock,))
+
+        stamp = self.stamp_request(request, REVIEWER)
+        self.assertEqual(stamp.locked_handles, (older_handle,))
+        self.assertEqual(self.conn.execute(
+            'SELECT handle, locked_by FROM snapshots WHERE relay_id=? ORDER BY handle',
+            (request.relay_id,)).fetchall(),
+            [(older_handle, stamp.notice_relay_id), (newer_handle, approved.relay_id)])
+        self.assertEqual(claims.claim_locks(self.conn, stamp.notice_relay_id), (older_lock,),
+                         'stamp must claim its older snapshot')
+        self.assertEqual(self.conn.execute(
+            'SELECT kind, snapshot_handle, snapshot_request_relay_id'
+            ' FROM verification_requests WHERE claim_relay_id=?',
+            (stamp.notice_relay_id,)).fetchall(), [('plan', older_handle, request.relay_id)])
+        self.assertEqual(claims.claim_locks(self.conn, approved.relay_id), (newer_lock,))
 
     def test_stamp_verification_and_claim_event_keep_request_kind(self):
         for kind, artifact in (('DESIGN', self.design), ('PLAN', self.plan)):

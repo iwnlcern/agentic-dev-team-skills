@@ -164,79 +164,35 @@ Deployment drift remains on the watch list. A future adapter hardening turn may 
 
 ## Shipped adapter: relay auto-delivery (`relay-monitor.py`)
 
-Files: `tools/adapters/relay-monitor.py`, `tools/adapters/window.py`, `tools/adapters/hostlogs.py`, `tools/adapters/shell_lex.py`, `tools/adapters/plugin-monitors.json` (shipped as `monitors/monitors.json`), the four monitor hooks in `plugin-hooks.json`, `tools/adapters/codex/adt-codex`, `tools/adapters/claude-code/relay-guard-destinations.py`, tests and the scope oracle in `tools/adapters/tests/`.
+Files: `tools/adapters/relay-monitor.py`, `window.py`, `window_record.py`, `hostlogs.py`, `plugin-monitors.json` (shipped as `monitors/monitors.json`), the three monitor hooks in `plugin-hooks.json`, and tests in `tools/adapters/tests/`.
 
-Modes: `follow` (the watcher; plugin monitor on Claude Code, fork `monitor start` on Codex), `bind` (PostToolUse hook and `--manual` rebind), `drain` (Codex Stop hook), `session-start` (delivery state into context; fork arming), `session-end` (end a Codex window session), `status`, `operator`, `replay`.
-State: one note per session under `${TMPDIR:-/tmp}/adt-relay-monitor/<session>.json` with a short state lock, and a lifetime window lock `window-<key>.lock` in the same directory (one doorbell per window, below); progress is a cursor on the index's `file` cell.
-The progress rule in `bind_from_receipt` in `tools/adapters/relay-monitor.py` applies only to filings it binds from.
-For those filings, one as the bound seat in the bound root leaves progress where it is; any other moves that root's progress to the filing itself, skipping earlier undelivered relays even after a return filing.
-For filings it does not bind from, binding and progress stay where they were, and the hook prints a rebind line for only some of them; `relay-monitor.py status` shows where the watcher is bound, and the absence of a rebind line does not.
-Check `relay-monitor.py status` for the intended root before trusting `relay-monitor.py replay`'s answer: replay re-prints skipped relays only for the root the watcher is bound to, together with ones already delivered.
-Check each against work already handled.
-Override: `ADT_SEAT` and `ADT_RELAY_ROOT` (both required; `ADT_RELAY_ANCHOR` optional) bind without a hook, for hand-authored roots; `ADT_HOST` names the host explicitly.
+The modes are `follow` (Claude Code plugin monitor or Codex fork monitor), `drain` (Codex Stop hook), `session-start`, `session-end`, `status`, and `operator`.
+Connect the seat in its host window with `adt connect`.
+The follower takes its seat and endpoint only from the connected record for that window and gets addressed arrivals from the service.
+It does not take a seat from a filing, a submit receipt, shell text, a relay root, or environment overrides.
+Until the window is connected, the follower delivers nothing and status and SessionStart say `not connected — ask for your seat name and key`.
+If a host cannot start a monitor, use the operator's hand-off pointer to read the exact relay.
 
-The status grammar separates follower readiness from binding observations and install identity:
+The note under `${TMPDIR:-/tmp}/adt-relay-monitor/<session>.json` records follower readiness and diagnostics.
+The follower uses a separate lifetime window lock and the service's delivery state, rather than an INDEX cursor in the note.
+Until Task 8, the legacy Codex Stop path reads the local INDEX only when both `ADT_SEAT` and `ADT_RELAY_ROOT` are set (optional `ADT_RELAY_ANCHOR`).
+Without both variables, a Codex session gets no Stop drain.
+Operator scan independently reads the requested local INDEX for operator notifications.
+Neither INDEX path can connect a window.
 
 ```text
-relay-monitor: <word>[: <reason>] seat=<s> root=<r> cursor=<c> binding=<hook|manual|env|none> window=<key> doorbell=<kit>@<sha> client=<id> daemon=<id>[ engine=no-answer] updated=<stamp> pending-ends=<n|-> credential-failed=<n|->[ miss=submit-near-miss][ last-bind=<reason>][ identity=mismatch]
-[pending-end unreadable: <path as a JSON string>] (one per unreadable record)
+relay-monitor: <word>[: <reason>] seat=<s|-> root=- cursor=<legacy-cursor|-> binding=<window|none> window=<key|-> doorbell=<kit>@<sha> client=<id> daemon=<id>[ engine=no-answer] updated=<stamp> pending-ends=<n|-> credential-failed=<n|->[ delivery-retry=<reason>][ identity=mismatch]
+[pending-end unreadable: <path as a JSON string>]
 [remedy: <one line>]
-[rebind: <one line>]
+[not connected — ask for your seat name and key]
 ```
 
-A `-` pending-end or credential-failed count means the status budget ended before the count.
-The five readiness words are `not-started` (no doorbell holds the window lock and no follower exit is recorded), `starting` (the lock holder and leader record do not yet agree), `waiting-for-binding` (a live leader without initialized binding progress), `armed` (a live leader following initialized progress), and `unavailable` (a recorded delivery fault or follower exit, with exit reason `transport-failed`, `follower-error`, `window-gone` or `terminated`).
-A binding observation changes neither readiness nor delivery eligibility.
-Delivery requires a binding, a usable index and cursor or fallback anchor, an addressed row beyond that position, and an available output path; the Codex drain can deliver without a follower.
-A missing cursor and fallback anchor produce `unavailable: anchor-not-found`; index faults report `index-missing`, `index-malformed`, `index-unreadable` or `root-stalled`.
-A healthy scan clears an index fault, while only a new follower reaching following clears a recorded exit, so a successful drain does not clear that exit.
-A follower bound by environment with no anchor, starting on a root it has no progress for while that root's index exists but is unreadable, stalled or malformed, begins at the first readable moment, so rows filed during that outage are not delivered; a missing index, and an anchored start, keep their base delivery.
-The `binding=` cell reports only the binding source.
-A new near-miss observation supplies `miss=submit-near-miss`; another new reason supplies `last-bind=<reason>`.
-Legacy miss and bind-failure keys are displayed only, with the new record taking precedence in its cell; a legacy value in the other cell can coexist.
-An identity mismatch adds `identity=mismatch` and a remedy on every reading, preserving the readiness word and delivery; the seat must apply the remedy before submitting.
-
-A command that parses as a submit or contains adjacent unquoted relay and submit words outside a heredoc body, with a receipt in its response, records an observation when it cannot bind.
-No receipt means no observation or binding change, including help, refused submits and redirected output.
-A displayed receipt or an unexecuted branch can therefore produce a suspicion even when nothing was filed; this does not bind the seat.
-The hook emits a bounded `PostToolUse` additional-context hint with exit 0 when it records a new observation.
-The three hint forms are:
-
-```text
-rebind, may need operator approval: python3 <adapter-path> bind --manual --session <session> --root <root> --anchor <receipt-path>
-rebind (root inferred, check it, may need operator approval): python3 <adapter-path> bind --manual --session <session> --root <root> --anchor <receipt-path>
-# rebind: incomplete, supply --root and --anchor seen=...
-```
-
-Both runnable hints note that the command may need operator approval; the text after the first `: ` is the copyable command.
-The complete form uses the root parsed from the command and shell-quotes every argument as needed.
-The inferred form requires exactly one candidate root with the receipt's index row and asks the operator to check it.
-Both runnable forms recheck the stored root's index on every rendering; a missing row or unreadable index gives the incomplete form until the row can be read.
-The index read is a bound-root call within its operation’s 1 s budget and reports `root-stalled` if it does not finish within that budget.
-The incomplete form is not runnable and never substitutes the existing binding anchor for the observed receipt.
-When lexical root indications contradict inference, the incomplete hint shows their bounded, shell-quoted operand spellings as command text; this optional stored text never drives binding or delivery.
-Hints are at most 1,024 characters; an oversized or multiline command uses the incomplete form.
-An oversized incomplete hint drops whole quoted values from the end and appends `dropped=N`, the number removed, so truncation never leaves an open quote.
-A manual bind clears observations even at the current anchor, without advancing the generation there; it preserves existing progress for the same seat and root.
-A hook reporting the current seat, root and anchor with progress already present is a no-op and clears nothing.
-A changed binding clears earlier observations inside its transaction; a later observation survives.
-
-For hosts supplying `tool_use_id`, the last eight session-and-call identities suppress duplicate tier-hook reports inside one note transaction.
-A different call with the same content is a different invocation; without the identifier only consecutive duplicate binds or observations collapse.
-The guarantee applies only when all hooks use this version: the mixed sequence new hook, 2.9.6 hook, 2.9.6 hook advances the generation by three.
-Numeric fd duplication and close, including `2>&1`, `>&2` and `2>&-`, are accepted while a background ampersand remains unsupported.
-The relay guard retains its existing limitation for a file operand of `>&`, such as `>& relay.md`; this change does not add destination detection for that form.
-
-Inbound delivery reads the run's rendered `INDEX.md` without a daemon socket call.
-For the follower's local engine identity invocation, see `leader_record` in `tools/adapters/relay-monitor.py`.
-A seat that also files its own relays needs a sandbox profile that permits the relay daemon's socket.
-A seat under a profile that refuses the socket binds its watcher once at setup with `python3 <plugin-root>/tools/adapters/relay-monitor.py bind --manual --session <session-id> --root <run-root> --anchor <relay-file>`, and every later delivery needs no action.
-The anchor is the root-relative `file` cell of an `INDEX.md` row this seat authored, because manual binding takes the seat from that row's `FROM` cell.
-A successful manual bind exits 0 with empty stdout and stderr; a refusal exits 1 with one reason line on stderr and leaves the note unchanged.
-Missing root or anchor arguments, or an invalid session, exit 2 with a diagnostic; unexpected errors are not swallowed.
-Confirm the binding with `python3 <plugin-root>/tools/adapters/relay-monitor.py status --session <session-id>`.
-Without `--session`, the command uses `CLAUDE_CODE_SESSION_ID` when set, otherwise `CODEX_THREAD_ID`, and reports an invalid session without writing when the resolved value is missing or invalid.
-A seat under such a profile that sees `E-DAEMON-DOWN` from its own `tools/relay` call is most likely hitting that socket refusal rather than a stopped daemon; confirm the daemon from a seat that permits the socket before anyone restarts it.
+The readiness words are `not-started` (no live owner or recorded exit), `starting` (the lock holder and leader record do not yet agree), `waiting-for-binding` (a live leader has not armed delivery), `armed` (the live leader has armed delivery), and `unavailable` (a recorded delivery fault or exit).
+Status displays the connected window's seat and does not infer a relay root from a stale note.
+Status fields escape terminal controls and non-ASCII characters.
+Use `python3 <plugin-root>/tools/adapters/relay-monitor.py status --session <session-id>` to inspect the status.
+Set `--host` or `ADT_HOST` when you need to choose the host explicitly.
+A dash in the pending-end or credential-failed counts means status could not finish counting within its deadline.
 
 Test instrumentation (read once at import, default off, never set in production): `ADT_TEST_CRASH_BEFORE_OUTPUT`, `ADT_TEST_CRASH_AFTER_FLUSH`, `ADT_TEST_CRASH_AFTER_OUTPUT` exit the process with status 9 at the named point; `ADT_TEST_SINK_ACCEPT` caps, process-wide, the total number of bytes the delivery sink accepts (a write is truncated to the remaining room and reports zero progress once the cap is spent), which the tests use to force an output stall; `ADT_TEST_PAUSE_BEFORE_CLEANUP` names a file that a Stop drain aborted by an output stall waits for, at most ten seconds, before its stall cleanup, which the tests use to hold the drain at that point; `ADT_PACE_LINES` and `ADT_PACE_WINDOW` override the pacing budget.
 
@@ -259,13 +215,6 @@ Operator notifications on macOS: run `python3 <plugin-root>/tools/adapters/relay
 ```
 
 The stdout log is the durable record of notified rows; the notification itself is best-effort.
-
-`rebind_line` in `tools/adapters/relay-monitor.py` formats incomplete hints as quoted, escaped diagnostic text.
-With the tested Bash 3.2.57 defaults, the leading `#` makes the pasted line a comment.
-Interactive zsh 5.9 without `INTERACTIVE_COMMENTS` instead attempts to run `#` as a command and reports command-not-found; the quoted receipt and operand values remain inert.
-Do not treat an incomplete hint as a runnable rebind command.
-Complete and inferred commands are emitted only for printable ASCII arguments; other text falls back to an escaped incomplete hint.
-Status fields also escape terminal controls and non-ASCII characters.
 
 ### One doorbell per window
 
@@ -306,7 +255,8 @@ Neither opens, takes or tests the session lock, takes the window lock, or waits 
 Process start times come from the kernel (`proc_pidinfo` on macOS, `/proc` on Linux), so these paths start no `ps` where the kernel answers.
 On Linux the window lookup also reads each ancestor's parent and name from `/proc`, so a host without `ps` still finds its window; macOS reads them from `ps`.
 Status can show a window as not started while a 2.9.7 doorbell is still running in it; that doorbell ends when the window ends.
-The answer is cached in the note for 60 s per root and plugin root; a `no-answer` result is never cached.
+The connected window's ready endpoint is checked with the service's bounded discovery handshake.
+Only legacy diagnostic results are cached in the note for 60 s per root and plugin root; a `no-answer` result is never cached.
 
 ### Host token logs
 

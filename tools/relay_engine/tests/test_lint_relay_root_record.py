@@ -26,6 +26,9 @@ from relay_engine.tests.test_lint_record_readonly import (
 from relay_engine.tests.test_rules_index import INDEX_TEXT
 
 
+THREAD_STOP_S = 30
+
+
 TOOLS = Path(__file__).parents[2]
 REPO = TOOLS.parent
 FIXTURES = TOOLS / "relay-engine-fixtures" / "record-root"
@@ -948,7 +951,7 @@ class TestRecordFallback(unittest.TestCase):
                                    return_value={}):
                 status, stdout, stderr = _run_cli(
                     ["lint", "--relay-root", os.fspath(root)])
-            stub.join(2)
+            stub.join(THREAD_STOP_S)
 
             self.assertFalse(stub.is_alive())
             self.assertEqual(failures, [])

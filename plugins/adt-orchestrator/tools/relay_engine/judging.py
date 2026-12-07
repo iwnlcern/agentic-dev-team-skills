@@ -124,14 +124,12 @@ def _lock_lifecycle(root: Path, phases, candidates):
             errors.extend(h27_foreign_lock_errors(root, consumer, lock_id, owner, foreign_origins, phases))
     return routes, errors
 
-def _commission(root: Path, phases, candidates) -> List[Finding]:
+def _commission(root: Path, phases, candidates, *, dispatch_holders=None) -> List[Finding]:
     """Validate commission carriers, exact ancestry, and authorization lifetime."""
     errors: List[Finding] = []
 
-    dispatch_holders: Dict[str, List[object]] = {}
-    for phase_item in phases:
-        for dispatch_id in set(h27_occurrences(phase_item[4], "DISPATCH_ID")):
-            dispatch_holders.setdefault(dispatch_id, []).append(phase_item)
+    if dispatch_holders is None:
+        dispatch_holders = dispatch_id_map(phases)
 
     def relname(item) -> str:
         return str(item[0].relative_to(root))
@@ -946,8 +944,7 @@ def _commission(root: Path, phases, candidates) -> List[Finding]:
         )
     return errors
 
-def _candidate_lineage(path, phases, candidates, result):
-    by_id = dispatch_id_map(phases)
+def _candidate_lineage(path, phases, candidates, result, by_id):
 
     def resolve_parent(by_id, did, before_order, predicate):
         items = by_id.get(did or "", [])
@@ -1000,7 +997,7 @@ def _candidate_lineage(path, phases, candidates, result):
     for receiving_seat_error in h27_receiving_seat_errors(path, candidates):
         result.add_finding(receiving_seat_error)
 
-    for commission_error in _commission(path, phases, candidates):
+    for commission_error in _commission(path, phases, candidates, dispatch_holders=by_id):
         result.add_finding(commission_error)
 
     # Design-review lineage gate. A pair-Planner PLAN that locks a
@@ -1298,7 +1295,7 @@ def _candidate_lineage(path, phases, candidates, result):
     # visible by address, unless the run carries an operator-authored waiver.
     for err in _review_visibility(path, phases, candidates):
         result.add_finding(err)
-    for err in rules.gate_checkpoint_findings(path, phases, candidates):
+    for err in rules.gate_checkpoint_findings(path, phases, candidates, by_id=by_id):
         result.add_finding(err)
 
 
@@ -1381,18 +1378,27 @@ def _authority_citation(text):
     return True
 
 
+@rules.parse_scope()
 def judge_candidate(corpus: Corpus, subject: str, envelope: Envelope, body: bytes, *, artifact_root: Path, deadline: float) -> tuple[Finding, ...]:
     root = Path(artifact_root)
     text = body.decode('utf-8')
     phases = []
+    by_id = {}
     for seq, path, raw in corpus.entries:
         older_text = raw.decode('utf-8')
-        fields = header_fields(older_text)
-        phases.append((root / path, (0, seq, path), fields.get('PHASE', ''), fields, older_text))
+        # Build the shared lineage map in the same one-pass scan as the
+        # predecessor fields, without displacing reusable parse entries.
+        fields, dispatch_ids = rules.history_headers(older_text)
+        predecessor = (root / path, (0, seq, path), fields.get('PHASE', ''), fields, older_text)
+        phases.append(predecessor)
+        for dispatch_id in dispatch_ids:
+            by_id.setdefault(dispatch_id, []).append(predecessor)
     seq = max((row[0] for row in corpus.entries), default=0) + 1
     fields = header_fields(text)
     candidate = (root / subject, (0, seq, subject), fields.get('PHASE', ''), fields, text)
     phases.append(candidate)
+    for dispatch_id in set(h27_occurrences(text, 'DISPATCH_ID')):
+        by_id.setdefault(dispatch_id, []).append(candidate)
     result = LintResult()
     per_file = lint_file(root / subject, freshness=False, _text=text, _raw=body, artifact_root=root)
     for severity, messages in (('error', per_file.errors), ('warn', per_file.warnings)):
@@ -1401,7 +1407,7 @@ def judge_candidate(corpus: Corpus, subject: str, envelope: Envelope, body: byte
     with rules.xroot_operation():
         token = rules._XROOT_BUDGET.set((deadline, []))
         try:
-            _candidate_lineage(root, phases, [candidate], result)
+            _candidate_lineage(root, phases, [candidate], result, by_id)
             source_engaged = any(h27_occurrences(text, key) for key in ('PLAN_SOURCE_REPO', 'PLAN_SOURCE_COMMIT'))
             for key in ('DESIGN_LOCK_ID', 'PLAN_LOCK_ID'):
                 value = fields.get(key, '')

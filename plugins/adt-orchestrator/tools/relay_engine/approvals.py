@@ -188,6 +188,7 @@ _SUBJECT_FIELDS = {
     'claim-recorded': 'claim_relay_id',
     'merge-claim-closed': 'claim_id',
     'merge-requested': 'claim_id',
+    'merge-go-ahead': 'claim_id',
     'verification-approved': 'claim_relay_id',
     'verification-objected': 'claim_relay_id',
     'verification-interrupted': 'claim_relay_id',

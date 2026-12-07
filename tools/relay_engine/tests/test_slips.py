@@ -76,13 +76,14 @@ class TestValues(unittest.TestCase):
     def test_effect_optional_context_is_passive(self):
         Effect = self.values().Effect
         self.assertEqual(tuple(f.name for f in dataclasses.fields(Effect)),
-                         ("kind", "repository_id", "ref", "pr", "head", "path"))
+                         ("kind", "repository_id", "ref", "pr", "head", "path", "target"))
         self.assertEqual(dataclasses.astuple(Effect("commit", None)),
-                         ("commit", None, None, None, None, None))
+                         ("commit", None, None, None, None, None, None))
         fields = ("pr-merge", "fake repository", "refs/heads/fake", -1, "opaque head", "/fake/missing")
-        self.assertEqual(dataclasses.astuple(Effect(*fields)), fields)
+        self.assertEqual(dataclasses.astuple(Effect(*fields)), (*fields, None))
+        self.assertEqual(dataclasses.astuple(Effect(*fields, target="v3")), (*fields, "v3"))
         self.assertEqual(dataclasses.astuple(Effect("commit", "")),
-                         ("commit", "", None, None, None, None))
+                         ("commit", "", None, None, None, None, None))
 
     def test_value_objects_are_immutable(self):
         values = self.values()
@@ -122,7 +123,7 @@ class TestValues(unittest.TestCase):
         self.assertEqual(dataclasses.astuple(answer),
                          ("held", "authority.synthetic", "reason", "operator", "fake-slip", 2))
         self.assertEqual(dataclasses.astuple(effect),
-                         ("commit", "fake-repository", None, None, None, "/fake/missing"))
+                         ("commit", "fake-repository", None, None, None, "/fake/missing", None))
 
 # Query-level issuance fixtures: every approval and slip comes from submit.
 import ast
@@ -813,10 +814,12 @@ class TestQueries(SlipStore):
 
     def test_merge_kinds_have_no_slip(self):
         self.build()
-        for kind in ('pr-merge', 'api-ref-write'):
-            answer = self.code('slip-missing', kind=kind)
-            self.assertIn('merge', answer.reason)
-            self.assertEqual(answer.unblocker, ORCH.address)
+        pr_merge = self.code('slip-missing', kind='pr-merge')
+        self.assertEqual(pr_merge.reason, slips.strings.render('authority-missing'))
+        self.assertEqual(pr_merge.unblocker, ORCH.address)
+        api_ref_write = self.code('slip-missing', kind='api-ref-write')
+        self.assertIn('merge', api_ref_write.reason)
+        self.assertEqual(api_ref_write.unblocker, ORCH.address)
         guarded = self.code('check-unavailable', kind='protected-push')
         self.assertIn('guardrail', guarded.reason)
         self.assertEqual(guarded.unblocker, ORCH.address)
@@ -2957,6 +2960,9 @@ class TestAnswerCodesR22(unittest.TestCase):
             'operator-endpoint': 'deny', 'operator-only': 'deny',
             'store-reverted': 'held', 'reservation-unresolved': 'held',
             'checkout-unregistered': 'deny',
+            'merge-target-unmeasured': 'deny', 'release-needs-operator': 'deny',
+            'head-moved': 'held', 'target-moved': 'held',
+            'operator-pending': 'held', 'findings-open': 'held',
         }
         self.assertEqual(slips.ANSWER_CODES,
                          {'authority.' + code: outcome for code, outcome in expected.items()})

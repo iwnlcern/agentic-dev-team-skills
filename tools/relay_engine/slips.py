@@ -64,10 +64,13 @@ class Effect:
     pr: int | None = None
     head: str | None = None
     path: str | None = None
+    target: str | None = None
 
     def __post_init__(self):
         if self.kind not in EFFECT_CLASSES:
             raise ValueError("unknown effect kind")
+        if self.target is not None and self.kind != "pr-merge":
+            raise ValueError("only a PR merge effect has a target")
 
 from hashlib import sha256
 import json
@@ -117,6 +120,14 @@ ANSWER_CODES.update({
 AFTER_ADMIT_WRITES = frozenset({'slips', 'slip_events', 'verification_requests', 'verification_answers',
                                 'restore_refusals', 'authority_events'})
 AFTER_ADMIT_READS_DENIED = frozenset({'bodies'})
+ANSWER_CODES.update({
+    'authority.merge-target-unmeasured': 'deny',
+    'authority.release-needs-operator': 'deny',
+    'authority.head-moved': 'held',
+    'authority.target-moved': 'held',
+    'authority.operator-pending': 'held',
+    'authority.findings-open': 'held',
+})
 ANSWER_CODES.update({'authority.store-reverted': 'held',
                      'authority.reservation-unresolved': 'held'})
 
@@ -772,7 +783,10 @@ def _act(conn, seat_id, effect, now_ms, digest):
     if seat is None:
         raise ValueError('unknown seat')
     root = _orchestrator(conn, seat[1])
-    if effect.kind in ('pr-merge', 'api-ref-write'):
+    if effect.kind == 'pr-merge':
+        from . import merges
+        return merges._act_merge(conn, seat_id, seat[1], effect)
+    if effect.kind == 'api-ref-write':
         return _answer('slip-missing', strings.render('authority-no-merge'), root)
     if effect.kind != 'commit':
         return _answer('check-unavailable', strings.render('authority-guardrail'), root)

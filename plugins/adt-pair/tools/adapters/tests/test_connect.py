@@ -1,4 +1,4 @@
-"""Stage B connect against real local records and a typed service stand-in."""
+"""Connect against real local records and a typed service stand-in."""
 import argparse
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import importlib
@@ -27,7 +27,10 @@ WINDOW = "cx-" + THREAD
 IDENTITY = {"seat_id": "seat-b", "seat_address": "lane-b.implementer", "project_id": "project-b"}
 SIGNED = {"session_id": "session-b", "generation": 2, "seat_id": "seat-b", "project_id": "project-b"}
 D1 = "adt connect: this Codex gives no session id (CODEX_SESSION_ID); connect is not possible from it"
-STAGE_B = "doorbell: none yet for lane-b.implementer — this build signs the window in but does not ring its relays"
+CONNECT_LINE = ("connected as lane-b.implementer in project-b: 0 deliverable now; "
+                "doorbell starts with the host's monitor")
+NO_MONITOR = ("doorbell: unavailable — this host has no monitor tool; relays reach you "
+              "at your turn end and when the operator pastes a pointer")
 W3_PLAIN = {
     ("ended", "done"): "adt connect: this window's record could not be written; that session was ended and this window's seat record is as it was; run adt connect again",
     ("not_established", "done"): "adt connect: this window's record could not be written; ending that session failed or got no answer, so it may still be signed in; this window's seat record is as it was; run adt connect again",
@@ -54,7 +57,7 @@ class ConnectTests(unittest.TestCase):
 
     def module(self):
         name = "adapters.connect"
-        self.assertIsNotNone(importlib.util.find_spec(name), "Stage B connect is absent")
+        self.assertIsNotNone(importlib.util.find_spec(name), "connect is absent")
         return importlib.import_module(name)
 
     def record(self):
@@ -62,11 +65,13 @@ class ConnectTests(unittest.TestCase):
 
     def run_connect(self, *, key=None, environ=None, signed=SIGNED, identified=IDENTITY,
                     switch=False, resumed=None, end_value=None, key_error=None, first_key_error=None, clock=time,
-                    observe=lambda *_args: None):
+                    observe=lambda *_args: None, without_monitor_tool=False, report=None, deliverable=None):
         module = self.module()
         trace, record = self.trace, self.record
 
         class Client:
+            report_connection_lost = False
+
             def identify(self, key, *, deadline):
                 trace.append(("identify", record(), key.key_id, deadline))
                 observe("identify", deadline)
@@ -78,8 +83,24 @@ class ConnectTests(unittest.TestCase):
                 return signed(deadline) if callable(signed) else signed
 
             def call(self, operation, args, *, deadline):
+                if self.report_connection_lost:
+                    trace.append(("closed-attempt", operation))
+                    raise api_client.EndpointUnavailable("unknown")
                 trace.append((operation, dict(args), record(), deadline))
                 observe(operation, deadline)
+                if operation == "session.doorbell-state":
+                    if callable(report):
+                        return report(args, deadline)
+                    if isinstance(report, Exception):
+                        self.report_connection_lost = isinstance(report, api_client.EndpointUnavailable)
+                        raise report
+                    return {} if report is None else report
+                if operation == "delivery.list":
+                    if callable(deliverable):
+                        return deliverable(args, deadline)
+                    if isinstance(deliverable, Exception):
+                        raise deliverable
+                    return {"rows": [], "more": "0"} if deliverable is None else deliverable
                 if operation == "session.resume":
                     if isinstance(resumed, Exception):
                         raise resumed
@@ -116,7 +137,8 @@ class ConnectTests(unittest.TestCase):
             trace.append(("replay", kwargs["ready_path"], kwargs["share_s"]))
             observe("replay", kwargs["share_s"])
 
-        args = argparse.Namespace(key=str(self.key) if key is None else key, switch=switch)
+        args = argparse.Namespace(key=str(self.key) if key is None else key, switch=switch,
+                                  without_monitor_tool=without_monitor_tool)
         out, err = io.StringIO(), io.StringIO()
         with (
             redirect_stdout(out), redirect_stderr(err),
@@ -127,6 +149,196 @@ class ConnectTests(unittest.TestCase):
             rc = module.run_connect(args, self.env if environ is None else environ,
                                     open_client=open_client, home=self.home, clock=clock)
         return rc, out.getvalue(), err.getvalue()
+
+    def assert_no_monitor_connected(self, result):
+        rc, out, err = result
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(NO_MONITOR, out.splitlines())
+        self.assertEqual(self.record().seat_id, IDENTITY["seat_id"])
+        self.assertEqual(window_record.read(WINDOW, home=self.home).session_id, SIGNED["session_id"])
+
+    def test_connect_without_monitor_tool_reports_unavailable(self):
+        instances = set()
+        for _ in range(2):
+            self.trace.clear()
+            self.assert_no_monitor_connected(self.run_connect(without_monitor_tool=True))
+            events = [row[0] for row in self.trace]
+            self.assertEqual(events.count("session.doorbell-state"), 1)
+            self.assertLess(events.index("sign-in"), events.index("session.doorbell-state"))
+            args = self.trace[events.index("session.doorbell-state")][1].copy()
+            instance = args.pop("instance_id")
+            self.assertIsInstance(instance, str)
+            self.assertTrue(instance)
+            self.assertNotIn(instance, instances)
+            instances.add(instance)
+            self.assertEqual(args, {"state": "unavailable", "reason": "monitor-tool"})
+
+    def test_unavailable_report_precedes_doorbell_that_reads_new_window(self):
+        states = []
+        write = window_record.write
+
+        def unavailable(args, _deadline):
+            states.append(args["state"])
+            return {}
+
+        def publish(record, *args, **kwargs):
+            value = write(record, *args, **kwargs)
+            ready = window_record.read(WINDOW, home=self.home)
+            self.assertEqual(ready.session_id, SIGNED["session_id"])
+            states.append("armed")
+            return value
+
+        with patch.object(window_record, "write", side_effect=publish):
+            self.assert_no_monitor_connected(self.run_connect(without_monitor_tool=True, report=unavailable))
+        self.assertEqual(states, ["unavailable", "armed"])
+
+    def test_connect_does_not_infer_unavailable_without_flag(self):
+        rc, out, err = self.run_connect()
+        self.assertEqual((rc, err), (0, ""))
+        self.assertNotIn("doorbell: unavailable", out)
+        self.assertNotIn("session.doorbell-state", [row[0] for row in self.trace])
+
+    def test_failed_unavailable_report_does_not_stop_connect(self):
+        from relay_engine.api_protocol import api_error
+
+        registry, _ = api_client._registry_and_digest()
+        wire = api_error(registry, "key_rejected")
+        refused = api_client.ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
+        for report in (refused, api_client.EndpointUnavailable("unknown")):
+            with self.subTest(report=report):
+                self.trace.clear()
+                self.assert_no_monitor_connected(self.run_connect(without_monitor_tool=True, report=report))
+                self.assertEqual([row[0] for row in self.trace].count("session.doorbell-state"), 1)
+
+    def test_unavailable_report_leaves_window_write_budget(self):
+        module = self.module()
+        for signed_at, flag, expected in (
+            (126.0, True, [126.5]), (126.5, True, []), (126.75, True, []),
+            (126.0, False, []), (126.5, False, []), (126.75, False, []),
+        ):
+            with self.subTest(signed_at=signed_at, flag=flag):
+                now = 100.0
+                calls = []
+
+                def sign_in(_deadline):
+                    nonlocal now
+                    now = signed_at
+                    return SIGNED
+
+                def spend(_args, deadline):
+                    nonlocal now
+                    calls.append(deadline)
+                    now = deadline
+                    return {}
+
+                clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+                with patch.object(module, "time", clock), patch.object(module.store_lock, "time", clock):
+                    result = self.run_connect(without_monitor_tool=flag, signed=sign_in, report=spend, clock=clock)
+                if flag:
+                    self.assert_no_monitor_connected(result)
+                else:
+                    self.assertEqual((result[0], result[2]), (0, ""))
+                    self.assertEqual(window_record.read(WINDOW, home=self.home).session_id, SIGNED["session_id"])
+                self.assertEqual(calls, expected)
+
+    def test_unknown_report_does_not_break_window_write_compensation(self):
+        with patch.object(window_record, "write", side_effect=OSError("window fixture")):
+            result = self.run_connect(without_monitor_tool=True,
+                                      report=api_client.EndpointUnavailable("unknown"),
+                                      resumed=SIGNED)
+        self.assertEqual(result, (1, "", W3_PLAIN[("ended", "done")] + "\n"))
+        self.assertIsNone(self.record())
+        self.assertIsNone(window_record.read(WINDOW, home=self.home))
+        self.assertEqual([row[0] for row in self.trace][-3:], ["open", "session.resume", "session.end"])
+
+    def test_connect_line_counts_deliverable_now(self):
+        offered = [
+            ({"relay_id": "new", "sender": "operator", "subject": "New", "reoffer": "false"}, False),
+            ({"relay_id": "again", "sender": "operator", "subject": "Again", "reoffer": "true"}, False),
+            ({"relay_id": "held", "sender": "operator", "subject": "Held", "reoffer": "false"}, True),
+        ]
+        for flag, expected in (
+            (False, "connected as lane-b.implementer in project-b: 2 deliverable now; "
+                    "doorbell starts with the host's monitor\n"),
+            (True, "connected as lane-b.implementer in project-b: 2 deliverable now; "
+                   "doorbell unavailable\n" + NO_MONITOR + "\n"),
+        ):
+            with self.subTest(flag=flag):
+                self.trace.clear()
+                now = 100.0
+
+                def count(args, deadline):
+                    self.assertEqual(args, {"claim": "false", "limit": "1"})
+                    self.assertEqual(window_record.read(WINDOW, home=self.home).session_id,
+                                     SIGNED["session_id"])
+                    self.assertEqual(deadline, now + 1.0)
+                    visible = [row for row, held in offered if not held]
+                    return {"rows": visible[:1], "more": str(len(visible[1:]))}
+
+                clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+                rc, out, err = self.run_connect(without_monitor_tool=flag, deliverable=count, clock=clock)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertEqual(out, expected)
+                self.assertEqual(self.record().seat_id, IDENTITY["seat_id"])
+                calls = [row[0] for row in self.trace]
+                self.assertEqual([op for op in calls if op.startswith("delivery.")], ["delivery.list"])
+                self.assertLess(calls.index("delivery.list"), calls.index("replay"))
+
+    def test_count_refusal_fault_skip_and_closed_report_leave_success(self):
+        from relay_engine.api_protocol import api_error
+
+        registry, _ = api_client._registry_and_digest()
+        wire = api_error(registry, "key_rejected")
+        refused = api_client.ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
+        unavailable = api_client.EndpointUnavailable("unknown")
+        for reason in ("refused", "fault", "budget", "closed"):
+            for flag in ((True,) if reason == "closed" else (False, True)):
+                with self.subTest(reason=reason, flag=flag):
+                    self.trace.clear()
+                    now = 100.0
+
+                    def signed(_deadline):
+                        nonlocal now
+                        if reason == "budget":
+                            now = 126.5
+                        return SIGNED
+
+                    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+                    rc, out, err = self.run_connect(
+                        signed=signed, clock=clock, without_monitor_tool=flag,
+                        report=unavailable if reason == "closed" else None,
+                        deliverable={"refused": refused, "fault": unavailable}.get(reason),
+                    )
+                    line = "connected as lane-b.implementer in project-b: deliverable now unknown; "
+                    suffix = ("doorbell unavailable\n" + NO_MONITOR if flag
+                              else "doorbell starts with the host's monitor")
+                    self.assertEqual((rc, out, err), (0, line + suffix + "\n", ""))
+                    self.assertEqual(self.record().seat_id, IDENTITY["seat_id"])
+                    self.assertEqual(window_record.read(WINDOW, home=self.home).session_id,
+                                     SIGNED["session_id"])
+                    calls = [row[0] for row in self.trace]
+                    self.assertEqual(calls.count("open"), 1)
+                    self.assertNotIn("closed-attempt", calls)
+                    self.assertEqual(calls.count("delivery.list"), int(reason in {"refused", "fault"}))
+
+    def test_count_clips_at_service_end_minus_one(self):
+        now = 100.0
+
+        def signed(_deadline):
+            nonlocal now
+            now = 126.0
+            return SIGNED
+
+        def count(_args, deadline):
+            nonlocal now
+            self.assertEqual(deadline, 126.5)
+            now = deadline
+            return {"rows": [], "more": "0"}
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        self.assert_connect_committed(self.run_connect(signed=signed, deliverable=count, clock=clock))
+        replay = next(row for row in self.trace if row[0] == "replay")
+        self.assertEqual(replay[2], 2.0)
 
     def test_connect_share_uses_its_own_connection(self):
         self._check_connect_share(keep_first=False)
@@ -177,6 +389,12 @@ class ConnectTests(unittest.TestCase):
                 return SIGNED
 
             def call(self, op, args, *, deadline):
+                if op == "delivery.list":
+                    if self.bound != SIGNED["session_id"] or args != {"claim": "false", "limit": "1"}:
+                        unexpected.append((op, args, self.bound))
+                        raise api_client.LocalRefusal("fixture_unexpected_call")
+                    self.calls.append((op, self.bound, deadline))
+                    return {"rows": [], "more": "0"}
                 session = args["session_id"]
                 self.calls.append((op, session, deadline))
                 calls_at.append((op, clock.now, deadline))
@@ -240,7 +458,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(opens, [(100.0, 102.0)] + (
             [(100.375, 102.0)] if keep_first else [(100.125, 102.0)] if fail_open else []
         ))
-        expected_calls = [[]]
+        expected_calls = [[("delivery.list", SIGNED["session_id"], 101.0)]]
         if keep_first:
             expected_calls.append([
                 ("session.resume", "pending-1", 102.0), ("session.end", "pending-1", 102.0),
@@ -257,42 +475,6 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(clients[0].bound, SIGNED["session_id"])
         if keep_first:
             self.assertEqual(clients[1].bound, "pending-1")
-
-    def test_stage_b_connect_reports_no_v3_doorbell(self):
-        from .test_relay_monitor import load_script
-
-        monitor = load_script()
-        root = str(self.home / "relay-a")
-        seat = "first.implementer"
-        stamp = {"instance": "fixture", "pid": 1}
-        with (
-            patch.object(monitor, "note_dir", return_value=self.home),
-            patch.object(monitor.Path, "home", return_value=self.home),
-            patch.object(monitor.WindowLock, "holder", return_value=stamp),
-            patch.object(monitor, "process_liveness", return_value="fixture-alive"),
-        ):
-            store = monitor.NoteStore(HOST_SESSION)
-            note = store.load()
-            note.update(
-                root=root, seat=seat, phase="following", binding_source="hook",
-                progress={root: {"file": "sample/receipt.md"}}, leader=stamp, window=WINDOW,
-                identity_cache={"root": root, "plugin_root": None, "ident": "fixture",
-                                "at": time.time()},
-            )
-            store.save(note)
-            status = monitor.status_line(store, None)
-            before = store.path.read_bytes()
-            self.assertTrue(status.startswith("relay-monitor: armed "))
-            self.assertIn(f"seat={seat} root={root} ", status)
-            rc, out, err = self.run_connect()
-            self.assertEqual((rc, err), (0, ""))
-            self.assertEqual(out.splitlines(), ["connected as lane-b.implementer in project-b", STAGE_B])
-            for old in ("armed", seat, root):
-                self.assertNotIn(old, out)
-            self.assertEqual(store.path.read_bytes(), before)
-            after = monitor.status_line(store, None)
-            self.assertTrue(after.startswith("relay-monitor: armed "))
-            self.assertIn(f"seat={seat} root={root} ", after)
 
     def test_connect_codex_without_session_id_refuses(self):
         environ = dict(self.env)
@@ -338,7 +520,7 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual(window_record.read(WINDOW, home=self.home), old)
 
     def assert_connect_committed(self, result):
-        self.assertEqual(result, (0, "connected as lane-b.implementer in project-b\n" + STAGE_B + "\n", ""))
+        self.assertEqual(result, (0, CONNECT_LINE + "\n", ""))
         self.assertEqual(self.record().seat_id, "seat-b")
         connected = window_record.read(WINDOW, home=self.home)
         self.assertEqual((connected.connected, connected.seat_id, connected.session_id), (True, "seat-b", "session-b"))
@@ -349,7 +531,7 @@ class ConnectTests(unittest.TestCase):
                 raise OSError("fixture: scan failed")
 
         self.assert_connect_committed(self.run_connect(observe=observe))
-        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "replay"])
+        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "delivery.list", "replay"])
 
     def test_connect_lock_release_fault_leaves_committed_success(self):
         module = self.module()
@@ -375,7 +557,7 @@ class ConnectTests(unittest.TestCase):
             with self.subTest(boundary=method), patch.object(owner, method, fault):
                 self.trace.clear()
                 self.assert_connect_committed(self.run_connect())
-                self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "replay"])
+                self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "delivery.list", "replay"])
 
     def test_connect_missing_key_writes_nothing(self):
         path = "./not-a-key"
@@ -449,7 +631,7 @@ class ConnectTests(unittest.TestCase):
         rc, _, err = self.run_connect(switch=True)
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual([row[0] for row in self.trace], [
-            "open", "identify", "open", "session.resume", "session.end", "sign-in", "replay",
+            "open", "identify", "open", "session.resume", "session.end", "sign-in", "delivery.list", "replay",
         ])
         self.assertEqual(self.trace[0][1], self.ready)
         self.assertEqual(self.trace[2][1], str(self.home / "ready-a"))
@@ -477,7 +659,7 @@ class ConnectTests(unittest.TestCase):
         self.trace.clear()
         self.assertEqual(self.run_connect(switch=True)[0], 0)
         self.assertEqual([row[0] for row in self.trace if row[0] not in ("open", "replay")],
-                         ["identify", "session.resume", "session.end", "sign-in"])
+                         ["identify", "session.resume", "session.end", "sign-in", "delivery.list"])
 
     def test_switch_rewrites_record_after_end(self):
         from relay_engine.api_protocol import api_error
@@ -539,7 +721,7 @@ class ConnectTests(unittest.TestCase):
                 rc, _, err = self.run_connect(switch=True, resumed=resumed)
                 self.assertEqual((rc, err), (0, ""))
                 self.assertEqual([row[0] for row in self.trace], [
-                    "open", "identify", "open", "session.resume", "sign-in", "replay",
+                    "open", "identify", "open", "session.resume", "sign-in", "delivery.list", "replay",
                 ])
                 current = window_record.read(WINDOW, home=self.home)
                 self.assertEqual((current.connected, current.seat_id, current.session_id),
@@ -554,7 +736,7 @@ class ConnectTests(unittest.TestCase):
         rc, _, err = self.run_connect(switch=True, resumed=not_current)
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual([row[0] for row in self.trace], [
-            "open", "identify", "open", "session.resume", "sign-in", "replay",
+            "open", "identify", "open", "session.resume", "sign-in", "delivery.list", "replay",
         ])
         self.assertEqual(self.record().seat_id, "seat-b")
         current = window_record.read(WINDOW, home=self.home)
@@ -666,8 +848,8 @@ class ConnectTests(unittest.TestCase):
     def test_switch_without_connected_record_is_plain_connect(self):
         rc, out, err = self.run_connect(switch=True)
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn(STAGE_B, out)
-        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "replay"])
+        self.assertEqual(out.splitlines(), [CONNECT_LINE])
+        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "delivery.list", "replay"])
 
     def test_switch_spares_a_current_first_seat(self):
         old = self.first_window()
@@ -935,7 +1117,7 @@ class ConnectTests(unittest.TestCase):
         )
         self.assertEqual(self.run_connect(switch=True, resumed=not_current)[0], 0)
         self.assertEqual([row[0] for row in self.trace], [
-            "open", "identify", "open", "session.resume", "sign-in", "replay",
+            "open", "identify", "open", "session.resume", "sign-in", "delivery.list", "replay",
         ])
         self.assertEqual(window_record.read(WINDOW, home=self.home).session_id, "session-b")
 
@@ -967,7 +1149,7 @@ class ConnectTests(unittest.TestCase):
 
                 with patch.object(seat_record, "transaction", side_effect=transaction):
                     self.assertEqual(self.run_connect(switch=switching, observe=observe)[0], 0)
-                self.assertEqual(calls, [(op, True) for op in expected] + [("replay", False)])
+                self.assertEqual(calls, [(op, True) for op in expected] + [("delivery.list", False), ("replay", False)])
 
     def test_connect_and_sign_in_keep_one_order(self):
         from adapters.sign_in import run_sign_in
@@ -1013,7 +1195,7 @@ class ConnectTests(unittest.TestCase):
             self.assertEqual(module.run_connect(args, self.env, open_client=open_client, home=self.home), 0)
             self.assertEqual(order, ["identify", "write", "sign-in"])
 
-    def _stage_b_seat_transitions(self, *, switching):
+    def _seat_transitions(self, *, switching):
         module = self.module()
         active = {}
         ended = set()
@@ -1041,14 +1223,20 @@ class ConnectTests(unittest.TestCase):
                 generation = generations.get(key.key_id, 0) + 1
                 generations[key.key_id] = generation
                 new = active[key.key_id] = f"{key.key_id}-{generation}"
+                inner.bound_key = key.key_id
                 return dict(session_id=new, generation=generation, seat_id=seat_id(key.key_id),
                             project_id="project", session_state="open")
 
             def call(inner, method, args, *, deadline):
+                if method == "delivery.list":
+                    operations.append((method, inner.bound_key))
+                    if args != {"claim": "false", "limit": "1"}:
+                        raise api_client.LocalRefusal("fixture_unexpected_call")
+                    return {"rows": [], "more": "0"}
                 key_id, session_id = args["key_id"], args["session_id"]
                 operations.append((method, key_id))
                 if method not in ("session.resume", "session.end"):
-                    raise AssertionError(f"Stage B made a delivery call: {method}")
+                    raise AssertionError(f"unexpected connect call: {method}")
                 if active.get(key_id) != session_id:
                     return api_client.ApiErrorValue(
                         "E_API_AUTH", "auth", {"kind": "session_not_current"}, "sign_in_first",
@@ -1104,9 +1292,9 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(position["id-a"], ("already-delivered", ("queued-before-switch", "filed-while-on-b")))
                 self.assertEqual(operations, [
                     ("identify", "id-b"), ("session.resume", "id-a"), ("session.end", "id-a"),
-                    ("sign-in", "id-b"), ("window-write", "id-b-1"),
+                    ("sign-in", "id-b"), ("window-write", "id-b-1"), ("delivery.list", "id-b"),
                     ("identify", "id-a"), ("session.resume", "id-b"), ("session.end", "id-b"),
-                    ("sign-in", "id-a"), ("window-write", "id-a-2"),
+                    ("sign-in", "id-a"), ("window-write", "id-a-2"), ("delivery.list", "id-a"),
                 ])
                 self.assertEqual(len(list((self.home / ".adt" / "windows").glob("*.json"))), 1)
             else:
@@ -1115,7 +1303,7 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(active, {"id-a": "id-a-2"})
                 self.assertEqual(ended, {"id-a-1"})
                 self.assertEqual(operations, [
-                    ("identify", "id-a"), ("sign-in", "id-a"), ("window-write", "id-a-2"),
+                    ("identify", "id-a"), ("sign-in", "id-a"), ("window-write", "id-a-2"), ("delivery.list", "id-a"),
                 ])
                 # W2a allows a stale connected flag. Store refusal is the
                 # effective disconnect; Task 7 owns the off report and ringing.
@@ -1125,10 +1313,141 @@ class ConnectTests(unittest.TestCase):
                 self.assertEqual(old.cause, {"kind": "session_not_current"})
 
     def test_connect_moves_seat_between_windows(self):
-        self._stage_b_seat_transitions(switching=False)
+        self._seat_transitions(switching=False)
+
+    def _session_change_reaches_old_doorbell(self, *, hand_sign_in):
+        from adapters.sign_in import run_sign_in
+        from relay_engine.api_protocol import api_error
+        from .test_relay_monitor import load_script
+
+        monitor = load_script()
+        import pending_ends as follower_pending_ends
+
+        module = self.module()
+        trace = []
+        current = None
+        generation = 0
+        switched = False
+        ready = api_client.ReadyFile(self.ready, "socket", "store", "build", "schema", 1)
+        if hand_sign_in:
+            registry, _ = api_client._registry_and_digest()
+            wire = api_error(registry, "session_not_current")
+            refusal = api_client.ApiErrorValue(wire["code"], wire["class"], wire["cause"], wire["remedy"])
+            reason = "session-not-current"
+            line = "relay: session not current; run adt connect again"
+        else:
+            # This delivery-specific arm is supplied by the stand-in on this base.
+            refusal = api_client.ApiErrorValue("E_API_AUTH", "auth", {"kind": "session_replaced"}, "retry")
+            reason = "replaced"
+            line = "relay: replaced by another window"
+
+        class Client:
+            bound = None
+
+            def identify(inner, _key, **_kwargs):
+                return IDENTITY
+
+            def sign_in(inner, _key, host, host_session_id, _operation_key, **_kwargs):
+                nonlocal generation, current
+                generation += 1
+                inner.bound = current = f"signed-{generation}"
+                trace.append(("sign-in", host, host_session_id, current))
+                return {**SIGNED, "session_id": current, "generation": generation, "session_state": "open"}
+
+            def call(inner, op, args, **_kwargs):
+                nonlocal switched
+                if op == "delivery.list":
+                    self.assertEqual(inner.bound, current)
+                    self.assertEqual(args, {"claim": "false", "limit": "1"})
+                    return {"rows": [], "more": "0"}
+                if op == "session.resume":
+                    self.assertEqual(args["session_id"], current)
+                    inner.bound = current
+                    trace.append((op, inner.bound))
+                    return {}
+                if op == "session.doorbell-state":
+                    trace.append((op, inner.bound, args["state"], args.get("reason")))
+                    return {}
+                self.assertEqual(op, "delivery.wait")
+                self.assertFalse(switched, "the old follower attempted another wait after the refusal")
+                trace.append((op, inner.bound))
+                self.assertEqual(inner.bound, current)
+                switched = True
+                if hand_sign_in:
+                    args = argparse.Namespace(key=str(self.key), ready=self.ready, host=HOST,
+                                              host_session_id=HOST_SESSION, operation_key=None)
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(run_sign_in(args, self.env, open_client=open_client,
+                                                     home=self.home, clock=lambda: 100.0), 0)
+                else:
+                    connect("another-thread", "another-host-session")
+                self.assertNotEqual(inner.bound, current)
+                return refusal
+
+            def close(inner):
+                trace.append(("close", inner.bound))
+
+        class Worker:
+            def __init__(inner, **_kwargs):
+                pass
+
+            def start(inner):
+                trace.append(("replay-start",))
+
+            def cancel(inner):
+                trace.append(("replay-cancel",))
+
+        def open_client(*_args, **_kwargs):
+            return Client()
+
+        def connect(thread, host_session):
+            env = {**self.env, "CODEX_THREAD_ID": thread, "CODEX_SESSION_ID": host_session}
+            args = argparse.Namespace(key=str(self.key), switch=False)
+            clock = SimpleNamespace(monotonic=lambda: 100.0, time=lambda: 1000.0)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(module.run_connect(args, env, open_client=open_client,
+                                                    home=self.home, clock=clock), 0)
+
+        local_window = monitor.window.Window(HOST, WINDOW, None, None, THREAD, "thread")
+        with (
+            patch.object(api_client, "read_key_file", return_value=api_client.SeatKey("id-b", "fixture")),
+            patch.object(api_client, "read_ready_file", return_value=ready),
+            patch.object(api_client.ApiClient, "open", side_effect=open_client),
+            patch.object(module.pending_ends, "drain_share"),
+            patch.object(follower_pending_ends, "ReplayWorker", Worker),
+            patch.object(monitor, "follow_window", return_value=local_window),
+            patch.object(monitor, "NoteStore"),
+            patch.object(monitor, "WindowLock"),
+            patch.object(monitor, "process_start_time", return_value="fixture-start"),
+            patch.object(monitor, "leader_record", return_value={"pid": 1, "start_time": "fixture-start",
+                                                                   "instance": "old-doorbell"}),
+            patch.object(monitor, "FdSink"),
+            patch.object(monitor.Path, "home", return_value=self.home),
+        ):
+            connect(THREAD, HOST_SESSION)
+            before = window_record.read(WINDOW, home=self.home)
+            with tempfile.TemporaryFile(mode="w+") as output, redirect_stdout(output):
+                self.assertEqual(monitor._follow(argparse.Namespace(host=HOST), HOST_SESSION), 0)
+                output.seek(0)
+                self.assertEqual(output.read().splitlines(), [line])
+        self.assertEqual(window_record.read(WINDOW, home=self.home), before)
+        self.assertEqual(current, "signed-2")
+        if not hand_sign_in:
+            second = window_record.read("cx-another-thread", home=self.home)
+            self.assertEqual((before.connected, second.connected, second.session_id), (True, True, current))
+        self.assertEqual([event for event in trace if event[0] == "session.doorbell-state"],
+                         [("session.doorbell-state", "signed-1", "armed", None),
+                          ("session.doorbell-state", "signed-1", "off", reason)])
+        self.assertEqual(trace[-2:], [("close", "signed-1"), ("replay-cancel",)])
+
+    def test_hand_sign_in_deafens_visibly(self):
+        self._session_change_reaches_old_doorbell(hand_sign_in=True)
+
+    def test_two_windows_same_seat_one_replaced_line(self):
+        self._session_change_reaches_old_doorbell(hand_sign_in=False)
 
     def test_switch_seat_in_window_keeps_first_seat_position(self):
-        self._stage_b_seat_transitions(switching=True)
+        self._seat_transitions(switching=True)
 
     def _competing_connects(self, *, first_refused):
         from concurrent.futures import ThreadPoolExecutor
@@ -1331,7 +1650,7 @@ connect.run_connect(argparse.Namespace(key=str(home/'key'), switch=False),
         })()
         rc, out, err = self.run_connect(clock=clock)
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn(STAGE_B, out)
+        self.assertEqual(out.splitlines(), [CONNECT_LINE])
         self.assertEqual(window_record.read(WINDOW, home=self.home).session_id, "session-b")
 
     def test_window_write_refusal_restores_even_after_service_budget_expires(self):
@@ -1553,19 +1872,19 @@ connect.run_connect(argparse.Namespace(key=str(home/'key'), switch=False),
         self.trace.clear()
         rc, out, err = self.run_connect()
         self.assertEqual((rc, err), (0, ""))
-        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "replay"])
+        self.assertEqual([row[0] for row in self.trace], ["open", "identify", "sign-in", "delivery.list", "replay"])
         self.assertIsNone(self.trace[1][1])
         record = self.trace[2][1]
         self.assertEqual((record.seat_id, record.seat_address, record.project_id),
                          (IDENTITY["seat_id"], IDENTITY["seat_address"], IDENTITY["project_id"]))
-        self.assertEqual(out.splitlines()[1:], [STAGE_B])
+        self.assertEqual(out.splitlines(), [CONNECT_LINE])
 
     def test_connect_fills_host_identity(self):
         rc, out, err = self.run_connect()
         self.assertEqual((rc, err), (0, ""))
         item = window_record.read(WINDOW, home=self.home)
         self.assertEqual((item.host, item.host_session_id), (HOST, HOST_SESSION))
-        self.assertEqual(out.splitlines()[0], "connected as lane-b.implementer in project-b")
+        self.assertEqual(out.splitlines(), [CONNECT_LINE])
 
     def test_connect_codex_fills_codex_session_id(self):
         self.assertNotEqual(HOST_SESSION, THREAD)

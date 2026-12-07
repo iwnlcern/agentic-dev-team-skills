@@ -95,7 +95,6 @@ class TestWrongSentences(KitTreeCase):
             ("read_lint_context", "tools/relay_engine/daemon.py"),
             ("notice_effect", "tools/relay_engine/roster.py"),
             ("_relative", "tools/relay_engine/client.py"),
-            ("bind_from_receipt", "tools/adapters/relay-monitor.py"),
         }
         for where, text in setup.items():
             cited = set(CITED.findall(text))

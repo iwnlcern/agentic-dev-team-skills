@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Literal
 
-from . import approvals, claims, errors, guardrail, header, restore_cancel, slips, strings, submit
+from . import approvals, claims, errors, guardrail, header, queries, restore_cancel, slips, strings, submit
 
 
 RELEASE_BRANCH = 'refs/heads/main'
@@ -220,8 +220,23 @@ def _close_claim(conn, claim_id: str,
     if type(now_ms) is not int or not 0 <= now_ms < 2**63:
         raise ValueError('invalid merge close time')
     actor = by_seat if by_seat is not None else claimer
+    revoked = None
+    if reason == 'withdrawn':
+        revoked = _one(conn, "SELECT s.id, s.revision FROM merge_intents i JOIN slips s ON s.id=i.slip_id"
+                       " WHERE i.claim_id=? AND s.project_id=? AND s.state='live'", (claim_id, project))
+    declared = ('merge-claim-closed', 'slip-revoked') if revoked else None
     approvals.record(conn, project, 'merge-claim-closed',
-                     {'claim_id': claim_id, 'reason': reason, 'closed_at': now_ms, 'by_principal': actor})
+                     {'claim_id': claim_id, 'reason': reason, 'closed_at': now_ms, 'by_principal': actor},
+                     declared_kinds=declared)
+    if revoked:
+        sid, revision = revoked
+        approvals.record(conn, project, 'slip-revoked',
+                         {'slip_id': sid, 'reason': reason, 'by_principal': actor})
+        conn.execute("UPDATE slips SET state='revoked', ended_at=?, end_reason='revoked', revision=?"
+                     ' WHERE id=?', (now_ms, revision + 1, sid)).close()
+        conn.execute('INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)'
+                     " VALUES (?, ?, 'revoke', ?, ?, NULL, ?)",
+                     (sid, revision + 1, now_ms, actor, reason)).close()
     approvals._close_merge_claim_rows(conn, project, claim_id, reason, now_ms, actor)
 
 
@@ -254,10 +269,10 @@ def _is_cut(conn, project_id, handle, *, restore_authorizer=None):
 
 
 def _issue_merge_slip(conn, claim_id, project, bundle, repository, pr, head, target,
-                      holder, issuer, now_ms):
+                      holder, issuer, now_ms, *, slip_id=None):
     handle, = _one(conn, 'SELECT coalesce(max(handle), 0) + 1 FROM slips WHERE project_id = ?',
                    (project,))
-    sid = submit.new_uuid7(now_ms)
+    sid = submit.new_uuid7(now_ms) if slip_id is None else slip_id
     binds = json.dumps({'pr': pr, 'head': head, 'target_branch': target},
                        sort_keys=True, separators=(',', ':'))
     party = submit.party_columns(issuer)
@@ -270,17 +285,143 @@ def _issue_merge_slip(conn, claim_id, project, bundle, repository, pr, head, tar
     return sid
 
 
+def _catalogue_answer(code, unblocker, slip=None):
+    return slips._answer(code, errors.error_for('E-AUTHORITY-' + code.upper()).cause,
+                         unblocker, slip)
+
+
 def _pending_answer():
-    # The catalogue and act's PR-merge reader land in Task 6.
-    return slips.Answer('held', 'authority.operator-pending',
-                        'This merge needs the operator to go ahead.', 'operator', None, None)
+    return _catalogue_answer('operator-pending', 'operator')
 
 
-def _request_answer(conn, claim_id, seat_id, repository, pr, head, now_ms):
-    if not _one(conn, 'SELECT 1 FROM merge_intents WHERE claim_id = ?', (claim_id,)):
+def _verification_hold(conn, claim, kind, slip, planner):
+    state = claims.verification_state(conn, claim) if claim else 'pending'
+    if state in ('approved', 'waived'):
+        return None
+    if state == 'objected':
+        position = _one(conn, restore_cancel.CLAIM_CUT_SQL, (claim,))
+        cut = restore_cancel.claim_is_cut(position[1], position[0])
+        _, verdict = _one(conn, claims._VERIFICATION_ORDER_SQL, (claim, cut))
+        unblocker = 'operator' if verdict == 'human-decision-required' else planner
+    else:
+        row = _one(conn, 'SELECT reviewer_seat_id FROM verification_requests'
+                   ' WHERE kind=? AND claim_relay_id=? LIMIT 1', (kind, claim))
+        reviewer = row[0] if row else None
+        seat = slips._seat(conn, reviewer) if claims.reviewer_can_answer(conn, reviewer) else None
+        unblocker = seat[3] + '.' + seat[2] if seat else 'operator'
+    return slips._answer('verification-' + state,
+                         strings.render('authority-verification', kind=kind, state=state,
+                                        relay=claim or slip['issued_in']),
+                         unblocker, slip)
+
+
+def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
+    root = slips._orchestrator(conn, project)
+    if not _orchestrator_serves(conn, project, seat_id):
+        return slips._answer('slip-missing', strings.render('authority-missing'), root)
+    if not effect.repository_id or effect.pr is None:
+        return slips._answer('slip-invalid', strings.render('authority-context'), root)
+    if not effect.head:
+        return _catalogue_answer('merge-head-unpinned', root)
+    if not effect.target:
+        return _catalogue_answer('merge-target-unmeasured', 'operator')
+    args = [seat_id, project, effect.repository_id, effect.pr]
+    sql = ('SELECT ' + ', '.join('s.' + name for name in slips._SLIP_FIELDS) +
+           ', s.end_reason, i.source, i.waive, c.head, c.target_branch, t.name'
+           ' FROM merge_intents i JOIN merge_claims c ON c.id=i.claim_id'
+           ' JOIN slips s ON s.id=i.slip_id JOIN bundles b ON b.id=c.bundle_id'
+           ' JOIN team_instances t ON t.id=b.team_instance_id'
+           " WHERE s.seat_id=? AND c.project_id=? AND c.repository_id=? AND c.pr=? AND s.kind='merge'")
+    if slip_id is not None:
+        sql += ' AND i.slip_id=?'
+        args.append(slip_id)
+    row = _one(conn, sql + ' ORDER BY s.issued_at DESC, s.handle DESC LIMIT 1', args)
+    if row is None:
+        return slips._answer('slip-missing', strings.render('authority-missing'), root)
+    n = len(slips._SLIP_FIELDS)
+    slip = slips._slip(row[:n])
+    ending, source, waive, head, target, team = row[n:]
+    planner = team + '.planner'
+    if slip['state'] != 'live':
+        reason = strings.render('authority-state', state=slip['state'])
+        if ending:
+            reason = f'{reason} ({ending})'
+        return slips._answer('slip-invalid', reason, planner, slip)
+    if head != effect.head:
+        return _catalogue_answer('head-moved', planner, slip)
+    if source == 'orchestrator' and guardrail.protected(effect.target, (RELEASE_BRANCH,)):
+        return _catalogue_answer('release-needs-operator', 'operator', slip)
+    if not guardrail.protected(effect.target, (target,)):
+        return _catalogue_answer('target-moved', planner, slip)
+    claim = slip['issued_in']
+    if not waive:
+        hold = _verification_hold(conn, claim, 'merge', slip, planner)
+        if hold is not None:
+            return hold
+        report = _one(conn, "SELECT r.id FROM relays r JOIN verification_requests v ON v.claim_relay_id=r.id"
+                      " WHERE r.bundle_id=? AND v.kind='implementation'"
+                      ' ORDER BY r.created_at DESC, r.id DESC LIMIT 1', (slip['bundle_id'],))
+        hold = _verification_hold(conn, report[0] if report else None, 'implementation', slip, planner)
+        if hold is not None:
+            return hold
+    shown = {row[0] for row in conn.execute("SELECT finding_id FROM waiver_findings"
+                                           " WHERE claim_relay_id=? AND finding_set='shown'", (claim,))} if waive else set()
+    if any(finding.id not in shown for finding in queries.blocking_findings(conn, slip['bundle_id'])):
+        return _catalogue_answer('findings-open', planner, slip)
+    return slips._allow(slip)
+
+
+def _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target):
+    intent = _one(conn, 'SELECT slip_id FROM merge_intents WHERE claim_id = ?', (claim_id,))
+    if intent is None:
         return _pending_answer()
-    # Task 5 still has the A-2 refusal, which does not select any slip.
-    return slips._act(conn, seat_id, slips.Effect('pr-merge', repository, pr=pr, head=head), now_ms, None)
+    effect = slips.Effect('pr-merge', repository, pr=pr, head=head, target=target)
+    return _act_merge(conn, seat_id, project, effect, slip_id=intent[0])
+
+
+def _record_go_ahead(conn, claim_id: str, *, waive: bool, shown_findings: tuple[str, ...],
+                     words: str | None, surface: str, apply_key: str, arguments_sha256: str,
+                     now_ms: int) -> str:
+    """Record the operator's go-ahead in its caller-owned transaction."""
+    if not conn.in_transaction:
+        raise ValueError('go-ahead needs the caller transaction')
+    principal = approvals._principal_fields('operator', surface=surface)
+    row = _one(conn, "SELECT project_id,bundle_id,repository_id,pr,head,target_branch"
+               " FROM merge_claims WHERE id=? AND state='open'", (claim_id,))
+    if row is None:
+        raise ValueError('go-ahead needs an open merge claim')
+    project, bundle, repository, pr, head, target = row
+    if _one(conn, 'SELECT 1 FROM merge_intents WHERE claim_id=?', (claim_id,)):
+        raise ValueError('merge go-ahead already given')
+    if not _one(conn, 'SELECT 1 FROM merge_requests WHERE claim_id=?', (claim_id,)):
+        raise ValueError('merge go-ahead needs a request')
+    holder = _one(conn, "SELECT s.id FROM seats s JOIN team_instances t ON t.id=s.team_instance_id"
+                  " WHERE t.project_id=? AND t.closed_at IS NULL AND s.role='orchestrator-planner'"
+                  " AND s.state!='stood-down' ORDER BY t.opened_at DESC, s.id LIMIT 1", (project,))
+    if holder is None:
+        raise ValueError('go-ahead needs an active orchestrator')
+    if waive and not words:
+        raise ValueError('merge waiver needs recorded words')
+    unresolved = tuple(finding.id for finding in queries.blocking_findings(conn, bundle)) if waive else ()
+    shown = tuple(sorted(set(shown_findings))) if waive else ()
+    after_handle = _one(conn, 'SELECT coalesce(max(handle),0) FROM relays WHERE project_id=?', (project,))[0]
+    sid = submit.new_uuid7(now_ms)
+    approvals.record(conn, project, 'merge-go-ahead',
+                     {'claim_id': claim_id, 'slip_id': sid, 'waive': waive, 'words': words if waive else None,
+                      'shown_findings': list(shown), 'unresolved_findings': list(unresolved),
+                      'seat_id': holder[0], 'apply_key': apply_key, 'arguments_sha256': arguments_sha256,
+                      'recorded_at': now_ms, **principal})
+    _issue_merge_slip(conn, claim_id, project, bundle, repository, pr, head, target,
+                      holder[0], 'operator', now_ms, slip_id=sid)
+    conn.execute('INSERT INTO merge_intents (claim_id,source,surface,waive,slip_id,recorded_at)'
+                 " VALUES (?,'operator',?,?,?,?)", (claim_id, surface, int(waive), sid, now_ms)).close()
+    if waive:
+        conn.execute('INSERT INTO waivers (claim_relay_id,kind,by_special,words,created_at,after_handle)'
+                     " VALUES (?,'merge','operator',?,?,?)", (claim_id, words, now_ms, after_handle)).close()
+        conn.executemany('INSERT INTO waiver_findings (claim_relay_id,finding_id,finding_set) VALUES (?,?,?)',
+                         [(claim_id, fid, label) for label, findings in
+                          (('shown', shown), ('unresolved-at-apply', unresolved)) for fid in findings]).close()
+    return sid
 
 
 def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answer:
@@ -300,7 +441,7 @@ def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answe
             return slips._answer('not-issuer', strings.render('authority-not-issuer'),
                                  slips._orchestrator(conn, project))
         if _one(conn, 'SELECT 1 FROM merge_requests WHERE claim_id = ?', (claim_id,)):
-            answer = _request_answer(conn, claim_id, seat_id, repository, pr, head, now_ms)
+            answer = _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
             conn.rollback()
             return answer
         if state != 'open':
@@ -319,7 +460,7 @@ def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answe
                                         target, seat_id, seat_id, now_ms)
                 conn.execute('INSERT INTO merge_intents (claim_id, source, surface, waive, slip_id, recorded_at)'
                              " VALUES (?, 'orchestrator', NULL, 0, ?, ?)", (claim_id, sid, now_ms)).close()
-            return _request_answer(conn, claim_id, seat_id, repository, pr, head, now_ms)
+            return _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
 
         payload = {'claim_id': claim_id, 'seat_id': seat_id, 'requested_at': now_ms}
         return claims._record_writer(conn, project, 'merge-requested', payload, write)

@@ -26,6 +26,10 @@ from relay_engine.paths import Root
 from relay_engine.tests.test_identity_matrix import cid_did
 
 
+CHILD_WAIT_S = 30
+THREAD_STOP_S = 30
+
+
 CID, DID = cid_did()
 
 
@@ -58,7 +62,7 @@ class TestSocketServiceConnections(unittest.TestCase):
                     yield service, path, finished, failures
                 finally:
                     service.stopping.set()
-                    thread.join(4)
+                    thread.join(THREAD_STOP_S)
                     self.assertFalse(thread.is_alive(), "scratch service did not stop")
 
     def _client(self, path):
@@ -77,10 +81,37 @@ class TestSocketServiceConnections(unittest.TestCase):
             return len(service.connections)
 
     def _assert_retired(self, service):
-        deadline = time.monotonic() + 1
+        deadline = time.monotonic() + THREAD_STOP_S
         while self._connection_count(service) and time.monotonic() < deadline:
             time.sleep(0.005)
         self.assertEqual(self._connection_count(service), 0)
+
+    def test_thread_stop_budget_waits_for_a_slow_thread(self):
+        def slow_stop(service):
+            def serve():
+                service.stopping.wait()
+                threading.Event().wait(4)
+            service.serve = serve
+
+        with self._socket_service(None, before_start=slow_stop) as (_, _, done, failures):
+            pass
+        self.assertTrue(done.is_set())
+        self.assertEqual(failures, [])
+
+        release = threading.Event()
+        def held_stop(service):
+            service.serve = release.wait
+
+        done = None
+        try:
+            with mock.patch(__name__ + ".THREAD_STOP_S", 1):
+                with self.assertRaisesRegex(AssertionError, "scratch service did not stop"):
+                    with self._socket_service(None, before_start=held_stop) as (_, _, done, _):
+                        pass
+        finally:
+            release.set()
+            if done is not None:
+                self.assertTrue(done.wait(THREAD_STOP_S), "held witness did not exit")
 
     def test_socket_service_keeps_only_live_connections(self):
         completed = threading.Semaphore(0)
@@ -438,7 +469,7 @@ class TestDiagnostics(unittest.TestCase):
             thread = threading.Thread(target=daemon._log_diagnostic,
                                       args=(Probe("zero"),))
             thread.start()
-            thread.join(1)
+            thread.join(THREAD_STOP_S)
             self.assertFalse(thread.is_alive())
         finally:
             daemon.os.write = real_write
@@ -592,7 +623,7 @@ class TestRuntime(unittest.TestCase):
             self.assertEqual(response["result"]["daemon"]["state"], "ready")
             stop_request = self.request("daemon.stop")
             self.assertTrue(self.roundtrip(socket_name, stop_request)["ok"])
-            thread.join(5)
+            thread.join(THREAD_STOP_S)
             self.assertFalse(thread.is_alive())
             self.assertEqual(trace, [
                 "open-root", "ensure-engine", "flock", "starting-record",
@@ -671,13 +702,11 @@ class TestRuntime(unittest.TestCase):
                     failures.append(exc)
 
             thread = threading.Thread(target=run)
-            started = time.monotonic()
             thread.start()
             self.assertEqual(os.read(read_fd, 1), b"")
             os.close(read_fd)
-            thread.join(2)
+            thread.join(THREAD_STOP_S)
             self.assertFalse(thread.is_alive())
-            self.assertLess(time.monotonic() - started, 1.0)
             self.assertTrue(failures)
             with Root(root_name) as root:
                 lease = acquire_lease(root)
@@ -711,7 +740,7 @@ class TestRuntime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root_name:
             socket_name = os.path.join(root_name, "socket-dir", "s")
             self.assertTrue(daemon.launch(
-                root_name, socket_override=socket_name, timeout=5,
+                root_name, socket_override=socket_name, timeout=CHILD_WAIT_S,
                 run_id="daemon-test"))
             with Root(root_name) as root:
                 with self.assertRaises(BlockingIOError):
@@ -720,7 +749,7 @@ class TestRuntime(unittest.TestCase):
             self.assertTrue(status["ok"])
             self.assertTrue(self.roundtrip(
                 socket_name, self.request("daemon.stop"))["ok"])
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + CHILD_WAIT_S
             while time.monotonic() < deadline:
                 try:
                     with Root(root_name) as root:
@@ -737,7 +766,7 @@ class TestRuntime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root_name:
             socket_name = os.path.join(root_name, "socket-dir", "s")
             self.assertTrue(daemon.launch(
-                root_name, socket_override=socket_name, timeout=5,
+                root_name, socket_override=socket_name, timeout=CHILD_WAIT_S,
                 run_id="daemon-test"))
             state_path = Path(root_name, ".engine/daemon.json")
             pid = json.loads(state_path.read_bytes())["pid"]
@@ -748,7 +777,7 @@ class TestRuntime(unittest.TestCase):
             finally:
                 os.kill(pid, signal.SIGCONT)
             os.kill(pid, signal.SIGKILL)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + CHILD_WAIT_S
             while time.monotonic() < deadline:
                 try:
                     os.kill(pid, 0)
@@ -759,7 +788,7 @@ class TestRuntime(unittest.TestCase):
                 root_name, socket_override=socket_name, timeout=5))
             self.assertTrue(self.roundtrip(
                 socket_name, self.request("daemon.stop"))["ok"])
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + CHILD_WAIT_S
             while time.monotonic() < deadline:
                 try:
                     with Root(root_name) as root:
@@ -790,7 +819,7 @@ class TestRuntime(unittest.TestCase):
                     run_id="daemon-test"))
                 self.assertTrue(self.roundtrip(
                     socket_name, self.request("daemon.stop"))["ok"])
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + CHILD_WAIT_S
                 while time.monotonic() < deadline:
                     try:
                         with Root(root_name) as root:

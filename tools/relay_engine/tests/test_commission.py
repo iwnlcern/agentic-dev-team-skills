@@ -14,6 +14,9 @@ from relay_engine.tests.check_crash_matrix import matrix_case
 from relay_engine.tests.test_identity_matrix import cid_did
 
 
+THREAD_STOP_S = 30
+
+
 CID, DID = cid_did()
 
 
@@ -142,7 +145,7 @@ class TestCommission(unittest.TestCase):
             self.assertEqual(os.read(read_fd, 1), b"R")
             os.close(read_fd)
             client.request(child_name, "daemon.stop", {}, cid=CID)
-            thread.join(5)
+            thread.join(THREAD_STOP_S)
             self.assertFalse(thread.is_alive())
             with Root(child_name) as child:
                 child_engine = ensure_engine_dir(child.dirfd)

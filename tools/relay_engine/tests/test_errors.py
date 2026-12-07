@@ -38,6 +38,12 @@ ALL_CODES = POLICY_CODES | {
     'E-AUTHORITY-SESSION-NOT-CURRENT',
     'E-AUTHORITY-PROTECTED-REF-PUSH',
     'E-AUTHORITY-API-MERGE-REFUSED',
+    'E-AUTHORITY-MERGE-TARGET-UNMEASURED',
+    'E-AUTHORITY-RELEASE-NEEDS-OPERATOR',
+    'E-AUTHORITY-HEAD-MOVED',
+    'E-AUTHORITY-TARGET-MOVED',
+    'E-AUTHORITY-OPERATOR-PENDING',
+    'E-AUTHORITY-FINDINGS-OPEN',
     'E-AUTHORITY-MERGE-HEAD-UNPINNED',
     'E-AUTHORITY-MERGE-FLAG-REFUSED',
     'E-AUTHORITY-HOOK-BYPASS',
@@ -146,6 +152,47 @@ ALL_CODES = POLICY_CODES | {
 
 
 class TestErrorRegistry(unittest.TestCase):
+    def test_merge_catalogue(self):
+        expected = {
+            "MERGE-TARGET-UNMEASURED": (
+                "the merge hook could not read the pull request's target branch",
+                "try the merge again; if it repeats, ask the operator",
+                "a merge is checked against the branch it lands on, read at the merge",
+            ),
+            "RELEASE-NEEDS-OPERATOR": (
+                "this pull request targets the release branch, which only the operator's go-ahead merges",
+                "ask the operator for a go-ahead on this pull request",
+                "the orchestrator's own merge slip never merges into the release branch",
+            ),
+            "HEAD-MOVED": (
+                "the pull request's head is not the head this merge was claimed and approved at",
+                "claim the merge again at the new head",
+                "a go-ahead covers one head",
+            ),
+            "TARGET-MOVED": (
+                "the pull request's target branch is not the one claimed",
+                "claim again at the PR's present target",
+                "a go-ahead covers one target",
+            ),
+            "OPERATOR-PENDING": (
+                "this merge waits for the operator's go-ahead",
+                "wait for the operator's answer in the queue",
+                "merges into the release branch, every merge during a restore hold, and every merge "
+                "of a pull request claimed before a restore, need the operator",
+            ),
+            "FINDINGS-OPEN": (
+                "the bundle has an open blocking finding",
+                "resolve the finding, then merge",
+                "a merge waits until no blocking finding is open, except those a waiver listed",
+            ),
+        }
+        for short, text in expected.items():
+            code = 'E-AUTHORITY-' + short
+            with self.subTest(code=code):
+                self.assertEqual(errors.ERRORS[code].cls, 'command')
+                err = errors.error_for(code)
+                self.assertEqual((err.cause, err.remedy, errors.explain_for(code)[0]), text)
+
     def test_request_unanswered_text_covers_any_missing_readable_reply(self):
         code = "E-REQUEST-UNANSWERED"
         for field, value, expected in (

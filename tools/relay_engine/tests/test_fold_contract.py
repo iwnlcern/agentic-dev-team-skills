@@ -43,17 +43,21 @@ class TestFoldCache(admission.TestAdmissionJudging):
         self.assertEqual(self.ledger.execute('SELECT count(*) FROM routed_notices').fetchone()[0],2)
         self.assertEqual(self.ledger.execute('SELECT DISTINCT rules_version FROM admission_judgments').fetchall(),[('a'*64,)])
 
-    def test_M12_parse_cache_is_bounded_and_returns_defensive_copies(self):
+    def test_scope_memoizes_within_operation(self):
         from relay_engine import rules
-        self.assertTrue(hasattr(rules.header_fields,'__name__'))
-        self.assertTrue(hasattr(rules,'_header_fields_cached'))
-        raw='FROM: one.planner\nTO: one.implementer\n'
-        fields=rules.header_fields(raw);fields['FROM']='mutated'
-        values=rules.h27_occurrences(raw,'FROM');values.append('mutated')
-        self.assertEqual(rules.header_fields(raw)['FROM'],'one.planner')
-        self.assertEqual(rules.h27_occurrences(raw,'FROM'),['one.planner'])
-        self.assertEqual(rules.header_fields(raw.replace('one.planner','two.planner'))['FROM'],'two.planner')
-        self.assertGreaterEqual(rules._header_fields_cached.cache_info().maxsize,16384)
-        before=rules._header_fields_cached.cache_info().hits
-        rules.header_fields(raw)
-        self.assertEqual(rules._header_fields_cached.cache_info().hits,before+1)
+        raw = 'FROM: one.planner\nTO: one.implementer\n'
+        with mock.patch.object(rules, '_header_fields_uncached',
+                               wraps=rules._header_fields_uncached) as compute:
+            with rules.parse_scope():
+                fields = rules.header_fields(raw)
+                fields['FROM'] = 'mutated'
+                values = rules.h27_occurrences(raw, 'FROM')
+                values.append('mutated')
+                self.assertEqual(rules.header_fields(raw)['FROM'], 'one.planner')
+                self.assertEqual(rules.h27_occurrences(raw, 'FROM'), ['one.planner'])
+                self.assertEqual(compute.call_count, 1)
+                changed = raw.replace('one.planner', 'two.planner')
+                self.assertEqual(rules.header_fields(changed)['FROM'], 'two.planner')
+            self.assertEqual(rules.header_fields(raw)['FROM'], 'one.planner')
+            self.assertEqual(rules.header_fields(raw)['FROM'], 'one.planner')
+            self.assertEqual(compute.call_count, 4)

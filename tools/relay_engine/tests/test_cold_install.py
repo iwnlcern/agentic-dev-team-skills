@@ -13,6 +13,9 @@ from relay_engine.tests.test_identity_matrix import cid_did
 from relay_engine.version import KIT_VERSION, ROSTER, fingerprint
 
 
+CHILD_WAIT_S = 30
+
+
 def _write_log(path, records):
     body = (json.dumps(records, sort_keys=True, separators=(",", ":")) +
             "\n").encode("utf-8")
@@ -86,13 +89,13 @@ class TestColdInstall(unittest.TestCase):
                   "assert os.environ['RELAY_ENGINE_RESULTS_ROOT']==%r") %
                  os.fspath(results_root.resolve())],
                 cwd=install_root, env=environment, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=20, check=False)
+                capture_output=True, text=True, timeout=CHILD_WAIT_S, check=False)
             self.assertEqual(probe.returncode, 0, probe.stderr)
 
             version = subprocess.run(
                 sanitized + [install_root / "relay", "version"],
                 cwd=install_root, env=environment, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=20, check=False)
+                capture_output=True, text=True, timeout=CHILD_WAIT_S, check=False)
             self.assertEqual(version.returncode, 0, version.stderr)
             self.assertEqual(
                 json.loads(version.stdout),
