@@ -5,7 +5,9 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
+import os
 import sqlite3
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -83,6 +85,7 @@ class _Seat:
     seat_id: str
     role: str
     state: str
+    fresh: bool = False
 
     def address(self):
         return addresses.render(addresses.Address(self.team, self.role, self.project))
@@ -222,7 +225,7 @@ def _open_claim_team(conn, request, now_ms):
                          parent_id=parent_id, now_ms=now_ms)
     (team_id,) = _one(conn, 'SELECT team_instance_id FROM seats WHERE id=?', (top,))
     return _Seat(project_id, request.project, request.team, team_id, level,
-                 None, top, request.role, 'vacant')
+                 None, top, request.role, 'vacant', fresh=True)
 
 
 def _claim_target(conn, request, now_ms):
@@ -263,13 +266,53 @@ def _key_for_publication(root, seat, key_id, key_path):
     return secret
 
 
+class _ClaimPublication:
+    """Hand a newly opened seat's private folder to known-rollback cleanup."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._discarded = False
+        self._folder = None
+
+    def publish(self, root, seat, key_id, key_path):
+        folder = (root, seat.project_id, seat.seat_id, key_id, os.path.dirname(key_path))
+        try:
+            return _key_for_publication(root, seat, key_id, key_path)
+        finally:
+            with self._lock:
+                discarded = self._discarded
+                if not discarded:
+                    self._folder = folder
+            # A stop can tell the caller that no commit is possible before this
+            # writer finishes publishing. The last side to arrive owns cleanup.
+            if discarded:
+                self._remove(folder)
+
+    def discard(self):
+        with self._lock:
+            self._discarded = True
+            folder, self._folder = self._folder, None
+        if folder is not None:
+            self._remove(folder)
+
+    @staticmethod
+    def _remove(folder):
+        root, project_id, seat_id, key_id, directory = folder
+        try:
+            files.delete_occupant_files(root, project_id, seat_id, key_id)
+            os.rmdir(directory)
+        except OSError:
+            # Do not expose filesystem paths or remove any other entry.
+            pass
+
+
 def _end_occupant(conn, occupant, now_ms):
     conn.execute('UPDATE seat_sessions SET ended_at=? WHERE occupant_id=? AND ended_at IS NULL',
                  (now_ms, occupant)).close()
     conn.execute('UPDATE seat_occupants SET ended_at=? WHERE id=?', (now_ms, occupant)).close()
 
 
-def _claim(conn, request, root, now_ms):
+def _claim(conn, request, root, now_ms, publication=None):
     seat = _claim_target(conn, request, now_ms)
     if isinstance(seat, ComponentRefusal):
         return JobOutcome(False, seat)
@@ -302,8 +345,9 @@ def _claim(conn, request, root, now_ms):
 
     if decision in (ClaimDecision.IN_USE, ClaimDecision.RECENT):
         return JobOutcome(False, _conflict(decision.value))
+    publish = publication.publish if seat.fresh and publication is not None else _key_for_publication
     try:
-        secret = _key_for_publication(root, seat, key_id, key_path)
+        secret = publish(root, seat, key_id, key_path)
     except files.KeyFileInvalid:
         return JobOutcome(False, _conflict('key_file_invalid'))
     if decision is ClaimDecision.REPLACE:
@@ -339,10 +383,18 @@ class ProvisionJob:
     binding: SeatBinding | None
     store_root: str
     now_ms: int
+    publication: _ClaimPublication | None = None
 
     def run(self, conn) -> JobOutcome:
         if self.act is Act.CLAIM:
-            return _claim(conn, self.request, self.store_root, self.now_ms)
+            try:
+                return _claim(conn, self.request, self.store_root, self.now_ms, self.publication)
+            except BaseException:
+                # The claim body has no commit path. A raise from submit itself
+                # is different: a caller interrupted while waiting gets no receipt.
+                if self.publication is not None:
+                    self.publication.discard()
+                raise
         operator = self.act is Act.REPLACE_TOP
         seat = (_operator_target(conn, self.request) if operator
                 else _issue_target(conn, self.request, self.binding))
@@ -491,6 +543,8 @@ class ProvisioningService:
                              (args['project'],))
             now = self.context.clock()
             if route is None or route[1] == 'creating':
+                if 'parent' in args:
+                    return _lookup('seat_unknown')
                 if route is not None and route[2] is not None:
                     return _conflict('project_held')
                 creation = port.request_project_create(args['project'], now)
@@ -509,8 +563,11 @@ class ProvisioningService:
             if refusal is not None:
                 return refusal
             request = ClaimRequest(args['project'], args['team'], args['role'], key_id, args.get('parent'))
+            publication = _ClaimPublication()
             outcome = port.submit(project, ProvisionJob(frozenset({port.ledger_file(project)}),
-                                        Act.CLAIM, request, None, root, now))
+                                        Act.CLAIM, request, None, root, now, publication))
+            if not outcome.commit and not outcome.indeterminate:
+                publication.discard()
         except (store_layout.LayoutFault, OSError, sqlite3.Error, UndeclaredFile, WriterUnavailable):
             return _NOT_READY
         if outcome.indeterminate or outcome.fault is not None:

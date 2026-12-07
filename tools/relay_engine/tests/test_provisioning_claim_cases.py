@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import itertools
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from relay_engine import api_client, api_platform, api_provisioning_service, api_writer
-from relay_engine import store_create, store_layout, store_steps
+from relay_engine import provisioning_files, store_create, store_layout, store_steps
 from relay_engine.submit import new_uuid7
 from relay_engine.tests import test_provisioning_claim as existing
 from relay_engine.tests.test_api_service import admitted_store_fixture
@@ -233,21 +234,107 @@ class ProvisioningClaimCases(unittest.TestCase):
                 handoff.assert_called_once()
                 self.assertEqual(self.route(request['project']), [])
 
-    def test_refused_creation_does_not_reserve_or_submit(self):
+    def test_nonserved_creation_does_not_reserve_or_submit(self):
         self.start()
-        request = self.request('refused-project')
-        port = Mock(spec=api_writer.StorePort)
-        port.request_project_create.return_value = api_writer.CreateAnswer(
-            existing.fixture.PROJECT, 'created', 'refused')
-        service = api_provisioning_service.ProvisioningService(
-            SimpleNamespace(port=port, clock=lambda: next(self.clock), store_root=self.root))
-        with patch.object(service, '_reserve', wraps=service._reserve) as reserve:
-            result = service.claim(request)
-        port.request_project_create.assert_called_once()
-        reserve.assert_not_called()
-        port.submit_declared.assert_not_called()
-        port.submit.assert_not_called()
-        self.assertEqual((result.code, result.cause_kind), ('E_API_INTERNAL', 'handler_fault'))
+        for answer, code, cause in (
+            ('held', 'E_API_UNAVAILABLE', 'runtime_not_ready'),
+            ('stopped', 'E_API_UNAVAILABLE', 'runtime_not_ready'),
+            ('refused', 'E_API_INTERNAL', 'handler_fault'),
+            ('not_served', 'E_API_UNAVAILABLE', 'runtime_not_ready'),
+        ):
+            with self.subTest(answer=answer):
+                request = self.request('answer-' + answer.replace('_', '-'))
+                port = Mock(spec=api_writer.StorePort)
+                port.request_project_create.return_value = api_writer.CreateAnswer(
+                    existing.fixture.PROJECT, 'created', answer)
+                service = api_provisioning_service.ProvisioningService(
+                    SimpleNamespace(port=port, clock=lambda: next(self.clock), store_root=self.root))
+                with patch.object(service, '_reserve', wraps=service._reserve) as reserve:
+                    result = service.claim(request)
+                port.request_project_create.assert_called_once()
+                reserve.assert_not_called()
+                port.submit_declared.assert_not_called()
+                port.submit.assert_not_called()
+                self.assertEqual((result.code, result.cause_kind), (code, cause))
+
+    def test_parent_refused_before_creation_or_reservation(self):
+        self.start()
+        project = self.seed_pending('existing-pending')
+        for name, rows in (('absent', []), ('existing-pending', [(project, 'creating')])):
+            with self.subTest(name=name):
+                request = self.request(name, parent='not-open')
+                port = Mock(spec=api_writer.StorePort)
+                port.request_project_create.return_value = api_writer.CreateAnswer(
+                    None, None, 'timeout')
+                service = api_provisioning_service.ProvisioningService(
+                    SimpleNamespace(port=port, clock=lambda: next(self.clock), store_root=self.root))
+                with patch.object(service, '_reserve', wraps=service._reserve) as reserve:
+                    result = service.claim(request)
+                port.request_project_create.assert_not_called()
+                reserve.assert_not_called()
+                port.submit_declared.assert_not_called()
+                port.submit.assert_not_called()
+                self.assertEqual((result.code, result.cause_kind), ('E_API_NOT_FOUND', 'seat_unknown'))
+                self.assertEqual(self.route(name), rows)
+                with closing(store_layout.open_catalogue_readonly(self.root)) as catalogue:
+                    self.assertIsNone(store_layout.route_key(catalogue, request['key_id']))
+
+    def test_rolled_back_new_team_removes_published_key_folder(self):
+        self.start()
+        request = self.request()
+        project = existing.fixture.PROJECT
+        writer = self.service.writer
+        permit = writer._permit_commit
+        publish = provisioning_files.publish_file
+        published = []
+
+        def observe_publish(path, contents):
+            created = publish(path, contents)
+            self.assertTrue(created and Path(path).is_file())
+            published.append(Path(path))
+            return created
+
+        def refuse_claim_commit():
+            job = writer._active_request.job
+            if isinstance(job, api_provisioning_service.ProvisionJob):
+                self.assertTrue(published and published[-1].is_file())
+                return False
+            return permit()
+
+        with (patch.object(provisioning_files, 'publish_file', side_effect=observe_publish),
+              patch.object(writer, '_permit_commit', side_effect=refuse_claim_commit)):
+            self.refuse(self.claim(request), 'E_API_INTERNAL', 'handler_fault')
+        self.assertEqual(len(published), 1)
+        self.assertEqual(self.query(project, 'SELECT id FROM team_instances WHERE name=?',
+                                    (request['team'],)), [])
+        self.assertEqual(self.query(project, 'SELECT id FROM seat_occupants WHERE key_id=?',
+                                    (request['key_id'],)), [])
+        self.assertFalse(published[0].parent.exists(), 'non-commit orphaned a new seat key folder')
+        reply = self.claim(request)
+        self.opened(request, reply, project)
+        self.assertNotEqual(Path(self.success(reply)['key_path']).parent, published[0].parent)
+
+    def test_raised_submit_preserves_key_when_job_committed(self):
+        self.start()
+        request = self.request()
+        project = existing.fixture.PROJECT
+        writer = self.service.writer
+        submit = writer.submit
+        committed = []
+
+        def lose_return(project_id, job):
+            outcome = submit(project_id, job)
+            self.assertTrue(outcome.commit and not outcome.indeterminate)
+            committed.append(Path(outcome.value.key_path))
+            raise sqlite3.OperationalError('lost submit result')
+
+        with patch.object(writer, 'submit', side_effect=lose_return):
+            self.refuse(self.claim(request), 'E_API_UNAVAILABLE', 'runtime_not_ready')
+        self.assertEqual(len(committed), 1)
+        self.assertTrue(committed[0].is_file(), 'raised submit destroyed a committed key')
+        reply = self.claim(request)
+        self.opened(request, reply, project)
+        self.assertEqual(Path(self.success(reply)['key_path']), committed[0])
 
     def test_create_timeout_then_retry(self):
         self.start()
