@@ -434,7 +434,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/pending_ends.py",
-    "sha256": "bd909b8c04b6d75d8e78e534d41aaadd86c1069b6a4aefd420690d0effe3bc36",
+    "sha256": "f88780858892d57e6abde026cf132e2508820335d389d71180bab27f3350c13c",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -608,7 +608,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "76e8d1235f711be2beaca4348bba7fa32dc6b41c2fa6a2402aa3f6714c790e95",
+    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -11840,7 +11840,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/pending_ends.py",
-    "sha256": "bd909b8c04b6d75d8e78e534d41aaadd86c1069b6a4aefd420690d0effe3bc36",
+    "sha256": "f88780858892d57e6abde026cf132e2508820335d389d71180bab27f3350c13c",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -12014,7 +12014,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "76e8d1235f711be2beaca4348bba7fa32dc6b41c2fa6a2402aa3f6714c790e95",
+    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -23150,7 +23150,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/pending_ends.py",
-    "sha256": "bd909b8c04b6d75d8e78e534d41aaadd86c1069b6a4aefd420690d0effe3bc36",
+    "sha256": "f88780858892d57e6abde026cf132e2508820335d389d71180bab27f3350c13c",
     "source": "tools/adapters/pending_ends.py"
   },
   {
@@ -23324,7 +23324,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "76e8d1235f711be2beaca4348bba7fa32dc6b41c2fa6a2402aa3f6714c790e95",
+    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
