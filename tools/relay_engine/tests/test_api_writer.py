@@ -2754,6 +2754,71 @@ class CatalogueHookTests(ProjectWriterFixture):
         self.assertFalse(writer._failed_closes)
 
 
+class RestartProjectStopTests(unittest.TestCase):
+    def setUp(self):
+        from relay_engine.tests.test_api_service import ApiServiceTests
+        ApiServiceTests.setUp(self)
+        self.project, _ = ApiServiceTests._second_routed_project(self)
+
+    def restart(self, *, stopped):
+        from relay_engine.tests.test_api_service import ApiServiceTests
+        if stopped:
+            with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+                store_layout.record_stop(conn, 'project', self.project, 'fixture')
+        else:
+            # Simulate an independently unavailable destination without a stop record.
+            store_layout.ledger_path(self.root, self.project).unlink()
+        ApiServiceTests.start(self)
+        writer = self.service.writer
+        port = writer.wait_started().port
+        ticket = self.service._join_tickets[self.project]
+        return writer, port, ticket.wait(time.monotonic() + TEST_PROGRESS_S)
+
+    def test_restart_stopped_project_admission_is_stopping(self):
+        writer, port, outcome = self.restart(stopped=True)
+        self.assertEqual(outcome.state, 'stopped')
+        with self.assertRaises(api_writer.WriterUnavailable) as caught:
+            port.submit(self.project, Job(lambda _: self.fail('stopped job ran'), frozenset()))
+        self.assertEqual(caught.exception.reason, 'project_not_served')
+        self.assertEqual(writer._project_admission.get(self.project), 'stopping')
+        def read_name(conn):
+            with closing(conn.execute('SELECT name FROM projects')) as cursor:
+                return cursor.fetchall()
+
+        def transfer(turn):
+            name = turn.read_receiver(self.project, 'required', read_name, route='stopped')
+            turn.open_sender_writes()
+            return api_writer.JobOutcome(True, name)
+
+        route = port.submit_transfer(api_writer.TransferJob(P, transfer))
+        self.assertEqual(route, api_writer.JobOutcome(True, [('z-second',)]))
+
+    def test_restart_stopped_project_start_serves(self):
+        writer, port, outcome = self.restart(stopped=True)
+        self.assertEqual(outcome.state, 'stopped')
+        self.assertEqual(writer._project_admission.get(self.project), 'stopping')
+        self.assertEqual(port.request_project_start(self.project, 'fixture'), 'started')
+        # Drain the writer's own posted open without issuing another join.
+        self.assertTrue(port.submit_declared(WriterTests.declared(
+            self, lambda _: api_writer.JobOutcome(True, None))).commit)
+        self.assertEqual(port.read_catalogue(store_layout.open_stops), [])
+        self.assertIn(self.project, port.served_projects())
+
+    def test_restart_unavailable_project_without_stop_refuses_transfer(self):
+        writer, port, outcome = self.restart(stopped=False)
+        self.assertNotEqual(outcome.state, 'served')
+        self.assertEqual(port.read_catalogue(store_layout.open_stops), [])
+        self.assertNotEqual(writer._project_admission.get(self.project), 'stopping')
+        transfer = port.submit_transfer(api_writer.TransferJob(
+            P, lambda turn: api_writer.JobOutcome(True, turn.read_receiver(
+                self.project, 'required', lambda _: self.fail('unavailable receiver read'),
+                route='served'))))
+        self.assertFalse(transfer.commit)
+        self.assertIsInstance(transfer.value, api_writer.ReceiverRequired)
+        self.assertEqual((transfer.value.project_id, transfer.value.reason),
+                         (self.project, 'project_not_served'))
+
+
 class StartHookTests(ProjectWriterFixture):
     def service_writer(self, *, root=None, **hooks):
         writer = api_writer.StoreWriter(self.root if root is None else root,
@@ -2761,6 +2826,15 @@ class StartHookTests(ProjectWriterFixture):
         self.addCleanup(writer.close)
         writer.start(mode='service', **hooks)
         return writer
+
+    def test_restart_store_stop_does_not_mark_project_stopping(self):
+        self.row(P)
+        self.row(None)
+        writer = self.service_writer()
+        self.assertEqual(writer.wait_started().state, 'serving')
+        ticket = writer.join_project(P)
+        self.assertEqual(ticket.wait(time.monotonic() + TEST_PROGRESS_S).state, 'stopped')
+        self.assertNotEqual(writer._project_admission.get(P), 'stopping')
 
     @staticmethod
     def fail_ingest(_port):

@@ -1425,20 +1425,27 @@ class StoreWriter:
         try:
             with self._project_request_lock(project):
                 def eligible(conn):
-                    stopped = any(row.scope == 'store' or row.project_id == project
-                                  for row in store_layout.open_stops(conn))
+                    stops = store_layout.open_stops(conn)
+                    store_stopped = any(row.scope == 'store' for row in stops)
+                    project_stopped = any(row.scope == 'project' and row.project_id == project
+                                          for row in stops)
                     try:
                         store_layout.route(conn, project_id=project)
                     except store_layout.RouteUnavailable:
-                        return False, stopped
-                    return True, stopped
+                        return False, store_stopped, project_stopped
+                    return True, store_stopped, project_stopped
 
-                active, stopped = self.read_catalogue(eligible)
+                active, store_stopped, project_stopped = self.read_catalogue(eligible)
                 with self._lock:
                     if self._join_slot.get(project) is not slot:
                         return
                     invalid = self._invalid_successor(project, slot.issued_epochs) if slot.issued_epochs else None
-                    if invalid is not None or stopped or not active or self._join_stopped() or not self._project_available(project):
+                    blocked = invalid is not None or not active or self._join_stopped() or not self._project_available(project)
+                    if blocked or store_stopped or project_stopped:
+                        if project_stopped and not (blocked or store_stopped):
+                            # Match an in-run project stop without opening the ledger for writing.
+                            self._project_admission[project] = 'stopping'
+                        stopped = store_stopped or project_stopped
                         self._release_queued_join(slot, invalid or (JoinOutcome('stopped') if stopped else None))
                         return
                     if slot.issued_epochs is None:
