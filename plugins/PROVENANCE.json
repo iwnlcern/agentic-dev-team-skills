@@ -11048,7 +11048,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/checkout_lock.py",
-    "sha256": "07a82df1046ef3d3402eb0f1fb4aa5db48422345fd02d928135825e55a7c190d",
+    "sha256": "e82632205b4ee09f075a9b7f0e2d9c7b676f315e569a66b1bee4b401d8ebfdc7",
     "source": "tools/relay_engine/checkout_lock.py"
   },
   {
@@ -22514,7 +22514,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/checkout_lock.py",
-    "sha256": "07a82df1046ef3d3402eb0f1fb4aa5db48422345fd02d928135825e55a7c190d",
+    "sha256": "e82632205b4ee09f075a9b7f0e2d9c7b676f315e569a66b1bee4b401d8ebfdc7",
     "source": "tools/relay_engine/checkout_lock.py"
   },
   {
@@ -33884,7 +33884,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/checkout_lock.py",
-    "sha256": "07a82df1046ef3d3402eb0f1fb4aa5db48422345fd02d928135825e55a7c190d",
+    "sha256": "e82632205b4ee09f075a9b7f0e2d9c7b676f315e569a66b1bee4b401d8ebfdc7",
     "source": "tools/relay_engine/checkout_lock.py"
   },
   {

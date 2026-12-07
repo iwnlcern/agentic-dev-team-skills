@@ -9,6 +9,8 @@ import time
 from typing import Callable
 import uuid
 
+from . import paths
+
 
 _ID_FILE = 'adt-checkout-id'
 _POLL_NS = 10_000_000
@@ -59,7 +61,7 @@ def _is_checkout_id(text: str) -> bool:
     if len(text) != 36 or not text.isascii():
         return False
     try:
-        return str(uuid.UUID(text)) == text.lower()
+        return text == str(uuid.UUID(text))
     except ValueError:
         return False
 
@@ -86,7 +88,7 @@ def read_checkout_id(held: HeldCheckout) -> str | None:
 
 
 def write_checkout_id(held: HeldCheckout, checkout_id: str) -> None:
-    """Replace the key atomically relative to the held directory."""
+    """Replace the key atomically and durably relative to the held directory."""
     if not _is_checkout_id(checkout_id):
         raise ValueError('checkout_id is not a UUID')
     temporary = f'.{_ID_FILE}-{uuid.uuid4().hex}'
@@ -95,7 +97,10 @@ def write_checkout_id(held: HeldCheckout, checkout_id: str) -> None:
         with open(fd, 'wb') as id_file:
             os.fchmod(fd, 0o644)
             id_file.write((checkout_id + '\n').encode('ascii'))
+            id_file.flush()
+            paths._fdatasync(fd)
         os.rename(temporary, _ID_FILE, src_dir_fd=held.fd, dst_dir_fd=held.fd)
+        os.fsync(held.fd)
     finally:
         try:
             os.unlink(temporary, dir_fd=held.fd)
@@ -109,4 +114,5 @@ def delete_checkout_id(held: HeldCheckout) -> bool:
         os.unlink(_ID_FILE, dir_fd=held.fd)
     except FileNotFoundError:
         return False
+    os.fsync(held.fd)
     return True
