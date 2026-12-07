@@ -1094,8 +1094,6 @@ class StoreWriter:
         return bindings
 
     def _require_created_candidate(self, project):
-        if self._store_guard is not None and project in self._rollback_errors:
-            raise store_layout.LayoutFault('close-unresolved') from self._rollback_errors[project]
         if (project in self._served or project in self._connections or project in self._join_slot
                 or project in self._joining or project in self._held
                 or project in self._rollback_errors or project in self._pending_project_stop

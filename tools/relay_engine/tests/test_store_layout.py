@@ -2007,6 +2007,88 @@ class TestRuntimeAdmission(unittest.TestCase):
             self.catalogue, 'SELECT state FROM project_routes WHERE project_id=?', (K,)),
             ('creating',))
 
+    def _creating_ledger_with_journal(self):
+        store_layout.reserve_project(self.catalogue, K, 'pending', 1)
+        self.catalogue.commit()
+        path = store_layout.ledger_path(self.root, K)
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        journal = path.with_name(path.name + '-journal')
+        journal.touch(mode=0o600)
+        return journal
+
+    def test_runtime_create_rechecks_members_before_settling_open(self):
+        self._creating_ledger_with_journal()
+        settle = self.guard._settle_created_journal
+
+        def replace_before_open(*args, **kwargs):
+            self._replace_ledger(K)
+            return settle(*args, **kwargs)
+
+        handoff = mock.Mock()
+        with (mock.patch.object(self.guard, '_settle_created_journal',
+                                side_effect=replace_before_open) as settling,
+              mock.patch.object(store_layout.sqlite3, 'connect',
+                                side_effect=AssertionError('settle opened a changed member')) as connect):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        settling.assert_called_once()
+        connect.assert_not_called()
+        handoff.assert_not_called()
+
+    def test_runtime_create_rechecks_members_after_settling_open(self):
+        self._creating_ledger_with_journal()
+        conn = mock.Mock(spec=sqlite3.Connection)
+
+        def open_and_replace(*args, **kwargs):
+            self._replace_ledger(K)
+            return conn
+
+        row = store_layout._row
+
+        def read(current, *args, **kwargs):
+            if current is conn:
+                self.fail('settle read from a changed member')
+            return row(current, *args, **kwargs)
+
+        handoff = mock.Mock()
+        with (mock.patch.object(store_layout.sqlite3, 'connect', side_effect=open_and_replace) as connect,
+              mock.patch.object(store_layout, '_row', side_effect=read)):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        connect.assert_called_once()
+        conn.close.assert_called_once_with()
+        handoff.assert_not_called()
+
+    def test_runtime_create_refuses_busy_settling_checkpoint(self):
+        journal = self._creating_ledger_with_journal()
+        conn = mock.Mock(spec=sqlite3.Connection)
+        row = store_layout._row
+        statements = []
+
+        def read(current, sql, *args, **kwargs):
+            if current is not conn:
+                return row(current, sql, *args, **kwargs)
+            statements.append(sql)
+            if sql == 'PRAGMA wal_checkpoint(TRUNCATE)':
+                # Leave a sidecar-free fixture so the later admission checks
+                # cannot mask a missed busy refusal.
+                journal.unlink()
+                return (1, 0, 0)
+            return None
+
+        handoff = mock.Mock()
+        with (mock.patch.object(store_layout.sqlite3, 'connect', return_value=conn) as connect,
+              mock.patch.object(store_layout, '_row', side_effect=read)):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        self.assertEqual(statements, ['SELECT name FROM sqlite_master LIMIT 1',
+                                      'PRAGMA wal_checkpoint(TRUNCATE)'])
+        self.assertFalse(journal.exists())
+        connect.assert_called_once()
+        conn.close.assert_called_once_with()
+        handoff.assert_not_called()
+
     def test_runtime_members_initial_allows_catalogue_sidecars(self):
         path = store_layout.catalogue_path(self.root)
         for suffix in ('-wal', '-shm'):

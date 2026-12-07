@@ -263,8 +263,11 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
                     raise failure
                 return super().close()
 
+        # ApiService resolves the root, including macOS /tmp -> /private/tmp.
+        settling_uri = path.resolve().as_uri() + '?mode=rw'
+
         def connect(database, *args, **kwargs):
-            if str(database) == path.as_uri() + '?mode=rw':
+            if str(database) == settling_uri:
                 kwargs['factory'] = UncloseableOnce
                 kwargs['check_same_thread'] = False
                 conn = real_connect(database, *args, **kwargs)
@@ -284,13 +287,18 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
                 self.assertEqual(errors[0].cause, 'member-changed')
                 self.assertIs(errors[0].__cause__, failure)
                 if handoff_fails:
-                    self.assertIn((str(path), opened[0], failure), store_layout._UNOWNED_CLOSES)
+                    self.assertIn((str(path.resolve()), opened[0], failure),
+                                  store_layout._UNOWNED_CLOSES)
                     self.assertIn('failed-close handoff raised: RuntimeError', errors[0].__notes__)
                     self.assertIn('settling close failed: OperationalError', errors[0].__notes__)
                 else:
                     self.assertIn(opened[0], writer._failed_closes)
                     self.assertIs(writer._rollback_errors[project], failure)
-                self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+                if handoff_fails:
+                    self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+                else:
+                    with self.assertRaises(api_writer.UndeclaredFile):
+                        self.create(writer)
                 self.assertEqual(len(opened), 1)
                 self.assertEqual([error.cause for error in errors],
                                  ['member-changed', 'close-unresolved'] if handoff_fails
