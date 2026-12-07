@@ -44,6 +44,16 @@ def _copy_fixture(temporary, member):
     return root
 
 
+@contextlib.contextmanager
+def _socket_fixture(*, stopped=False):
+    # Live fixtures bind below the copied root, regardless of the suite's TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="rr-", dir="/tmp") as temporary:
+        root = _copy_fixture(temporary, "suppressed")
+        if stopped:
+            _stopped_root(os.fspath(root))
+        yield root
+
+
 def _context(root, paths=None, *, origin="daemon"):
     if paths is None:
         paths = sorted(path for path in root.rglob("*") if path.is_file())
@@ -134,8 +144,7 @@ def _down_error():
 
 class TestRecordSuppression(unittest.TestCase):
     def test_live_and_stopped_sources_suppress_the_same_identity(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "suppressed")
+        with _socket_fixture() as root:
             relay = next(root.rglob("*.md"))
             identity = client._local_identity()
             running = RunningDaemon(
@@ -920,8 +929,7 @@ class TestRecordFallback(unittest.TestCase):
             self.assertEqual(lint_root.call_count, 0)
 
     def test_oversize_daemon_frame_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "suppressed")
+        with _socket_fixture() as root:
             engine = root / ".engine"
             engine.mkdir()
             socket_name = engine / "oversize.sock"
@@ -1142,9 +1150,7 @@ class TestRecordFallback(unittest.TestCase):
         }
         for label, mutate in cases.items():
             with self.subTest(label=label), \
-                    tempfile.TemporaryDirectory() as temporary:
-                root = _copy_fixture(temporary, "suppressed")
-                _stopped_root(os.fspath(root))
+                    _socket_fixture(stopped=True) as root:
                 mutate(root)
                 expected = _strict_result(root)
                 before = _tree_digest(root)
@@ -1188,15 +1194,11 @@ class TestRecordFallback(unittest.TestCase):
             (root / ".engine").symlink_to(outside.name)
             assert_case(root)
 
-        with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "suppressed")
-            _stopped_root(os.fspath(root))
+        with _socket_fixture(stopped=True) as root:
             assert_case(root, mock.patch.object(
                 daemon.os, "geteuid", return_value=os.geteuid() + 1))
 
-        with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "suppressed")
-            _stopped_root(os.fspath(root))
+        with _socket_fixture(stopped=True) as root:
             lock_fd = os.open(root / ".engine/daemon.lock", os.O_RDONLY)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1207,19 +1209,23 @@ class TestRecordFallback(unittest.TestCase):
 
 
 class TestCriterion11CrashMatrix(unittest.TestCase):
-    def _record_root(self, temporary, *, running=True):
-        root = _copy_fixture(temporary, "suppressed")
-        relay = next(root.rglob("*.md"))
-        identity = client._local_identity()
-        daemon_owner = RunningDaemon(
-            os.fspath(root), identity,
-            socket_name=os.fspath(root / ".engine/criterion11.sock"),
-        ).start()
-        _insert_context_rows(root, [relay])
-        (root / "INDEX.md").write_text(INDEX_TEXT, encoding="utf-8")
-        if not running:
-            daemon_owner.stop()
-        return root, daemon_owner
+    @contextlib.contextmanager
+    def _record_root(self, *, running=True):
+        with _socket_fixture() as root:
+            relay = next(root.rglob("*.md"))
+            identity = client._local_identity()
+            daemon_owner = RunningDaemon(
+                os.fspath(root), identity,
+                socket_name=os.fspath(root / ".engine/criterion11.sock"),
+            ).start()
+            try:
+                _insert_context_rows(root, [relay])
+                (root / "INDEX.md").write_text(INDEX_TEXT, encoding="utf-8")
+                if not running:
+                    daemon_owner.stop()
+                yield root
+            finally:
+                daemon_owner.stop()
 
     def _assert_record_success(self, root, mode, *, admission_summary=None):
         projection_paths = (root / "INDEX.md", next((root / "lane").rglob(
@@ -1266,23 +1272,15 @@ class TestCriterion11CrashMatrix(unittest.TestCase):
         self.assertNotIn(SUMMARY_PREFIX, stdout)
 
     def test_live_daemon_success(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, daemon_owner = self._record_root(temporary)
-            try:
-                self._assert_record_success(root, "daemon", admission_summary="engine-root admission: 0 judged at admission, 0 with findings, 0 judging failed, 1 never judged, 0 engine-authored")
-            finally:
-                daemon_owner.stop()
+        with self._record_root() as root:
+            self._assert_record_success(root, "daemon", admission_summary="engine-root admission: 0 judged at admission, 0 with findings, 0 judging failed, 1 never judged, 0 engine-authored")
 
     def test_stopped_daemon_read_only_success(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             self._assert_record_success(root, "read-only record", admission_summary="engine-root admission: 0 judged at admission, 0 with findings, 0 judging failed, 1 never judged, 0 engine-authored")
 
     def test_daemon_death_between_probe_and_request_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             state_path = root / ".engine/daemon.json"
             state = json.loads(state_path.read_text(encoding="utf-8"))
             state["state"] = "ready"
@@ -1314,9 +1312,7 @@ class TestCriterion11CrashMatrix(unittest.TestCase):
             self._assert_strict_unchanged(root)
 
     def test_held_writer_lease_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             lock_fd = os.open(root / ".engine/daemon.lock", os.O_RDONLY)
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1326,23 +1322,17 @@ class TestCriterion11CrashMatrix(unittest.TestCase):
                 os.close(lock_fd)
 
     def test_absent_record_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             (root / ".engine/ledger.db").unlink()
             self._assert_strict_unchanged(root)
 
     def test_corrupt_record_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             (root / ".engine/ledger.db").write_bytes(b"not sqlite")
             self._assert_strict_unchanged(root)
 
     def test_unsupported_schema_falls_back_strict(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root, _daemon_owner = self._record_root(
-                temporary, running=False)
+        with self._record_root(running=False) as root:
             record = sqlite3.connect(root / ".engine/ledger.db")
             try:
                 record.execute(
@@ -1367,9 +1357,7 @@ class TestCriterion11CrashMatrix(unittest.TestCase):
                 ("lock directory", lock_directory),
                 ("store symlink", store_symlink)):
             with self.subTest(label=label), \
-                    tempfile.TemporaryDirectory() as temporary:
-                root, _daemon_owner = self._record_root(
-                    temporary, running=False)
+                    self._record_root(running=False) as root:
                 mutate(root)
                 self._assert_strict_unchanged(root)
 

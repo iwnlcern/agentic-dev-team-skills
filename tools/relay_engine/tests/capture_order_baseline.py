@@ -14,11 +14,28 @@ REPO = Path(__file__).resolve().parents[3]
 FIXTURE_PATHS = ("tools/relay-lint-fixtures", "tools/relay-engine-fixtures")
 
 
+def extract_fixture_archive(stream, destination):
+    if hasattr(tarfile, "data_filter"):
+        stream.extractall(destination, filter="data")
+        return
+    # This is a pinned Git archive of fixtures, with only directories and regular files.
+    root = Path(destination).resolve()
+    members = stream.getmembers()
+    for member in members:
+        path = Path(member.name)
+        if (not (member.isdir() or member.isfile()) or path.is_absolute()
+                or ".." in path.parts or not (root / path).resolve().is_relative_to(root)):
+            raise ValueError(f"unexpected fixture archive member: {member.name!r}")
+    for member in members:
+        member.mode &= ~0o7022
+    stream.extractall(root, members=members)
+
+
 def snapshot(destination):
     archive = subprocess.check_output(["git", "archive", BASE, *FIXTURE_PATHS], cwd=REPO)
     import io
     with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-        stream.extractall(destination, filter="data")
+        extract_fixture_archive(stream, destination)
 
 
 def root_list(root):

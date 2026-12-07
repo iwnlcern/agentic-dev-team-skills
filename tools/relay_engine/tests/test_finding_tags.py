@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from relay_engine import rules
+from relay_engine.tests.capture_order_baseline import extract_fixture_archive
 from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
 
 REPO = Path(__file__).resolve().parents[3]
@@ -33,7 +34,7 @@ def snapshot(destination):
     including any untracked inputs there, less the explicitly named later cases."""
     archive = subprocess.check_output(['git', 'archive', BASE, 'tools/relay-engine-fixtures'], cwd=REPO)
     with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
-        stream.extractall(destination, filter='data')
+        extract_fixture_archive(stream, destination)
     shutil.copytree(REPO / POPULATION, Path(destination) / POPULATION)
     for case in LATER_CASES:
         shutil.rmtree(Path(destination) / POPULATION / case)
