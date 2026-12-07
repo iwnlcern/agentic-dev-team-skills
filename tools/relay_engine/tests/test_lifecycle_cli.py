@@ -524,6 +524,10 @@ class LifecycleTransferReplayTests(unittest.TestCase):
             adt = tools / 'adt'
             env = {k: v for k, v in os.environ.items() if not k.startswith(('ADT_', 'PYTHON'))}
             env.update(HOME=str(home), TMPDIR=str(temporary), PYTHONPATH=str(tools))
+            if 'XDG_RUNTIME_DIR' in env:
+                xdg_runtime = scratch / 'xdg'
+                xdg_runtime.mkdir(mode=0o700)
+                env['XDG_RUNTIME_DIR'] = str(xdg_runtime)
             lifetime.enter_context(patch.dict(os.environ, env, clear=True))
             lifetime.enter_context(patch.object(tempfile, 'tempdir', str(temporary)))
             receiver = page.Q
@@ -576,7 +580,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     with service.private_idle(receipt, env) as (idle, child_env):
                         process = subprocess.Popen(
                             [sys.executable, '-B', '-c', server_bootstrap, str(adt), 'engine', 'serve',
-                             '--store-root', str(root)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             '--store-root', str(root), '--bridge-port', '0'],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=dict(child_env, ADT_PRIVATE_RETIREMENT_FD=str(writer)),
                             pass_fds=(idle, writer))
                 finally:
@@ -637,6 +642,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     return connection.connected['result']['runtime_instance_id']
 
             first, retire, first_ready = boot(admission)
+            canonical_ready = Path(lifecycle_paths.ready_file_path(
+                store_layout.read_store_id(root), platform=sys.platform, environ=env, home=str(home)))
+            self.assertEqual(Path(first_ready), canonical_ready)
+            self.assertTrue(canonical_ready.is_file())
             first_run_id = runtime_id(first_ready)
             for project in (service.P, receiver):
                 # A published listener can precede project join completion.
