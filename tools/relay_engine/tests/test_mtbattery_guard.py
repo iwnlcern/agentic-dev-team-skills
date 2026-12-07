@@ -12,6 +12,7 @@ from unittest import mock
 import mtbattery as mt
 
 LIVE_TOOLS = mt.TOOLS
+CHILD_START_S = 30
 _active_tools_digest: Path | None = None
 
 
@@ -962,15 +963,17 @@ class TestFoldLifecycle(unittest.TestCase):
     # Child processes exercise signal delivery, descriptor inheritance and
     # partial output across the actual worker scheduler, not mocked futures.
     @contextlib.contextmanager
-    def driver(self, mode='block', hold_teardown=False):
+    def driver(self, mode='block', hold_teardown=False, delay_b=0):
         import sys
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             worker = root/'worker.py'
             worker.write_text('''import json, os, sys, time, signal
 from pathlib import Path
+name, mode, root, delay_b = sys.argv[1:]
+if name == 'b' and float(delay_b):
+    time.sleep(float(delay_b))
 import mtbattery as mt
-name, mode, root = sys.argv[1:]
 root = Path(root)
 staged = root / (name + '.pid.' + str(os.getpid()) + '.tmp'); staged.write_text(str(os.getpid())); os.replace(staged, root / (name + '.pid'))
 if mode == 'ordered':
@@ -987,9 +990,9 @@ print('MTBATTERY_REPORT ' + json.dumps(dict(name=name, lines=['ARM=' + name + ' 
 ''')
             # A held teardown keeps the suite runner alive at its exit until
             # `release` exists, so it is certain to outlive the driver.
-            hold = '''import atexit, time
+            hold = f'''import atexit, time
 def hold_teardown():
-    end = time.monotonic() + 20
+    end = time.monotonic() + {CHILD_START_S + 8 + 10}
     while not (root/'release').exists() and time.monotonic() < end: time.sleep(0.01)
 atexit.register(hold_teardown)
 ''' if hold_teardown else ''
@@ -1007,11 +1010,11 @@ def main():
             driver.write_text('''import os, sys
 from pathlib import Path
 import mtbattery as mt
-root = Path(sys.argv[1]); mode = sys.argv[2]
+root = Path(sys.argv[1]); mode = sys.argv[2]; delay_b = sys.argv[3]
 arms = [{'name': name} for name in ('z', 'a', 'b')]
 def command(name):
     with (root/'starts').open('a') as f: f.write(name + '\\n')
-    return [sys.executable, '-B', str(root/'worker.py'), name, mode, str(root)]
+    return [sys.executable, '-B', str(root/'worker.py'), name, mode, str(root), delay_b]
 mt.emit('RUN start')
 try:
     with mt.stop_scope():
@@ -1022,16 +1025,16 @@ finally:
     mt.emit('RUN end')
 raise SystemExit(code)
 ''')
-            yield root, [sys.executable, '-B', str(driver), str(root), mode]
+            yield root, [sys.executable, '-B', str(driver), str(root), mode, str(delay_b)]
 
-    def wait_for(self, predicate, timeout=8):
+    def wait_for(self, predicate, timeout=CHILD_START_S):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             if predicate(): return
             time.sleep(0.02)
         self.fail('child did not reach the synchronization point')
 
-    def wait_for_pid(self, path, timeout=8):
+    def wait_for_pid(self, path, timeout=CHILD_START_S):
         # A pid file's existence is not its pid: wait until its text parses.
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -1085,7 +1088,7 @@ raise SystemExit(code)
                 self.assertIsNone(process.poll(), (root/'output').read_text())
                 self.assertNotIn('ARM=a ok', (root/'output').read_text())
                 (root/'release').touch()
-                self.wait_for(lambda: 'ARM=a ok' in (root/'output').read_text())
+                self.wait_for(lambda: 'ARM=a ok' in (root/'output').read_text(), timeout=8)
                 output = (root/'output').read_text()
                 self.assertLess(output.index('ARM=z ok'), output.index('ARM=a ok'))
                 self.assertNotIn('ARM=b ok', output)
@@ -1124,7 +1127,7 @@ time.sleep(60)
                         try: os.kill(pid, 0)
                         except ProcessLookupError: return True
                         return False
-                    self.wait_for(gone)
+                    self.wait_for(gone, timeout=8)
                 finally:
                     try: os.killpg(process.pid, signal.SIGKILL)
                     except ProcessLookupError: pass
@@ -1152,7 +1155,7 @@ time.sleep(60)
                 self.assertEqual(str(caught.exception), 'child did not reach the synchronization point')
                 release = threading.Timer(0.3, (root/'go').touch)
                 release.start()
-                try: self.assertEqual(self.wait_for_pid(path), child.pid)
+                try: self.assertEqual(self.wait_for_pid(path, timeout=8), child.pid)
                 finally: release.join()
             finally:
                 child.kill(); child.wait()
@@ -1164,13 +1167,20 @@ time.sleep(60)
             self.assertEqual(str(caught.exception), 'child did not reach the synchronization point')
 
     def test_killed_worker_keeps_signal_and_reaps_suite(self):
+        self.check_killed_worker_keeps_signal_and_reaps_suite()
+
+    def test_killed_worker_start_delay_counts_against_start_budget(self):
+        self.check_killed_worker_keeps_signal_and_reaps_suite(delay_b=9)
+
+    def check_killed_worker_keeps_signal_and_reaps_suite(self, delay_b=0):
         import os, signal, subprocess
-        with self.driver() as (root, command), (root/'output').open('w+') as out:
+        with self.driver(delay_b=delay_b) as (root, command), (root/'output').open('w+') as out:
             process = subprocess.Popen(command, stdout=out, stderr=out, start_new_session=True)
             try:
                 grandchild = self.wait_for_pid(root/'grandchild.pid')
                 child = self.wait_for_pid(root/'child.pid')
                 os.kill(self.wait_for_pid(root/'a.pid'), signal.SIGKILL)
+                self.wait_for_pid(root/'b.pid', timeout=CHILD_START_S)
                 self.assertEqual(process.wait(timeout=8), 7)
                 output = (root/'output').read_text()
                 self.assertIn('SIGKILL', output)
@@ -1193,6 +1203,7 @@ time.sleep(60)
                 grandchild = self.wait_for_pid(root/'grandchild.pid')
                 child = self.wait_for_pid(root/'child.pid')
                 os.kill(self.wait_for_pid(root/'a.pid'), signal.SIGKILL)
+                self.wait_for_pid(root/'b.pid', timeout=CHILD_START_S)
                 self.assertEqual(process.wait(timeout=8), 7)
                 os.kill(child, 0)  # held: the suite runner outlives the driver's exit
                 (root/'release').touch()
