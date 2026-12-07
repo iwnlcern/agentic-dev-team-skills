@@ -26,7 +26,7 @@ class ProvisioningFileTests(unittest.TestCase):
         self.path = self.folder / (K + '.key')
 
     def test_private_atomic_publication_does_not_replace(self):
-        self.assertEqual(Path(f.seat_folder(str(self.root), P, S)), self.folder)
+        self.assertEqual(Path(f.seat_folder(str(self.root), P, S)), self.root.resolve(strict=True) / self.folder.relative_to(self.root))
         self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
         self.assertIsNone(f.read_key_secret(str(self.path), K))
         self.assertTrue(f.publish_file(str(self.path), BYTES))
