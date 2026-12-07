@@ -1035,6 +1035,15 @@ def relay_order_key(path: Path, root: Optional[Path] = None) -> Tuple[int, objec
     return (2, rel, path.name)
 
 
+def _relay_selection_key(path: Path, root: Optional[Path] = None) -> Tuple[int, object, str, str]:
+    """Order traversal or already-eligible rows, never test precedence."""
+    try:
+        tail = path.relative_to(root).as_posix() if root is not None else path.as_posix()
+    except ValueError:
+        tail = path.as_posix()
+    return (*relay_order_key(path, root), tail)
+
+
 def clock_now(is_utc: bool) -> datetime.datetime:
     if is_utc:
         return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -7545,7 +7554,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False) -> LintResult:
     path = Path(os.path.realpath(path))
     result = LintResult()
     all_md = sorted((p for p in path.rglob("*.md") if p.is_file() and ".engine" not in p.relative_to(path).parts),
-                    key=lambda p: relay_order_key(p, path))
+                    key=lambda p: _relay_selection_key(p, path))
     index_files = [p for p in all_md if p.name == "INDEX.md"]
     files = [p for p in all_md if p.name != "INDEX.md"]
     if not all_md:
@@ -7583,7 +7592,8 @@ def lint_relay_root(path: Path, *, template_mode: bool = False) -> LintResult:
             return None, [], []
         if len(items) == 1:
             return items[0], items, []
-        qualifying = sorted((it for it in items if it[1] < before_order and predicate(it)), key=lambda it: it[1])
+        qualifying = sorted((it for it in items if it[1] < before_order and predicate(it)),
+                            key=lambda it: _relay_selection_key(it[0], path))
         if not qualifying:
             return None, items, []
         return qualifying[-1], items, qualifying[:-1]
@@ -7603,7 +7613,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False) -> LintResult:
             addrs = split_addresses(item_fields.get("FROM"))
             if len(addrs) == 1 and addr_is(addrs[0], owner, "implementer"):
                 owned.append(item)
-        return sorted(owned, key=lambda item: item[1])[-1] if owned else None
+        return sorted(owned, key=lambda item: _relay_selection_key(item[0], path))[-1] if owned else None
 
     def owner_design_by_id(did: str | None, owner: str | None, want_lock: str, before_order):
         # Latest same-owner pair-Planner DESIGN of the locked doc,
@@ -7619,7 +7629,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False) -> LintResult:
             addrs = split_addresses(item_fields.get("FROM"))
             if len(addrs) == 1 and addr_is(addrs[0], owner, "planner"):
                 owned.append(item)
-        return sorted(owned, key=lambda item: item[1])[-1] if owned else None
+        return sorted(owned, key=lambda item: _relay_selection_key(item[0], path))[-1] if owned else None
 
     lock_routes, lock_lifecycle_errors = h27_lock_lifecycle_precompute(path, phases)
     for lock_lifecycle_error in lock_lifecycle_errors:
@@ -7692,7 +7702,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False) -> LintResult:
         if not earlier_designs:
             result.error(f"{f.relative_to(path)}: DESIGN_LOCK_ID {lock_id!r} has no earlier same-owner DESIGN relay carrying matching DESIGN_DOC_ID")
             continue
-        design_item = sorted(earlier_designs, key=lambda item: item[1])[-1]
+        design_item = sorted(earlier_designs, key=lambda item: _relay_selection_key(item[0], path))[-1]
         dp, do, dph, dfields, dtext = design_item
 
         if not fields.get("PARENT_DISPATCH_ID"):

@@ -1,9 +1,17 @@
 import os
+import random
+import shutil
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from relay_engine import rules
 from relay_engine.rules import relay_order_key
+from relay_engine.tests.test_parity import _standalone
+
+
+ROLES = Path(__file__).parents[2] / 'relay-lint-fixtures' / 'rolevocab'
 
 
 class TestOrderKey(unittest.TestCase):
@@ -26,3 +34,75 @@ class TestOrderKey(unittest.TestCase):
     def test_timestamped_names_keep_tier_zero(self):
         key = relay_order_key(Path("x/SITREP-planner-20260816-212040.md"))
         self.assertEqual(key[0], 0)
+
+    def test_order_key_breaks_name_ties_by_path(self):
+        for lint in (rules, _standalone()):
+            for name in ('02-review.md', 'SITREP-pair-planner-20261207-110000.md'):
+                with self.subTest(lint=lint.__name__, name=name), TemporaryDirectory() as td:
+                    root = Path(td)
+                    a, b = root / 'a' / name, root / 'b' / name
+                    for relay in (a, b):
+                        relay.parent.mkdir()
+                        relay.write_text('# Order fixture\n', encoding='utf-8')
+                    self.assertEqual(lint.relay_order_key(a, root), lint.relay_order_key(b, root))
+                    actual_rglob = Path.rglob
+                    for paths in ((b, a), (a, b)):
+                        def listing(path, pattern):
+                            if path == root and pattern == '*.md':
+                                return iter(paths)
+                            return actual_rglob(path, pattern)
+
+                        with patch.object(Path, 'rglob', listing), \
+                                patch.object(lint, 'lint_file', wraps=lint.lint_file) as inspect:
+                            lint.lint_relay_root(root)
+                        self.assertEqual([call.args[0] for call in inspect.call_args_list], [a, b])
+
+    def test_root_walk_independent_of_listing_order(self):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            cases = ('RV5d-newvocab-designdoc-chain', 'RV5dneg-designdoc-no-approve')
+            for case in cases:
+                shutil.copytree(ROLES / case, root / case)
+            files = sorted(root.rglob('*.md'))
+            shuffled = files.copy()
+            random.Random(1).shuffle(shuffled)
+            actual_rglob = Path.rglob
+            for lint in (rules, _standalone()):
+                verdicts = []
+                for order in (files, files[::-1], shuffled):
+                    def listing(path, pattern):
+                        if path == root and pattern == '*.md':
+                            return iter(order)
+                        return actual_rglob(path, pattern)
+
+                    with patch.object(Path, 'rglob', listing):
+                        verdict = lint.lint_relay_root(root)
+                    verdicts.append((verdict.errors, verdict.warnings))
+                with self.subTest(lint=lint.__name__):
+                    self.assertEqual(verdicts[1:], [verdicts[0], verdicts[0]])
+                    for case in cases:
+                        self.assertIn(
+                            f'{case}/03-plan.md: DESIGN-REVIEW parent must have DESIGN_REVIEW_VERDICT: approve',
+                            verdicts[0][0],
+                        )
+
+    def test_tied_keys_never_precede(self):
+        cases = (
+            ('RV5d-newvocab-designdoc-chain', '02-design-review.md', '03-plan.md',
+             "design-doc PLAN parent 'rv5d-review' does not resolve to a relay in this lineage"),
+            ('RV5-new-vocab-chain', '02-plan-review.md', '03-dispatch.md',
+             'is not earlier than the dispatch relay'),
+        )
+        for lint in (rules, _standalone()):
+            for case, parent, child, diagnostic in cases:
+                with self.subTest(lint=lint.__name__, case=case), TemporaryDirectory() as td:
+                    root = Path(td)
+                    shutil.copytree(ROLES / case, root, dirs_exist_ok=True)
+                    self.assertFalse(any(diagnostic in error for error in lint.lint_relay_root(root).errors))
+                    (root / 'a').mkdir()
+                    (root / 'b').mkdir()
+                    name = '02-equal.md'
+                    (root / parent).rename(root / 'a' / name)
+                    (root / child).rename(root / 'b' / name)
+                    self.assertTrue(any(error.startswith(f'b/{name}: ') and diagnostic in error
+                                        for error in lint.lint_relay_root(root).errors))

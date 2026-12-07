@@ -66,7 +66,7 @@ class TestMergeClaim(unittest.TestCase):
         )
 
     def test_plain_landing_command_still_claims(self):
-        for action in ("git merge", "git merge --no-ff topic"):
+        for action in ("git merge", "git merge --no-ff topic", "git merge -"):
             self.assert_claim(f"ACTIONS_GIT_REF: {action}\n", True)
 
     def test_negated_phrases_unchanged(self):

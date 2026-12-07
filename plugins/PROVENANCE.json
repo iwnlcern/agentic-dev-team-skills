@@ -10802,7 +10802,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -11408,7 +11408,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -22262,7 +22262,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -22868,7 +22868,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -33626,7 +33626,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -34232,7 +34232,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
