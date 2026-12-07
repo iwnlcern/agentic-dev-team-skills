@@ -395,6 +395,42 @@ class TestRefusals(Store):
             self.submit(draft())  # control: a draft with no ~/ path still admits
 
 
+class TestReferenceRemedies(GitStore):
+    def test_relay_ref_miss_gives_relay_remedy(self):
+        for spelling, reason in (("#1@zz", "no project zz"),
+                                 ("#9@p", "no relay #9 in project p")):
+            with self.subTest(spelling=spelling):
+                error = self.refused("E-REF-UNRESOLVED", draft(refs=(spelling,)), line=6)
+                self.assertEqual(error.as_dict(), {
+                    "code": "E-REF-UNRESOLVED", "cls": "integrity",
+                    "cause": f"REF {spelling} does not resolve: {reason}",
+                    "remedy": "correct the relay handle or project name, or cite a relay that has been filed",
+                })
+
+    def test_local_parent_miss_names_no_test_only_query(self):
+        for spelling in ("#99", "0190a1b2-c3d4-7e5f-8a9b-0123456789ab"):
+            with self.subTest(spelling=spelling):
+                error = self.refused("E-PARENT-UNKNOWN", draft(parent=spelling), line=3)
+                self.assertEqual(error.as_dict(), {
+                    "code": "E-PARENT-UNKNOWN", "cls": "integrity",
+                    "cause": f"line 3: PARENT {spelling} names no relay in this project",
+                    "remedy": "name a handle or UUID of a relay in this project; adt inbox lists the relays sent to you",
+                })
+
+    def test_file_ref_miss_keeps_file_remedy(self):
+        repo = Repo({"present.txt": "content\n"})
+        self.addCleanup(repo.close)
+        self.directory.checkouts["bivpak"] = repo.path
+        commit = git(repo.path, "rev-parse", "HEAD")
+        for spelling in (f"bivpak@{commit}:absent.txt", f"file:{repo.path}/absent.txt"):
+            with self.subTest(spelling=spelling):
+                error = self.refused("E-REF-UNRESOLVED", draft(refs=(spelling,)), line=6)
+                self.assertEqual((error.cls, error.remedy_key, error.remedy), (
+                    "integrity", "error-ref-unresolved-remedy",
+                    "commit the file, or correct the repository, revision or path",
+                ))
+
+
 class TestIds(Store):
     def test_ids_monotonic_same_ms(self):
         admitted = [self.submit(draft()) for _ in range(1000)]

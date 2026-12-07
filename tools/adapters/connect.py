@@ -10,6 +10,7 @@ from relay_engine.adt_cli import CommandGroup
 from relay_engine.api_client import ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal
 
 from . import pending_ends, seat_record, store_lock, window, window_record
+from .delivery_lines import arrival_line
 from .sign_in import end_and_restore, identity_matches, render_client_fault, render_client_value
 
 CONNECT_DEADLINE_S = 30.0
@@ -341,8 +342,97 @@ def run_connect(args, environ, *, open_client, home, clock=time):
     return 0
 
 
+def delivery_session_matches(record, resumed):
+    return (resumed["session_id"] == record.session_id and str(resumed["generation"]) == str(record.generation)
+            and resumed["seat_id"] == record.seat_id and resumed["project_id"] == record.project_id)
+
+
+def acknowledge_delivery(client, args, *, deadline, reconnect, clock):
+    """Retry once within the caller's budget, without reprinting or claiming again."""
+    try:
+        # Leave space to attempt recovery if the first call doesn't answer.
+        result = client.call("delivery.acknowledge", args, deadline=min(deadline(), clock.monotonic() + 1.0))
+    except EndpointUnavailable:
+        # A timed-out ApiClient closes its stream; resume the same holder's session
+        # on a fresh one. The claim is tied to session, generation and holder, not socket.
+        client = reconnect(deadline())
+    else:
+        if _kind(result) != "runtime_not_ready":
+            return result
+    return client.call("delivery.acknowledge", args, deadline=deadline())
+
+
 def run_list(args, environ, *, open_client, home, clock=time):
-    return _error("adt connect: relay listing is not available in this build")
+    end = clock.monotonic() + CONNECT_DEADLINE_S
+    def deadline():
+        now = clock.monotonic()
+        if now >= end:
+            raise EndpointUnavailable("not_performed")
+        return min(now + 5.0, end)
+
+    if args.switch:
+        return _error("adt connect: --switch requires --key")
+    host = window.resolve_host(environ)
+    session = environ.get("CODEX_SESSION_ID" if host == "codex" else "CLAUDE_CODE_SESSION_ID")
+    identity = window.window_identity(environ, os.getpid(), home=home)
+    try:
+        record = window_record.read(identity.key, home=home) if isinstance(identity, window.Window) else None
+    except (OSError, ValueError):
+        record = None
+    if not record or not record.connected or record.host != host or record.host_session_id != session:
+        return _error("adt connect: this window is not connected; run adt connect --key PATH")
+
+    client = None
+    try:
+        ready = api_client.read_ready_file(record.ready_path)
+        key = api_client.read_key_file(record.key_path)
+        credentials = {"key_id": key.key_id, "key_secret": key.key_secret, "session_id": record.session_id}
+        def reconnect(bound):
+            nonlocal client
+            client.close()
+            client = open_client(ready, deadline=bound)
+            resumed = client.call("session.resume", credentials, deadline=bound)
+            if isinstance(resumed, ApiErrorValue) or not delivery_session_matches(record, resumed):
+                raise EndpointUnavailable("unknown")
+            return client
+
+        client = open_client(ready, deadline=deadline())
+        resumed = client.call("session.resume", credentials, deadline=deadline())
+        if isinstance(resumed, ApiErrorValue):
+            return _render(resumed, None)
+        if not delivery_session_matches(record, resumed):
+            return _error("adt connect: this window's session changed; run adt connect --key PATH")
+        holder = uuid.uuid4().hex
+        page_args = {"claim": "true", "holder_id": holder, "holder_kind": "list"}
+        while True:
+            page = client.call("delivery.list", page_args, deadline=deadline())
+            if isinstance(page, ApiErrorValue):
+                return _render(page, None)
+            advanced = False
+            for row in page["rows"]:
+                print(arrival_line(row), flush=True)
+                result = acknowledge_delivery(client, {"relay_id": row["relay_id"], "holder_id": holder},
+                                              deadline=deadline, reconnect=reconnect, clock=clock)
+                if isinstance(result, ApiErrorValue):
+                    if _kind(result) not in ("claim_not_held", "not_a_recipient"):
+                        return _render(result, None)
+                else:
+                    advanced = True
+            if not advanced or int(page["more"]) == 0:
+                break
+        share = min(2.0, end - 0.5 - clock.monotonic())
+        if share > 0:
+            pending_ends.drain_share(ready_path=ready.path, home=home, share_s=share, clock=clock,
+                                     open_record=lambda *, deadline: open_client(ready, deadline=deadline))
+    except (EndpointUnavailable, LocalRefusal) as error:
+        return _render(error, None)
+    except OSError:
+        # A failed stdout write must never acknowledge the unprinted row.
+        return 1
+    finally:
+        if client is not None:
+            client.close()
+    return 0
 
 
 def _command(args):

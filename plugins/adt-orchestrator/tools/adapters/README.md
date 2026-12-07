@@ -175,10 +175,12 @@ If a host cannot start a monitor, use the operator's hand-off pointer to read th
 
 The note under `${TMPDIR:-/tmp}/adt-relay-monitor/<session>.json` records follower readiness and diagnostics.
 The follower uses a separate lifetime window lock and the service's delivery state, rather than an INDEX cursor in the note.
-Until Task 8, the legacy Codex Stop path reads the local INDEX only when both `ADT_SEAT` and `ADT_RELAY_ROOT` are set (optional `ADT_RELAY_ANCHOR`).
-Without both variables, a Codex session gets no Stop drain.
+At turn end, Codex Stop resumes the connected window from its private record, claims addressed relays from the service, and acknowledges them only after writing the Stop output.
+Stop never reads INDEX or uses `ADT_SEAT`, `ADT_RELAY_ROOT`, or `ADT_RELAY_ANCHOR` to choose a seat.
+On the fork, a connected window without a doorbell gets a conditional re-arm instruction once per absence episode.
+Set `ADT_CODEX_FORK=0` for a stock host to suppress the Stop output.
 Operator scan independently reads the requested local INDEX for operator notifications.
-Neither INDEX path can connect a window.
+It cannot connect a window.
 
 ```text
 relay-monitor: <word>[: <reason>] seat=<s|-> root=- cursor=<legacy-cursor|-> binding=<window|none> window=<key|-> doorbell=<kit>@<sha> client=<id> daemon=<id>[ engine=no-answer] updated=<stamp> pending-ends=<n|-> credential-failed=<n|->[ delivery-retry=<reason>][ identity=mismatch]
@@ -194,7 +196,7 @@ Use `python3 <plugin-root>/tools/adapters/relay-monitor.py status --session <ses
 Set `--host` or `ADT_HOST` when you need to choose the host explicitly.
 A dash in the pending-end or credential-failed counts means status could not finish counting within its deadline.
 
-Test instrumentation (read once at import, default off, never set in production): `ADT_TEST_CRASH_BEFORE_OUTPUT`, `ADT_TEST_CRASH_AFTER_FLUSH`, `ADT_TEST_CRASH_AFTER_OUTPUT` exit the process with status 9 at the named point; `ADT_TEST_SINK_ACCEPT` caps, process-wide, the total number of bytes the delivery sink accepts (a write is truncated to the remaining room and reports zero progress once the cap is spent), which the tests use to force an output stall; `ADT_TEST_PAUSE_BEFORE_CLEANUP` names a file that a Stop drain aborted by an output stall waits for, at most ten seconds, before its stall cleanup, which the tests use to hold the drain at that point; `ADT_PACE_LINES` and `ADT_PACE_WINDOW` override the pacing budget.
+Test instrumentation (read once at import, default off): `ADT_TEST_SINK_ACCEPT` caps the bytes the follower's delivery sink accepts, so tests can force an output stall.
 
 Operator notifications on macOS: run `python3 <plugin-root>/tools/adapters/relay-monitor.py operator --root <run-root>` in a terminal, or install this launch agent as `~/Library/LaunchAgents/com.adt.relay-monitor.operator.plist` (validate with `plutil -lint`, load with `launchctl load`):
 

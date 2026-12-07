@@ -10,6 +10,7 @@ A plan's verification lines name test modules, never the whole suite.
 No test session runs over 30 minutes (R265).
 Every check names the decision its result can change, or it does not run (R250.5).
 No test asserts a wall-clock duration as pass or fail.
+Run batch and helper scripts under Bash, or avoid naming any variable `path`, `status`, `argv` or `pipestatus`, which zsh uses for its own state.
 A test that starts a long-lived child (a daemon, a server, a watcher) passes it the inherited environment, because the release check finds a step's leftover descendants by an environment marker (`ADT_RELEASE_STEP`) or by the step's process group; a child started in a new session with an environment built from scratch escapes that sweep.
 On macOS the sweep cannot see the environment of platform binaries (`/bin`, `/usr/bin` and the other system directories), so a detached shell or system tool cannot be attributed to its step.
 The mac leg lists such processes that started during the leg with a working directory in the repository or the leg's output directory as `unattributed` in `results.json`, and never kills them; the linux leg stops them like any other leftover.
@@ -44,6 +45,10 @@ Use the same manifest and evidence path for every stage, and keep `OUT` under th
 Run `assembly`, `admission`, `mac`, `entry` and `full` in that order.
 Admission finds Claude Code using the caller's `CLAUDE_BIN` or `PATH` and records the resolved executable for subsequent stages.
 The macOS discovery and single-module entry runs require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
+At Docker entry, run every changed test module, every test module that imports a changed module, and every trap-list target for a changed path, leaving out the modules the release check excludes.
+If changed paths cannot be mapped with certainty, run the whole Linux engine roster once at entry and record why in the batch note.
+Keep the macOS witnesses named in the batch note and the full macOS and Linux legs at every batch tip.
+Reuse a debianHome result in place of repeating the whole engine roster on debianHome before the Mac claim only when its tree is exactly the batch tip's tree and its environment, image, selector and outcome all match.
 If an interrupt or low disk space stops `full`, the driver gives the full runner time to stop its own steps and labelled container before escalating.
 The separate `native` stage needs the sealed assembly and a grant for the configured host.
 Run `report` after all six stage receipts pass.
@@ -123,13 +128,13 @@ The rows were measured on the tree against the v3 test audit's reverse map.
 - `plugins/**` → `test_version`, `test_e2e_chain`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay_engine/*.py` → `test_version`, `test_e2e_chain`, `test_cold_install`, `test_relay_monitor`, `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay` → `check-generate-plugins.py`, `test-adapter.sh`, `test_relay_monitor`, `tools/kit_tests`
-- `tools/**` → `check-generate-plugins.py`, `test_identity_matrix`, `test_mtbattery_guard`, `test_version`
+- `tools/**` → `check-generate-plugins.py`, `test_identity_matrix`, `test_version`
 - `tools/adapters/**` → `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay_engine/errors.py`, `tools/relay_engine/strings.py` → `test_errors`, `test_strings_gate`, `test_api_registry`
-- `tools/relay-lint.py` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `check-relay-lint-fixtures.py`, `check-timestamp-drift.py`, `test-adapter.sh`, `test_authority`, `test_authority_fold10`, `test_authority_fold11`, `test_authority_fold12`, `test_cold_install`, `test_draft_shape`, `test_draft_shape_lint`, `test_e2e_chain`, `test_finding_tags`, `test_fixture_seam_copy`, `test_fold_contract`, `test_history_audit`, `test_judging`, `test_lint_relay_root_record`, `test_merge_claim`, `test_mtbattery_guard`, `test_parity`, `test_plan_shape_warnings`, `test_root_lint_corrections`, `test_routed_notice`, `test_show_diagnostics`, `test_version`
-- `tools/relay-lint-fixtures/**` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `check-relay-lint-fixtures.py`, `test-adapter.sh`, `test_cold_install`, `test_draft_shape`, `test_draft_shape_lint`, `test_e2e_chain`, `test_finding_tags`, `test_fixture_seam_copy`, `test_fold_contract`, `test_history_audit`, `test_human_gate`, `test_judging`, `test_judging_agreement`, `test_lint_relay_root_record`, `test_merge_claim`, `test_mtbattery_guard`, `test_parity`, `test_root_lint_corrections`, `test_routed_notice`, `test_show_diagnostics`, `test_version`
+- `tools/relay-lint.py` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `check-relay-lint-fixtures.py`, `check-timestamp-drift.py`, `test-adapter.sh`, `test_authority`, `test_authority_fold10`, `test_authority_fold11`, `test_authority_fold12`, `test_cold_install`, `test_draft_shape`, `test_draft_shape_lint`, `test_e2e_chain`, `test_finding_tags`, `test_fixture_seam_copy`, `test_fold_contract`, `test_history_audit`, `test_judging`, `test_lint_relay_root_record`, `test_merge_claim`, `test_parity`, `test_plan_shape_warnings`, `test_root_lint_corrections`, `test_routed_notice`, `test_show_diagnostics`, `test_version`
+- `tools/relay-lint-fixtures/**` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `check-relay-lint-fixtures.py`, `test-adapter.sh`, `test_cold_install`, `test_draft_shape`, `test_draft_shape_lint`, `test_e2e_chain`, `test_finding_tags`, `test_fixture_seam_copy`, `test_fold_contract`, `test_history_audit`, `test_human_gate`, `test_judging`, `test_judging_agreement`, `test_lint_relay_root_record`, `test_merge_claim`, `test_parity`, `test_root_lint_corrections`, `test_routed_notice`, `test_show_diagnostics`, `test_version`
 - `tools/relay-engine-fixtures/**` → `test_bootstrap_tools`, `test_draft_shape`, `test_draft_shape_admission`, `test_draft_shape_lint`, `test_finding_tags`, `test_fixture_seam_copy`, `test_fold_contract`, `test_history_audit`, `test_human_gate`, `test_jcs`, `test_judging`, `test_judging_agreement`, `test_lint_relay_root_record`, `test_merge_claim`, `test_migrate`, `test_parity`, `test_plan_contract`, `test_plan_shape_warnings`, `test_projections`, `test_root_lint_corrections`, `test_routed_notice`, `test_show_diagnostics`
-- `tools/check-relay-lint-fixtures.py` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `test_fixture_seam_copy`, `test_mtbattery_guard`, `test_version`
+- `tools/check-relay-lint-fixtures.py` → `check-fixture-readme-census.py`, `check-generate-plugins.py`, `test_fixture_seam_copy`, `test_version`
 - `tools/measure-plan-shape.py` → `test_plan_shape_warnings`
 - `README.md`, `CHANGELOG.md`, `tools/TESTING.md`, `tools/check-generate-plugins.py` → `tools/kit_tests`
 
