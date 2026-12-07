@@ -1,9 +1,12 @@
 """S16 project creation through the service writer."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import os
 from pathlib import Path
+import signal
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -81,8 +84,8 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         make = guard.runtime_create
         created = []
 
-        def materialize(armed, project, connection):
-            result = make(armed, project, connection)
+        def materialize(armed, project, connection, *, on_failed_close):
+            result = make(armed, project, connection, on_failed_close=on_failed_close)
             self.assertEqual(result, observe(arm, project, phase='initial'))
             created.append((project, result))
             return result
@@ -130,6 +133,243 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                 self.assertIs(store_layout.activate_project, activate)
                 answer = self.create(writer, name)
                 self.assert_answer(answer, project, 'resumed', 'served')
+
+    def _creating_route(self, root):
+        project = writer_tests.Q
+        with closing(store_layout.open_catalogue(root)) as catalogue, catalogue:
+            store_layout.reserve_project(catalogue, project, NAME, NOW)
+        return project, store_layout.ledger_path(root, project)
+
+    def _kill_during_ledger_open(self, path, journal):
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        # The join ledger-open hooks do not run in the private created turn.
+        # Position a real child at the corresponding SQLite open boundary.
+        child = r'''
+from contextlib import closing
+from pathlib import Path
+import os, sqlite3, sys, time
+from relay_engine import schema, store_layout
+
+path, mode, ready = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+
+def park():
+    ready.touch()
+    while True:
+        time.sleep(1)
+
+class AtSchemaWrite(sqlite3.Connection):
+    def execute(self, sql, parameters=()):
+        cursor = super().execute(sql, parameters)
+        if mode == 'rollback' and sql.startswith('INSERT INTO schema_version'):
+            park()
+        return cursor
+
+os.umask(0o077)
+with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
+                            factory=AtSchemaWrite)) as connection:
+    connection.execute('PRAGMA cache_size=2').close()
+    schema.init_v3(connection)
+    assert mode == 'wal'
+    store_layout._configure(connection)
+    connection.execute('BEGIN IMMEDIATE').close()
+    connection.execute('CREATE TABLE scratch_wal (data BLOB)').close()
+    connection.execute('INSERT INTO scratch_wal VALUES (zeroblob(131072))').close()
+    park()
+'''
+        ready = path.parent.parent.parent / 'erratum-7-child-ready'
+        with subprocess.Popen([sys.executable, '-B', '-c', child, str(path), journal,
+                               str(ready)], stderr=subprocess.PIPE) as process:
+            try:
+                ends = time.monotonic() + 30
+                while not ready.exists() and process.poll() is None and time.monotonic() < ends:
+                    time.sleep(0.01)
+                if not ready.exists():
+                    if process.poll() is None:
+                        process.kill()
+                    _, stderr = process.communicate(timeout=5)
+                    self.fail(f'child did not reach the {journal} write boundary: {stderr!r}')
+                process.kill()
+                process.wait(timeout=5)
+                self.assertEqual(process.returncode, -signal.SIGKILL)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        sidecar = path.with_name(path.name + ('-wal' if journal == 'wal' else '-journal'))
+        self.assertGreater(sidecar.stat().st_size, 0)
+        if journal == 'rollback':
+            self.assertEqual(sidecar.read_bytes()[:8], bytes.fromhex('d9d505f920a163d7'))
+
+    def _assert_resume_after_hard_kill(self, journal):
+        def seed(root):
+            nonlocal project, path
+            project, path = self._creating_route(root)
+            self._kill_during_ledger_open(path, journal)
+
+        project = path = None
+        _, service = self.guarded_service(seed=seed)
+        writer = service.writer
+        materialize = service._guard.runtime_create
+        settled = []
+
+        def before_created_open(*args, **kwargs):
+            members = materialize(*args, **kwargs)
+            for suffix in ('-journal', '-wal', '-shm'):
+                self.assertFalse(path.with_name(path.name + suffix).exists(), suffix)
+            settled.append(project)
+            return members
+
+        with mock.patch.object(service._guard, 'runtime_create', side_effect=before_created_open):
+            answer = self.create(writer)
+        self.assert_answer(answer, project, 'resumed', 'served')
+        self.assertEqual(settled, [project])
+        with closing(store_layout._immutable_incumbent_read(path)) as ledger:
+            self.assertEqual(ledger.execute('SELECT id FROM projects').fetchall(), [(project,)])
+
+    def test_request_project_create_resumes_after_hard_kill(self):
+        self._assert_resume_after_hard_kill('wal')
+
+    def test_request_project_create_resumes_after_hot_rollback_journal(self):
+        self._assert_resume_after_hard_kill('rollback')
+
+    def test_runtime_create_settle_close_failure_fences(self):
+        for handoff_fails in (False, True):
+            with self.subTest(handoff_fails=handoff_fails):
+                self._assert_settle_close_failure_fences(handoff_fails)
+
+    def _assert_settle_close_failure_fences(self, handoff_fails):
+        root, service = self.guarded_service()
+        writer = service.writer
+        project, path = self._creating_route(root)
+        self._kill_during_ledger_open(path, 'wal')
+        real_connect = sqlite3.connect
+        failure = sqlite3.OperationalError('settle close fault')
+        opened, errors = [], []
+        materialize = service._guard.runtime_create
+
+        def record_faults(*args, **kwargs):
+            try:
+                return materialize(*args, **kwargs)
+            except store_layout.LayoutFault as error:
+                errors.append(error)
+                raise
+
+        class UncloseableOnce(sqlite3.Connection):
+            fail_close = True
+
+            def close(self):
+                if self.fail_close:
+                    self.fail_close = False
+                    raise failure
+                return super().close()
+
+        def connect(database, *args, **kwargs):
+            if str(database) == path.as_uri() + '?mode=rw':
+                kwargs['factory'] = UncloseableOnce
+                kwargs['check_same_thread'] = False
+                conn = real_connect(database, *args, **kwargs)
+                opened.append(conn)
+                return conn
+            return real_connect(database, *args, **kwargs)
+
+        handoff = (mock.patch.object(writer, '_guarded_failed_close',
+                                     side_effect=RuntimeError('settle handoff fault'))
+                   if handoff_fails else nullcontext())
+        try:
+            with (mock.patch.object(store_layout.sqlite3, 'connect', side_effect=connect),
+                  mock.patch.object(service._guard, 'runtime_create', side_effect=record_faults),
+                  handoff):
+                self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+                self.assertEqual(len(opened), 1)
+                self.assertEqual(errors[0].cause, 'member-changed')
+                self.assertIs(errors[0].__cause__, failure)
+                if handoff_fails:
+                    self.assertIn((str(path), opened[0], failure), store_layout._UNOWNED_CLOSES)
+                    self.assertIn('failed-close handoff raised: RuntimeError', errors[0].__notes__)
+                    self.assertIn('settling close failed: OperationalError', errors[0].__notes__)
+                else:
+                    self.assertIn(opened[0], writer._failed_closes)
+                    self.assertIs(writer._rollback_errors[project], failure)
+                self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+                self.assertEqual(len(opened), 1)
+                self.assertEqual([error.cause for error in errors],
+                                 ['member-changed', 'close-unresolved'] if handoff_fails
+                                 else ['member-changed'])
+        finally:
+            # This disposable connection is intentionally retained by the
+            # writer. Release it only after checking both custody and the fence.
+            for conn in opened:
+                sqlite3.Connection.close(conn)
+                with writer._lock:
+                    if conn in writer._failed_closes:
+                        writer._failed_closes.remove(conn)
+                store_layout._UNOWNED_CLOSES[:] = [
+                    entry for entry in store_layout._UNOWNED_CLOSES if entry[1] is not conn]
+
+    @contextmanager
+    def _fault_create_admission(self, writer, guard, *, fail_at):
+        pragma, row, admit = store_layout._pragma, store_layout._row, guard._runtime_create_admission
+        connection = writer._catalogue
+        calls, faults = [], []
+        failure = sqlite3.OperationalError(f'admission {fail_at} fault')
+        in_admission = False
+
+        def admission(*args):
+            nonlocal in_admission
+            in_admission = True
+            try:
+                return admit(*args)
+            except store_layout.LayoutFault as error:
+                faults.append(error)
+                raise
+            finally:
+                in_admission = False
+
+        def fail_pragma(conn, statement):
+            if in_admission and conn is connection:
+                calls.append(statement)
+                if statement == fail_at:
+                    raise failure
+            return pragma(conn, statement)
+
+        def refuse(conn, query, *args):
+            if (fail_at == 'ROLLBACK' and in_admission and conn is connection
+                    and query.startswith('SELECT store_id FROM catalogue_identity')):
+                raise store_layout.LayoutFault('member-unproved')
+            return row(conn, query, *args)
+
+        with (mock.patch.object(store_layout, '_pragma', side_effect=fail_pragma),
+              mock.patch.object(store_layout, '_row', side_effect=refuse),
+              mock.patch.object(guard, '_runtime_create_admission', side_effect=admission)):
+            yield calls, faults, failure
+
+    def test_runtime_create_admission_begin_failure(self):
+        root, service = self.guarded_service()
+        writer = service.writer
+        project, path = self._creating_route(root)
+        with self._fault_create_admission(writer, service._guard, fail_at='BEGIN') as observed:
+            self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+        calls, faults, failure = observed
+        self.assertEqual(calls, ['BEGIN'])
+        self.assertEqual([error.cause for error in faults], ['member-unproved'])
+        self.assertIs(faults[0].__cause__, failure)
+        self.assertFalse(path.exists())
+        self.assertIsNotNone(writer._catalogue)
+
+    def test_runtime_create_admission_rollback_failure(self):
+        root, service = self.guarded_service()
+        writer = service.writer
+        project, path = self._creating_route(root)
+        with self._fault_create_admission(writer, service._guard, fail_at='ROLLBACK') as observed:
+            self.assert_answer(self.create(writer), project, 'resumed', 'refused')
+        calls, faults, failure = observed
+        self.assertEqual(calls, ['BEGIN', 'ROLLBACK'])
+        self.assertEqual([error.cause for error in faults], ['catalogue-rollback-failed'])
+        self.assertIs(faults[0].__cause__, failure)
+        self.assertIn('member-unproved', ' '.join(faults[0].__notes__))
+        self.assertFalse(path.exists())
+        self.assertIsNone(writer._catalogue)
+        self.assertNotIn('catalogue', writer._bindings)
 
     def test_request_project_create_guarded_refusals(self):
         for kind in ('hold', 'store', 'project', 'job'):

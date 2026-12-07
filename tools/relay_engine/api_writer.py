@@ -1094,6 +1094,8 @@ class StoreWriter:
         return bindings
 
     def _require_created_candidate(self, project):
+        if self._store_guard is not None and project in self._rollback_errors:
+            raise store_layout.LayoutFault('close-unresolved') from self._rollback_errors[project]
         if (project in self._served or project in self._connections or project in self._join_slot
                 or project in self._joining or project in self._held
                 or project in self._rollback_errors or project in self._pending_project_stop
@@ -2668,18 +2670,24 @@ class StoreWriter:
             identity = None
         else:
             self._check_store_open()
-            members = guard.runtime_create(arm, project, self._catalogue)
-            identity = members[-1]
+            catalogue = self._catalogue
+            failed_close = partial(self._guarded_failed_close, project)
 
             def check():
                 self._check_store_open()
-                guard._runtime_create_admission(arm, project, self._catalogue)
+                guard._runtime_create_admission(arm, project, catalogue)
                 if guard.runtime_members(arm, project, phase='initial') != members:
                     raise store_layout.LayoutFault('member-changed')
 
-            conn = store_layout.open_ledger_runtime(
-                self._root, project, check=check, _created=True,
-                on_failed_close=partial(self._guarded_failed_close, project))
+            try:
+                members = guard.runtime_create(arm, project, catalogue, on_failed_close=failed_close)
+                identity = members[-1]
+                conn = store_layout.open_ledger_runtime(
+                    self._root, project, check=check, _created=True, on_failed_close=failed_close)
+            except store_layout.LayoutFault as error:
+                if error.cause == 'catalogue-rollback-failed':
+                    self._retire_declared_file('catalogue', catalogue, error)
+                raise
         with self._lock:
             request.transient = conn
         original = None

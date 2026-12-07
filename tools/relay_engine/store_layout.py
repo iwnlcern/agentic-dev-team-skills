@@ -1580,7 +1580,11 @@ class IncumbentGuard:
         self._current(armed)
         if armed is None or armed.phase != 'armed' or catalogue.in_transaction:
             raise LayoutFault('member-unproved')
-        _pragma(catalogue, 'BEGIN')
+        try:
+            _pragma(catalogue, 'BEGIN')
+        except sqlite3.Error as exc:
+            raise LayoutFault('member-unproved') from exc
+        refusal = None
         try:
             if (_row(catalogue, 'SELECT store_id FROM catalogue_identity WHERE id=1') != (armed.store,)
                     or _row(catalogue, 'SELECT state,held_by_job FROM project_routes WHERE project_id=?',
@@ -1592,12 +1596,46 @@ class IncumbentGuard:
                    for stop in open_stops(catalogue)):
                 raise LayoutFault('creation-stopped')
         except sqlite3.Error as exc:
-            raise LayoutFault('member-unproved') from exc
+            refusal = LayoutFault('member-unproved')
+            raise refusal from exc
+        except BaseException as exc:
+            refusal = exc
+            raise
         finally:
-            _pragma(catalogue, 'ROLLBACK')
+            try:
+                _pragma(catalogue, 'ROLLBACK')
+            except sqlite3.Error as exc:
+                failure = LayoutFault('catalogue-rollback-failed')
+                if refusal is not None:
+                    failure.add_note(f'admission refusal: {type(refusal).__name__}: {refusal}')
+                raise failure from exc
         self._current(armed)
 
-    def runtime_create(self, armed, project_id, catalogue) -> tuple:
+    def _settle_created_journal(self, path, *, check, on_failed_close):
+        key = os.fspath(path.absolute())
+        check()
+        conn = sqlite3.connect(path.absolute().as_uri() + '?mode=rw', uri=True)
+        try:
+            check()
+            _row(conn, 'SELECT name FROM sqlite_master LIMIT 1')
+            checkpoint = _row(conn, 'PRAGMA wal_checkpoint(TRUNCATE)')
+            if checkpoint is None or checkpoint[0] != 0:
+                raise LayoutFault('member-changed')
+        finally:
+            try:
+                conn.close()
+            except BaseException as close_error:
+                failure = LayoutFault('member-changed')
+                failure.add_note('settling close failed: ' + type(close_error).__name__)
+                try:
+                    on_failed_close(conn, close_error)
+                except BaseException as handoff_error:
+                    _UNOWNED_CLOSES.append((key, conn, close_error))
+                    failure.add_note('failed-close handoff raised: ' + type(handoff_error).__name__)
+                raise failure from close_error
+
+    def runtime_create(self, armed, project_id, catalogue, *,
+                       on_failed_close: Callable[[sqlite3.Connection, BaseException], None]) -> tuple:
         """Materialize an unheld creating route from the guard's root descriptor."""
         try:
             _canonical_id(project_id)
@@ -1605,6 +1643,9 @@ class IncumbentGuard:
             raise LayoutFault('member-unproved') from None
         self._runtime_create_admission(armed, project_id, catalogue)
         path = ledger_path(self._path, project_id)
+        key = os.fspath(path.absolute())
+        if any(retained == key for retained, _, _ in _UNOWNED_CLOSES):
+            raise LayoutFault('close-unresolved')
         with ExitStack() as stack:
             def opened(name, flags, directory, mode=0o600):
                 return stack.enter_context(closing(_DirectoryHandle(
@@ -1635,6 +1676,25 @@ class IncumbentGuard:
                     ledger = opened(path.name, os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK, selected)
                 info = os.fstat(ledger)
                 ledger_id = _owned_inode(info)
+                sidecars = False
+                for suffix in ('-journal', '-wal', '-shm'):
+                    try:
+                        sidecar = os.stat(path.name + suffix, dir_fd=selected, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    _owned_inode(sidecar)
+                    sidecars = True
+                if sidecars:
+                    before = self.runtime_members(armed, project_id, phase='connected')
+                    if (before[0], before[1], before[-1]) != (projects_id, selected_id, ledger_id):
+                        raise LayoutFault('member-changed')
+
+                    def check():
+                        if self.runtime_members(armed, project_id, phase='connected') != before:
+                            raise LayoutFault('member-changed')
+
+                    self._settle_created_journal(path, check=check, on_failed_close=on_failed_close)
+                    info = os.fstat(ledger)
                 members = self.runtime_members(armed, project_id, phase='initial')
                 if (members[0], members[1], members[-1]) != (projects_id, selected_id, ledger_id):
                     raise LayoutFault('member-changed')
