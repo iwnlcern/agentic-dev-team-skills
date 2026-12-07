@@ -73,7 +73,7 @@ SIGNATURE_STALLED = object()
 NOTE_VERSION = 1
 RING_SIZE = 64
 FOLLOW_OUTPUT_DEADLINE = 2.0
-DRAIN_DEADLINE = 5.0
+DRAIN_DEADLINE = 8.0
 PACE_LINES = int(os.environ.get("ADT_PACE_LINES") or 100)
 PACE_WINDOW = float(os.environ.get("ADT_PACE_WINDOW") or 10.0)
 POLL_INDEX = 1.0
@@ -154,6 +154,7 @@ def default_note() -> dict:
         "progress": {},
         "printed": {},
         "frame": None,
+        "stop_rearm": None,
         "client_identity": None,
         "daemon_identity": None,
         "updated": None,
@@ -510,9 +511,7 @@ STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)  # SIGINT stops as
 def _request_stop(signum, _frame) -> None:
     """Free the window and session locks so a successor can start during shutdown.
 
-    The loop acts on the stop at its next check; until then nothing more is delivered, because
-    `deliver_once` checks the stop under the state lock before each row and after each write (fold F1),
-    and a successor's leader record fences the old instance's frames.
+    The doorbell checks for a stop before claiming a new row and while writing its output.
     """
     _STOP_SIGNAL.append(signum)
     for lock in _STOP_RELEASE:
@@ -944,28 +943,8 @@ class Binding:
     source: str
 
 
-@dataclass
-class DeliverResult:
-    emitted: int = 0
-    aborted: str | None = None
-    halted: str | None = None
 
 
-def legacy_drain_binding(note: dict, environ, args) -> Binding | None:
-    """Only the temporary Codex Stop implementation uses the legacy INDEX binding."""
-    seat, root = environ.get("ADT_SEAT"), environ.get("ADT_RELAY_ROOT")
-    if seat and root:
-        return Binding(
-            seat,
-            root,
-            environ.get("ADT_RELAY_ANCHOR")
-            or (getattr(args, "anchor", None) if args else None),
-            int(note.get("binding_gen", 0)),
-            "env",
-        )
-    if seat or root:
-        set_reason(note, "override-incomplete")
-    return None
 
 
 def frame_identity(
@@ -1185,293 +1164,8 @@ def _remaining(end: float) -> float:
     return max(0.0, end - time.monotonic())
 
 
-def _bounded_update(store: NoteStore, fn, end: float, result: DeliverResult) -> bool:
-    try:
-        store.update(fn, timeout=_remaining(end))
-        return True
-    except LockTimeout:
-        result.aborted = "lock-timeout"
-        return False
 
 
-def deliver_once(
-    store: NoteStore,
-    sink,
-    binding: Binding | None,
-    snapshot: IndexSnapshot,
-    *,
-    end: float,
-    leader_instance: str,
-    owner: dict | None = None,
-    limit: int | None = None,
-    pacer: Pacer | None = None,
-    encode=None,
-    start_cursor: dict | None = None,
-    stop=None,
-) -> DeliverResult:
-    """Deliver addressed rows after the cursor; `stop`, when given, is checked under the state lock before each
-    row and after each write, so a stopping doorbell writes nothing more and never advances progress past a row
-    written after the stop request (fold v3-adapter-a-review-1 F1)."""
-    result = DeliverResult()
-    if binding is None:
-        return result
-    root_key, encode = binding.root, encode or (lambda b: b)
-    if snapshot.error in INDEX_UNAVAILABLE:
-        _bounded_update(
-            store,
-            lambda n: (n.update(phase="unavailable"), set_reason(n, snapshot.error, snapshot.detail)),
-            end,
-            result,
-        )
-        result.halted = result.halted or snapshot.error
-        return result
-    try:
-        with store.state_lock(_remaining(end)):
-            note = store.load()
-            frame = note.get("frame")
-            if frame and frame.get("identity", {}).get("leader") == leader_instance:
-                ident = frame["identity"]
-                if (ident.get("root"), ident.get("seat"), ident.get("binding_gen")) != (
-                    binding.root,
-                    canonical(binding.seat),
-                    binding.binding_gen,
-                ):
-                    raise TransportFailed(
-                        "frame-invalidated"
-                        # own partial stream, binding gone: abandon even with nothing
-                        # pending (R2)
-                    )
-            cursor = (
-                dict(start_cursor)
-                if start_cursor is not None
-                else dict(note["progress"].get(root_key) or SENTINEL)
-            )
-            observed = dict(
-                note["progress"].get(root_key) or SENTINEL
-                # the progress this scan is based on; a rebase may replace exactly this
-                # (final review FR2)
-            )
-    except LockTimeout:
-        result.aborted = "lock-timeout"
-        return result
-    start = start_position(snapshot, cursor, binding.anchor)
-    if locate(snapshot, cursor) is None:
-        if start is None:
-            _bounded_update(
-                store,
-                lambda n: (n.update(phase="unavailable"), set_reason(n, "anchor-not-found")),
-                end,
-                result,
-            )
-            result.halted = "anchor-not-found"
-            return result
-        cursor = {
-            "file": snapshot.rows[start].cells["file"],
-            "position": snapshot.rows[start].position,
-        }
-        try:
-            with store.state_lock(
-                _remaining(end)
-                # compare-and-update: a rebase never overwrites a newer binding's or
-                # another
-                # consumer's cursor (final review FR2)
-            ):
-                n = store.load()
-                live_seat = (
-                    canonical(n.get("seat"))
-                    if binding.source != "env"
-                    else canonical(binding.seat)
-                )
-                live_root = n.get("root") if binding.source != "env" else binding.root
-                frame = n.get("frame")
-                mine = (
-                    bool(frame)
-                    and frame.get("identity", {}).get("leader") == leader_instance
-                )
-                if (
-                    int(n.get("binding_gen", 0)) != binding.binding_gen
-                    or live_seat != canonical(binding.seat)
-                    or live_root != binding.root
-                ):
-                    if mine:
-                        raise TransportFailed("frame-invalidated")
-                    result.aborted = "binding-changed"
-                    return result
-                if dict(n["progress"].get(root_key) or SENTINEL) != observed:
-                    if mine:
-                        raise TransportFailed("frame-invalidated")
-                    result.aborted = "progress-moved"
-                    return result
-                n["progress"][root_key] = dict(cursor)
-                set_reason(n, "rebased")
-                store.save(n)
-        except LockTimeout:
-            result.aborted = "lock-timeout"
-            return result
-    for offset, row_ in enumerate(snapshot.rows[start + 1 :]):
-        if limit is not None and result.emitted >= limit:
-            return result
-        if time.monotonic() >= end:
-            result.aborted = "deadline"
-            return result
-        prev_file = (
-            snapshot.rows[start + offset].cells["file"] if start + offset >= 0 else None
-        )
-        addressed = names_seat(row_, binding.seat) and not is_own(row_, binding.seat)
-        if addressed and pacer is not None and not pacer.allow():
-            result.aborted = "paced"
-            return result
-        try:
-            lock = store.state_lock(_remaining(end))
-            lock.__enter__()
-        except LockTimeout:
-            result.aborted = "lock-timeout"
-            return result
-        try:
-            if stop is not None and stop():
-                result.aborted = "stopped"
-                return result
-            note = store.load()
-            frame = note.get("frame")
-            if (
-                frame
-                and frame.get("identity", {}).get("leader") != leader_instance
-                and frame_is_stale(frame)
-            ):
-                reclaim_frame(store, note, frame)
-                # dead owner: clear, save, then unlink; the row restarts at byte zero
-                # (R1, P5-R1)
-                frame = None
-            mine = (
-                bool(frame)
-                and frame.get("identity", {}).get("leader") == leader_instance
-            )
-            live_seat = (
-                canonical(note.get("seat"))
-                if binding.source != "env"
-                else canonical(binding.seat)
-            )
-            live_root = note.get("root") if binding.source != "env" else binding.root
-            if (
-                int(note.get("binding_gen", 0)) != binding.binding_gen
-                or live_seat != canonical(binding.seat)
-                or live_root != binding.root
-            ):
-                if mine:
-                    raise TransportFailed("frame-invalidated")
-                result.aborted = "binding-changed"
-                return result
-            cur = note["progress"].get(root_key) or SENTINEL
-            if (
-                cur.get("file") is not None
-                and int(cur.get("position", 0)) >= row_.position
-            ):
-                if mine:
-                    raise TransportFailed("frame-invalidated")
-                result.aborted = "progress-moved"
-                return result
-            if (cur.get("file") or None) != prev_file:
-                if mine:
-                    raise TransportFailed("frame-invalidated")
-                result.aborted = "snapshot-order"
-                return result
-            if addressed:
-                identity = frame_identity(
-                    binding, leader_instance, row_.cells["file"], owner
-                )
-                if frame and not mine:
-                    raise FrameBusy()
-                if mine and frame.get("identity") != identity:
-                    raise TransportFailed("frame-invalidated")
-                if TEST_CRASH_BEFORE_OUTPUT:
-                    os._exit(9)
-                if not write_frame(
-                    sink,
-                    note,
-                    identity,
-                    encode(row_to_line(row_, binding.root).encode("utf-8")),
-                    end,
-                ):
-                    note.update(phase="unavailable")
-                    set_reason(note, "output-stalled")
-                    store.save(note)
-                    result.aborted = "output-stalled"
-                    return result
-                if TEST_CRASH_AFTER_FLUSH or TEST_CRASH_AFTER_OUTPUT:
-                    os._exit(9)
-                if TEST_PAUSE_AFTER_FIRST_ROW and not _PAUSED:
-                    _PAUSED.append(True)
-                    held = time.monotonic() + TEST_PAUSE_AFTER_FIRST_ROW
-                    while time.monotonic() < held and not _STOP_SIGNAL:
-                        time.sleep(0.01)
-                if stop is not None and stop():
-                    result.aborted = "stopped"  # the host may have stopped reading: the successor offers it again
-                    return result
-                ring = note["printed"].setdefault(root_key, [])
-                ring.append(row_.cells["file"])
-                del ring[:-RING_SIZE]
-                result.emitted += 1
-                if pacer is not None:
-                    pacer.record()
-            elif frame and not mine:
-                raise FrameBusy()
-            note["progress"][root_key] = {
-                "file": row_.cells["file"],
-                "position": row_.position,
-            }
-            if note.get("reason") in ("output-stalled", "anchor-not-found"):
-                set_reason(note, None)  # `rebased` stays visible until the next binding
-            if not snapshot.error and note.get("reason") in INDEX_UNAVAILABLE:
-                set_reason(note, None)
-            note["phase"] = "following"
-            store.save(note)
-        except FrameBusy:
-            result.aborted = "frame-busy"
-            return result
-        finally:
-            lock.__exit__(None, None, None)
-    if snapshot.error:
-        _bounded_update(
-            store,
-            lambda n: (n.update(phase="unavailable"), set_reason(n, snapshot.error, snapshot.detail)),
-            end,
-            result,
-        )
-        result.halted = snapshot.error
-    if (
-        binding is not None and not result.aborted and not result.halted
-        # a completed scan, even with no candidate row, is healthy following (final
-        # review
-        # FR1)
-    ):
-        try:
-            with store.state_lock(_remaining(end)):
-                n = store.load()
-                live_seat = (
-                    canonical(n.get("seat"))
-                    if binding.source != "env"
-                    else canonical(binding.seat)
-                )
-                live_root = n.get("root") if binding.source != "env" else binding.root
-                frame = n.get("frame")
-                foreign = (
-                    bool(frame)
-                    and frame.get("identity", {}).get("leader") != leader_instance
-                )
-                if (
-                    int(n.get("binding_gen", 0)) == binding.binding_gen
-                    and live_seat == canonical(binding.seat)
-                    and live_root == binding.root
-                    and not foreign
-                    and (n.get("phase") != "following" or n.get("reason") in INDEX_UNAVAILABLE)
-                ):
-                    n["phase"] = "following"
-                    if n.get("reason") in INDEX_UNAVAILABLE:
-                        set_reason(n, None)
-                    store.save(n)
-        except LockTimeout:
-            result.aborted = "lock-timeout"
-    return result
 
 
 def index_signature(path: Path):
@@ -1878,6 +1572,7 @@ def _follow(args, session: str) -> int:
                 "host": host if host in ("claude-code", "codex") else n.get("host"),
                 "phase": "waiting-for-binding",
                 "frame": None,
+                "stop_rearm": None,
             }),
         )
     )  # a new leader's stream starts at byte zero
@@ -2017,97 +1712,142 @@ def emit_json(doc: dict) -> int:
     return 0
 
 
-def stop_document(line: bytes) -> bytes:
-    text = line.decode("utf-8").rstrip("\n")
-    return json.dumps(
-        {
-            "decision": "block",
-            "reason": "Relay arrival delivered by relay-monitor; read the f"
-            "ile before acting:\n" + text,
-        }
-    ).encode("utf-8")
+def _stop_output(sink, lines, end):
+    doc = {"decision": "block", "reason": "\n".join(lines)} if lines else {}
+    data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+    offset = 0
+    while offset < len(data):
+        remaining = _remaining(end)
+        if remaining <= 0:
+            return False
+        written = sink.write(data[offset:])
+        if not written:
+            sink.wait_writable(remaining)
+        offset += written
+    sink.flush()
+    return True
+
+
+def _window_has_doorbell(key, end):
+    with root_budget(cap=min(end, time.monotonic() + 0.1)):
+        observed = bounded_root_call(lambda: WindowLock(key).holder())
+    if observed.kind != "ok":
+        return True  # Uncertainty must not ask for a second doorbell.
+    stamp = observed.value
+    if stamp is None:
+        return False
+    # A writer partway through stamping still owns the lock; do not ask for a second.
+    return stamp.get("pid") is None or process_liveness(stamp, min(0.1, _remaining(end))) != PROC_DEAD
+
+
+def _emit_stop(store, record, args, lines, end):
+    sink = FdSink(sys.stdout.fileno())
+    marker = [record.session_id, record.generation]
+    try:
+        with store.state_lock(timeout=min(WRITE_BUDGET, _remaining(end))):
+            note = store.load()
+            if _window_has_doorbell(record.window_key, end):
+                if note.get("stop_rearm") is not None:
+                    note["stop_rearm"] = None
+                    store.save(note)
+            elif note.get("stop_rearm") != marker:
+                plugin_root = (getattr(args, "plugin_root", None) or os.environ.get("PLUGIN_ROOT")
+                               or str(Path(__file__).resolve().parents[2]))
+                output = [*lines, arming_text(plugin_root, store.session, "resume")]
+                if not _stop_output(sink, output, min(end, time.monotonic() + 1.0)):
+                    return False
+                note["stop_rearm"] = marker
+                store.save(note)
+                return True
+    except LockTimeout:
+        pass
+    return _stop_output(sink, lines, end)
 
 
 def drain(args) -> int:
-    end = time.monotonic() + float(
-        getattr(args, "deadline", DRAIN_DEADLINE)
-    )  # one absolute deadline for everything below (P2b)
+    end = time.monotonic() + min(DRAIN_DEADLINE, float(getattr(args, "deadline", DRAIN_DEADLINE)))
     payload = read_payload()
-    if decide_host(args, payload, os.environ) != "codex":
+    if (decide_host(args, payload, os.environ) != "codex"
+            or os.environ.get("ADT_CODEX_FORK") == "0"):
         return emit_json({})
     session = resolve_session(args, payload)
-    if not valid_session_id(session):
+    if not valid_session_id(session) or _remaining(end) <= 0:
         return emit_json({})
+    window_key = follow_window("codex", session).key
+    home = Path.home()
     store = NoteStore(session)
-    note = store.load()
-    binding = legacy_drain_binding(note, os.environ, args)
-    now = time.monotonic()
-    if binding is None or now >= end:
-        return emit_json({})
-    cap = now + min(ROOT_BUDGET, (end - now) / 2)
-    with root_budget(cap=cap):
-        snap = read_index(Path(binding.root) / "INDEX.md")
-        if time.monotonic() >= end:
-            return emit_json({})
-        sink = FdSink(sys.stdout.fileno())
-        me = stream_owner(store, end)
-        if me is None:
-            return emit_json({})
-        try:
-            return _drain_locked(store, sink, binding, snap, end, me)
-        finally:
-            me["_lock"].release(unlink=me.get("cleared", True))
+    api = _session_api()
+    client = None
+    output_started = False
+    record = None
 
+    def emit(lines):
+        nonlocal output_started
+        output_started = True  # never append another JSON object after output starts
+        return _emit_stop(store, record, args, lines, end)
 
-def _drain_locked(
-    store: NoteStore, sink, binding: Binding, snap: IndexSnapshot, end: float, me: dict
-) -> int:
     try:
-        result = deliver_once(
-            store,
-            sink,
-            binding,
-            snap,
-            end=end,
-            leader_instance=me["instance"],
-            owner=me,
-            limit=1,
-            encode=stop_document,
-        )
-    except TransportFailed:
-        me["cleared"] = False
-        return 1
-    if result.emitted == 1:
+        with root_budget(cap=min(end - 1.0, time.monotonic() + ROOT_BUDGET)):
+            target = bounded_root_call(lambda: resolve_binding(window_key, "codex", home=home, session=session))
+            if target.kind != "ok" or target.value is None:
+                return emit_json({})
+            record = target.value
+            selected = bounded_root_call(lambda: (api.read_ready_file(record.ready_path), api.read_key_file(record.key_path)))
+        if selected.kind != "ok":
+            return int(not emit([]))
+        ready, key = selected.value
+        deadline = min(time.monotonic() + 5.0, end - 1.0)
+        if deadline <= time.monotonic():
+            return emit_json({})
+        client = api.ApiClient.open(ready, deadline=deadline)
+        resumed = client.call("session.resume", {
+            "session_id": record.session_id, "key_id": key.key_id, "key_secret": key.key_secret,
+        }, deadline=deadline)
+        if isinstance(resumed, api.ApiErrorValue):
+            if resumed.cause.get("kind") == "runtime_not_ready":
+                return int(not emit([]))
+            return emit_json({})
+        if (str(resumed["generation"]) != str(record.generation) or resumed["session_id"] != record.session_id
+                or resumed["seat_id"] != record.seat_id or resumed["project_id"] != record.project_id):
+            return emit_json({})
+        holder = uuid.uuid4().hex
+        page = client.call("delivery.list", {"claim": "true", "holder_kind": "drain", "holder_id": holder},
+                           deadline=deadline)
+        if isinstance(page, api.ApiErrorValue):
+            if page.cause.get("kind") == "runtime_not_ready":
+                return int(not emit([]))
+            return emit_json({})
+        from delivery_lines import arrival_line
+        from pending_ends import drain_share
+
+        rows = page["rows"]
+        if not emit([arrival_line(row) for row in rows]):
+            return 1
+        for row in rows:
+            if _remaining(end) <= 0:
+                break
+            # The one Stop document is fully written before any claimed row is acknowledged.
+            client.call("delivery.acknowledge", {"relay_id": row["relay_id"], "holder_id": holder},
+                        deadline=min(time.monotonic() + 5.0, end))
+        share = min(2.0, _remaining(end) - 1.0)
+        if share > 0:
+            drain_share(ready_path=ready.path, home=home, share_s=share, clock=time,
+                        open_record=lambda *, deadline: api.ApiClient.open(ready, deadline=deadline))
         return 0
-    if result.aborted == "output-stalled":
-        if TEST_PAUSE_BEFORE_CLEANUP:
-            pause_until = time.monotonic() + 10.0
-            while (
-                not os.path.exists(TEST_PAUSE_BEFORE_CLEANUP)
-                and time.monotonic() < pause_until
-            ):
-                time.sleep(0.01)
-
-        def clear_own(n):
-            if (
-                n.get("frame")
-                and n["frame"].get("identity", {}).get("leader") == me["instance"]
-            ):
-                n["frame"] = None
-                set_reason(n, None)
-
-        try:
-            store.update(
-                clear_own, timeout=_remaining(end)
-            )  # only the remaining original budget (R3)
-        except LockTimeout:
-            me["cleared"] = (
-                # the frame and its owner-lock file stay; the flock dies with this
-                # process, so the next consumer finds `dead` (P4-R1)
-                False
-            )
-        return 1  # a partial Stop document is abandoned; nothing more is written
-    return emit_json({})
+    except api.EndpointUnavailable:
+        if not output_started and record is not None:
+            try:
+                return int(not emit([]))
+            except OSError:
+                return 1
+        return 0 if output_started else emit_json({})
+    except api.LocalRefusal:
+        return 0 if output_started else emit_json({})
+    except OSError:
+        return 1 if output_started else emit_json({})
+    finally:
+        if client is not None:
+            client.close()
 
 
 MODES["drain"] = drain
@@ -2627,11 +2367,10 @@ def session_start(args) -> int:
                     lines.append("not connected — run adt connect --key " + shlex.quote(record.key_path))
                     lines.append("If `monitor` is absent from your advertised tool surface, run `adt connect` "
                                  "with `--without-monitor-tool`.")
-            lines.append(
-                FALLBACK_OVERRIDE_TEXT
-                if override
-                else arming_text(plugin_root, session, source_label(source))
-            )
+            if override:
+                lines.append(FALLBACK_OVERRIDE_TEXT)
+            elif not _window_has_doorbell(follow_window(host, session).key, end):
+                lines.append(arming_text(plugin_root, session, source_label(source)))
         else:
             note_update(lambda n: n.update({"host": "claude-code"}))
         return emit_json(

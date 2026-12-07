@@ -175,10 +175,12 @@ If a host cannot start a monitor, use the operator's hand-off pointer to read th
 
 The note under `${TMPDIR:-/tmp}/adt-relay-monitor/<session>.json` records follower readiness and diagnostics.
 The follower uses a separate lifetime window lock and the service's delivery state, rather than an INDEX cursor in the note.
-Until Task 8, the legacy Codex Stop path reads the local INDEX only when both `ADT_SEAT` and `ADT_RELAY_ROOT` are set (optional `ADT_RELAY_ANCHOR`).
-Without both variables, a Codex session gets no Stop drain.
+At turn end, Codex Stop resumes the connected window from its private record, claims addressed relays from the service, and acknowledges them only after writing the Stop output.
+Stop never reads INDEX or uses `ADT_SEAT`, `ADT_RELAY_ROOT`, or `ADT_RELAY_ANCHOR` to choose a seat.
+On the fork, a connected window without a doorbell gets a conditional re-arm instruction once per absence episode.
+Set `ADT_CODEX_FORK=0` for a stock host to suppress the Stop output.
 Operator scan independently reads the requested local INDEX for operator notifications.
-Neither INDEX path can connect a window.
+It cannot connect a window.
 
 ```text
 relay-monitor: <word>[: <reason>] seat=<s|-> root=- cursor=<legacy-cursor|-> binding=<window|none> window=<key|-> doorbell=<kit>@<sha> client=<id> daemon=<id>[ engine=no-answer] updated=<stamp> pending-ends=<n|-> credential-failed=<n|->[ delivery-retry=<reason>][ identity=mismatch]

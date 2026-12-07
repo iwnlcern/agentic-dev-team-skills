@@ -1167,31 +1167,6 @@ class DeliveryTests(TmpEnv):
         self.store = self.rm.NoteStore("sess")
         self.inst = "leader-1"
 
-    def test_stop_requested_before_delivery_writes_nothing(self):
-        # fold F1: the stop is checked under the state lock before each row
-        self.bind()
-        write_index(self.index, "".join(row(k, to="b.implementer") for k in range(1, 4)))
-        sink = self.rm.ByteSink()
-        result, _ = self.deliver(sink=sink, stop=lambda: True)
-        self.assertEqual((bytes(sink.buf), result.aborted), (b"", "stopped"))
-        self.assertIsNone(self.store.load()["progress"][str(self.root)]["file"])
-
-    def test_stop_during_a_write_leaves_that_row_for_the_successor(self):
-        # fold F1: a row written after the stop request does not advance progress, so it is offered again
-        self.bind()
-        write_index(self.index, "".join(row(k, to="b.implementer") for k in range(1, 4)))
-        stopped = []
-
-        class StoppingSink(self.rm.ByteSink):
-            def write(inner, data):
-                stopped.append(True)
-                return super().write(data)
-
-        sink = StoppingSink()
-        result, _ = self.deliver(sink=sink, stop=lambda: bool(stopped))
-        self.assertEqual([json.loads(l)["file"] for l in bytes(sink.buf).splitlines()], ["lane/r1.md"])
-        self.assertEqual(result.aborted, "stopped")
-        self.assertIsNone(self.store.load()["progress"][str(self.root)]["file"])
 
     def bind(self, anchor=None):
         cur = dict(self.rm.SENTINEL) if anchor is None else anchor
@@ -1215,411 +1190,6 @@ class DeliveryTests(TmpEnv):
 
         self.store.update(fn)
 
-    def deliver(self, sink=None, deadline=ROOMY_DEADLINE_S, snap=None, **kw):
-        sink = sink if sink is not None else self.rm.ByteSink()
-        binding = kw.pop("binding", None) or seeded_index_binding(self.rm, self.store.load())
-        snap = snap or self.rm.read_index(self.index)
-        return self.rm.deliver_once(
-            self.store,
-            sink,
-            binding,
-            snap,
-            end=time.monotonic() + deadline,
-            leader_instance=self.inst,
-            **kw,
-        ), sink
-
-    def files(self, sink):
-        return [
-            json.loads(line)["file"] for line in bytes(sink.buf).decode().splitlines()
-        ]
-
-    def test_stop_binding_requires_a_complete_environment_pair(self):
-        self.bind()
-        with mock.patch.dict(
-            os.environ, stop_environment("/other", seat="z.planner", anchor="lane/r1.md")
-        ):
-            b = self.rm.legacy_drain_binding(self.store.load(), os.environ, None)
-            self.assertEqual((b.seat, b.root, b.source, b.anchor),
-                             ("z.planner", "/other", "env", "lane/r1.md"))
-        with mock.patch.dict(os.environ, {"ADT_SEAT": "z.planner"}):
-            note = self.store.load()
-            b = self.rm.legacy_drain_binding(note, os.environ, None)
-            self.assertIsNone(b)
-            self.assertEqual(note["reason"], "override-incomplete")
-
-    def test_cc_only_counts_hold_with_slow_saves(self):
-        original_write = self.rm.NoteStore._write
-
-        def slow_write(store, note):
-            time.sleep(0.02)
-            return original_write(store, note)
-
-        with mock.patch.object(self.rm.NoteStore, "_write", slow_write):
-            self.bind()
-            write_index(self.index, "".join(row(i, cc="b.implementer") for i in range(1, 66)))
-            result, _ = self.deliver()
-            self.assertEqual(result.emitted, 65)
-            result, _ = self.deliver()
-            self.assertEqual(result.emitted, 0)
-            write_index(self.index, "".join(row(i, cc="b.implementer") for i in range(1, 130)))
-            result, sink = self.deliver()
-            self.assertEqual(result.emitted, 64)
-            self.assertEqual(self.files(sink), [f"lane/r{i}.md" for i in range(66, 130)])
-
-    def test_past_deadline_delivers_nothing_and_says_deadline(self):
-        self.bind()
-        write_index(self.index, "".join(row(i, to="b.implementer") for i in range(1, 4)))
-        result, sink = self.deliver(deadline=-1.0)
-        self.assertEqual((result.emitted, result.aborted), (0, "deadline"))
-        self.assertEqual(bytes(sink.buf), b"")
-        note = self.store.load()
-        self.assertIsNone(note["frame"])
-        self.assertEqual(note["progress"][str(self.root)], self.rm.SENTINEL)
-
-    def test_cc_only_65_then_129_once_across_rereads_restart_and_status_only(self):
-        self.bind()
-        write_index(
-            self.index, "".join(row(i, cc="b.implementer") for i in range(1, 66))
-        )
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 65)
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 0)
-        write_index(
-            self.index, "".join(row(i, cc="b.implementer") for i in range(1, 130))
-        )
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 64)
-        self.assertEqual(self.files(s), [f"lane/r{i}.md" for i in range(66, 130)])
-        self.rm = load_script()
-        self.store = self.rm.NoteStore("sess")  # restart: fresh module, same note
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 0)
-        write_index(
-            self.index,
-            "".join(
-                row(i, cc="b.implementer", status=("superseded" if i == 3 else "—"))
-                for i in range(1, 130)
-            ),
-        )
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 0)
-
-    def test_pending_row_survives_binding_refresh(self):
-        self.bind()
-        write_index(
-            self.index,
-            row(1, to="b.implementer") + row(2, frm="b.implementer", to="a.planner"),
-        )
-        self.store.update(
-            lambda n: n.update({"anchor": "lane/r2.md", "binding_gen": 2})
-        )
-        r, s = self.deliver()
-        self.assertEqual(self.files(s), ["lane/r1.md"])
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r2.md"
-        )
-
-    def test_two_consumers_same_snapshot_emit_once_with_barriers(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        snap = self.rm.read_index(self.index)
-        binding = seeded_index_binding(self.rm, self.store.load())
-        first_sink, second_sink, results = GateSink(), self.rm.ByteSink(), {}
-        second_store = self.rm.NoteStore("sess")
-        attempt = threading.Event()
-        second_store.observer = lambda ev: attempt.set()
-        t1 = threading.Thread(
-            target=lambda: results.update(
-                first=self.rm.deliver_once(
-                    self.store,
-                    first_sink,
-                    binding,
-                    snap,
-                    end=time.monotonic() + ROOMY_DEADLINE_S,
-                    leader_instance=self.inst,
-                )
-            )
-        )
-        t2 = threading.Thread(
-            target=lambda: results.update(
-                second=self.rm.deliver_once(
-                    second_store,
-                    second_sink,
-                    binding,
-                    snap,
-                    end=time.monotonic() + ROOMY_DEADLINE_S,
-                    leader_instance=self.inst,
-                    start_cursor=dict(self.rm.SENTINEL),
-                )
-            )
-        )
-        self.addCleanup(
-            lambda: (
-                first_sink.release.set(),
-                [t.join(5) for t in (t1, t2) if t.ident is not None],
-            )
-        )  # join only threads that started
-        t1.start()
-        self.assertTrue(
-            first_sink.entered.wait(5.0)
-        )  # first is inside its locked write
-        t2.start()
-        self.assertTrue(attempt.wait(5.0))
-        time.sleep(0.05)  # second has begun its lock attempt and is blocked
-        first_sink.release.set()
-        t1.join(5)
-        t2.join(5)
-        self.assertEqual((results["first"].emitted, results["second"].emitted), (1, 0))
-        self.assertEqual(results["second"].aborted, "progress-moved")
-
-    def test_captured_binding_is_validated_not_fresh_note(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        snap = self.rm.read_index(self.index)
-        binding = seeded_index_binding(self.rm, self.store.load())
-        self.store.update(
-            lambda n: n.update({"seat": "z.planner"})
-        )  # same root, seat switched, gen unchanged
-        r = self.rm.deliver_once(
-            self.store,
-            self.rm.ByteSink(),
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance=self.inst,
-        )
-        self.assertEqual((r.emitted, r.aborted), (0, "binding-changed"))
-
-    def rebase_setup(self, seat="b.implementer"):
-        """
-        Seat a binding with a cursor the index no longer holds; the next scan must
-        rebase on anchor r1.
-        """
-        self.bind(anchor={"file": "lane/r1.md", "position": 1})
-        write_index(
-            self.index, "".join(row(i, to="b.implementer") for i in range(1, 4))
-        )
-        self.store.update(
-            lambda n: (
-                n.update({"seat": seat}),
-                n["progress"].__setitem__(
-                    str(self.root), {"file": "lane/gone.md", "position": 9}
-                ),
-            )
-        )
-        return seeded_index_binding(self.rm, self.store.load())
-
-    def interleave_before_lock(self, nth, action):
-        """
-        Run action just before the nth state-lock acquisition of this test's store.
-        """
-        real, calls = self.rm.NoteStore.state_lock, {"n": 0}
-
-        def hooked(store, *a, **kw):
-            calls["n"] += 1
-            if calls["n"] == nth:
-                action()
-            return real(store, *a, **kw)
-
-        patcher = mock.patch.object(self.rm.NoteStore, "state_lock", hooked)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return patcher
-
-    def test_rebase_is_compare_and_update_against_a_newer_binding(
-        self,
-    ):  # final review FR2
-        binding = self.rebase_setup(seat="a.planner")
-
-        def bind_b():  # seat b binds at r3 between the stale read and the rebase lock
-            self.store.update(
-                lambda n: (
-                    n.update({"seat": "b.implementer", "binding_gen": 2}),
-                    n["progress"].__setitem__(
-                        str(self.root), {"file": "lane/r3.md", "position": 3}
-                    ),
-                )
-            )
-
-        patcher = self.interleave_before_lock(2, bind_b)
-        r, _ = self.deliver(binding=binding)
-        self.assertEqual((r.emitted, r.aborted), (0, "binding-changed"))
-        n = self.store.load()
-        self.assertEqual(
-            n["progress"][str(self.root)], {"file": "lane/r3.md", "position": 3}
-        )
-        self.assertNotEqual(n.get("reason"), "rebased")
-        patcher.stop()
-        r2, sink = self.deliver(binding=seeded_index_binding(self.rm, n))
-        self.assertEqual((r2.emitted, r2.aborted), (0, None))
-        self.assertEqual(
-            self.files(sink), []
-        )  # no addressed b row precedes b's floor r3
-
-    def test_rebase_is_compare_and_update_against_competing_progress(
-        self,
-    ):  # final review FR2
-        binding = self.rebase_setup()
-        self.interleave_before_lock(
-            2,
-            lambda: self.store.update(
-                lambda n: n["progress"].__setitem__(
-                    str(self.root), {"file": "lane/r2.md", "position": 2}
-                )
-            ),
-        )  # another consumer moved progress
-        r, _ = self.deliver(binding=binding)
-        self.assertEqual((r.emitted, r.aborted), (0, "progress-moved"))
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)],
-            {"file": "lane/r2.md", "position": 2},
-        )
-
-    def test_ordinary_rebase_still_recovers_on_the_anchor(self):  # FR2 control
-        binding = self.rebase_setup()
-        r, sink = self.deliver(binding=binding)
-        self.assertEqual((r.emitted, r.aborted), (2, None))
-        self.assertEqual(self.files(sink), ["lane/r2.md", "lane/r3.md"])
-        n = self.store.load()
-        self.assertEqual(n["progress"][str(self.root)]["file"], "lane/r3.md")
-        self.assertEqual(n["reason"], "rebased")
-
-    def test_prefix_stall_then_resume_yields_one_framed_line(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        sink = StallingSink(accept_first=7)
-        r, _ = self.deliver(sink=sink)
-        self.assertEqual((r.emitted, r.aborted), (0, "output-stalled"))
-        note = self.store.load()
-        self.assertEqual(note["frame"]["accepted"], 7)
-        self.assertEqual(note["frame"]["identity"]["leader"], self.inst)
-        self.assertEqual(note["progress"][str(self.root)], self.rm.SENTINEL)
-        sink.released = True
-        r, _ = self.deliver(sink=sink)
-        self.assertEqual(r.emitted, 1)
-        lines = bytes(sink.buf).decode().split("\n")
-        self.assertEqual(json.loads(lines[0])["file"], "lane/r1.md")
-        self.assertEqual(lines[1], "")
-        self.assertIsNone(self.store.load()["frame"])
-
-    def test_partial_frame_invalidated_by_drain_or_bind_abandons(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-        sink = StallingSink(accept_first=5)
-        self.deliver(sink=sink)
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/r1.md", "position": 1}
-            )
-        )  # drain committed r1 meanwhile
-        sink.released = True
-        with self.assertRaises(self.rm.TransportFailed):
-            self.deliver(sink=sink)
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        sink = StallingSink(accept_first=5)
-        self.deliver(sink=sink)
-        self.store.update(
-            lambda n: n.update({"root": "/elsewhere", "binding_gen": 9})
-        )  # bind switched root
-        sink.released = True
-        with self.assertRaises(self.rm.TransportFailed):
-            binding = self.rm.Binding("b.implementer", "/elsewhere", None, 9, "hook")
-            self.rm.deliver_once(
-                self.store,
-                sink,
-                binding,
-                self.rm.read_index(self.index),
-                end=time.monotonic() + ROOMY_DEADLINE_S,
-                leader_instance=self.inst,
-            )
-
-    def test_foreign_frame_alive_dead_unknown(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-
-        def plant(lock, leader="drain-other"):
-            return self.store.update(
-                lambda n: n.__setitem__(
-                    "frame",
-                    {
-                        "identity": {
-                            "root": str(self.root),
-                            "seat": "b.implementer",
-                            "binding_gen": 1,
-                            "leader": leader,
-                            "file": "lane/r1.md",
-                            "owner": {"lock": str(lock)},
-                        },
-                        "data": "00",
-                        "accepted": 1,
-                    },
-                )
-            )
-
-        live = self.store.owner_lock_path("drain-live")
-        holder = hold_owner_lock(self, live)  # alive: a child holds the flock
-        plant(live)
-        with mock.patch.object(
-            self.rm.subprocess, "run", side_effect=AssertionError("external probe")
-        ):
-            t0 = time.monotonic()
-            r, s = self.deliver()
-            probe = time.monotonic() - t0
-        self.assertEqual((r.emitted, r.aborted), (0, "frame-busy"))
-        self.assertLess(probe, 0.5)
-        self.assertEqual(bytes(s.buf), b"")
-        with self.rm.NoteStore("sess").state_lock(timeout=0.1):
-            pass  # the state lock is free immediately after the probe
-        holder.kill()
-        holder.wait()  # dead: the flock is released by the kernel
-        r, s = self.deliver()
-        self.assertEqual((r.emitted, r.aborted), (1, None))
-        self.assertIsNone(self.store.load()["frame"])
-        self.assertFalse(live.exists())
-        self.assertEqual(
-            json.loads(bytes(s.buf))["file"], "lane/r1.md"
-        )  # reclaimed: the full row from byte zero
-        self.bind()
-        unheld = self.store.owner_lock_path("drain-unheld")
-        unheld.touch()
-        plant(unheld)
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 1)
-        self.assertFalse(unheld.exists())  # dead: a file nobody holds
-        self.bind()
-        plant(self.store.owner_lock_path("drain-missing"))  # unknown: no such file
-        r, s = self.deliver()
-        self.assertEqual(r.aborted, "frame-busy")
-        self.assertIsNotNone(self.store.load()["frame"])
-        directory = self.store.owner_lock_path("drain-dir")
-        directory.mkdir()
-        plant(directory)  # unknown: unreadable path
-        r, s = self.deliver()
-        self.assertEqual(r.aborted, "frame-busy")
-        self.assertIsNotNone(self.store.load()["frame"])
-        self.store.update(
-            lambda n: n.__setitem__(
-                "frame",
-                {
-                    "identity": {
-                        "root": str(self.root),
-                        "seat": "b.implementer",
-                        "binding_gen": 1,
-                        "leader": "other-follower",
-                        "file": "lane/r1.md",
-                    },
-                    "data": "00",
-                    "accepted": 1,
-                },
-            )
-        )
-        r, s = self.deliver()
-        self.assertEqual(
-            r.aborted, "frame-busy"
-        )  # a follower frame without an owner is never stale; a new leader clears it
 
     def plant_owner_frame(self, lock, leader="drain-other"):
         frame = {
@@ -1677,11 +1247,12 @@ class DeliveryTests(TmpEnv):
             side_effect=OSError("simulated crash before the durable clear"),
         ):
             with self.assertRaises(OSError):
-                self.deliver()
+                with self.store.state_lock():
+                    self.rm.reclaim_frame(self.store, self.store.load(), frame)
         self.assertEqual(self.store.load()["frame"], frame)
         self.assertTrue(unheld.exists())  # detection consumed nothing
-        r, s = self.deliver()
-        self.assertEqual(r.emitted, 1)
+        with self.store.state_lock():
+            self.rm.reclaim_frame(self.store, self.store.load(), frame)
         self.assertIsNone(self.store.load()["frame"])
         self.assertFalse(unheld.exists())  # the next invocation reclaims
 
@@ -1742,147 +1313,6 @@ class DeliveryTests(TmpEnv):
         self.assertFalse(orphan.exists())
         self.assertTrue(live.exists())
         self.assertIsNotNone(self.store.load()["frame"])
-
-    def test_write_error_raises_transport_failed_and_commits_nothing(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-
-        class Dead:
-            def write(self, d):
-                raise BrokenPipeError()
-
-            def wait_writable(self, t):
-                return True
-
-            def flush(self):
-                pass
-
-        with self.assertRaises(self.rm.TransportFailed):
-            self.deliver(sink=Dead())
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-
-    def test_slow_positive_writes_respect_deadline_and_lock_is_bounded(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-
-        class Trickle:
-            def __init__(self):
-                self.buf = bytearray()
-
-            def write(self, d):
-                time.sleep(0.05)
-                self.buf += d[:1]
-                return 1
-
-            def wait_writable(self, t):
-                return True
-
-            def flush(self):
-                pass
-
-        t0 = time.monotonic()
-        r, _ = self.deliver(sink=Trickle(), deadline=0.2)
-        self.assertEqual(r.aborted, "output-stalled")
-        self.assertLess(time.monotonic() - t0, 1.0)
-        other = self.rm.NoteStore("sess")
-        with other.state_lock():
-            t0 = time.monotonic()
-            r, _ = self.deliver(deadline=0.2)
-            self.assertEqual(r.aborted, "lock-timeout")
-            self.assertLess(time.monotonic() - t0, 1.0)
-            self.index.unlink()
-            t0 = time.monotonic()
-            r, _ = self.deliver(deadline=0.2)
-            self.assertIn(r.aborted, ("lock-timeout",))
-            self.assertLess(
-                time.monotonic() - t0, 1.0
-            )  # error-state update is bounded too
-        write_index(self.index, row(1, to="b.implementer"))
-
-        class ZeroOnce:
-            def __init__(self):
-                self.buf = bytearray()
-                self.calls = 0
-
-            def write(self, d):
-                self.calls += 1
-                return 0 if self.calls == 1 else (self.buf.extend(d) or len(d))
-
-            def wait_writable(self, t):
-                return True
-
-            def flush(self):
-                pass
-
-        t0 = time.monotonic()
-        r, _ = self.deliver(sink=ZeroOnce())
-        self.assertEqual(r.aborted, "output-stalled")
-        self.assertLess(
-            time.monotonic() - t0, 0.5
-        )  # zero progress returns at once: no waiting under the lock
-
-    def test_pacing_is_per_row_and_leaves_rows_pending(self):
-        self.bind()
-        write_index(
-            self.index, "".join(row(i, to="b.implementer") for i in range(1, 13))
-        )
-        pacer = self.rm.Pacer(5, 60.0)
-        r, s = self.deliver(pacer=pacer)
-        self.assertEqual((r.emitted, r.aborted), (5, "paced"))
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r5.md"
-        )
-        r, s = self.deliver(pacer=self.rm.Pacer(100, 60.0))
-        self.assertEqual(r.emitted, 7)
-
-    def test_rebase_when_progress_row_absent_and_anchor_present(self):
-        write_index(
-            self.index, "".join(row(i, to="b.implementer") for i in range(1, 4))
-        )
-        self.bind(anchor={"file": "lane/r1.md", "position": 1})
-        self.store.update(
-            lambda n: n["progress"].__setitem__(
-                str(self.root), {"file": "lane/gone.md", "position": 2}
-            )
-        )
-        r, s = self.deliver()
-        self.assertEqual(self.files(s), ["lane/r2.md", "lane/r3.md"])
-        self.assertEqual(self.store.load()["reason"], "rebased")
-
-    def test_header_only_index_then_first_row_is_delivered(self):
-        self.bind()
-        self.index.write_text(HEADER)
-        r, _ = self.deliver()
-        self.assertEqual(r.emitted, 0)
-        write_index(self.index, row(1, to="b.implementer"))
-        r, s = self.deliver()
-        self.assertEqual(self.files(s), ["lane/r1.md"])
-
-    def test_completed_empty_scan_establishes_following(
-        self,
-    ):  # final review FR1, in-process half
-        self.bind(anchor={"file": "lane/r1.md", "position": 1})
-        write_index(self.index, row(1, to="b.implementer"))
-        self.store.update(lambda n: n.update({"phase": "waiting-for-binding"}))
-        r, sink = self.deliver()
-        self.assertEqual((r.emitted, r.aborted, r.halted), (0, None, None))
-        self.assertEqual(self.store.load()["phase"], "following")
-        self.store.update(
-            lambda n: n.update(
-                {"phase": "waiting-for-binding", "binding_degraded": "x"}
-            )
-        )
-        self.deliver()
-        self.assertEqual(
-            self.store.load()["phase"], "following"
-        )  # legacy observation does not block recovery
-        self.store.update(lambda n: n.update({"binding_degraded": None}))
-        self.index.unlink()
-        r, _ = self.deliver()
-        self.assertEqual(r.halted, "index-missing")
-        self.assertEqual(self.store.load()["phase"], "unavailable")
 
 
 class FollowProcessMixin:
@@ -3599,214 +3029,220 @@ class HookCompatibilityTests(TmpEnv):
                 self.assertFalse(self.store.path.exists())
 
 
-
 class DrainTests(TmpEnv):
 
-    def test_drain_cap_is_computed_once(self):
-        for expired in (False, True):
-            with self.subTest(expired=expired):
-                FifoCallersTests._child(self, f"""
-expired={expired!r}
-index.write_text(header+one)
-store=m.NoteStore('fifo');store.path.unlink(missing_ok=True)
-store.update(lambda n:n.update(seat='b.implementer',root=str(root),anchor='lane/r1.md',binding_source='hook'))
-sys.stdin=io.StringIO(json.dumps(dict(session_id='fifo')))
-clock=time.monotonic;times=[];ends=[];documents=[];reads=[];old_read=m.read_index
-m.emit_json=lambda doc:documents.append(doc) or 0
-m.stream_owner=lambda store,end:ends.append(end)
-def tick():
-    value=clock();times.append(value);return value
-def read(path):
-    budget=m.current_budget();reads.append((clock(),budget.cap if budget else None))
-    return old_read(path)
-m.read_index=read
-with mock.patch.object(m.time,'monotonic',tick),mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',stalled_read):
-    with mock.patch.dict(os.environ, dict(ADT_SEAT='b.implementer', ADT_RELAY_ROOT=str(root))):
-        start=clock();rc=m.drain(args(deadline=-1.0 if expired else 1.0));elapsed=clock()-start
-t.assertEqual(rc,0);t.assertEqual(documents,[{{}}])
-if expired:
-    t.assertEqual(reads,[]);t.assertFalse(entered.is_set());t.assertEqual(ends,[])
-else:
-    t.assertTrue(entered.is_set());t.assertLess(elapsed,.75)
-    t.assertEqual(len(reads),1);t.assertEqual(len(ends),1)
-    t.assertAlmostEqual(ends[0],times[0]+1.0,places=6)
-    t.assertIsNotNone(reads[0][1]);t.assertLessEqual(reads[0][1],reads[0][0]+.5)
-    t.assertGreater(reads[0][1],times[0]+.45)
-""")
+    def test_stop_drain_matrix(self):
+        from window_record import WindowRecord, write
 
-    def test_recovered_empty_scan_restores_phase_and_keeps_cursor(self):
-        for path in ("shared-follower", "codex-drain"):
-            with self.subTest(path=path):
-                self.store.path.unlink(missing_ok=True)
-                self.bind_and_rows(1)
-                leader = self.rm.leader_record()
-                lock = self.rm.WindowLock("sess-sess")
-                if path == "shared-follower":
+        rm, home = self.rm, pathlib.Path.home()
+        api = rm._session_api()
+        ready = str(home / "matrix.ready")
+        key = str(home / "matrix.key")
+        connected = WindowRecord("cx-sess", "codex", "sess", "seat-a", "lane.implementer", "p",
+                                 key, "api-session", 1, ready, True, 1)
+        rows = [{"relay_id": "row-1", "sender": None, "subject": "A"},
+                {"relay_id": "row-2", "sender": "lane.planner", "subject": "B"}]
+        # Old INDEX rows, an anchor and exported seat/root are deliberately present
+        # in every case and cannot turn an unconnected Stop into a reader.
+        write_index(self.index, row(1, to="old.implementer"))
+        cases = (
+            ("unconnected", False, "1", False, 5.0, True, False, "ok", [], 0),
+            ("stock", True, "0", False, 5.0, True, False, "ok", [], 0),
+            ("unknown host", True, "1", False, 5.0, False, False, "ok", [], 0),
+            ("deadline expired", True, "1", False, 0.0, True, False, "ok", [], 0),
+            ("session no longer current", True, "1", False, 5.0, True, False, "stale", ["session.resume"], 0),
+            ("no rows", True, "1", True, 5.0, True, False, "empty", ["session.resume", "delivery.list"], 0),
+            ("claims with a live follower", True, "1", True, 5.0, True, False, "ok",
+             ["session.resume", "delivery.list", "row-1", "row-2"], 0),
+            ("unwritten output", True, "1", True, 5.0, True, True, "ok", ["session.resume", "delivery.list"], 1),
+            ("offline connected", True, "1", False, 5.0, True, False, "offline", [], 0),
+        )
+        for label, live, fork, held, deadline, codex, broken, response, expected, code in cases:
+            with self.subTest(case=label):
+                write(dataclasses.replace(connected, connected=live), home=home)
+                observed = []
+                claimed_holder = None
+                lock = rm.WindowLock("cx-sess")
+                self.addCleanup(lock.release)
+                if held:
                     self.assertTrue(lock.acquire())
-                    lock.stamp(leader["instance"])
-                cursor = {"file": "lane/r1.md", "position": 1}
-                self.store.update(lambda n: (n.update(phase="unavailable", reason="index-missing", leader=leader if path == "shared-follower" else None), n["progress"].update({str(self.root): cursor})))
+                    self.assertTrue(lock.stamp("test-instance", os.getpid(), rm.process_start_time(os.getpid())))
+
+                class Sink(rm.ByteSink):
+                    def write(inner, data):
+                        if broken:
+                            raise BrokenPipeError()
+                        return super().write(data)
+
+                sink = Sink()
+
+                class Client:
+                    def call(inner, op, args, *, deadline):
+                        nonlocal claimed_holder
+                        observed.append(args["relay_id"] if op == "delivery.acknowledge" else op)
+                        if op == "session.resume":
+                            if response == "stale":
+                                return api.ApiErrorValue("E_API_AUTH", "auth", {"kind": "session_not_current"}, "sign_in")
+                            return {"session_id": "api-session", "generation": "1", "project_id": "p", "seat_id": "seat-a"}
+                        if op == "delivery.list":
+                            self.assertEqual((args["holder_kind"], args["claim"]), ("drain", "true"))
+                            claimed_holder = args["holder_id"]
+                            return {"rows": rows if response == "ok" else [], "more": "0"}
+                        if op == "delivery.acknowledge":
+                            self.assertEqual(args["holder_id"], claimed_holder)
+                            self.assertIn("adt read " + args["relay_id"], json.loads(bytes(sink.buf))["reason"])
+                            return {"outcome": "first"}
+                        raise AssertionError(op)
+
+                    def close(inner):
+                        pass
+
                 try:
-                    if path == "shared-follower":
-                        sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
-                        self.assertEqual(result.emitted, 0)
-                        self.assertEqual(bytes(sink.buf), b"")
+                    with (
+                        mock.patch.object(api, "read_ready_file", return_value=api.ReadyFile(ready, "/scratch/api", "store", "build", "schema", 1),
+                                          side_effect=api.LocalRefusal("ready_file_invalid") if response == "offline" else None),
+                        mock.patch.object(api, "read_key_file", return_value=api.SeatKey("id", "test-only")),
+                        mock.patch.object(api.ApiClient, "open", return_value=Client()),
+                        mock.patch.object(rm, "FdSink", return_value=sink),
+                        mock.patch.object(rm, "read_index", side_effect=AssertionError("Stop read INDEX")),
+                    ):
+                        env = {**stop_environment(self.root), "CODEX_THREAD_ID": "sess", "ADT_CODEX_FORK": fork}
+                        payload = self.codex_stop() if codex else {"session_id": "sess", "hook_event_name": "Stop"}
+                        rc, out = self.run_drain(payload, deadline=deadline, env=env)
+                    self.assertEqual((rc, observed), (code, expected))
+                    document = out.encode() or bytes(sink.buf)
+                    if code:
+                        self.assertEqual(document, b"")
+                    elif expected[-2:] == ["row-1", "row-2"]:
+                        self.assertEqual(json.loads(document), {"decision": "block", "reason": (
+                            "relay: row-1 from a closed team: A — read it with adt read row-1\n"
+                            "relay: row-2 from lane.planner: B — read it with adt read row-2")})
+                    elif response == "offline":
+                        doc = json.loads(document)
+                        self.assertEqual(doc["decision"], "block")
+                        self.assertIn("If the `monitor` tool is present", doc["reason"])
                     else:
-                        rc, out = self.run_drain(self.codex_stop())
-                        self.assertEqual(rc, 0)
-                        self.assertEqual(json.loads(out), {})
-                    self.assertEqual(self.store.load()["phase"], "following")
-                    self.assertEqual(self.store.load()["progress"][str(self.root)], cursor)
+                        self.assertEqual(json.loads(document), {})
                 finally:
                     lock.release()
 
-    def setUp(self):
-        super().setUp()
-        self.store = self.rm.NoteStore("sess")
+    def test_codex_stop_claim_prints_before_ack(self):
+        from window_record import WindowRecord, write
 
-    def _matrix(self, case):
-        # Followers share deliver_once; drain uses its real Stop entry point.
-        # Separate notes and real leader/owner locks isolate all three paths.
-        for path in ("codex-follower", "codex-drain", "claude-code-follower"):
-            with self.subTest(path=path, case=case):
-                self.store.path.unlink(missing_ok=True)
-                write_index(self.index, row(1, to="b.implementer") + row(2, to="b.implementer"))
-                leader = self.rm.leader_record()
-                lock = self.rm.WindowLock("sess-sess")
-                owner = None
-                has_leader = case != "no-leader"
-                if has_leader:
-                    self.assertTrue(lock.acquire())
-                    lock.stamp(leader["instance"])
-                try:
-                    def seed(n):
-                        n.update(seat="b.implementer", root=str(self.root), anchor="lane/r1.md", binding_gen=1, binding_source="hook", phase="following", host="claude-code" if path.startswith("claude") else "codex", leader=leader if has_leader else None)
-                        n["progress"][str(self.root)] = {"file": "lane/r1.md", "position": 1}
-                        if case == "unbound":
-                            n.update(seat=None, root=None, anchor=None, phase="waiting-for-binding")
-                        if case in ("observation", "recovered"):
-                            n["bind_observation"] = {"reason": "unsupported-syntax", "root": None, "root_provenance": "none", "receipts": ["lane/seen.md"], "call": None, "stamp": "s"}
-                        if case in ("legacy", "recovered"):
-                            n["binding_degraded"] = {"reason": "no-receipt", "stamp": "s"}
-                        if case == "recovered":
-                            n.update(phase="unavailable", reason="index-missing")
-                        if case in ("lost", "fallback"):
-                            n["progress"][str(self.root)] = {"file": "lane/gone.md", "position": 9}
-                            if case == "lost":
-                                n["anchor"] = "lane/missing.md"
-                        if case == "sentinel":
-                            n["progress"][str(self.root)] = dict(self.rm.SENTINEL)
-                        if case == "foreign":
-                            n["phase"] = "waiting-for-binding"
-                    self.store.update(seed)
-                    if case == "missing-index":
-                        self.index.unlink()
-                    elif case == "malformed-index":
-                        self.index.write_text("not an index\n")
-                    if case == "foreign":
-                        owner = self.rm.stream_owner(self.store, time.monotonic() + 2)
-                        self.assertIsNotNone(owner)
-                        binding = seeded_index_binding(self.rm, self.store.load())
-                        frame = {"identity": self.rm.frame_identity(binding, owner["instance"], "lane/r2.md", owner), "data": "00", "accepted": 0}
-                        self.store.update(lambda n: n.update(frame=frame))
-                    expected = case not in ("unbound", "missing-index", "malformed-index", "lost", "foreign") and (has_leader or path == "codex-drain")
-                    wanted_file = "lane/r1.md" if case == "sentinel" else "lane/r2.md"
-                    if path == "codex-drain":
-                        fixture = self.store.load()
-                        env = {} if case == "unbound" else stop_environment(self.root, anchor=fixture["anchor"])
-                        rc, output = self.run_drain(self.codex_stop(), env=env)
-                        self.assertEqual(rc, 0)
-                        document = json.loads(output)
-                        if expected:
-                            self.assertEqual(document["decision"], "block")
-                            self.assertIn('"file":"' + wanted_file + '"', document["reason"])
-                        else:
-                            self.assertEqual(document, {})
-                    else:
-                        sink = self.rm.ByteSink()
-                        if has_leader:
-                            result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"], limit=1 if case == "sentinel" else None)
-                            self.assertEqual(result.emitted, int(expected))
-                        lines = bytes(sink.buf).decode().splitlines()
-                        self.assertEqual([json.loads(line)["file"] for line in lines], [wanted_file] if expected else [])
-                    state = self.rm.readiness(self.store)[0]
-                    expected_state = ("not-started" if not has_leader else "unavailable"
-                                      if case in ("missing-index", "malformed-index", "lost")
-                                      else "waiting-for-binding")
-                    self.assertEqual(state, expected_state)
-                    identity = "version-mismatch" if case == "mismatch" else "ok"
-                    with mock.patch.object(self.rm, "check_identity", return_value=(identity, {}, {})):
-                        line = self.rm.status_line(self.store, None).splitlines()[0]
-                    self.assertTrue(line.startswith("relay-monitor: " + expected_state))
-                    if case == "lost":
-                        self.assertTrue(line.startswith("relay-monitor: unavailable: anchor-not-found "))
-                    if case == "mismatch":
-                        self.assertTrue(line.endswith("identity=mismatch"))
+        api = self.rm._session_api()
+        home = pathlib.Path.home()
+        ready, key = str(home / "claim.ready"), str(home / "claim.key")
+        record = WindowRecord("cx-sess", "codex", "sess", "seat-a", "lane.implementer", "p",
+                              key, "api-session", 1, ready, True, 1)
+        write(record, home=home)
+        trace = []
+        args = None
+        sink = self.rm.ByteSink()
+
+        class Client:
+            def call(inner, op, request, *, deadline):
+                nonlocal args
+                trace.append(op)
+                if op == "session.resume":
+                    return {"session_id": "api-session", "generation": "1", "project_id": "p", "seat_id": "seat-a"}
+                if op == "delivery.list":
+                    args = request
+                    return {"rows": [{"relay_id": "abc", "sender": "lane.planner", "subject": "Example"}], "more": "0"}
+                if op == "delivery.acknowledge":
+                    self.assertEqual(request, {"relay_id": "abc", "holder_id": args["holder_id"]})
+                    doc = json.loads(bytes(sink.buf))
+                    self.assertIn("read it with adt read abc", doc["reason"])
+                    return {"outcome": "first"}
+                raise AssertionError(op)
+
+            def close(inner):
+                trace.append("closed")
+
+        with (
+            mock.patch.object(api, "read_ready_file", return_value=api.ReadyFile(ready, "/scratch/api", "store", "build", "schema", 1)),
+            mock.patch.object(api, "read_key_file", return_value=api.SeatKey("id", "test-only")),
+            mock.patch.object(api.ApiClient, "open", return_value=Client()),
+            mock.patch.object(self.rm, "FdSink", return_value=sink),
+            mock.patch.object(self.rm, "read_index", side_effect=AssertionError("Stop read INDEX")),
+        ):
+            self.run_drain(self.codex_stop(), env={"CODEX_THREAD_ID": "sess", "ADT_CODEX_FORK": "1"})
+        self.assertEqual(trace, ["session.resume", "delivery.list", "delivery.acknowledge", "closed"])
+        self.assertEqual(args["holder_kind"], "drain")
+        self.assertEqual(args["claim"], "true")
+
+    def test_codex_stop_rearm_once_per_absence(self):
+        from window_record import WindowRecord, write
+
+        rm = self.rm
+        api = rm._session_api()
+        home = pathlib.Path.home()
+        key = home / "stop-test.key"
+        ready = home / "stop-test.ready"
+        record = WindowRecord("cx-sess", "codex", "sess", "seat-a", "lane.implementer", "p",
+                              str(key), "api-session", 1, str(ready), True, 1)
+        write(record, home=home)
+
+        class Client:
+            def call(self, operation, args, *, deadline):
+                if operation == "session.resume":
+                    return {"session_id": record.session_id, "generation": str(record.generation),
+                            "project_id": record.project_id, "seat_id": record.seat_id}
+                if operation == "delivery.list":
+                    return {"rows": [], "more": "0"}
+                raise AssertionError(operation)
+
+            def close(self):
+                pass
+
+        def run(env):
+            rc, out = self.run_drain(self.codex_stop(), env={"CODEX_THREAD_ID": "sess", **env})
+            self.assertEqual(rc, 0)
+            return json.loads(out)
+
+        with (
+            mock.patch.object(api, "read_ready_file", return_value=api.ReadyFile(str(ready), "/scratch/api", "store", "build", "schema", 1)),
+            mock.patch.object(api, "read_key_file", return_value=api.SeatKey("id", "test-only")),
+            mock.patch.object(api.ApiClient, "open", return_value=Client()),
+        ):
+            for stage, env, expected in (
+                ("stock", {"ADT_CODEX_FORK": "0"}, False),
+                ("first", {"ADT_CODEX_FORK": "1"}, True),
+                ("again", {"ADT_CODEX_FORK": "1"}, False),
+                ("doorbell acquired", {"ADT_CODEX_FORK": "1"}, False),
+                ("doorbell released", {"ADT_CODEX_FORK": "1"}, True),
+                ("new generation", {"ADT_CODEX_FORK": "1"}, True),
+                ("same new generation", {"ADT_CODEX_FORK": "1"}, False),
+            ):
+                with self.subTest(stage=stage):
+                    if stage == "new generation":
+                        record = dataclasses.replace(record, generation=2)
+                        write(record, home=home)
+                    lock = rm.WindowLock("cx-sess")
+                    if stage == "doorbell acquired":
+                        self.assertTrue(lock.acquire())
+                        self.assertTrue(lock.stamp("doorbell", os.getpid(), rm.process_start_time(os.getpid())))
+                    try:
+                        doc = run(env)
+                    finally:
+                        lock.release()
                     if expected:
-                        self.assertEqual(self.store.load()["progress"][str(self.root)]["file"], wanted_file)
-                    if case == "foreign":
-                        self.assertEqual(self.store.load()["frame"], frame)
-                finally:
-                    if owner:
-                        owner["_lock"].release(unlink=True)
-                    lock.release()
+                        self.assertEqual(doc.get("decision"), "block")
+                        self.assertIn("If the `monitor` tool is present", doc["reason"])
+                        self.assertIn("If `monitor` is absent", doc["reason"])
+                    else:
+                        self.assertEqual(doc, {})
 
-    def test_matrix_healthy_delivers(self):
-        self._matrix("healthy")
+    def test_codex_sessionstart_without_doorbell_prints_start_line(self):
+        with (
+            mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "sess", "source": "resume"}))),
+            mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "sess", "CODEX_SESSION_ID": "sess", "ADT_CODEX_FORK": "1"}),
+            mock.patch.object(self.rm, "emit_json", return_value=0) as emit,
+        ):
+            self.assertEqual(self.rm.session_start(ns(host="codex")), 0)
+        context = emit.call_args.args[0]["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("If the `monitor` tool is present", context)
+        self.assertIn("follow --host codex --session sess", context)
 
-    def test_matrix_observation_delivers(self):
-        self._matrix("observation")
-        self._matrix("legacy")
-
-    def test_matrix_unbound_delivers_nothing(self):
-        self._matrix("unbound")
-
-    def test_matrix_index_missing_or_malformed_delivers_nothing(self):
-        self._matrix("missing-index")
-        self._matrix("malformed-index")
-
-    def test_matrix_missing_cursor_and_anchor_delivers_nothing(self):
-        self._matrix("lost")
-
-    def test_matrix_fallback_anchor_rebases_and_delivers(self):
-        self._matrix("fallback")
-
-    def test_matrix_start_sentinel_delivers_first_row(self):
-        self._matrix("sentinel")
-
-    def test_matrix_recovered_fault_restores_phase(self):
-        self._matrix("recovered")
-
-    def test_matrix_no_leader_follower_none_drain_delivers(self):
-        self._matrix("no-leader")
-
-    def test_matrix_version_mismatch_delivers(self):
-        self._matrix("mismatch")
-
-    def test_matrix_foreign_frame_waits(self):
-        self._matrix("foreign")
-
-    def test_armed_across_arrivals_without_commands(self):
-        for host in ("codex", "claude-code"):
-            with self.subTest(host=host):
-                self.store.path.unlink(missing_ok=True)
-                self.bind_and_rows(0)
-                leader = {**self.rm.leader_record(), "doorbell_armed": True}
-                lock = self.rm.WindowLock("sess-sess")
-                self.assertTrue(lock.acquire())
-                lock.stamp(leader["instance"])
-                try:
-                    self.store.update(lambda n: n.update(leader=leader, phase="following", host=host))
-                    for number in range(1, 4):
-                        write_index(self.index, "".join(row(i, to="b.implementer") for i in range(1, number + 1)))
-                        sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
-                        self.assertEqual(result.emitted, 1)
-                        self.assertEqual(json.loads(bytes(sink.buf))["file"], f"lane/r{number}.md")
-                        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-                finally:
-                    lock.release()
 
     def codex_stop(self, active=False):
         return {
@@ -3821,24 +3257,6 @@ else:
             "transcript_path": None,
         }
 
-    def bind_and_rows(self, n):
-        write_index(
-            self.index, "".join(row(i, to="b.implementer") for i in range(1, n + 1))
-        )
-        self.store.update(
-            lambda x: (
-                x.update(
-                    {
-                        "seat": "b.implementer",
-                        "root": str(self.root),
-                        "binding_gen": 1,
-                        "binding_source": "hook",
-                        "host": "codex",
-                    }
-                ),
-                x["progress"].__setitem__(str(self.root), dict(self.rm.SENTINEL)),
-            )
-        )
 
     def run_drain(self, payload, deadline=5.0, env=None):
         r, w = os.pipe()
@@ -3869,530 +3287,6 @@ else:
             # exactly
             # once (P4-R2)
         )
-
-    def test_claude_and_unknown_hosts_return_empty(self):
-        self.assertEqual(
-            json.loads(
-                self.run_drain(
-                    {"session_id": "sess", "hook_event_name": "Stop", "prompt_id": "p"}
-                )[1]
-            ),
-            {},
-        )
-        self.assertEqual(
-            json.loads(
-                self.run_drain({"session_id": "sess", "hook_event_name": "Stop"})[1]
-            ),
-            {},
-        )
-
-    def test_unbound_degraded_and_no_arrival_return_empty(self):
-        self.assertEqual(json.loads(self.run_drain(self.codex_stop(), env={})[1]), {})
-        self.bind_and_rows(0)
-        self.assertEqual(json.loads(self.run_drain(self.codex_stop())[1]), {})
-        self.bind_and_rows(1)
-        self.store.update(
-            lambda n: n.update(
-                {"binding_degraded": {"reason": "no-receipt", "stamp": "s"}}
-            )
-        )
-        doc = json.loads(self.run_drain(self.codex_stop())[1])
-        self.assertEqual(doc["decision"], "block")
-        self.assertIn('"file":"lane/r1.md"', doc["reason"])
-
-    def test_codex_stop_never_uses_a_stale_note_binding(self):
-        for env in ({}, {"ADT_SEAT": "b.implementer"}, {"ADT_RELAY_ROOT": str(self.root)}):
-            with self.subTest(env=env):
-                self.bind_and_rows(1)
-                initial = self.store.load()
-                rc, output = self.run_drain(self.codex_stop(), env=env)
-                self.assertEqual(rc, 0)
-                self.assertEqual(json.loads(output), {})
-                self.assertIsNone(self.rm.legacy_drain_binding(self.store.load(), env, None))
-                self.assertEqual(self.store.load(), initial)
-        self.bind_and_rows(1)
-        rc, output = self.run_drain(self.codex_stop(), env=stop_environment(self.root))
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(output)["decision"], "block")
-        self.assertEqual(self.store.load()["progress"][str(self.root)]["file"], "lane/r1.md")
-
-    def test_one_row_per_stop_then_next_then_empty(self):
-        self.bind_and_rows(2)
-        doc = json.loads(self.run_drain(self.codex_stop())[1])
-        self.assertEqual(doc["decision"], "block")
-        self.assertIn('"file":"lane/r1.md"', doc["reason"])
-        self.assertEqual(doc["reason"].count("\n"), 1)
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r1.md"
-        )
-        self.assertIn(
-            '"file":"lane/r2.md"',
-            json.loads(self.run_drain(self.codex_stop(True))[1])["reason"],
-        )
-        self.assertEqual(json.loads(self.run_drain(self.codex_stop(True))[1]), {})
-
-    def test_deadline_before_output_leaves_row_eligible(self):
-        self.bind_and_rows(1)
-        self.assertEqual(
-            json.loads(self.run_drain(self.codex_stop(), deadline=0.0)[1]), {}
-        )
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-
-    def test_total_deadline_holds_with_lock_held_and_with_index_missing(self):
-        self.bind_and_rows(1)
-
-        def run(deadline):
-            t0 = time.monotonic()
-            p = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "drain",
-                    "--host",
-                    "codex",
-                    "--deadline",
-                    str(deadline),
-                ],
-                input=json.dumps(self.codex_stop()),
-                capture_output=True,
-                text=True,
-                env={**os.environ, **stop_environment(self.root)},
-                timeout=deadline + 5,
-            )
-            return time.monotonic() - t0, p
-
-        with self.store.state_lock():  # the lock is held for the whole budget
-            elapsed, p = run(1.5)
-        self.assertLess(elapsed, 2.5)
-        self.assertEqual(json.loads(p.stdout), {})
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-        self.index.unlink()
-        with self.store.state_lock():
-            elapsed, p = run(1.5)
-        self.assertLess(elapsed, 2.5)
-        self.assertEqual(json.loads(p.stdout), {})
-
-    def test_frame_created_between_load_and_lock_is_frame_busy(self):
-        self.bind_and_rows(1)
-        binding = seeded_index_binding(self.rm, self.store.load())
-        snap = self.rm.read_index(self.index)
-        pre_read = dict(
-            self.store.load()["progress"][str(self.root)]
-        )  # drain's unlocked read happens here, before any frame exists
-        stalled = StallingSink(accept_first=5)
-        r = self.rm.deliver_once(
-            self.store,
-            stalled,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance="L",
-        )
-        self.assertEqual(r.aborted, "output-stalled")
-        frame = self.store.load()["frame"]
-        self.assertEqual(
-            frame["identity"]["leader"], "L"
-        )  # the follower's partial frame now exists and its lock is released
-        out = self.rm.ByteSink()
-        r = self.rm.deliver_once(
-            self.store,
-            out,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance="drain-probe",
-            limit=1,
-            encode=self.rm.stop_document,
-            start_cursor=pre_read,
-        )
-        self.assertEqual((r.emitted, r.aborted), (0, "frame-busy"))
-        self.assertEqual(bytes(out.buf), b"")
-        self.assertEqual(
-            self.store.load()["frame"], frame
-        )  # drain neither failed nor touched the follower's frame
-
-    def wait_note(self, pred, timeout=STARTUP_WAIT_SECONDS):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            note = self.store.load()
-            if pred(note):
-                return note
-            time.sleep(0.02)
-        self.fail(
-            "note condition not observed: "
-            + json.dumps(self.store.load(), default=str)[:300]
-        )
-
-    def test_two_stops_two_sinks_never_resume_each_others_prefix(self):
-        self.bind_and_rows(1)
-        binding = seeded_index_binding(self.rm, self.store.load())
-        snap = self.rm.read_index(self.index)
-        far = time.monotonic() + 5.0
-        a_owner, b_owner = (
-            self.rm.stream_owner(self.store, far),
-            self.rm.stream_owner(self.store, far),
-        )
-        self.assertNotEqual(a_owner["instance"], b_owner["instance"])
-        self.addCleanup(
-            lambda: [o["_lock"].release(unlink=True) for o in (a_owner, b_owner)]
-        )
-        a_sink = StallingSink(accept_first=5)
-        r = self.rm.deliver_once(
-            self.store,
-            a_sink,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance=a_owner["instance"],
-            owner=a_owner,
-            limit=1,
-            encode=self.rm.stop_document,
-        )
-        self.assertEqual(
-            r.aborted, "output-stalled"
-        )  # A's transaction released with accepted=5 saved; A has not cleaned up yet
-        b_sink = self.rm.ByteSink()
-        r = self.rm.deliver_once(
-            self.store,
-            b_sink,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance=b_owner["instance"],
-            owner=b_owner,
-            limit=1,
-            encode=self.rm.stop_document,
-        )
-        self.assertEqual((r.emitted, r.aborted), (0, "frame-busy"))
-        self.assertEqual(
-            bytes(b_sink.buf), b""
-        )  # B never writes data[5:] to its fresh pipe
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-
-        def clear_a(n):
-            if (
-                n.get("frame")
-                and n["frame"]["identity"]["leader"] == a_owner["instance"]
-            ):
-                n["frame"] = None
-
-        def clear_b(n):
-            if (
-                n.get("frame")
-                and n["frame"]["identity"]["leader"] == b_owner["instance"]
-            ):
-                n["frame"] = None
-
-        self.store.update(clear_b)
-        self.assertIsNotNone(
-            self.store.load()["frame"]
-        )  # B's cleanup cannot clear A's frame
-        self.store.update(clear_a)
-        self.assertIsNone(self.store.load()["frame"])  # A's exact-identity cleanup does
-        c_owner, c_sink = self.rm.stream_owner(self.store, far), self.rm.ByteSink()
-        self.addCleanup(lambda: c_owner["_lock"].release(unlink=True))
-        r = self.rm.deliver_once(
-            self.store,
-            c_sink,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance=c_owner["instance"],
-            owner=c_owner,
-            limit=1,
-            encode=self.rm.stop_document,
-        )
-        self.assertEqual(r.emitted, 1)
-        doc = json.loads(bytes(c_sink.buf))
-        self.assertEqual(
-            doc["decision"], "block"
-        )  # a fresh Stop starts at byte zero and emits the whole document
-
-    def test_stale_stop_frame_is_reclaimed_and_live_or_unknown_owner_is_not(self):
-        self.bind_and_rows(1)
-
-        def plant(lock):
-            return self.store.update(
-                lambda n: n.__setitem__(
-                    "frame",
-                    {
-                        "identity": {
-                            "root": str(self.root),
-                            "seat": "b.implementer",
-                            "binding_gen": 1,
-                            "leader": "drain-other",
-                            "file": "lane/r1.md",
-                            "owner": {"lock": str(lock)},
-                        },
-                        "data": "00",
-                        "accepted": 1,
-                    },
-                )
-            )
-
-        unheld = self.store.owner_lock_path("drain-unheld")
-        unheld.touch()
-        plant(unheld)
-        with mock.patch.object(
-            self.rm.subprocess, "run", side_effect=AssertionError("external probe")
-        ):
-            t0 = time.monotonic()
-            rc, out = self.run_drain(self.codex_stop())
-            took = time.monotonic() - t0
-        self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(out)["decision"], "block")
-        self.assertIsNone(self.store.load()["frame"])
-        self.assertLess(
-            took, 0.5
-        )  # dead owner reclaimed, no external probe, short budget respected
-        self.bind_and_rows(1)
-        live = self.store.owner_lock_path("drain-live")
-        hold_owner_lock(self, live)
-        plant(live)
-        rc, out = self.run_drain(self.codex_stop(), deadline=0.5)
-        self.assertEqual(json.loads(out), {})
-        self.assertIsNotNone(self.store.load()["frame"])  # live owner: {} and intact
-        plant(self.store.owner_lock_path("drain-missing"))
-        rc, out = self.run_drain(self.codex_stop(), deadline=0.5)
-        self.assertEqual(json.loads(out), {})
-        self.assertIsNotNone(self.store.load()["frame"])  # unknown owner: {} and intact
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-        self.assertLess(time.monotonic() - t0, 3.0)
-
-    def test_stream_owner_is_cheap_and_probe_free(self):
-        with mock.patch.object(
-            self.rm.subprocess, "run", side_effect=AssertionError("external probe")
-        ):
-            t0 = time.monotonic()
-            me = self.rm.stream_owner(self.store, t0 + 1.0)
-            took = time.monotonic() - t0
-        self.assertIsNotNone(me)
-        self.assertLess(took, 0.05)
-        self.assertTrue(pathlib.Path(me["lock"]).exists())
-        with self.rm.NoteStore("sess").state_lock():
-            t0 = time.monotonic()
-            self.assertIsNone(self.rm.stream_owner(self.store, t0 + 0.2))
-            self.assertLess(
-                time.monotonic() - t0, 0.6
-            )  # contended: bounded by the budget, None
-        self.assertEqual(
-            self.rm.owner_state({"identity": {"owner": {"lock": me["lock"]}}}), "alive"
-        )  # held by this process: would block
-        me["_lock"].release(unlink=True)
-        self.assertFalse(pathlib.Path(me["lock"]).exists())
-
-    def test_combined_stop_budget_lock_wait_prefix_stall_and_contended_cleanup(self):
-        self.bind_and_rows(1)
-        flag = self.base / "release-cleanup"
-        env = dict(
-            os.environ,
-            **stop_environment(self.root),
-            ADT_TEST_SINK_ACCEPT="5",
-            ADT_TEST_PAUSE_BEFORE_CLEANUP=str(flag),
-        )
-        with (
-            self.store.state_lock()
-        ):  # the drain spends most of its 1.5 s budget waiting for this lock
-            p = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(SCRIPT),
-                    "drain",
-                    "--host",
-                    "codex",
-                    "--deadline",
-                    "1.5",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
-            )
-            t_start = time.monotonic()  # timing anchor: observed subprocess start
-            self.addCleanup(
-                lambda: (
-                    p.kill(),
-                    p.wait(),
-                    p.stdin.close(),
-                    p.stdout.close(),
-                    p.stderr.close(),
-                )
-            )
-            p.stdin.write(json.dumps(self.codex_stop()).encode())
-            p.stdin.close()
-            while time.monotonic() < t_start + 1.2:
-                time.sleep(0.01)  # hold until 1.2 s after start
-        note = self.wait_note(
-            lambda n: n.get("frame")
-            and n["frame"]["identity"]["leader"].startswith("drain-")
-        )  # prefix written, stall recorded, transaction lock released
-        with self.store.state_lock():  # cleanup is contended for the rest of the budget
-            flag.touch()
-            p.wait(timeout=STARTUP_WAIT_SECONDS)
-            t_exit = time.monotonic()
-        out = p.stdout.read()
-        # Bound: exit within budget + 0.5 s startup tolerance = 2.0 s after start. With
-        # the remaining-budget cleanup the drain exits by
-        # t_start + startup + 1.5 <= 1.8 s (startup < 0.3 s measured at T0). A fresh 1.0
-        # s cleanup timeout, which starts no earlier than
-        # 1.2 s, cannot exit before 2.2 s and fails this bound; the mutation control in
-        # Step 6 shows that failure.
-        self.assertLess(t_exit - t_start, 2.0)
-        self.assertEqual(p.returncode, 1)
-        self.assertEqual(len(out), 5)  # only the prefix reached the pipe
-        after = self.store.load()
-        self.assertEqual(after["progress"][str(self.root)], self.rm.SENTINEL)
-        self.assertEqual(
-            after["frame"], note["frame"]
-        )  # eligibility unchanged, frame left for reclaim
-        self.assertTrue(
-            pathlib.Path(after["frame"]["identity"]["owner"]["lock"]).exists()
-        )
-        with self.store.state_lock():
-            self.assertEqual(self.rm.owner_state(after["frame"]), "dead")
-            self.assertEqual(
-                self.rm.owner_state(after["frame"]), "dead"
-            )  # observational: repeatable, file left in place
-        self.assertTrue(
-            pathlib.Path(after["frame"]["identity"]["owner"]["lock"]).exists()
-        )  # the recovery evidence survives the assertion (P5-R1)
-        q = subprocess.run(
-            [
-                sys.executable,
-                str(SCRIPT),
-                "drain",
-                "--host",
-                "codex",
-                "--deadline",
-                "5",
-            ],
-            input=json.dumps(self.codex_stop()),
-            capture_output=True,
-            text=True,
-            env={**os.environ, **stop_environment(self.root)},
-            timeout=10,
-        )
-        self.assertEqual(json.loads(q.stdout)["decision"], "block")
-        self.assertIsNone(self.store.load()["frame"])
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)]["file"], "lane/r1.md"
-        )  # recovery from byte zero
-
-    def test_crash_before_output_and_between_output_and_persist(self):
-        self.bind_and_rows(1)
-        env = {**os.environ, **stop_environment(self.root)}
-        p = subprocess.run(
-            [sys.executable, str(SCRIPT), "drain", "--host", "codex"],
-            input=json.dumps(self.codex_stop()),
-            capture_output=True,
-            text=True,
-            env={**env, "ADT_TEST_CRASH_BEFORE_OUTPUT": "1"},
-        )
-        self.assertEqual((p.returncode, p.stdout), (9, ""))
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-        p = subprocess.run(
-            [sys.executable, str(SCRIPT), "drain", "--host", "codex"],
-            input=json.dumps(self.codex_stop()),
-            capture_output=True,
-            text=True,
-            env={**env, "ADT_TEST_CRASH_AFTER_OUTPUT": "1"},
-        )
-        self.assertEqual(p.returncode, 9)
-        self.assertEqual(json.loads(p.stdout)["decision"], "block")
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )  # output happened, persist did not: one re-emission allowed
-        self.assertIn(
-            '"file":"lane/r1.md"',
-            json.loads(self.run_drain(self.codex_stop())[1])["reason"],
-        )  # the ruled single replay
-
-    def test_write_failure_appends_nothing(self):
-        self.bind_and_rows(1)
-        r, w = os.pipe()
-        os.close(r)
-        writer = os.fdopen(w, "w")
-
-        def close_writer():
-            with contextlib.suppress(OSError):
-                writer.close()
-
-        self.addCleanup(close_writer)
-        with (
-            mock.patch("sys.stdin", io.StringIO(json.dumps(self.codex_stop()))),
-            mock.patch.object(sys, "stdout", writer),
-            mock.patch.dict(os.environ, stop_environment(self.root)),
-        ):
-            self.assertEqual(self.rm.drain(ns()), 1)
-        self.assertEqual(
-            self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
-        )
-
-    def test_concurrent_legacy_delivery_and_note_refresh_around_stop(self):
-        self.bind_and_rows(1)
-        (self.root / "lane" / "r1.md").write_text("x\n")
-        binding = seeded_index_binding(self.rm, self.store.load())
-        snap = self.rm.read_index(self.index)
-        held = GateSink()
-        res = {}
-        t = threading.Thread(
-            target=lambda: res.update(
-                f=self.rm.deliver_once(
-                    self.store,
-                    held,
-                    binding,
-                    snap,
-                    end=time.monotonic() + ROOMY_DEADLINE_S,
-                    leader_instance="L",
-                )
-            )
-        )
-        self.addCleanup(lambda: (held.release.set(), t.join(5)))
-        t.start()
-        self.assertTrue(
-            held.entered.wait(5.0)
-        )  # follower paused inside its locked write
-        bind_store = self.rm.NoteStore("sess")
-        attempt = threading.Event()
-        bind_store.observer = lambda ev: attempt.set()
-        tb = threading.Thread(
-            target=lambda: bind_store.update(
-                lambda n: n.update(anchor="lane/r1.md", binding_gen=n["binding_gen"] + 1)
-            )
-        )  # simulate a mixed-version legacy note refresh during Stop
-        tb.start()
-        self.assertTrue(attempt.wait(5.0))
-        self.addCleanup(lambda: tb.join(5))
-        t2 = threading.Thread(
-            target=lambda: res.update(d=self.run_drain(self.codex_stop()))
-        )
-        t2.start()
-        self.addCleanup(lambda: t2.join(5))
-        time.sleep(0.1)
-        held.release.set()
-        t.join(5)
-        tb.join(5)
-        t2.join(5)
-        self.assertEqual(res["f"].emitted, 1)
-        self.assertEqual(
-            json.loads(res["d"][1]),
-            {},
-            # follower won r1 while holding the lock; the bind then refreshed the same
-            # seat/root; drain found nothing
-        )
-        n = self.store.load()
-        self.assertEqual(n["binding_gen"], 2)
-        self.assertEqual(n["progress"][str(self.root)]["file"], "lane/r1.md")
 
 
 class SessionStartTests(TmpEnv):
@@ -5591,16 +4485,13 @@ finally:
         self.assertIn("relay-monitor: unavailable: transport-failed", self._status())
 
     def test_reason_writer_preserves_later_exit(self):
-        for writer in ("drain", "operator", "session"):
+        for writer in ("operator", "session"):
             with self.subTest(writer=writer):
                 self.store = self.rm.NoteStore("operator" if writer == "operator" else "psess")
                 write_index(self.index, "")
                 self._seed_exit()
                 self._legacy_exit()
-                if writer == "drain":
-                    self.index.unlink()
-                    self._drain()
-                elif writer == "operator":
+                if writer == "operator":
                     self.store.update(lambda n: n["progress"].update({str(self.root): dict(file="gone.md", position=9)}))
                     self.rm.operator_scan([str(self.root)], notifier="none")
                 else:
@@ -5608,6 +4499,14 @@ finally:
                         self.rm.session_start(ns(session="psess"))
                 self.assertEqual(self.store.load()["exit"], dict(reason="transport-failed", detail=None, at=None, instance=None, inferred=True))
                 self.assertIn("relay-monitor: unavailable: transport-failed", self._status())
+
+    def test_stop_does_not_rewrite_previous_follower_exit(self):
+        self._seed_exit()
+        self._legacy_exit()
+        before = self.store.load()
+        self.index.unlink()
+        self.assertEqual(json.loads(self._drain().stdout), {})
+        self.assertEqual(self.store.load(), before)
 
     def test_legacy_writer_residual_is_pinned(self):
         self._seed_exit()
@@ -5769,19 +4668,6 @@ with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',sta
     t.assertEqual((snap.error,snap.detail),('root-stalled','stalled'))
 ''')
 
-    def test_unavailable_snapshot_keeps_progress_and_frame(self):
-        self._child('''
-store=m.NoteStore('fifo')
-for token in ('index-missing','index-malformed','index-unreadable','root-stalled'):
-    store.update(lambda n:n.update(seat='b.implementer',root=str(root),binding_source='hook',anchor='lane/r1.md',progress={str(root):dict(file='lane/r1.md',position=1)},printed={str(root):['lane/r1.md']},frame={'identity':{'leader':'old'},'sent':2}))
-    before=store.load();binding=m.Binding('b.implementer',str(root),'lane/r1.md',before['binding_gen'],'hook')
-    snap=m.IndexSnapshot(error=token);snap.detail='diagnostic'
-    result=m.deliver_once(store,m.ByteSink(),binding,snap,end=time.monotonic()+2,leader_instance='new')
-    after=store.load()
-    for key in ('progress','anchor','printed','frame'): t.assertEqual(after[key],before[key])
-    t.assertEqual(after['phase'],'unavailable');t.assertEqual(after['reason'],token);t.assertEqual(after.get('reason_detail'),'diagnostic')
-    t.assertEqual(result.halted,token)
-''')
 
     def test_fifo_index_never_blocks_any_caller(self):
         # Each short-lived command gets an independent external supervisor.
@@ -5903,33 +4789,6 @@ finally:
     for timer in timers: timer.join(2)
 ''')
 
-    def test_healthy_drain_scan_clears_index_reason(self):
-        for delivering in (False, True):
-            for recorded_exit in (False, True):
-                with self.subTest(delivering=delivering, recorded_exit=recorded_exit):
-                    FifoCallersTests._child(self, INLINE_ROOT_READS_SOURCE + f'''
-delivering={delivering!r};recorded_exit={recorded_exit!r}
-store=m.NoteStore('fifo')
-record=dict(reason='follower-error',detail='ValueError',at='20261015-000000',instance='old')
-store.update(lambda n:n.update(seat='b.implementer',root=str(root),binding_source='hook',phase='following',leader=None,exit=record if recorded_exit else None,reason='follower-error' if recorded_exit else None,progress={{str(root):dict(file=None,position=0)}}))
-index.write_bytes(b'\\xff')
-os.environ.update(ADT_SEAT='b.implementer', ADT_RELAY_ROOT=str(root))
-with mock.patch('sys.stdin',io.StringIO(json.dumps(dict(session_id='fifo',hook_event_name='Stop')))), (root/'fault-output').open('w+') as out, __import__('contextlib').redirect_stdout(out): m.drain(args())
-t.assertEqual(store.load()['reason'],'index-unreadable')
-# Two pending rows exercise the drain's one-row early return.
-index.write_text(header+(one+two if delivering else ''))
-with mock.patch('sys.stdin',io.StringIO(json.dumps(dict(session_id='fifo',hook_event_name='Stop')))), (root/'healthy-output').open('w+') as out, __import__('contextlib').redirect_stdout(out): m.drain(args())
-output=(root/'healthy-output').read_text()
-note=store.load()
-t.assertIsNone(note['reason']);t.assertIsNone(note['reason_detail'])
-if delivering: t.assertIn('lane/r1.md',output)
-if recorded_exit:
-    t.assertEqual(note['exit'],record)
-    with mock.patch.object(m,'check_identity',return_value=('ok',{{}},{{}})):
-        t.assertIn('unavailable: follower-error',m.status_line(store,None))
-else: t.assertIsNone(note['exit'])
-''')
-
     def test_failed_thread_start_leaves_no_outstanding_mark(self):
         FifoCallersTests._child(self, '''
 with mock.patch.object(m.threading.Thread,'start',side_effect=RuntimeError('cannot start')):
@@ -5971,43 +4830,6 @@ class NewlineCompatibilityTests(TmpEnv):
                 self.index.write_bytes(raw)
                 snap = self.rm.read_index(self.index)
                 self.assertEqual((snap.error, snap.detail), ('index-unreadable', detail))
-
-    def test_crlf_and_cr_index_legacy_stop_delivers_once(self):
-        for label, ending in [('CRLF', '\r\n'), ('CR', '\r')]:
-            with self.subTest(ending=label):
-                session = 'newline-' + label.lower()
-                # Legacy Stop starts at a stored cursor, with a separate addressed row pending.
-                text = HEADER + row(1) + row(2, frm='b.implementer', to='a.planner')
-                self.index.write_bytes(text.replace('\n', ending).encode())
-                (self.root / 'lane/r1.md').write_text('receipt')
-                store = self.rm.NoteStore(session)
-                store.update(lambda n: n.update(
-                    seat="a.planner", root=str(self.root), anchor="lane/r1.md",
-                    binding_source="manual", progress={str(self.root): dict(file="lane/r1.md", position=1)},
-                ))
-                for scan in range(2):
-                    with tempfile.TemporaryFile(mode='w+') as output:
-                        with (
-                            mock.patch('sys.stdin', io.StringIO(json.dumps(
-                                dict(session_id=session, hook_event_name='Stop')))),
-                            contextlib.redirect_stdout(output),
-                            mock.patch.dict(os.environ, stop_environment(
-                                self.root, seat="a.planner", anchor="lane/r1.md")),
-                        ):
-                            self.assertEqual(self.rm.drain(ns(session=session, host='codex')), 0)
-                        output.seek(0)
-                        emitted = output.read()
-                    if scan == 0:
-                        lines = emitted.splitlines()
-                        self.assertEqual(len(lines), 1, emitted)
-                        document = json.loads(lines[0])
-                        self.assertEqual(document['decision'], 'block')
-                        self.assertEqual(json.loads(document['reason'].split('\n', 1)[1])['file'], 'lane/r2.md')
-                    else:
-                        self.assertEqual(json.loads(emitted), {})
-                    note = store.load()
-                    self.assertEqual(note['phase'], 'following')
-                    self.assertEqual(note['progress'][str(self.root)], dict(file='lane/r2.md', position=2))
 
 
 class DropTests(TmpEnv):
@@ -6635,12 +5457,9 @@ class LandedWindowBindingTests(TmpEnv):
 
 
 class ApiIndexBoundaryTests(unittest.TestCase):
-    # Joint Tasks 6 and 7 inventory. Stop is moved off INDEX only by Task 8.
+    # Extend the Task 7 inventory after Task 8 moves Stop onto delivery claims.
     _TASK7_INDEX_CONSUMERS = {
         "default_note": {"progress", "printed"},
-        "drain": {"read_index"},
-        "_drain_locked": {"deliver_once"},
-        "deliver_once": {"progress", "printed"},
         "status_line": {"progress"},
         "operator_scan": {"read_index", "progress"},
     }
@@ -6684,7 +5503,7 @@ class ApiIndexBoundaryTests(unittest.TestCase):
 
     def test_follower_has_no_index_calls_but_operator_still_does(self):
         source = SCRIPT.read_text(encoding="utf-8")
-        # Task 8 adds drain here after it moves Stop off INDEX.
+        self.assertEqual(_index_calls_reachable_from(source, "drain"), set())
         self.assertEqual(_index_calls_reachable_from(source, "follow"), set())
         self.assertIn(("operator_scan", "read_index"), _index_calls_reachable_from(source, "operator"))
         self.assertIn(("operator", "index_signature"), _index_calls_reachable_from(source, "operator"))
@@ -7156,7 +5975,6 @@ class ApiDoorbellTests(unittest.TestCase):
             finally:
                 release.set()
             future.result(timeout=3)
-
 
 
 class ApiFollowerTests(unittest.TestCase):

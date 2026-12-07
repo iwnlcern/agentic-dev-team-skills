@@ -4,12 +4,14 @@ from pathlib import Path
 import sys
 import time
 import uuid
+from contextlib import closing
 
 from relay_engine import api_client
 from relay_engine.adt_cli import CommandGroup
 from relay_engine.api_client import ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal
 
 from . import pending_ends, seat_record, store_lock, window, window_record
+from .delivery_lines import arrival_line
 from .sign_in import end_and_restore, identity_matches, render_client_fault, render_client_value
 
 CONNECT_DEADLINE_S = 30.0
@@ -342,7 +344,65 @@ def run_connect(args, environ, *, open_client, home, clock=time):
 
 
 def run_list(args, environ, *, open_client, home, clock=time):
-    return _error("adt connect: relay listing is not available in this build")
+    end = clock.monotonic() + CONNECT_DEADLINE_S
+    def deadline():
+        now = clock.monotonic()
+        if now >= end:
+            raise EndpointUnavailable("not_performed")
+        return min(now + 5.0, end)
+
+    if args.switch:
+        return _error("adt connect: --switch requires --key")
+    host = window.resolve_host(environ)
+    session = environ.get("CODEX_SESSION_ID" if host == "codex" else "CLAUDE_CODE_SESSION_ID")
+    identity = window.window_identity(environ, os.getpid(), home=home)
+    try:
+        record = window_record.read(identity.key, home=home) if isinstance(identity, window.Window) else None
+    except (OSError, ValueError):
+        record = None
+    if not record or not record.connected or record.host != host or record.host_session_id != session:
+        return _error("adt connect: this window is not connected; run adt connect --key PATH")
+
+    try:
+        ready = api_client.read_ready_file(record.ready_path)
+        key = api_client.read_key_file(record.key_path)
+        credentials = {"key_id": key.key_id, "key_secret": key.key_secret, "session_id": record.session_id}
+        with closing(open_client(ready, deadline=deadline())) as client:
+            resumed = client.call("session.resume", credentials, deadline=deadline())
+            if isinstance(resumed, ApiErrorValue):
+                return _render(resumed, None)
+            if (resumed["session_id"] != record.session_id or str(resumed["generation"]) != str(record.generation)
+                    or resumed["seat_id"] != record.seat_id or resumed["project_id"] != record.project_id):
+                return _error("adt connect: this window's session changed; run adt connect --key PATH")
+            holder = uuid.uuid4().hex
+            page_args = {"claim": "true", "holder_id": holder, "holder_kind": "list"}
+            while True:
+                page = client.call("delivery.list", page_args, deadline=deadline())
+                if isinstance(page, ApiErrorValue):
+                    return _render(page, None)
+                advanced = False
+                for row in page["rows"]:
+                    print(arrival_line(row), flush=True)
+                    result = client.call("delivery.acknowledge", {
+                        "relay_id": row["relay_id"], "holder_id": holder,
+                    }, deadline=deadline())
+                    if isinstance(result, ApiErrorValue):
+                        if _kind(result) not in ("claim_not_held", "not_a_recipient"):
+                            return _render(result, None)
+                    else:
+                        advanced = True
+                if not advanced or int(page["more"]) == 0:
+                    break
+            share = min(2.0, end - 0.5 - clock.monotonic())
+            if share > 0:
+                pending_ends.drain_share(ready_path=ready.path, home=home, share_s=share, clock=clock,
+                                         open_record=lambda *, deadline: open_client(ready, deadline=deadline))
+    except (EndpointUnavailable, LocalRefusal) as error:
+        return _render(error, None)
+    except OSError:
+        # A failed stdout write must never acknowledge the unprinted row.
+        return 1
+    return 0
 
 
 def _command(args):
