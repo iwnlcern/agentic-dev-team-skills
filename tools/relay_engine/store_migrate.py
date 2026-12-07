@@ -1,7 +1,7 @@
 """Fixture-qualified Store migration from manifest through cutover."""
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict, dataclass, is_dataclass, replace
 import errno
 import fcntl
@@ -158,7 +158,7 @@ def _eligible(conn, root, manifest):
     hold = store_layout._row(conn, 'SELECT job_id FROM maintenance_holds WHERE scope=?', (scope,))
     if hold is not None:
         raise store_layout.HoldConflict(hold[0], scope)
-    if os.path.lexists(store_layout.ledger_path(root, project_id)):
+    if _cancel_has_source(store_layout.ledger_path(root, project_id)):
         raise store_layout.ReservationChanged(f'project ledger already exists for {name!r}')
 
     # Earlier phases repeat the manifest's Store ID in each checkpoint. An
@@ -169,7 +169,7 @@ def _eligible(conn, root, manifest):
     except sqlite3.OperationalError as error:
         raise ValueError(f'cannot verify previous migration {prior_job}') from error
     if checkpoint is None or (
-            checkpoint[0] != 'undo'
+            checkpoint[0] not in ('undo', 'cancel')
             and checkpoint[1].get('store_id') in (None, store_id)):
         raise ValueError(f'prior migration {prior_job} is still in progress or unverifiable')
     return store_id, project_id, prior_job
@@ -931,7 +931,7 @@ def _cutover_before_reserve(conn, data, root):
     name, project, prior = (data[k] for k in ('project_name', 'project_id', 'prior_job'))
     observed = _cutover_route(conn, name)
     if data['mode'] == 'takeover':
-        if observed != [project, 'creating', prior] or os.path.lexists(
+        if observed != [project, 'creating', prior] or _cancel_has_source(
                 store_layout.ledger_path(root, project)):
             raise store_layout.ReservationChanged(f'reservation owner, state or ledger changed for {name!r}')
     elif observed is not None:
@@ -1050,6 +1050,10 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
 
         first_holder = turn('read', lambda cat: store_layout.name_holder(cat, name),
                             require_hold=False)
+        if phase == 'cancel':
+            raise CancelRefused('already-cancelled', job=job_id)
+        if _cancel_intent_exists(journal, 'cancel-route'):
+            raise CancelRefused('cancel-in-progress', job=job_id)
         if phase == 'cutover':
             return
         if phase != 'check':
@@ -1115,7 +1119,7 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
                                                       route_before, creating)
                         if data['mode'] == 'takeover':
                             store_layout.take_over_reservation(cat, project, data['prior_job'],
-                                                               job_id, os.path.lexists(ledger))
+                                                               job_id, _cancel_has_source(ledger))
                         else:
                             store_layout.reserve_project(cat, project, name, now_ms, held_by_job=job_id)
                     except (store_layout.NameTaken, store_layout.ReservationChanged) as error:
@@ -1216,6 +1220,10 @@ def undo(root, turns: store_steps.TurnRunner, job_id: str, *,
     root = store_layout.resolve_root(root)
     with _job(root, job_id) as (job, journal):
         phase, data = journal.last_checkpoint()
+        if phase == 'cancel':
+            raise CancelRefused('already-cancelled', job=job_id)
+        if _cancel_intent_exists(journal, 'cancel-route'):
+            raise CancelRefused('cancel-in-progress', job=job_id)
         if phase not in ('cutover', 'undo'):
             raise ValueError(f'undo requires a completed cutover, not {phase}')
         project, name = data['project_id'], data['project_name']
@@ -1371,6 +1379,549 @@ def _undo_root(data, job, journal, index, item, expected):
         _match_fingerprint(path, expected, _fingerprint(path, {}))
     except LegacySourceLink as error:
         raise NotQuiet(str(error)) from error
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    job_id: str
+    project_name: str
+    folder: Path
+
+
+class CancelRefused(Exception):
+    def __init__(self, reason, **details):
+        self.reason = reason
+        self.details = details
+        super().__init__(reason)
+
+
+_CANCEL_SUFFIXES = ('', '-wal', '-shm', '-journal')
+
+
+def _cancel_has_source(path):
+    return any(os.path.lexists(str(path) + suffix) for suffix in _CANCEL_SUFFIXES)
+
+
+@contextmanager
+def _cancel_read_journal(root, job_id):
+    path = _job_path(root, job_id) / 'job.sqlite3'
+    try:
+        store_backup._ordinary_file(path, root)
+    except (OSError, ValueError, store_layout.LayoutFault) as error:
+        raise CancelRefused('no-job', job=job_id) from error
+    with closing(store_backup._offline_read(path)) as connection:
+        yield store_steps.Journal(connection)
+
+
+@contextmanager
+def _cancel_locked_journal(root, job_id):
+    # Keep the same directory-inode lock as other migration commands without
+    # opening a writable journal until a mutation is actually allowed.
+    path = _job_path(root, job_id)
+    with _cancel_dir(path) as descriptor, ExitStack() as stack:
+        if descriptor is None:
+            raise CancelRefused('no-job', job=job_id)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        reader = stack.enter_context(_cancel_read_journal(root, job_id))
+        writable = None
+
+        def writer():
+            nonlocal writable
+            if writable is None:
+                writable = stack.enter_context(closing(store_steps.open_journal(path)))
+            return writable
+
+        yield reader, writer
+
+
+def _cancel_checkpoint(journal, job_id):
+    checkpoint = journal.last_checkpoint()
+    if (checkpoint is None or checkpoint[1].get('job_id') != job_id
+            or 'roots' not in checkpoint[1]):
+        raise CancelRefused('no-job', job=job_id)
+    return checkpoint
+
+
+def _cancel_intent_exists(journal, step):
+    return store_layout._row(
+        journal._conn, 'SELECT 1 FROM intents WHERE step=? LIMIT 1', (step,),
+    ) is not None
+
+
+def _cancel_classify(journal, phase, data, cat):
+    job_id, project, name = (data[key] for key in ('job_id', 'project_id', 'project_name'))
+    if phase == 'cancel':
+        raise CancelRefused('already-cancelled', job=job_id)
+    if _cancel_intent_exists(journal, 'cancel-route'):
+        return 'D'
+    if phase == 'cutover':
+        if _cancel_intent_exists(journal, 'undo-release'):
+            raise CancelRefused('undo-release', job=job_id)
+        if _cancel_intent_exists(journal, 'undo-route'):
+            return 'C'
+        raise CancelRefused('finished-cutover', job=job_id)
+    if phase == 'check':
+        if _cancel_intent_exists(journal, 'cutover-release'):
+            raise CancelRefused('cutover-release', job=job_id)
+        if store_layout.holds_of(cat, job_id):
+            return 'B'
+        if (_cancel_intent_exists(journal, 'cutover-backup')
+                and _cutover_route(cat, name) not in ([project, 'creating', job_id],
+                                                       [project, 'active', job_id])
+                and not any(_cancel_intent_exists(journal, step)
+                            for step in ('cutover-reserve', 'move', 'marker-open'))):
+            return 'A'
+        if _cancel_intent_exists(journal, 'cutover-backup'):
+            return None
+    raise CancelRefused('not-started', job=job_id)
+
+
+def migration_next_command(root, turns, job_id, *, action=None, refusal=None):
+    """Select the next command from the stopped job, without changing it."""
+    if action == 'unmark':
+        return 'unmark'
+    if isinstance(refusal, CancelRefused) and refusal.reason in ('first-v3-write', 'root-drift'):
+        return 'restore'
+    if isinstance(refusal, UndoRefused) and refusal.reason == 'first-v3-write':
+        return 'restore'
+    root = store_layout.resolve_root(root)
+    try:
+        with _cancel_read_journal(root, job_id) as journal:
+            phase, data = _cancel_checkpoint(journal, job_id)
+            path = store_layout.catalogue_path(root)
+            store_backup._ordinary_file(path, root)
+            with closing(store_backup._offline_read(path)) as cat:
+                if _identity(cat) != data.get('store_id'):
+                    return 'restore'
+                state = _cancel_classify(journal, phase, data, cat)
+                return 'cancel' if state is not None or action == 'cancel' else 'restore'
+    except CancelRefused as error:
+        return {'cutover-release': 'continue', 'undo-release': 'undo',
+                'finished-cutover': 'undo'}.get(error.reason, 'restore')
+
+
+@contextmanager
+def _cancel_dir(path, *, create=False):
+    """Use descriptor-relative, no-follow traversal even for a missing leaf."""
+    def descend(parent, parts):
+        if not parts:
+            yield parent
+            return
+        name, *rest = parts
+        try:
+            child = os.open(name, _DIRECTORY, dir_fd=parent)
+        except FileNotFoundError:
+            if not create:
+                yield None
+                return
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+            os.fsync(parent)
+            child = os.open(name, _DIRECTORY, dir_fd=parent)
+        try:
+            yield from descend(child, rest)
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(current, os.fstat(child)):
+                raise ValueError('directory changed during observation')
+        finally:
+            os.close(child)
+
+    with _descriptor(path.anchor, _DIRECTORY) as anchor:
+        yield from descend(anchor, path.parts[1:])
+
+
+def _cancel_member(folder, name, path):
+    if folder is None:
+        return None
+    try:
+        info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise CancelRefused('unsafe-source', path=str(path), why='not an ordinary file')
+    if info.st_uid != os.geteuid():
+        raise CancelRefused('unsafe-source', path=str(path), why='owned by another user')
+    return {**_read_file(folder, name, path, info), 'device': info.st_dev}
+
+
+def _cancel_inventory(source, dest):
+    try:
+        with _cancel_dir(source.parent) as src, _cancel_dir(dest.parent) as dst:
+            return {
+                place: {suffix: obs for suffix in _CANCEL_SUFFIXES
+                        if (obs := _cancel_member(fd, path.name + suffix,
+                                                  Path(str(path) + suffix))) is not None}
+                for place, path, fd in (('source', source, src), ('destination', dest, dst))
+            }
+    except (OSError, LegacySourceLink, NotQuiet, ValueError) as error:
+        raise CancelRefused('unsafe-source', path=str(source), why=str(error)) from error
+
+
+def _cancel_lanes(root, job, data):
+    ledger = store_layout.ledger_path(root, data['project_id'])
+    staging = job / 'staging' / 'ledger.sqlite3'
+    return tuple((lane, src, job / 'cancelled' / lane / src.name)
+                 for lane, src in (('project', ledger), ('staging', staging)))
+
+
+def _cancel_inspect(job, journal, lane, source, dest):
+    intent, done = _cutover_log(journal, 'cancel-set-aside', lambda target: target['lane'] == lane)
+    observed = _cancel_inventory(source, dest)
+    if intent is None:
+        if observed['destination']:
+            raise CancelRefused('unsafe-source', path=str(dest), why='a destination name is already taken')
+        # Use the destination filesystem, or the nearest existing ancestor
+        # before the first cancel turn has created the destination.
+        device = job.stat().st_dev
+        for directory in (dest.parent, dest.parent.parent):
+            with _cancel_dir(directory) as folder:
+                if folder is not None:
+                    device = os.fstat(folder).st_dev
+                    break
+        if any(item['device'] != device for item in observed['source'].values()):
+            raise CancelRefused('unsafe-source', path=str(source), why='different file system')
+        return intent, done, observed
+    expected = intent.before['source']
+    before = intent.before
+    after = intent.after
+    files, parked = observed['source'], observed['destination']
+    if (before['destination'] or after != {'source': {}, 'destination': expected}
+            or files.keys() & parked.keys() or (files | parked) != expected
+            or (done and observed != after)):
+        raise store_steps.StepStateUnknown(before, after, observed)
+    return intent, done, observed
+
+
+def _cancel_rename(source, destination, src_fd, dst_fd):
+    """Rename on Linux or Darwin without replacing an existing directory entry."""
+    import ctypes
+    import sys
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        call, flags = libc.renameatx_np, 0x00000004  # RENAME_EXCL
+    elif sys.platform.startswith('linux'):
+        call, flags = libc.renameat2, 1  # RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, 'rename without replacement is unavailable')
+    call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    call.restype = ctypes.c_int
+    if call(src_fd, os.fsencode(source), dst_fd, os.fsencode(destination), flags) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), destination)
+    os.fsync(src_fd)
+    os.fsync(dst_fd)
+
+
+def _cancel_set_aside(job, journal, lane, source, dest, initial, prepared):
+    intent, done, observed = _cancel_inspect(job, journal, lane, source, dest)
+    if observed != initial and intent is None:
+        raise store_steps.StepStateUnknown(initial, initial, observed)
+    if done:
+        return
+    if intent is None:
+        members = observed['source']
+        clean = False
+        if set(members) == {''} and prepared is not None:
+            digest = {key: members[''][key] for key in ('size', 'sha256')}
+            if digest == prepared:
+                # The cutover checkpoint binds those prepared bytes to this
+                # Store ID and project. Verify the header without a SQLite open.
+                with _cancel_dir(source.parent) as folder, _descriptor(
+                        source.name, _READ, parent=folder, display=source) as descriptor:
+                    clean = os.read(descriptor, 16) == b'SQLite format 3\x00'
+        kind = 'clear' if not members else 'prepared' if clean else 'opaque'
+        intent = _cutover_intent(journal, 'cancel-set-aside', {'lane': lane, 'kind': kind},
+                                 observed, {'source': {}, 'destination': members})
+    if intent.after['destination']:
+        with _cancel_dir(source.parent) as src, _cancel_dir(dest.parent, create=True) as dst:
+            for suffix, expected in observed['source'].items():
+                src_name, dst_name = source.name + suffix, dest.name + suffix
+                if _cancel_member(src, src_name, Path(str(source) + suffix)) != expected:
+                    raise store_steps.StepStateUnknown(intent.before, intent.after,
+                                                       _cancel_inventory(source, dest))
+                if intent.target['kind'] == 'prepared':
+                    with _descriptor(src_name, _READ, parent=src, display=source) as descriptor:
+                        os.fsync(descriptor)
+                _cancel_rename(src_name, dst_name, src, dst)
+            if src is not None:
+                os.fsync(src)
+            os.fsync(dst)
+    finished = _cancel_inventory(source, dest)
+    if finished != intent.after:
+        raise store_steps.StepStateUnknown(intent.before, intent.after, finished)
+    journal.receipt(intent.id, finished)
+
+
+
+def _cancel_exterior(path, slots, expected):
+    # Compare the rest of the root to the validated fingerprint without
+    # rediscovering or following the marker's bound slots.
+    actual = {}
+
+    def observe(relative, parent, name, display, info):
+        return _read_file(parent, name, display, info)
+
+    with _legacy_dir(path) as folder:
+        for name in sorted(set(os.listdir(folder)) - set(slots)):
+            relative, display = Path(name), path / name
+            info = _entry(folder, name, display)
+            if stat.S_ISDIR(info.st_mode):
+                with _descriptor(name, _DIRECTORY, parent=folder, display=display) as child:
+                    _walk(child, path, relative, actual, observe)
+                    _match_entry(folder, name, display, info, content=False)
+            elif stat.S_ISREG(info.st_mode):
+                actual[name] = observe(relative, folder, name, display, info)
+            else:
+                raise NotQuiet(f'unsupported legacy source entry: {display}')
+    _match_fingerprint(path, {key: value for key, value in expected.items()
+                              if Path(key).parts[0] not in slots}, actual)
+
+
+def _cancel_root(journal, data, job, index, item, *, check_only):
+    target = store_steps.MarkerTarget(
+        data['store_id'], data['job_id'], job, index, item['root_uuid'], item['path'],
+    )
+    path = Path(item['path'])
+    try:
+        if not any(intent.step == 'marker-aside' for intent, _receipt in
+                   store_steps._marker_rows(journal, store_steps._marker_binding(target))):
+            return
+        history = store_steps._read_marker_history(journal, target)
+        progress = history.progress
+        if check_only:
+            seen = progress.pending or history.last
+            states = (seen.before, seen.after) if progress.pending else (seen.after,)
+            with store_steps._open_marker_directory(path) as folder:
+                observations = [store_steps._marker_check(folder, seen.target, expected,
+                                                          history.inventory)
+                                for expected in states]
+                if not any(correct for correct, _ in observations):
+                    observed = observations[-1][1]
+                    expected = states[-1]
+                    for slot, name in seen.target['slots'].items():
+                        recorded = expected[slot]
+                        actual = observed.get(slot)
+                        if actual is None or recorded is None:
+                            if actual != recorded:
+                                raise NotQuiet(f'presence changed: {path / name}')
+                            continue
+                        if actual.get('identity') != recorded['identity']:
+                            raise NotQuiet(f'identity changed: {path / name}')
+                        files = actual.get('inventory')
+                        kind = recorded['kind']
+                        if files is not None and not store_steps._marker_match_inventory(
+                                kind, files, history.inventory):
+                            wanted = (history.inventory if kind == 'preimage' else
+                                      store_steps._expected_marker(history.inventory,
+                                                                   locked=kind == 'marker-locked'))
+                            left = {row['path']: row for row in wanted}
+                            right = {row['path']: row for row in files}
+                            which = next((part for part in sorted(left.keys() | right.keys())
+                                          if left.get(part) != right.get(part)), '.')
+                            raise NotQuiet(f'contents or mode changed: {path / name / which}')
+                    raise NotQuiet(f'marker observation changed: {path}')
+            _cancel_exterior(path, seen.target['slots'].values(), data['fingerprints'][index])
+            return
+        if progress.phase == 'forward':
+            store_steps.advance_marker(journal, target, None)
+        _undo_root(data, job, journal, index, item, data['fingerprints'][index])
+    except (NotQuiet, LegacySourceLink, store_steps.StepStateUnknown, OSError) as error:
+        if check_only:
+            detail = str(error) if isinstance(error, (NotQuiet, LegacySourceLink)) else str(path)
+            raise CancelRefused('root-drift', path=str(path), detail=detail) from error
+        raise
+
+
+def _cancel_first_write(path, expected):
+    """Inspect an independent SQLite copy; never connect to the evidence path."""
+    with tempfile.TemporaryDirectory(prefix='adt-cancel-probe-') as scratch:
+        copied = Path(scratch) / path.name
+        with _cancel_dir(path.parent) as parent:
+            if parent is None or '' not in expected:
+                raise store_steps.StepStateUnknown('active ledger', 'readable ledger', str(path))
+            for suffix, recorded in expected.items():
+                source = Path(str(path) + suffix)
+                name = source.name
+                with _private_file(Path(str(copied) + suffix)) as output:
+                    item = _entry(parent, name, source)
+                    seen = _read_file(parent, name, source, item, output)
+                if {**seen, 'device': item.st_dev} != recorded:
+                    raise store_steps.StepStateUnknown(recorded, recorded, seen)
+        with closing(sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True)) as ledger:
+            return first_v3_write(ledger)
+
+
+def cancel(root, turns: store_steps.TurnRunner, job_id: str, *,
+           queue_step: Callable[..., object], blocked_error: type[Exception],
+           now_ms: int) -> CancelResult:
+    """Set aside one stopped migration and restore its touched source roots."""
+    root = store_layout.resolve_root(root)
+    job = _job_path(root, job_id)
+    answer = {}
+
+    def preflight(journal):
+        phase, data = _cancel_checkpoint(journal, job_id)
+        project, name = data['project_id'], data['project_name']
+        scopes = sorted({store_layout.project_scope(project), *(
+            store_layout.root_scope(item['root_uuid']) for item in data['roots']
+        )})
+        path = store_layout.catalogue_path(root)
+        store_backup._ordinary_file(path, root)
+        with closing(store_backup._offline_read(path)) as cat:
+            if _identity(cat) != data['store_id']:
+                raise JobOrphaned(f'Store changed for migration {job_id}')
+            state = _cancel_classify(journal, phase, data, cat)
+            route = _cutover_route(cat, name)
+            seen = _cutover_holders(cat, scopes)
+        for scope, (holder,) in seen.items():
+            if holder != job_id:
+                raise CancelRefused('other-hold', job=job_id, other=holder, scope=scope)
+        if state is None:
+            raise CancelRefused('unsafe-state', job=job_id)
+        lanes = _cancel_lanes(root, job, data)
+        observed = {}
+        if state != 'A':
+            for lane, source, dest in lanes:
+                observed[lane] = _cancel_inspect(job, journal, lane, source, dest)[2]
+            for index, item in enumerate(data['roots']):
+                _cancel_root(journal, data, job, index, item, check_only=True)
+        answer.update(state=state, data=data, scopes=scopes, route=route,
+                      holds=sorted(seen), lanes=lanes, observed=observed)
+
+    # Admission on a fresh store must not create jobs.lock for a refusal.
+    # Repeat the checks under both locks before performing any work.
+    with _cancel_read_journal(root, job_id) as existing:
+        phase, _data = _cancel_checkpoint(existing, job_id)
+        if phase not in ('check', 'cutover', 'cancel'):
+            raise CancelRefused('not-started', job=job_id)
+        if not os.path.lexists(root / 'jobs.lock'):
+            preflight(existing)
+
+    with store_backup.jobs_lock(root), _cancel_locked_journal(root, job_id) as (journal, writer):
+        preflight(journal)
+        data, scopes = answer['data'], answer['scopes']
+        project, name = data['project_id'], data['project_name']
+        result = CancelResult(job_id, name, job / 'cancelled')
+        state = answer['state']
+        creating, active = [project, 'creating', job_id], [project, 'active', job_id]
+        if state == 'A':
+            _bound_turn(turns, data, lambda: writer().checkpoint('cancel', data))
+            return result
+
+        def checked(conns):
+            cat = conns['catalogue']
+            if _identity(cat) != data['store_id']:
+                raise JobOrphaned(f'Store changed for migration {job_id}')
+            return cat
+
+        def observation(cat):
+            holders = _cutover_holders(cat, scopes)
+            for scope, (holder,) in holders.items():
+                if holder != job_id:
+                    raise CancelRefused('other-hold', job=job_id, other=holder, scope=scope)
+            return {'route': _cutover_route(cat, name), 'holds': sorted(holders)}
+
+        route, routed = _cutover_log(journal, 'cancel-route')
+        released, release_done = _cutover_log(journal, 'cancel-release')
+        initial = {'route': answer['route'], 'holds': answer['holds']}
+        if route is None:
+            owned = initial['route']
+            after = {'route': creating if owned == active else owned, 'holds': scopes}
+            inherited = [project, 'creating', data['prior_job']] if data['mode'] == 'takeover' else None
+            if owned not in (None, creating, active, inherited):
+                raise CancelRefused('unsafe-state', job=job_id)
+            if initial['holds'] != scopes and not (
+                    owned == active and not initial['holds'] and state == 'C'):
+                raise HoldMissing(f'cancel holds missing for migration {job_id}')
+        else:
+            after = route.after
+
+        def fence(conns):
+            nonlocal route, journal
+            cat = checked(conns)
+            current = observation(cat)
+            before = initial if route is None else route.before
+            if route is not None and current == after:
+                return
+            if current != before:
+                raise store_steps.StepStateUnknown(before, after, current)
+            if current['route'] == active:
+                _refuse_open_restore(root)
+                ledger = answer['lanes'][0][1]
+                expected = answer['observed']['project']['source']
+                if kind := _cancel_first_write(ledger, expected):
+                    raise CancelRefused('first-v3-write', project=name, kind=kind)
+                try:
+                    queue_step(cat, project, job_id, now_ms=now_ms)
+                except blocked_error as error:
+                    raise CancelRefused('queue-blocked', job=job_id, items=error.items) from error
+            if route is None:
+                journal = writer()
+                route = _cutover_intent(journal, 'cancel-route', project, before, after)
+            if current['route'] == active:
+                if not current['holds']:
+                    store_layout.take_holds(cat, job_id, 'undo', scopes, now_ms)
+                store_layout.return_to_creating(cat, project, job_id)
+
+        if not routed:
+            needs_fence = initial['route'] == active
+            turns.run(store_steps.Declared('written' if needs_fence else 'read', {}),
+                      fence, fence_project=project if needs_fence else None)
+            journal = writer()
+            journal.receipt(route.id, after)
+        else:
+            journal = writer()
+
+        def step(action):
+            def body(conns):
+                if (current := observation(checked(conns))) != after:
+                    raise store_steps.StepStateUnknown(after, after, current)
+                action()
+            return turns.run(store_steps.Declared('read', {}), body)
+
+        if released is None:
+            for lane, source, dest in answer['lanes']:
+                step(lambda: _cancel_set_aside(job, journal, lane, source, dest,
+                                               answer['observed'][lane], data.get('prepared')))
+            for index, item in enumerate(data['roots']):
+                step(lambda: _cancel_root(journal, data, job, index, item, check_only=False))
+
+        final = {'route': after['route'], 'holds': []}
+
+        def release(conns):
+            nonlocal released
+            cat = checked(conns)
+            current = observation(cat)
+            for lane, source, dest in answer['lanes']:
+                _intent, done, observed = _cancel_inspect(job, journal, lane, source, dest)
+                if not done or observed['source']:
+                    raise store_steps.StepStateUnknown('clear sources', 'clear sources', observed)
+            if released is not None and current == final:
+                return
+            if current != after:
+                raise store_steps.StepStateUnknown(after, final, current)
+            if released is None:
+                released = _cutover_intent(journal, 'cancel-release', job_id, after, final)
+            if store_layout.release_holds(cat, job_id) != len(scopes):
+                raise HoldMissing(f'cancel holds missing for migration {job_id}')
+
+        if not release_done:
+            turns.run(store_steps.Declared('written', {}), release)
+            journal.receipt(released.id, final)
+
+        def finish(conns):
+            current = observation(checked(conns))
+            if current != final:
+                raise store_steps.StepStateUnknown(after, final, current)
+            for lane, source, dest in answer['lanes']:
+                _intent, done, observed = _cancel_inspect(job, journal, lane, source, dest)
+                if not done or observed['source']:
+                    raise store_steps.StepStateUnknown('clear sources', 'clear sources', observed)
+            journal.checkpoint('cancel', data)
+
+        turns.run(store_steps.Declared('read', {}), finish)
+        return result
+
 
 
 @dataclass(frozen=True)

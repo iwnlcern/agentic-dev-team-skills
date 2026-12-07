@@ -560,6 +560,27 @@ INVENTORY.update({
                            'or abandon it if it has stopped for you.'),
     'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
     'store-command-error': 'Cannot {command} migration in store {root} ({error}).',
+    'store-cancel-done': ('Migration {job} was cancelled. Project {project} is back as it was before '
+                          'the move, in its 2.9.7 folders; anything v3 found at the move is kept in {folder}.'),
+    'store-cancel-no-job': 'There is no migration job {job}.',
+    'store-cancel-not-started': ('Migration {job} has not begun moving the project, '
+                                 'so there is nothing to cancel.'),
+    'store-cancel-finished-cutover': ('Migration {job} has finished moving the project; '
+                                      'use adt store migrate undo {job} instead.'),
+    'store-cancel-already': 'Migration {job} was already cancelled.',
+    'store-cancel-in-progress': 'Cancellation of {job} has started; run adt store migrate cancel {job} again.',
+    'store-cancel-first-write': ('Project {project} has v3 work since the move, so cancel cannot put it '
+                                 'back; the way back is restoring the backup taken just before the move.'),
+    'store-cancel-root-drift': ('v3 cannot put back {path} safely, because it was changed after the '
+                                'move: {detail}. Nothing was changed.'),
+    'store-cancel-queue': 'Settle or wait out these items, then run adt store migrate cancel {job} again.',
+    'store-cancel-hold': 'Migration {job} cannot be cancelled while {other} holds {scope}.',
+    'store-cancel-unsafe-source': 'Cancel cannot set aside {path} safely, because {why}; nothing was changed.',
+    'store-cancel-unsafe-state': 'Migration {job} cannot be put back safely from its current state.',
+    'store-cancel-undo-release': ('Undo of {job} has nearly finished; '
+                                  'run adt store migrate undo {job} again to finish it.'),
+    'store-cancel-cutover-release': ('Cutover of {job} has nearly finished; '
+                                     'run adt store migrate continue {job} again to finish it.'),
     'store-undo-blocker': 'Item {item} ({kind}, {state}) names this project as {names_as}.',
     'store-undo-first-write': 'This project has its first v3 write ({kind}); the move cannot be undone.',
     'store-undo-root-back': 'The 2.9.7 folder is back: {path}',

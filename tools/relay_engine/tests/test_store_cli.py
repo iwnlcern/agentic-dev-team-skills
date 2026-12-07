@@ -492,6 +492,84 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertIsNone(store_cli.ask('Third?', stdin, stdout))
         self.assertEqual(stdout.getvalue(), 'First?\nSecond?\nThird?\n')
 
+    def test_cancel_command_binds_operator_and_console(self):
+        from unittest.mock import patch
+        from relay_engine import operator_queue
+
+        f = self.fixtures._cancel_cutover('cancel-cli-active', 'cutover-activate', 'receipt')
+        migrate, root, _, _, job = f
+        with patch.object(migrate, 'cancel', wraps=migrate.cancel) as cancel:
+            status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 0, out)
+        self.assertIn(f'Migration {job} was cancelled.', out)
+        self.assertIs(cancel.call_args.kwargs['queue_step'], operator_queue.undo_step)
+        self.assertIs(cancel.call_args.kwargs['blocked_error'], operator_queue.UndoBlocked)
+        self.assertEqual(len(self.proofs), 1)
+        self.assertEqual(self.proofs[0][:2], ('migrate_cancel', {'store_root': str(root), 'job': job}))
+
+    def test_cancel_operator_refusal_leaves_job_unchanged(self):
+        f = self.fixtures._cancel_cutover('cancel-cli-operator')
+        _, root, _, _, job = f
+        journal = root / 'migrations' / job / 'job.sqlite3'
+        before = journal.read_bytes()
+
+        def refuse(purpose, *args, **kwargs):
+            self.assertEqual(purpose, 'migrate_cancel')
+            raise operator_terminal.OperatorCheckRefused('not_installed')
+
+        status, out = self.command(root, 'cancel', job, require=refuse)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(journal.read_bytes(), before)
+
+    def test_cancel_cross_project_queue_refusal_rolls_back(self):
+        from relay_engine.api_principals import ServicePrincipal
+        from relay_engine.operator_queue import records
+
+        f = self.fixtures._cancel_interrupted_undo('cancel-cli-cross-project', 'undo-route',
+                                                  method='intent', after=True)
+        _, root, turns, legacy, job = f
+        project = self.fixtures.checkpoint(root, job)[1]['project_id']
+        origin = 'dddddddd-dddd-4ddd-8ddd-000000000098'
+        with closing(store_layout.open_catalogue(root)) as connection, connection:
+            store_layout.reserve_project(connection, origin, 'sending-project', 1)
+            store_layout.activate_project(connection, origin)
+            item = records.raise_item(
+                connection, ServicePrincipal('xproject_transfer'), records.RaiseRequest(
+                    'cross_project_permission', None, origin, {'sentence': 'Permission requested.'}, {},
+                    {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': project},
+                    'wanted-permission'), 100,
+                enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
+            )
+        self.assertIsInstance(item, records.RaiseResult)
+        journal = self.fixtures._migration_journal_rows(root, job)
+        legacy_before = self.fixtures._undo_files(legacy)
+        tables = ('project_routes', 'maintenance_holds', 'queue_items', 'queue_events', 'queue_highwaters')
+
+        def catalogue():
+            with closing(store_backup._offline_read(store_layout.catalogue_path(root))) as connection:
+                return tuple(store_backup._rows(connection, f'SELECT * FROM {name}') for name in tables)
+
+        snapshot = catalogue()
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        self.assertIn(item.item_id, out)
+        self.assertIn(f'Settle or wait out these items, then run adt store migrate cancel {job} again.', out)
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), journal)
+        self.assertEqual(self.fixtures._undo_files(legacy), legacy_before)
+        self.assertEqual(catalogue(), snapshot)
+        self.assertEqual(self.fixtures._undo_route_state(turns, project), ('active', job))
+
+    def test_cancel_after_cutover_release_names_continue(self):
+        f = self.fixtures._cancel_cutover('cancel-cli-cutover-release',
+                                          'cutover-release', 'receipt')
+        _, root, _, _, job = f
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        self.assertIn(f'Cutover of {job} has nearly finished; run adt store migrate '
+                      f'continue {job} again to finish it.', out)
+        status, out = self.command(root, 'continue', job)
+        self.assertEqual(status, 0, out)
+
     def test_undo_command_binds_console_step(self):
         from unittest.mock import patch
         from relay_engine import operator_queue

@@ -187,9 +187,11 @@ def store_group(confirm, *, prove=None, require=require_operator,
         resume.add_argument('job', metavar='JOB')
         undo = actions.add_parser('undo', help='Put the project back before its first v3 write')
         undo.add_argument('job', metavar='JOB')
+        cancel = actions.add_parser('cancel', help='Put back a stopped project migration')
+        cancel.add_argument('job', metavar='JOB')
         unmark = nested.add_parser('unmark', help='Put back 2.9.7 folders after a store restore')
         unmark.add_argument('job', metavar='JOB')
-        for action in (start, resume, undo, unmark):
+        for action in (start, resume, undo, cancel, unmark):
             action.add_argument('--store-root', default=None, metavar='PATH')
             action.set_defaults(handler=lambda args: _run_migration(
                 args, require=require, prove=prove, stdin=sys.stdin if stdin is None else stdin,
@@ -322,6 +324,8 @@ def _start(root, args, turns, check, stdout):
 
 def _resume(root, job, turns, check, stdin, stdout):
     phase, data, cutover_started = _job_state(root, job)
+    if phase == 'cancel':
+        raise store_migrate.CancelRefused('already-cancelled', job=job)
     if data is None:
         raise ValueError(f'Migration {job} has no committed manifest.')
     store_id = store_layout.read_store_id(root)
@@ -393,8 +397,71 @@ def _resume(root, job, turns, check, stdin, stdout):
     return 0
 
 
+def _cancel(root, job, turns, check, stdout):
+    try:
+        _phase, data, _started = _job_state(root, job)
+    except (FileNotFoundError, ValueError, sqlite3.OperationalError, store_layout.LayoutFault) as error:
+        raise store_migrate.CancelRefused('no-job', job=job) from error
+    if data is None:
+        raise store_migrate.CancelRefused('no-job', job=job)
+    store_id = store_layout.read_store_id(root)
+    if data['store_id'] != store_id:
+        raise store_migrate.JobOrphaned(f'Store changed for migration {job}')
+    check('migrate_cancel', {'store_root': str(root), 'job': job},
+          f'Cancel the stopped migration of project {data["project_name"]} (job {job}) in store {root}',
+          store_id)
+    result = store_migrate.cancel(root, turns, job, queue_step=operator_queue.undo_step,
+                                  blocked_error=operator_queue.UndoBlocked,
+                                  now_ms=time.time_ns() // 1_000_000)
+    strings.emit('stdout', 'store-cancel-done', job=field(result.job_id),
+                 project=field(result.project_name), folder=field(result.folder), output=stdout)
+    return 0
+
+
+def _cancel_refusal(error, stdout):
+    for item in error.details.get('items', ()):
+        strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
+                     state=field(item.state), names_as=field(item.names_as), output=stdout)
+    details = {key: field(value) for key, value in error.details.items()}
+    job = details.get('job')
+    match error.reason:
+        case 'no-job':
+            strings.emit('stdout', 'store-cancel-no-job', job=job, output=stdout)
+        case 'not-started':
+            strings.emit('stdout', 'store-cancel-not-started', job=job, output=stdout)
+        case 'finished-cutover':
+            strings.emit('stdout', 'store-cancel-finished-cutover', job=job, output=stdout)
+        case 'already-cancelled':
+            strings.emit('stdout', 'store-cancel-already', job=job, output=stdout)
+        case 'cancel-in-progress':
+            strings.emit('stdout', 'store-cancel-in-progress', job=job, output=stdout)
+        case 'first-v3-write':
+            strings.emit('stdout', 'store-cancel-first-write', project=details['project'], output=stdout)
+        case 'root-drift':
+            strings.emit('stdout', 'store-cancel-root-drift', path=details['path'],
+                         detail=details['detail'], output=stdout)
+        case 'queue-blocked':
+            strings.emit('stdout', 'store-cancel-queue', job=job, output=stdout)
+        case 'other-hold':
+            strings.emit('stdout', 'store-cancel-hold', job=job, other=details['other'],
+                         scope=details['scope'], output=stdout)
+        case 'unsafe-source':
+            strings.emit('stdout', 'store-cancel-unsafe-source', path=details['path'],
+                         why=details['why'], output=stdout)
+        case 'unsafe-state':
+            strings.emit('stdout', 'store-cancel-unsafe-state', job=job, output=stdout)
+        case 'undo-release':
+            strings.emit('stdout', 'store-cancel-undo-release', job=job, output=stdout)
+        case 'cutover-release':
+            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
+        case _:
+            raise error
+
+
 def _undo(root, job, turns, check, stdout):
     phase, data, _ = _job_state(root, job)
+    if phase == 'cancel':
+        raise store_migrate.CancelRefused('already-cancelled', job=job)
     if phase not in ('cutover', 'undo'):
         raise ValueError(f'Undo requires a completed cutover, not {phase}.')
     store_id = store_layout.read_store_id(root)
@@ -531,6 +598,8 @@ def _run_migration(args, *, require, prove, stdin, stdout):
             turns = store_steps.DirectTurns(root)
             if command == 'start':
                 return _start(root, args, turns, check, stdout)
+            if command == 'cancel':
+                return _cancel(root, job, turns, check, stdout)
             if command == 'undo':
                 return _undo(root, job, turns, check, stdout)
             if command == 'unmark':
@@ -544,6 +613,8 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         strings.emit('stdout', 'store-jobs-busy', output=stdout)
     except store_backup.JobsLockError as error:
         strings.emit('stdout', 'store-job-lock-error', error=field(error.errno_name), output=stdout)
+    except store_migrate.CancelRefused as error:
+        _cancel_refusal(error, stdout)
     except store_migrate.RestoreOpen as error:
         strings.emit('stdout', 'store-restore-open', job=field(error.job_id), output=stdout)
     except (store_steps.StepStateUnknown, ValueError) as error:
