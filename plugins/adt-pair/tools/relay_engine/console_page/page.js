@@ -22,6 +22,7 @@ const state = {
 let viewKey = '';
 let noticeKey = '';
 let activeRead = null;
+let projectNamesCsrf = null;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -78,6 +79,11 @@ const api = {
   },
 };
 
+function clearProjectNames() {
+  projectNamesCsrf = null;
+  if (state.snapshot?.projectNames) state.snapshot = { ...state.snapshot, projectNames: null };
+}
+
 async function session(launch) {
   const options = launch ? {
     method: 'POST',
@@ -86,6 +92,7 @@ async function session(launch) {
   } : undefined;
   const result = await request('/api/session', options);
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
+  if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
 }
 
@@ -93,6 +100,7 @@ function signOut() {
   state.csrf = null;
   state.signedOut = true;
   state.snapshot = null;
+  projectNamesCsrf = null;
   state.draft = '';
   state.message = '';
   state.lost = false;
@@ -278,7 +286,7 @@ function kindName(item) {
 }
 
 function projectLabel(id, names) {
-  return names && Object.hasOwn(names, id) ? names[id] : id;
+  return typeof id === 'string' && names && Object.hasOwn(names, id) ? names[id] : id;
 }
 
 function metadata(item, names) {
@@ -528,7 +536,9 @@ async function refresh() {
     const projects = scope === 'machine'
       ? [...new Set(items.map(item => item.project_id).filter(Boolean))].sort()
       : state.snapshot?.projects ?? [scope];
-    let next = { items, projects, scope, noticeBound: list.first.queue_event_position };
+    const projectNames = state.snapshot?.scope === scope && projectNamesCsrf === csrf
+      ? state.snapshot.projectNames : null;
+    let next = { items, projects, scope, noticeBound: list.first.queue_event_position, projectNames };
     if (itemId) {
       try {
         const detail = await pages('queue.get', { item_id: itemId, history_page_size: '100' }, 'history_continuation', 'events');
@@ -546,14 +556,15 @@ async function refresh() {
     state.lost = false;
     void namesRead.then(result => {
       if (requestId !== state.request || state.scope !== scope || state.itemId !== itemId
-          || state.signedOut || state.csrf !== csrf || state.snapshot !== next
-          || !Array.isArray(result?.projects)) return;
-      const entries = result.projects
+          || state.signedOut || state.csrf !== csrf || state.snapshot !== next) return;
+      const entries = Array.isArray(result?.projects) ? result.projects
         .filter(project => typeof project?.project_id === 'string'
           && typeof project.name === 'string' && project.name.length > 0)
-        .map(project => [project.project_id, project.name]);
-      if (!entries.length) return;
-      state.snapshot = { ...next, projectNames: Object.fromEntries(entries) };
+        .map(project => [project.project_id, project.name]) : [];
+      // Stable key order keeps an unchanged mapping from rebuilding the view.
+      entries.sort(([a], [b]) => a < b ? -1 : a === b ? 0 : 1);
+      projectNamesCsrf = entries.length ? csrf : null;
+      state.snapshot = { ...next, projectNames: entries.length ? Object.fromEntries(entries) : null };
       render();
     });
   } catch (failure) {
@@ -580,7 +591,9 @@ const views = {
   async show(name, params = {}) {
     const previousId = state.itemId;
     state.itemId = name === 'item' ? params.itemId : null;
-    state.scope = params.scope ?? state.scope;
+    const scope = params.scope ?? state.scope;
+    if (scope !== state.scope) clearProjectNames();
+    state.scope = scope;
     if (previousId !== state.itemId) state.draft = '';
     state.message = '';
     state.loading = true;

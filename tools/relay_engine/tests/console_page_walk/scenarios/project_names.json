@@ -87,6 +87,37 @@
           "observed_revision": "999",
           "queue_event_position": "999"
         }
+      },
+      "after": {
+        "engine.status": [
+          {
+            "args": {},
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "projects": [
+                  {
+                    "project_id": "payments",
+                    "name": "Payments Platform"
+                  },
+                  {
+                    "project_id": "ledger",
+                    "name": "Ledger Operations"
+                  },
+                  {
+                    "project_id": "unused-project",
+                    "name": "Not in the queue"
+                  },
+                  {
+                    "project_id": "null",
+                    "name": "Not a global label"
+                  }
+                ]
+              }
+            }
+          }
+        ]
       }
     },
     {
@@ -123,6 +154,17 @@
           "observed_revision": "999",
           "queue_event_position": "999"
         }
+      },
+      "after": {
+        "engine.status": [
+          {
+            "args": {},
+            "status": 403,
+            "body": {
+              "error": "refused"
+            }
+          }
+        ]
       }
     }
   ],
@@ -145,6 +187,10 @@
             {
               "project_id": "unused-project",
               "name": "Not in the queue"
+            },
+            {
+              "project_id": "null",
+              "name": "Not a global label"
             }
           ]
         }
