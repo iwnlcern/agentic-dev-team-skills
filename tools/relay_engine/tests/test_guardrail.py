@@ -431,6 +431,27 @@ class TestGuardrail(unittest.TestCase):
             self.assertIsNone(match.ref)
             self.assertIn("unparsed", match.flags)
 
+    def test_push_ambiguous_destination(self):
+        # Classification only. No command here is executed.
+        for spec in (":", "main:", "'refs/heads/*:refs/heads/*'", "'HEAD:topic?'",
+                     "'HEAD:topic['"):
+            with self.subTest(spec=spec):
+                match = self.command(f"git push fixture-remote {spec}")
+                self.assertEqual(match, g.Match("protected-push", flags=frozenset({"unparsed"})))
+        for ref in ("topic", "heads/main"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.command(f"git push fixture-remote HEAD:{ref}"),
+                                 g.Match("protected-push", ref=ref))
+
+    def test_protected_short_names(self):
+        for ref, protected_ref in (("heads/main", "main"), ("tags/v1", "refs/tags/v1"),
+                                   ("main", "refs/tags/main")):
+            with self.subTest(ref=ref, protected_ref=protected_ref):
+                self.assertTrue(g.protected(ref, [protected_ref]))
+        for ref in ("topic", "refs/heads/topic", "refs/tags/main"):
+            with self.subTest(ref=ref):
+                self.assertFalse(g.protected(ref, ["main"]))
+
     def test_parse_prepush(self):
         rows = g.parse_prepush(f"refs/heads/a {HEAD} refs/heads/main {'b'*40}\n"
                               f"refs/heads/a {'c'*40} refs/heads/v3 {HEAD}\n"

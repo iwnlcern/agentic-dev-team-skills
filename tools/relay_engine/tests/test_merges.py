@@ -694,6 +694,48 @@ class TestMergeClaims(SlipStore):
         self.assertEqual((measured.outcome, measured.code, measured.unblocker),
                          ('held', 'authority.target-moved', PLANNER.address))
 
+    def test_target_branch_compares_exactly(self):
+        self.assign_merge_reviewer()
+        requested = self.request_merge(self.merge_claim())
+        self.assertEqual(requested.code, 'authority.verification-pending')
+        for target in ('v3', 'refs/heads/v3'):
+            with self.subTest(target=target):
+                self.assertEqual(self.merge_effect_answer(target=target), requested)
+        for target in ('heads/v3', 'tags/main'):
+            with self.subTest(target=target):
+                held = self.merge_effect_answer(target=target)
+                self.assertEqual((held.outcome, held.code, held.slip_id),
+                                 ('held', 'authority.target-moved', requested.slip_id))
+        for target in ('main', 'refs/heads/main', 'heads/main'):
+            with self.subTest(target=target):
+                gate = self.merge_effect_answer(target=target)
+                self.assertEqual((gate.code, gate.unblocker),
+                                 ('authority.release-needs-operator', 'operator'))
+
+        with self.subTest(target='main', claimed_target='refs/tags/main'):
+            # A test-local operator slip reaches equality without the release gate.
+            self.restore()
+            tag_claim = self.merge_claim(target='refs/tags/main')
+            self.assert_operator_pending(self.request_merge(tag_claim))
+            self.release_restore()
+            slip_id = self.record_operator_go_ahead(tag_claim)
+            matching = self.merge_effect_answer(target='refs/tags/main')
+            self.assertEqual((matching.code, matching.slip_id),
+                             ('authority.verification-pending', slip_id))
+            mismatch = self.merge_effect_answer(target='main')
+            self.assertEqual((mismatch.outcome, mismatch.code, mismatch.slip_id),
+                             ('held', 'authority.target-moved', slip_id))
+
+    def test_merge_request_keeps_release_branch_gate(self):
+        release_targets = ('main', 'refs/heads/main', 'heads/main')
+        for pr, target in enumerate((*release_targets, 'v3', 'tags/main'), self.pr):
+            with self.subTest(target=target):
+                answer = self.request_merge(self.merge_claim(pr=pr, target=target))
+                if target in release_targets:
+                    self.assert_operator_pending(answer)
+                else:
+                    self.assertIsNotNone(answer.slip_id)
+
     def test_go_ahead_waits_for_verification(self):
         self.assign_merge_reviewer()
         claim = self.merge_claim(target='main')
