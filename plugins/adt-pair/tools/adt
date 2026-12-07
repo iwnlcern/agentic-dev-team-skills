@@ -619,6 +619,7 @@ def confirm_with_service(
     client: ApiClient, purpose: str, args: Mapping, *, act_line: str,
     prove: Callable[[bytes, str], bytes] = _default_terminal_prove,
     show: Callable[[str], None] = _show_terminal_act,
+    typed_refusals: bool = False,
 ) -> Mapping | ApiErrorValue:
     from relay_engine import jcs
     from relay_engine.operator_check_words import refusal_line, render_act_line
@@ -642,8 +643,12 @@ def confirm_with_service(
     try:
         signature = prove(message, act_line)
     except OperatorCheckRefused as error:
+        if typed_refusals:
+            raise
         raise ActNotSent(refusal_line(error)) from error
     except KeyboardInterrupt as error:
+        if typed_refusals:
+            raise
         raise ActNotSent(None) from error
 
     try:
@@ -817,6 +822,21 @@ def operator_group() -> CommandGroup:
     return CommandGroup('operator', build)
 
 
+def _start_manager(store_id):
+    key = lifecycle_paths.store_key(store_id)
+    if sys.platform == 'darwin':
+        argv = ['/bin/launchctl', 'kickstart', f'gui/{os.getuid()}/dev.adt.engine.{key}']
+    elif sys.platform == 'linux':
+        argv = ['/usr/bin/systemctl', '--user', 'start', f'adt-engine@{key}.service']
+    else:
+        return False
+    try:
+        return subprocess.run(argv, check=False, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         _, _, configured, gate_fd, channel_fd, epoch = sys.argv
@@ -836,4 +856,9 @@ if __name__ == '__main__':
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service)),
                           queue_notifier=_queue_notifier, stop_report=_report_incomplete_stop,
-                          resolver=adapter_resolver, installed_serve_process=True))
+                          resolver=adapter_resolver, installed_serve_process=True,
+                          lifecycle_hooks={
+                              'prove': _default_terminal_prove,
+                              'confirm_live': confirm_with_service,
+                              'manager_start': _start_manager,
+                          }))

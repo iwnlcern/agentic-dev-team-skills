@@ -167,7 +167,7 @@ def _inspect_directories(anchor, components):
             raise ValueError('runtime_dir_unsafe')
 
 
-def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
+def store_key(store_id: str) -> str:
     # Store ids are canonical UUID text; the hex form is also useful to pure callers.
     if type(store_id) is not str:
         raise ValueError('invalid_store_id')
@@ -176,8 +176,13 @@ def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], hom
             (store_id != identity and store_id != '-'.join((identity[:8], identity[8:12],
                 identity[12:16], identity[16:20], identity[20:])))):
         raise ValueError('invalid_store_id')
+    return identity[:16]
+
+
+def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
+    key = store_key(store_id)
     anchor, components = _runtime_base(platform=platform, environ=environ, home=home)
-    components = (*components, identity[:16])
+    components = (*components, key)
     _inspect_directories(anchor, components)
     return str(anchor.joinpath(*components))
 

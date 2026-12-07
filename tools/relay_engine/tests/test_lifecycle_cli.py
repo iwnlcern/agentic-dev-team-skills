@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -347,3 +348,324 @@ class LifecycleStatusSocketTests(_StatusCLI, unittest.TestCase):
             '"stopped_by":null,"holder":null,"projects":['
             f'{{"project_id":"{page.P}","name":"alpha","state":"stopped","stopped_since":"{STAMP}"}}]}}\n'
         ))
+
+
+class LifecycleActTests(unittest.TestCase):
+    setUp = page.LifecyclePageTests.setUp
+
+    def run_act(self, act, project=None, *, manager_start=None):
+        argv = ['engine', act, '--store-root', str(self.root)]
+        if project is not None:
+            argv += ['--project', project]
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            hooks = {} if manager_start is None else {'manager_start': manager_start}
+            code = adt_cli.main(argv, lifecycle_hooks=hooks)
+        return code, out.getvalue(), err.getvalue()
+
+    def confirm(self):
+        from relay_engine.operator_terminal import OperatorPrincipal
+        return patch.object(lifecycle_cli, '_confirm_local', create=True,
+                            return_value=OperatorPrincipal('terminal'))
+
+    def stops(self):
+        with closing(store_layout.open_catalogue(self.root)) as db:
+            return [(row.scope, row.project_id, row.stopped_by)
+                    for row in store_layout.open_stops(db)]
+
+    def test_project_argument_by_name(self):
+        with self.confirm() as confirm:
+            code, out, err = self.run_act('stop', 'alpha')
+            self.assertEqual((code, err), (0, ''))
+            self.assertIn('Project alpha is stopped.', out)
+            self.assertEqual(confirm.call_args.args[:2], ('project_stop', {'project_id': page.P}))
+            self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+            code, out, err = self.run_act('start', page.P)
+            self.assertEqual((code, out, err), (0, 'Project alpha is started.\n', ''))
+            self.assertEqual(confirm.call_args.args[:2], ('project_start', {'project_id': page.P}))
+            self.assertEqual(self.stops(), [])
+
+    def test_stop_already_stopped_asks_nothing(self):
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.record_stop(db, 'project', page.P, 'project_stop|page')
+        with self.confirm() as confirm:
+            code, out, err = self.run_act('stop', 'alpha')
+        self.assertEqual((code, err), (1, ''))
+        self.assertIn('already stopped', out)
+        self.assertIn('adt engine start --project alpha', out)
+        confirm.assert_not_called()
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|page')])
+
+    def test_guard_precedes_each_no_service_act(self):
+        with (patch.object(store_backup, 'unfinished_restore',
+                           return_value=store_backup.UnfinishedRestore('restore-job', '/saved/backup')) as guard,
+              patch.object(store_layout, 'read_store_id', side_effect=AssertionError('read identity')) as read,
+              patch.object(store_layout, 'open_catalogue_readonly',
+                           side_effect=AssertionError('read catalogue')) as catalogue,
+              patch.object(api_writer, 'record_lifecycle_act',
+                           side_effect=AssertionError('wrote stop')) as write, self.confirm() as confirm):
+            for act in ('start', 'stop'):
+                for project in (None, 'alpha'):
+                    with self.subTest(act=act, project=project):
+                        code, out, err = self.run_act(act, project)
+                        self.assertEqual((code, err), (1, ''))
+                        self.assertIn('from /saved/backup (job restore-job) stopped', out)
+            self.assertEqual(guard.call_count, 4)
+        for operation in (read, catalogue, write, confirm):
+            operation.assert_not_called()
+
+    def test_engine_act_exit_75_prints_own_line(self):
+        child = """
+import sys
+import threading
+from relay_engine import adt_cli, api_writer, lifecycle_cli, operator_terminal
+
+original = api_writer.StoreWriter._close_files
+def close_files(writer):
+    # The catalogue inspection retires normally. Only the mutation's writer
+    # is parked while the real S21 hard-exit path renders its answer.
+    if getattr(writer, '_test_park_retirement', False):
+        threading.Event().wait()
+    return original(writer)
+api_writer.StoreWriter._close_files = close_files
+submit = api_writer.StoreWriter.submit_declared
+def submit_declared(writer, *args, **kwargs):
+    answer = submit(writer, *args, **kwargs)
+    writer._test_park_retirement = True
+    return answer
+api_writer.StoreWriter.submit_declared = submit_declared
+lifecycle_cli._confirm_local = lambda *args, **kw: operator_terminal.OperatorPrincipal('terminal')
+raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '--project', 'alpha']))
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        result = subprocess.run([sys.executable, '-B', '-c', child, str(self.root)],
+                                capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 75, result)
+        self.assertEqual(result.stdout.splitlines()[0], 'Project alpha is stopped.')
+        self.assertIn('To start it again: adt engine start --project alpha', result.stdout)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+    def test_store_start_calls_manager_only_after_release(self):
+        from relay_engine import lifecycle_lock
+
+        expected_store_id = store_layout.read_store_id(self.root)
+        starts = []
+
+        def start_manager(store_id):
+            with store_cli.held_store(self.root, 'adt engine start'):
+                self.assertEqual(self.stops(), [])
+            starts.append(store_id)
+            return True
+
+        # Refuse any accidental use of the old direct launcher during the control.
+        with (self.confirm() as confirm,
+              patch.object(lifecycle_cli, '_start_manager', return_value=False, create=True) as direct):
+            self.assertEqual(self.run_act('stop'), (0, 'The engine is stopped.\n', ''))
+            self.assertEqual(self.stops(), [('store', None, 'engine_stop|terminal')])
+            self.assertEqual(self.run_act('start', manager_start=start_manager), (0, 'The engine is started.\n', ''))
+            self.assertEqual(self.run_act('start', manager_start=start_manager), (0, '', ''))
+            self.assertEqual([call.args[0] for call in confirm.call_args_list],
+                             ['engine_stop', 'engine_start'])
+            direct.assert_not_called()
+        self.assertEqual(starts, [expected_store_id, expected_store_id])
+        lock = self.root / store_layout._INCUMBENT_LOCK
+        self.assertIsNone(lifecycle_lock.read_record(lock))
+
+
+class LifecycleLiveActTests(unittest.TestCase):
+    setUp = page.LifecyclePageTests.setUp
+    stops = LifecycleActTests.stops
+    start = page.LifecyclePageTests.start
+
+    def test_live_project_stop_uses_confirmed_terminal_act(self):
+        import runpy
+        from relay_engine import operator_terminal
+
+        self.start()
+        tools = Path(__file__).resolve().parents[2]
+        confirm_live = runpy.run_path(str(tools / 'adt'))['confirm_with_service']
+        signed = []
+
+        def prove(message, line):
+            signed.append((message, line))
+            return b'synthetic-signature'
+
+        with (patch.object(lifecycle_cli, '_tty_prove', return_value=prove),
+              patch.object(operator_terminal, '_verify_signature') as verify,
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            code = adt_cli.main(['engine', 'stop', '--store-root', str(self.root), '--project', 'alpha'],
+                                lifecycle_hooks={'prove': prove, 'confirm_live': confirm_live})
+        self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+        self.assertEqual(out.getvalue().splitlines()[0], 'Project alpha is stopped.')
+        message, line = signed[0]
+        self.assertIn(f'Stop project alpha ({page.P}) in store {self.root}', line)
+        self.assertIn(b'\x00project_stop\x00', message)
+        self.assertEqual(verify.call_args.args[:2], (message, b'synthetic-signature'))
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+
+class LifecycleTransferReplayTests(unittest.TestCase):
+    def test_engine_project_stop_then_transfer_across_restart(self):
+        import itertools
+        import runpy
+        import select
+        from contextlib import ExitStack
+
+        from relay_engine import held_relays
+        from relay_engine.tests.test_submit import draft
+
+        with ExitStack() as lifetime:
+            scratch = Path(lifetime.enter_context(tempfile.TemporaryDirectory(prefix='lc-x-', dir='/tmp')))
+            home, temporary = scratch / 'home', scratch / 'tmp'
+            home.mkdir(mode=0o700)
+            temporary.mkdir(mode=0o700)
+            root, key = scratch / 'store', scratch / 'sender.key'
+            tools = Path(__file__).resolve().parents[2]
+            adt = tools / 'adt'
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('ADT_', 'PYTHON'))}
+            env.update(HOME=str(home), TMPDIR=str(temporary), PYTHONPATH=str(tools))
+            lifetime.enter_context(patch.dict(os.environ, env, clear=True))
+            lifetime.enter_context(patch.object(tempfile, 'tempdir', str(temporary)))
+            receiver = page.Q
+            keys, ticks = {}, itertools.count(10000)
+
+            def seed(path):
+                service.seed_service_store(path, keys, ticks)
+                with closing(store_layout.open_ledger(path, receiver, create=True)) as db, db:
+                    db.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)',
+                               (receiver, 'receiver')).close()
+                    db.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by) "
+                               "VALUES ('remote-team',?,'remote','pair',1,'operator')", (receiver,)).close()
+                    db.execute("INSERT INTO seats(id,team_instance_id,role,state) "
+                               "VALUES ('remote-seat','remote-team','implementer','occupied')").close()
+                store_layout.ledger_path(path, receiver).chmod(0o600)
+                with closing(store_layout.open_ledger(path, service.P)) as db, db:
+                    db.execute('INSERT INTO cross_project_allows(receiver_project_id,revision,granted_at,granted_by) '
+                               "VALUES (?,1,1,'operator')", (receiver,)).close()
+                with closing(store_layout.open_catalogue(path)) as db, db:
+                    store_layout.reserve_project(db, receiver, 'receiver', next(ticks))
+                    store_layout.activate_project(db, receiver)
+
+            admission = service.admitted_store_fixture(root, service.P, project_name='sender', seed=seed)
+            auth = keys['planner']
+            key.write_text(f"adt-seat-key-v1 {auth['key_id']} {auth['key_secret']}\n")
+            key.chmod(0o600)
+
+            # This seam replaces the installed password signer's privilege and key,
+            # not the wire challenge, Store handler, foreground engine or CLI.
+            server_bootstrap = """
+import runpy
+import sys
+from relay_engine import operator_terminal
+def verify(message, signature, **kwargs):
+    if signature != b'test-signature':
+        raise operator_terminal.OperatorCheckRefused('bad_signature')
+operator_terminal._verify_signature = verify
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+            confirm_live = runpy.run_path(str(adt))['confirm_with_service']
+
+            def prove(message, line):
+                return b'test-signature'
+
+            def boot(receipt):
+                reader, writer = os.pipe()
+                lifetime.callback(os.close, reader)
+                try:
+                    with service.private_idle(receipt, env) as (idle, child_env):
+                        process = subprocess.Popen(
+                            [sys.executable, '-B', '-c', server_bootstrap, str(adt), 'engine', 'serve',
+                             '--store-root', str(root)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=dict(child_env, ADT_PRIVATE_RETIREMENT_FD=str(writer)),
+                            pass_fds=(idle, writer))
+                finally:
+                    os.close(writer)
+
+                def reap():
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        process.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=5)
+
+                lifetime.callback(reap)
+                self.assertTrue(select.select([process.stdout], [], [], 15)[0], 'Engine readiness timed out')
+                ready = os.fsdecode(process.stdout.readline()).strip()
+                self.assertTrue(ready, f'Engine quit before publishing ready: {process.poll()}')
+                return process, reader, ready
+
+            def command(*args):
+                done = subprocess.run([sys.executable, '-B', str(adt), *args], env=env, capture_output=True,
+                                      text=True, timeout=15)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                return json.loads(done.stdout)
+
+            def terminal(act, project=None, *, manager_start=None):
+                argv = ['engine', act, '--store-root', str(root)]
+                if project is not None:
+                    argv += ['--project', project]
+                with (patch.object(lifecycle_cli, '_tty_prove', return_value=prove),
+                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+                    code = adt_cli.main(argv, lifecycle_hooks={
+                        'prove': prove, 'confirm_live': confirm_live, 'manager_start': manager_start,
+                    })
+                self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+
+            def submit_once(ready, ordinal):
+                sign = command('sign-in', '--host', 'codex', '--host-session-id', 'row60-sender',
+                               '--operation-key', f'row60-sign-{ordinal}', '--key', str(key), '--ready', ready)
+                path = scratch / f'draft-{ordinal}.md'
+                path.write_bytes(draft(to='remote.implementer@receiver', subject=f'Row 60 transfer {ordinal}'))
+                admitted = command('submit', str(path), '--submission-key', f'row60-transfer-{ordinal}',
+                                   '--session-id', sign['session_id'], '--key', str(key), '--ready', ready)
+                with closing(store_layout.open_ledger_readonly(root, service.P)) as ledger:
+                    rows = held_relays.status(ledger, admitted['relay_id'])
+                self.assertEqual([(row.receiver_project_id, row.state, row.reason) for row in rows],
+                                 [(receiver, 'allowed', 'receiver_stopped')])
+                return admitted['relay_id']
+
+            def state_of():
+                code = command('engine', 'status', '--store-root', str(root), '--json')
+                return {row['project_id']: row['state'] for row in code['projects']}
+
+            def runtime_id(ready):
+                endpoint = api_client.read_ready_file(ready)
+                with closing(service.Connection(endpoint.socket)) as connection:
+                    return connection.connected['result']['runtime_instance_id']
+
+            first, retire, first_ready = boot(admission)
+            first_run_id = runtime_id(first_ready)
+            for project in (service.P, receiver):
+                # A published listener can precede project join completion.
+                for _ in range(50):
+                    if state_of().get(project) == 'served':
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail(f'project {project} did not become served')
+            terminal('stop', 'receiver')
+            self.assertEqual(state_of()[receiver], 'stopped')
+            first_id = submit_once(first_ready, 1)
+            terminal('stop')
+            _, error = first.communicate(timeout=15)
+            self.assertEqual(first.returncode, 0, error)
+            idle, proof = store_layout._decode_idle_receipt(os.read(retire, 65536))
+
+            restarted = []
+
+            def manager(store_id):
+                self.assertEqual(store_id, store_layout.read_store_id(root))
+                restarted.append(boot(service.AdmissionFixture(idle, proof)))
+                return True
+
+            from relay_engine import operator_terminal
+            with patch.object(operator_terminal, '_verify_signature'):
+                terminal('start', manager_start=manager)
+            _, _, second_ready = restarted[0]
+            second_run_id = runtime_id(second_ready)
+            self.assertNotEqual(first_run_id, second_run_id)
+            self.assertEqual(state_of()[receiver], 'stopped')
+            self.assertNotEqual(first_id, submit_once(second_ready, 2))

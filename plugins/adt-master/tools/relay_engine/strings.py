@@ -49,6 +49,7 @@ class ExistingTargets:
 
 
 INVENTORY = {
+    "engine-lifecycle-line": "{line}",
     "engine-status-line": "{line}",
     "engine-status-store-record-line": "{line}",
     "engine-status-json": "{result}",
@@ -410,6 +411,7 @@ _VALIDATORS.update({
     ("explain-remedy", "remedy"): _is_text,
     ("rejected-value", "digest"): _is_digest12,
     ("rejected-value", "length"): _is_count,
+    ("engine-lifecycle-line", "line"): _is_show_text,
     ("engine-status-line", "line"): _is_show_text,
     ("engine-status-json", "result"): lambda value: isinstance(value, OrderedStatusJSON),
     ("command-result", "result"): _is_machine_result,

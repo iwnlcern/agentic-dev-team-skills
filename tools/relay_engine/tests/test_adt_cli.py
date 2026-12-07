@@ -503,7 +503,11 @@ class AdtTests(unittest.TestCase):
         keywords = {keyword.arg: keyword.value for keyword in calls[0].keywords}
         self.assertEqual(set(keywords),
                          {'groups', 'queue_notifier', 'resolver', 'stop_report',
-                          'installed_serve_process'})
+                          'installed_serve_process', 'lifecycle_hooks'})
+        self.assertEqual(
+            ast.unparse(keywords['lifecycle_hooks']),
+            "{'prove': _default_terminal_prove, 'confirm_live': confirm_with_service, 'manager_start': _start_manager}",
+        )
         mode = keywords['installed_serve_process']
         self.assertIsInstance(mode, ast.Constant)
         self.assertIs(mode.value, True)

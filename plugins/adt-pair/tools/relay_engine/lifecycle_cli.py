@@ -1,10 +1,19 @@
-"""The read-only engine status command over an observed lifecycle state."""
+"""Terminal engine lifecycle commands and read-only status rendering."""
+from collections.abc import Callable
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from datetime import datetime
+import os
+from pathlib import Path
 import re
 from shlex import quote
+import sqlite3
+import sys
 import time
+from uuid import UUID, uuid4
 
-from relay_engine import lifecycle_state as state, strings
+from relay_engine import api_client, api_lifecycle, api_writer, errors, lifecycle_lock, lifecycle_paths
+from relay_engine import lifecycle_state as state, operator_terminal, store_backup, store_cli, store_layout, store_steps, strings
 
 _STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)')
 _HELD_LINES = {'ingest_fault': "The engine's startup ingest failed.",
@@ -121,3 +130,402 @@ def run_status(store_root=None, *, as_json=False):
             for line in block:
                 strings.emit('stdout', 'engine-status-store-record-line', line=line)
     return _status_exit(observation)
+
+
+def _act_lines(*lines):
+    for line in lines:
+        strings.emit('stdout', 'engine-lifecycle-line', line=strings.terminal_field(line))
+
+
+def _guard_lines(root):
+    try:
+        unfinished = store_backup.unfinished_restore(root)
+    except store_backup.RestoreAmbiguous as error:
+        return (f'Two restores of store {root} (jobs {", ".join(error.job_ids)}) stopped while replacing '
+                'the store, so the engine does not start. Run adt store restore with either backup; '
+                'it names both.')
+    except Exception as error:
+        return (f'The engine store at {root} could not be checked for an unfinished restore '
+                f'({type(error).__name__}: {error}), so the engine does not start. Run this command '
+                'again; if this line repeats, the store needs the operator.')
+    if unfinished is not None:
+        return (f'A restore of store {root} from {unfinished.backup} (job {unfinished.recovery_job_id}) '
+                f'stopped while replacing the store, so the engine does not start. Run adt store restore '
+                f'{quote(unfinished.backup)} to finish it, then run this command again.')
+    return None
+
+
+def _project_snapshot(db, argument):
+    if argument is None:
+        return None, ()
+    try:
+        by_id = str(UUID(argument)) == argument
+    except ValueError:
+        by_id = False
+    try:
+        route = store_layout.route(db, **({'project_id': argument} if by_id else {'name': argument}))
+    except store_layout.RouteUnavailable:
+        route = None
+    return route, tuple(store_layout.project_routes(db))
+
+
+def _read_snapshot(db, argument):
+    route, routes = _project_snapshot(db, argument)
+    row = next((row for row in store_layout.open_stops(db)
+                if (argument is None and row.scope == 'store')
+                or (route is not None and row.scope == 'project' and row.project_id == route.project_id)),
+               None)
+    return route, routes, row
+
+
+def _snapshot(root, argument):
+    with closing(store_layout.open_catalogue_readonly(root)) as db:
+        db.execute('BEGIN').close()
+        return _read_snapshot(db, argument)
+
+
+def _offline_snapshot(root, argument, kind, run_id):
+    with store_backup.jobs_lock(root):
+        writer = api_writer.StoreWriter(root, kind=kind, runtime_instance_id=run_id)
+        try:
+            writer.start()
+            return writer.read_declared(store_steps.Declared('read', {}),
+                                        lambda conns: _read_snapshot(conns['catalogue'], argument))
+        finally:
+            if not writer.settle_private_io(time.monotonic() + 2.0):
+                os._exit(75)
+
+
+def _past(act):
+    return 'stopped' if act == 'stop' else 'started'
+
+
+def _unknown_project(act, root, argument, routes):
+    pending = next((item for item in routes
+                    if item.state == 'creating' and argument in (item.name, item.project_id)), None)
+    if pending is None:
+        _act_lines(f'No project named {argument} in store {root}. Nothing changed.',
+                   'Projects in this store: ' + ', '.join(item.name for item in routes))
+    else:
+        _act_lines(f'Not {_past(act)}: project {pending.name} is still being created. Nothing changed.',
+                   'Run this command again when it has been created.')
+    return 1
+
+
+def _already_stopped(name, row):
+    since = printed_stop_time(row.stopped_at, now=datetime.now().astimezone(), form='today')
+    if name is None:
+        return (f'The engine is stopped since {printed_stop_time(row.stopped_at)}. '
+                'Start it with: adt engine start',)
+    return (f'Project {name} is already stopped, since {since}. Nothing changed.',
+            f'To start it again: adt engine start --project {quote(name)}')
+
+
+def _answer_lines(act, name, answer, row=None):
+    subject = 'the engine' if name is None else f'project {name}'
+    title = 'The engine' if name is None else f'Project {name}'
+    retry = 'Run this command again.'
+    status = f"adt engine status shows {subject}'s state."
+    if answer in ('stopped', 'stopping'):
+        if name is None:
+            return (f'The engine is {answer}.',)
+        return (f'{title} is stopped.',
+                "The engine now refuses every request from its agents, so none can send a relay, "
+                "get an approval, or make a commit or merge that needs the engine's permission, "
+                "until you start it again.",
+                "Agents already running are not ended, and what they do without the engine still "
+                "works, such as editing files, pushing to branches the kit does not protect, and "
+                "opening pull requests.",
+                'The other projects in this store keep running.',
+                f'To start it again: adt engine start --project {quote(name)}')
+    if answer == 'already_stopped':
+        if row is not None:
+            return _already_stopped(name, row)
+        start = '' if name is None else f' --project {quote(name)}'
+        return (f'{title} is already stopped.', f'Start it with: adt engine start{start}')
+    if answer == 'not_recorded':
+        return ('Not stopped: the engine could not record the stop. Nothing changed.', retry)
+    if answer == 'started':
+        return (f'{title} is started.',)
+    if answer == 'not_stopped':
+        return (f'{title} is not stopped. Nothing changed.',) if name is not None else ()
+    if answer == 'started_not_served':
+        return (f'{title} is started, but the engine could not confirm its start notice, so it is not served yet.',
+                retry)
+    if answer == 'still_stopped':
+        return (f'Not started: {subject} is still stopped. Nothing changed.', retry)
+    if answer == 'not_known':
+        first = f'The {act} was sent, but the engine could not yet confirm that it was recorded.'
+        if act == 'start':
+            return first, status
+        detail = ('The engine reads the record at its next start.' if name is None else
+                  f'Until it is confirmed, project {name} is not served; the engine reads the record at its next start.')
+        return first, detail, status
+    raise ValueError('unknown lifecycle answer')
+
+
+def _confirm_local(purpose, args, *, store_id, act_line, prove):
+    from relay_engine.operator_terminal import require_operator
+
+    return require_operator(purpose, args, store_id=store_id, act_line=act_line,
+                            prove=None if prove is None else lambda message: prove(message, act_line),
+                            show=lambda line: strings.emit(
+                                'stderr', 'engine-lifecycle-line', line=strings.terminal_field(line)))
+
+
+def _tty_prove(prove):
+    if prove is None:
+        return None
+    try:
+        fd = os.open('/dev/tty', os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    os.close(fd)
+    return prove
+
+
+def _act_line(act, route, root):
+    from relay_engine.operator_check_words import render_act_line
+
+    target = 'the engine' if route is None else f'project {route.name} ({route.project_id})'
+    return render_act_line(f'{act.capitalize()} {target} in store {root}')
+
+
+def _password_refusal(act, error):
+    guide = 'See "Running the engine" in the kit\'s README.'
+    install = 'To install it (one admin password): adt operator install-check'
+    reinstall = 'To install it again (one admin password): adt operator install-check'
+    reason, hint = {
+        'prove_failed': ('your password was not confirmed.', None),
+        'passwordless': ("sudo on this computer does not ask for a password for the kit's check, "
+                         'so the kit cannot tell that it is you asking.', guide),
+        'not_installed': ("the kit's password check is not installed on this computer.", install),
+        'no_prove': ('this command can only be confirmed from a terminal where you can type your password.',
+                     'Run it yourself in a terminal window.'),
+        'not_permitted': ("your account is not allowed to run the kit's password check with sudo.", guide),
+        'interpreter_unsafe': ("the Python that the kit's password check runs can be changed by an "
+                               'account other than root, so the check cannot be trusted.', guide),
+        'key_unsafe': ("the kit's password check key, /opt/adt-operator/operator-check.pub, can be changed "
+                       'by an account other than root, so the check cannot be trusted.', reinstall),
+        'bad_signature': ("the kit's password check answered with something that is not its signature, "
+                          'so the kit cannot trust it.', reinstall),
+        'timeout': ('the password check did not finish within 2 minutes.', None),
+    }.get(error.reason, ('your password was not confirmed.', None))
+    _act_lines(f'Not {_past(act)}: {reason} Nothing changed.', *((hint,) if hint else ()))
+    return 1
+
+
+def _cancelled(act):
+    _act_lines(f'Not {_past(act)}: you cancelled. Nothing changed.')
+    return 130
+
+
+def _outcome(act, name, answer, row=None):
+    _act_lines(*_answer_lines(act, name, answer, row))
+    return 0 if answer in ('started', 'stopped', 'stopping') else 75 if answer == 'not_known' else 1
+
+
+def _jobs_refusal(error):
+    if isinstance(error, store_backup.JobsBusy):
+        _act_lines('Another job is starting; try again.')
+    else:
+        _act_lines(f"The store's job lock could not be taken ({error.errno_name}). Nothing changed.")
+    return 1
+
+
+def _catalogue_unavailable(act):
+    _act_lines(f"Not {_past(act)}: the store's machine database could not be opened. Nothing changed.",
+               'See "Running the engine" in the kit\'s README.')
+    return 1
+
+
+def _offline_act(act, root, argument, prove):
+    refused = _guard_lines(root)
+    if refused is not None:
+        _act_lines(refused)
+        return 1, None
+    kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
+    run_id = uuid4().hex
+    try:
+        store_id = store_layout.read_store_id(root)
+        route, routes, row = _offline_snapshot(root, argument, kind, run_id)
+    except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
+        return _jobs_refusal(error), None
+    except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError,
+            api_writer.WriterUnavailable, api_writer.UndeclaredFile):
+        return _catalogue_unavailable(act), None
+    if argument is not None and route is None:
+        return _unknown_project(act, root, argument, routes), None
+    name, project_id = (None, None) if route is None else (route.name, route.project_id)
+    if act == 'stop' and row is not None:
+        return _outcome(act, name, 'already_stopped', row), None
+    if act == 'start' and row is None:
+        if route is None:
+            return 0, store_id
+        return _outcome(act, name, 'not_stopped'), None
+    scope, purpose = ('store', f'engine_{act}') if route is None else ('project', f'project_{act}')
+    args = {} if route is None else {'project_id': project_id}
+    try:
+        principal = _confirm_local(purpose, args, store_id=store_id,
+                                   act_line=_act_line(act, route, root), prove=_tty_prove(prove))
+    except operator_terminal.OperatorCheckRefused as error:
+        return _password_refusal(act, error), None
+    except KeyboardInterrupt:
+        return _cancelled(act), None
+    if type(principal) is not operator_terminal.OperatorPrincipal or principal.surface != 'terminal':
+        return _password_refusal(act, operator_terminal.OperatorCheckRefused('invalid_principal')), None
+    try:
+        answer = api_writer.record_lifecycle_act(
+            root, kind=kind, runtime_instance_id=run_id, act=act, scope=scope, project_id=project_id,
+            by=api_lifecycle.make_by(purpose, principal.surface),
+            emit_answer=lambda value: _act_lines(*_answer_lines(act, name, value, row)))
+    except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
+        return _jobs_refusal(error), None
+    except (OSError, sqlite3.Error, api_writer.WriterUnavailable, store_layout.LayoutFault):
+        return _catalogue_unavailable(act), None
+    code = _outcome(act, name, answer, row)
+    if act == 'start' and route is None and answer in ('started', 'not_stopped', 'not_known'):
+        return code, store_id
+    return code, None
+
+
+def _live_act(act, root, argument, prove, confirm_live, deadline):
+    try:
+        store_id = store_layout.read_store_id(root)
+        path = lifecycle_paths.ready_file_path(store_id, platform=sys.platform, environ=os.environ,
+                                               home=os.path.expanduser('~'))
+        ready = api_client.read_ready_file(path)
+        if ready.store_id != store_id:
+            return None
+        client = api_client.ApiClient.open(ready, deadline=deadline)
+    except (api_client.LocalRefusal, api_client.EndpointUnavailable, errors.EngineError,
+            OSError, sqlite3.Error, store_layout.LayoutFault, ValueError):
+        return None
+    with closing(client):
+        # A successful discovery identifies the Store before any password prompt.
+        if act == 'start' and argument is None:
+            _act_lines('The engine is running. Nothing changed.')
+            return 0
+        try:
+            route, routes, row = _snapshot(root, argument)
+        except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
+            return _catalogue_unavailable(act)
+        if argument is not None and route is None:
+            return _unknown_project(act, root, argument, routes)
+        name = None if route is None else route.name
+        if act == 'stop' and row is not None:
+            return _outcome(act, name, 'already_stopped', row)
+        proof = _tty_prove(prove)
+        if confirm_live is None:
+            return _password_refusal(act, operator_terminal.OperatorCheckRefused('no_prove'))
+        purpose = f'engine_{act}' if route is None else f'project_{act}'
+        args = {} if route is None else {'project_id': route.project_id}
+        try:
+            def checked_proof(message, line):
+                if proof is None:
+                    raise operator_terminal.OperatorCheckRefused('no_prove')
+                return proof(message, line)
+
+            # Let the caller render typed local password failures.
+            result = confirm_live(client, purpose, args, act_line=_act_line(act, route, root),
+                                  prove=checked_proof, typed_refusals=True)
+        except operator_terminal.OperatorCheckRefused as error:
+            return _password_refusal(act, error)
+        except KeyboardInterrupt:
+            return _cancelled(act)
+        except operator_terminal.ActNotSent:
+            _act_lines(f'Not {_past(act)}: the engine did not answer. Nothing changed.',
+                       'Run this command again.')
+            return 1
+        except operator_terminal.ActAnswerLost:
+            return _outcome(act, name, 'not_known')
+        if isinstance(result, api_client.ApiErrorValue):
+            if result.cause.get('kind') == 'project_unknown':
+                return _unknown_project(act, root, argument, routes)
+            return _outcome(act, name, 'not_known')
+        answer = result.get('result')
+        if route is None:
+            allowed = ('stopping',)
+        else:
+            from relay_engine.api_definitions import ENGINE_PROJECT_START_RESULTS, ENGINE_PROJECT_STOP_RESULTS
+
+            allowed = ENGINE_PROJECT_STOP_RESULTS if act == 'stop' else ENGINE_PROJECT_START_RESULTS
+        if answer not in allowed:
+            return _outcome(act, name, 'not_known')
+        if answer == 'already_stopped':
+            try:
+                _, _, row = _snapshot(root, argument)
+            except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
+                pass
+        return _outcome(act, name, answer, row)
+
+
+def _wait_exhausted(act, initial, last):
+    holder = lifecycle_lock.same_live_holder(initial, last)
+    if holder is None:
+        _act_lines(f'Not {_past(act)}: the engine did not answer and something still holds the store. Nothing changed.',
+                   "The kit cannot tell which process holds the store; adt engine status shows the engine's process.")
+    elif holder.holder == 'engine':
+        _act_lines(f'Not {_past(act)}: the engine did not answer and still holds the store. Nothing changed.',
+                   f"End the engine's process with: kill {holder.pid}", 'then run this command again at once.')
+    else:
+        extra = store_backup.kill_line(holder.holder, holder.pid)
+        _act_lines(f'Not {_past(act)}: {holder.holder} (process {holder.pid}) has held the store for 60 seconds. '
+                   'Nothing changed.', 'Run this command again when it has finished.',
+                   *((extra,) if extra is not None else ()))
+    return 1
+
+
+@dataclass(frozen=True)
+class CommandIO:
+    """Injected terminal and service-manager operations for lifecycle commands."""
+
+    prove: Callable | None = None
+    confirm_live: Callable | None = None
+    manager_start: Callable[[str], bool] | None = None
+
+
+def run_act(act, store_root, project, *, io: CommandIO):
+    selected = str(store_layout.production_root()) if store_root is None else store_root
+    try:
+        root = lifecycle_paths.canonical_locator_root(selected)
+    except (FileNotFoundError, NotADirectoryError):
+        _act_lines(f'No engine store at {selected}.')
+        return 1
+    except (OSError, ValueError) as error:
+        _act_lines(state._identity_line(selected, error))
+        return 1
+    began = time.monotonic()
+    deadline = began + 60
+    waited = False
+    first = True
+    initial = None
+    while True:
+        with ExitStack() as hold:
+            try:
+                hold.enter_context(store_cli.held_store(root, f'adt engine {act}'))
+            except store_cli.StoreBusy as busy:
+                last = busy.record
+            except (OSError, store_layout.LayoutFault) as error:
+                _act_lines(state._identity_line(root, error))
+                return 1
+            else:
+                code, manager = _offline_act(act, root, project, io.prove)
+                break
+        if first:
+            initial = last
+            first = False
+        now = time.monotonic()
+        if now >= deadline:
+            return _wait_exhausted(act, initial, last)
+        if not waited and now >= began + 1:
+            _act_lines('Waiting for the engine (up to 60 seconds)...')
+            waited = True
+        live = _live_act(act, root, project, io.prove, io.confirm_live, min(deadline, now + 0.25))
+        if live is not None:
+            return live
+        time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
+    if manager is not None and (io.manager_start is None or not io.manager_start(manager)):
+        _act_lines('The engine could not be started by its service manager. Run this command again.')
+        return code or 1
+    return code
