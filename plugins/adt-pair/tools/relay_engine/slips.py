@@ -1,7 +1,7 @@
 """Authority value contracts, admission-time implement slips and queries."""
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from .guardrail import EFFECT_CLASSES
@@ -239,6 +239,21 @@ def _decide(conn, walk, holder):
     undecided path's binding pin, the content an approve locked it at (R-E)."""
     oldest_first = walk[::-1]
     kinds = {row.id: row.kind for row in oldest_first}
+    project_id = _seat(conn, holder)[1]
+    # Represent a committed stamp as the approver's verdict while retaining the
+    # notice's actual identity, handle, parent and references throughout D/R.
+    stamped_kinds = {'DESIGN': 'DESIGN-REVIEW', 'PLAN': 'PLAN-REVIEW'}
+    def stamped_review(row):
+        if row.kind != 'SITREP':
+            return row
+        approval = queries.approval_for_notice(conn, row.id, project_id=project_id)
+        if approval is None:
+            return row
+        kind = stamped_kinds.get(kinds.get(approval.request_relay_id))
+        if kind is None:
+            return row
+        return replace(row, kind=kind, verdict='approve', sender_seat_id=approval.approver_seat_id)
+    oldest_first = [stamped_review(row) for row in oldest_first]
     references = {row.id: _references(conn, row.id) for row in oldest_first}
     verification_replies = {row.id for row in oldest_first if row.kind == 'REVIEW'
                             and conn.execute('SELECT 1 FROM verification_requests'

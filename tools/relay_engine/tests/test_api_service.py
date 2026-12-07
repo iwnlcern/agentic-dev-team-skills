@@ -2,10 +2,11 @@
 import base64
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 import fcntl
 import hashlib
+from io import StringIO
 import itertools
 import json
 import os
@@ -163,7 +164,67 @@ class PrefixOnlySocket:
         self.closed = True
 
 
-class NotifierHostEligibilityTests(unittest.TestCase):
+class QuietStderrTestCase(unittest.TestCase):
+    def _callSetUp(self):
+        # unittest reaches this hook when it runs a test, not on borrowed setUp calls.
+        uncaptured = self.enterContext(redirect_stderr(StringIO()))
+        # Registered before fixture cleanups and checked before stderr is restored.
+        self.addCleanup(self._assert_no_runner_stderr, uncaptured)
+        super()._callSetUp()
+
+    def _assert_no_runner_stderr(self, uncaptured):
+        self.assertEqual(uncaptured.getvalue(), '', f'{self.id()} wrote to runner stderr')
+
+
+class StderrFixtureOwnershipTests(QuietStderrTestCase):
+    def test_only_the_running_test_owns_stderr_capture(self):
+        marker = 'stderr ownership witness'
+        setup_streams = []
+        body_streams = []
+        make_directory = tempfile.TemporaryDirectory
+
+        def observe_setup(*args, **kwargs):
+            setup_streams.append(sys.stderr)
+            return make_directory(*args, **kwargs)
+
+        class RunningApiTest(ApiServiceTests):
+            def runTest(self):
+                body_streams.append(sys.stderr)
+                self.addCleanup(lambda: sys.stderr.write(marker))
+
+        with patch.object(tempfile, 'TemporaryDirectory', side_effect=observe_setup):
+            with self.subTest(owner='runner'), redirect_stderr(StringIO()) as outside:
+                case = RunningApiTest()
+                result = case.run(unittest.TestResult())
+                self.assertEqual(len(body_streams), 1, result.errors)
+                self.assertIsNot(body_streams[0], outside)
+                self.assertIs(setup_streams[0], body_streams[0])
+                self.assertIs(sys.stderr, outside)
+                self.assertEqual(outside.getvalue(), '')
+                self.assertEqual(result.errors, [])
+                self.assertEqual(len(result.failures), 1)
+                failed, diagnostic = result.failures[0]
+                self.assertIs(failed, case)
+                self.assertIn(f'{case.id()} wrote to runner stderr', diagnostic)
+                self.assertIn(marker, diagnostic)
+
+            for owner, borrower in (('unbound', unittest.TestCase()),
+                                    ('instance', ApiServiceTests())):
+                with self.subTest(owner=owner), redirect_stderr(StringIO()) as outside:
+                    first = len(setup_streams)
+                    try:
+                        ApiServiceTests.setUp(borrower)
+                        self.assertIs(setup_streams[first], outside)
+                        self.assertIs(sys.stderr, outside)
+                        sys.stderr.write(marker)
+                    finally:
+                        cleaned = borrower.doCleanups()
+                    self.assertTrue(cleaned)
+                    self.assertIs(sys.stderr, outside)
+                    self.assertEqual(outside.getvalue(), marker)
+
+
+class NotifierHostEligibilityTests(QuietStderrTestCase):
     _adt = Path(__file__).resolve().parents[2] / 'adt'
 
     def test_notifier_eligible_on_any_architecture(self):
@@ -219,7 +280,17 @@ class NotifierHostEligibilityTests(unittest.TestCase):
         self.assertEqual(hits, [], 'architecture gate copies remain: ' + ', '.join(hits))
 
 
-class ApiServiceTests(unittest.TestCase):
+class ApiServiceTests(QuietStderrTestCase):
+
+    @staticmethod
+    def _stop_line(service, *, abandoned=0):
+        run = service._instance_id
+        path = Path(service.store_root) / 'writer' / f'stop-{run}.json' if abandoned else 'none'
+        return f'adt engine: run {run} stopped, exit 0, {abandoned} abandoned, stop record {path}\n'
+
+    def _assert_expected_stderr(self, diagnostics, expected):
+        self.assertEqual(diagnostics.getvalue(), ''.join(expected))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='as-', dir='/tmp')
         self.addCleanup(self.tmp.cleanup)
@@ -659,6 +730,10 @@ class ApiServiceTests(unittest.TestCase):
         from contextlib import redirect_stderr, redirect_stdout
         from io import StringIO
 
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         argv = ['engine', 'serve', '--store-root', str(self.root)]
         with redirect_stderr(StringIO()) as error:
             with self.assertRaises(SystemExit) as outcome:
@@ -671,6 +746,7 @@ class ApiServiceTests(unittest.TestCase):
         serving = []
 
         def observed(service):
+            expected_diagnostics.append(self._stop_line(service))
             for project in (P, other):
                 wait_for_served(service, project)
             serving.append(service.writer.served_projects())
@@ -686,6 +762,10 @@ class ApiServiceTests(unittest.TestCase):
     def test_acknowledgement_runs_on_the_notify_thread_after_acknowledge_ready(self):
         import runpy
         from types import SimpleNamespace
+
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
 
         events = []
         offered = threading.Event()
@@ -742,6 +822,7 @@ class ApiServiceTests(unittest.TestCase):
                 self.assertEqual(events, ['spawn', 'witness', 'ready', ('acknowledge', 'adt-queue-notify'), 'offer'])
             finally:
                 self.assertEqual(service.stop(), 0)
+                expected_diagnostics.append(self._stop_line(service))
 
     @contextmanager
     def _custodian_socket(self):
@@ -1057,6 +1138,10 @@ class ApiServiceTests(unittest.TestCase):
         import io
         from types import SimpleNamespace
 
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         for failure in ('mismatch', 'eof', 'unexpected'):
             with self.subTest(failure=failure), self._custodian_socket() as (custody, peer, ready):
                 root = self.base / failure
@@ -1104,6 +1189,7 @@ class ApiServiceTests(unittest.TestCase):
                             connection.close()
                 finally:
                     self.assertEqual(service.stop(), 0)
+                    expected_diagnostics.append(self._stop_line(service))
                     if serving is not None:
                         self._join_ack(serving)
 
@@ -1749,6 +1835,10 @@ service.start()
             os.close(writer)
 
     def test_stop_after_admitted_catalogue_before_ready_withdraws_publication(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         for port in (None, 0):
             with self.subTest(bridge=port):
                 root = self.base / f'late-{port}'
@@ -1786,6 +1876,7 @@ service.start()
                     locator.assert_not_called()
                 self.assertFalse((root / lifecycle_paths._LIVE_LOCATOR).exists())
                 self.assertEqual(service.stop(), 0)
+                expected_diagnostics.append(self._stop_line(service))
                 self.assertFalse(Path(service.ready_path).exists())
                 self.assertEqual(service._retired_admission[0].phase, 'idle')
 
@@ -1874,6 +1965,10 @@ service.start()
             conn.close()
 
     def test_foreground_stop_wins_parked_first_ready(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         self.service.bridge_port = 0
         self.service.arm_foreground()
         link = os.link
@@ -1896,6 +1991,7 @@ service.start()
                     abandoned=(), record=None, record_path=None, record_error=None)):
                 self.assertEqual(self.service.stop(), 0)
         self.assertFalse(ready.parent.exists())
+        expected_diagnostics.append(self._stop_line(self.service))
 
     def test_foreground_watchdog_exits_with_original_work_parked(self):
         for phase in ('cleanup', 'report', 'accept', 'record-sync'):
@@ -2255,6 +2351,10 @@ else:
                 self.assertEqual((root / lifecycle_paths._LIVE_LOCATOR).exists(), mode == 'owner')
 
     def test_stop_order_listener_then_writer(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         service = self.service
         service.arm_foreground()
         self.assertIsNotNone(service.start())
@@ -2282,6 +2382,7 @@ else:
         with patch.object(writer, 'settle_service_stop', side_effect=checked_settle), \
                 patch.object(writer, 'stop_report', side_effect=checked_report):
             self.assertEqual(service.stop(), 0)
+            expected_diagnostics.append(self._stop_line(service))
         self.assertEqual(events, ['settle', 'report', 'report'])
         self.assertIs(reports[0], reports[1])
 
@@ -3371,6 +3472,10 @@ service.serve_forever()
                     child.communicate(timeout=3)
 
     def test_writer_admission_and_permit_while_original_timestamp_is_unpublished(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         service = self.service
         service.arm_foreground()
         self.assertIsNotNone(service.start())
@@ -3436,9 +3541,10 @@ service.serve_forever()
                 release.set()
             self.assertTrue(first.result(1).commit)
         self.assertEqual(service.stop(), 0)
-        self.check_late_receipt_permit_uses_original_a()
+        expected_diagnostics.append(self._stop_line(service))
+        self.check_late_receipt_permit_uses_original_a(expected_diagnostics)
 
-    def check_late_receipt_permit_uses_original_a(self):
+    def check_late_receipt_permit_uses_original_a(self, expected_diagnostics):
         from relay_engine.operator_queue import notifier
 
         root = self.base / 'late-permit'
@@ -3517,11 +3623,16 @@ service.serve_forever()
                 execute.set()
                 publish.set()
         self.assertEqual(service.stop(), 0)
+        expected_diagnostics.append(self._stop_line(service, abandoned=1))
         with closing(store_layout._immutable_incumbent_read(store_layout.catalogue_path(root))) as conn:
             self.assertEqual(snapshot(conn), before)
         print(json.dumps({'late_original_a': True, 'fault': outcome.fault, 'queue_and_health_unchanged': True}))
 
     def test_declared_turn_stop_distinguishes_body_and_commit_permit(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         admission = self.admitted.receipt
         for parked_phase, expected_fault in (('finishing', 'stop_unwritten'),
                                               ('commit_permitted', 'stop_commit_unknown')):
@@ -3558,6 +3669,7 @@ service.serve_forever()
                             release.set()
                 finally:
                     self.assertEqual(service.stop(), 0)
+                    expected_diagnostics.append(self._stop_line(service, abandoned=1))
                     admission = service._retired_admission
                 catalogue = store_layout.open_catalogue(self.root)
                 try:
@@ -3567,6 +3679,10 @@ service.serve_forever()
                     catalogue.close()
 
     def test_stop_retains_a_reader_parked_before_open(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
         self.assertEqual(self.service._join_tickets[P].wait(time.monotonic() + 5).state, 'served')
@@ -3595,8 +3711,13 @@ service.serve_forever()
                     reading.result(1)
         self.assertEqual(used, [])
         self.assertEqual(self.service.stop(), 0)
+        expected_diagnostics.append(self._stop_line(self.service))
 
     def test_admitted_callee_remains_original_owned_after_waiter_cut(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         self.service.arm_foreground()
         self.assertIsNotNone(self.service.start())
         self.assertEqual(self.service._join_tickets[P].wait(time.monotonic() + 5).state, 'served')
@@ -3626,6 +3747,7 @@ service.serve_forever()
             finally:
                 release.set()
         self.assertEqual(self.service.stop(), 0)
+        expected_diagnostics.append(self._stop_line(self.service, abandoned=1))
         self.assertIsNone(writer._active_request)
 
     def test_start_writes_ready_file_after_listening(self):
@@ -4618,6 +4740,10 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
         self.assertEqual(answer.get('result', {}).get('project_id'), other, answer)
 
     def test_only_the_service_calls_writer_lifecycle(self):
+        diagnostic = self.enterContext(redirect_stderr(StringIO()))
+        expected_diagnostics = []
+        self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
+
         calls = []
         real = api_writer.StoreWriter
         class RecordingWriter(real):
@@ -4662,6 +4788,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
             self.assertEqual(calls, baseline)
             self.assertEqual(baseline, [('start', 'service'), ('join_project', P)])
             self.service.stop()
+            expected_diagnostics.append(self._stop_line(self.service))
             stop_calls = calls[len(baseline):]
             self.assertEqual([entry[0] for entry in stop_calls],
                              ['fence_for_stop', 'settle_service_stop', 'stop_report', 'stop_report'])
