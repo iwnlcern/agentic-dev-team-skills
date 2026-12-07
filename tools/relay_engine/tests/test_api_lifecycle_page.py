@@ -153,7 +153,7 @@ class LifecyclePageTests(unittest.TestCase):
             self.assertEqual(native.call('service.status', {})['error']['cause']['kind'], 'unknown_operation')
             key = self.keys['planner']
             identified = native.call('seat.identify', key)['result']
-            with seat_record.transaction('codex', 'lifecycle') as tx:
+            with seat_record.transaction('codex', 'lifecycle', home=self.root.parent / 'home') as tx:
                 tx.write(identified['seat_id'], identified['seat_address'], identified['project_id'])
                 self.assertIn('result', native.call('session.sign-in', dict(
                     key, host='codex', host_session_id='lifecycle', operation_key='lifecycle')))
