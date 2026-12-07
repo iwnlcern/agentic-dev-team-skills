@@ -427,6 +427,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/hooks_cli.py",
+    "sha256": "a7a88c50a7374219708f140badc5daaa1fcd3fe4f1d2f1309266f3552b46a159",
+    "source": "tools/adapters/hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/hostlogs.py",
     "sha256": "5fdb9a3cb08788e7230dcea3000ee3b795651400526a403db6da838a9773e2e8",
     "source": "tools/adapters/hostlogs.py"
@@ -601,6 +607,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/tests/test_hooks_cli.py",
+    "sha256": "c17de2fd19b76bb9f729ad7d5b235974a5bbb8b6d01e2e5ef3837c9e352c605b",
+    "source": "tools/adapters/tests/test_hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_hostlogs.py",
     "sha256": "824acb3114a3b424aed5207c1a984cf4ed880e3be510b02f81949c9671ea9868",
     "source": "tools/adapters/tests/test_hostlogs.py"
@@ -698,7 +710,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adt",
-    "sha256": "a37d4ba2ac68b57cffaf1bc6bf2290eb25945976c6c82c1d4dd562c37d3c8d2a",
+    "sha256": "20203ee905fbe8f4804eec52991a5999e0fe12c32556f7e2e1661de075aece1e",
     "source": "tools/adt"
   },
   {
@@ -11905,6 +11917,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/hooks_cli.py",
+    "sha256": "a7a88c50a7374219708f140badc5daaa1fcd3fe4f1d2f1309266f3552b46a159",
+    "source": "tools/adapters/hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/hostlogs.py",
     "sha256": "5fdb9a3cb08788e7230dcea3000ee3b795651400526a403db6da838a9773e2e8",
     "source": "tools/adapters/hostlogs.py"
@@ -12079,6 +12097,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/tests/test_hooks_cli.py",
+    "sha256": "c17de2fd19b76bb9f729ad7d5b235974a5bbb8b6d01e2e5ef3837c9e352c605b",
+    "source": "tools/adapters/tests/test_hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_hostlogs.py",
     "sha256": "824acb3114a3b424aed5207c1a984cf4ed880e3be510b02f81949c9671ea9868",
     "source": "tools/adapters/tests/test_hostlogs.py"
@@ -12176,7 +12200,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adt",
-    "sha256": "a37d4ba2ac68b57cffaf1bc6bf2290eb25945976c6c82c1d4dd562c37d3c8d2a",
+    "sha256": "20203ee905fbe8f4804eec52991a5999e0fe12c32556f7e2e1661de075aece1e",
     "source": "tools/adt"
   },
   {
@@ -23287,6 +23311,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/hooks_cli.py",
+    "sha256": "a7a88c50a7374219708f140badc5daaa1fcd3fe4f1d2f1309266f3552b46a159",
+    "source": "tools/adapters/hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/hostlogs.py",
     "sha256": "5fdb9a3cb08788e7230dcea3000ee3b795651400526a403db6da838a9773e2e8",
     "source": "tools/adapters/hostlogs.py"
@@ -23461,6 +23491,12 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/tests/test_hooks_cli.py",
+    "sha256": "c17de2fd19b76bb9f729ad7d5b235974a5bbb8b6d01e2e5ef3837c9e352c605b",
+    "source": "tools/adapters/tests/test_hooks_cli.py"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_hostlogs.py",
     "sha256": "824acb3114a3b424aed5207c1a984cf4ed880e3be510b02f81949c9671ea9868",
     "source": "tools/adapters/tests/test_hostlogs.py"
@@ -23558,7 +23594,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adt",
-    "sha256": "a37d4ba2ac68b57cffaf1bc6bf2290eb25945976c6c82c1d4dd562c37d3c8d2a",
+    "sha256": "20203ee905fbe8f4804eec52991a5999e0fe12c32556f7e2e1661de075aece1e",
     "source": "tools/adt"
   },
   {
