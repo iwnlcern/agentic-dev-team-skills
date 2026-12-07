@@ -1,14 +1,17 @@
 """Authority's numbered, append-only approval records."""
 
+from __future__ import annotations
+
 from contextlib import closing
 from dataclasses import dataclass, field
+from hashlib import sha256
 from itertools import count
 import json
 import os
 from threading import RLock
 import time
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import TYPE_CHECKING, Callable, Literal, Mapping
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -42,6 +45,31 @@ KINDS: Mapping[str, Literal['granting', 'removing', 'receipt'] | None] = Mapping
     'merge-claim-closed': 'removing',
     'merge-target-changed': 'removing',
 })
+
+
+SURFACES_BY_CALL: Mapping[str, frozenset[str]] = MappingProxyType({
+    'operator_go_ahead': frozenset({'page', 'terminal'}),
+    'operator_go_ahead_without_review': frozenset({'page', 'terminal'}),
+    'apply_waiver': frozenset({'page', 'frank_panel', 'terminal'}),
+})
+
+
+if TYPE_CHECKING:
+    from .xproject import ApplyOutcome, ApplyRefused
+
+
+def __getattr__(name: str):
+    # Cross-project Authority already owns these types. Import lazily because
+    # its caller-owned record path imports this module.
+    if name == 'ApplyOutcome':
+        from .xproject import ApplyOutcome
+
+        return ApplyOutcome
+    if name == 'ApplyRefused':
+        from .xproject import ApplyRefused
+
+        return ApplyRefused
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 class RecordsFault(Exception):
@@ -122,6 +150,78 @@ def _principal_fields(by_principal, *, surface: str | None) -> dict:
     return fields
 
 
+def _apply_digest(arguments: Mapping[str, object], by_principal: str, surface: str) -> str:
+    return sha256(jcs_encode({**arguments, 'by_principal': by_principal, 'surface': surface})).hexdigest()
+
+
+def _apply(conn, call: str, project_id: str, apply_key: str, arguments: Mapping[str, object],
+           *, by_principal: str, surface: str, refuse: Callable[[], None],
+           pins: Callable[[], str | None], effect: Callable[[], int]) -> ApplyOutcome:
+    """Decide, record, and remember one attempt under its opaque queue key."""
+    from .xproject import ApplyOutcome, ApplyRefused
+
+    if conn.in_transaction:
+        raise ValueError('apply requires a clean connection')
+    if (not isinstance(apply_key, str) or '\0' in apply_key
+            or not 1 <= len(apply_key.encode('utf-8')) <= 256):
+        raise ValueError('invalid apply key')
+    _execute(conn, 'BEGIN IMMEDIATE')
+    ordinal = None
+    try:
+        prior = _fetchone(conn, 'SELECT project_id,call,arguments_sha256,status,receipt_id,stale_pin'
+                                ' FROM apply_outcomes WHERE apply_key=?', (apply_key,))
+        if not isinstance(by_principal, str):
+            if prior is not None:
+                raise ValueError('apply key already used with different arguments')
+            raise ApplyRefused('not-operator')
+        digest = _apply_digest({**arguments, 'apply_key': apply_key}, by_principal, surface)
+        if prior is not None:
+            if (project_id is not None and prior[0] != project_id) or prior[1:3] != (call, digest):
+                raise ValueError('apply key already used with different arguments')
+            _execute(conn, 'ROLLBACK')
+            return ApplyOutcome(*prior[3:])
+        if by_principal != 'operator':
+            raise ApplyRefused('not-operator')
+        if not isinstance(surface, str) or surface not in SURFACES_BY_CALL[call]:
+            raise ApplyRefused('surface-not-allowed')
+        refuse()
+        stale = pins()
+        chain_id = _current_chain(conn, project_id)
+        at = _at_ms()
+        try:
+            if stale is not None:
+                event = record(conn, project_id, 'apply-stale', {
+                    'call': call, 'apply_key': apply_key, 'arguments_sha256': digest, 'stale_pin': stale,
+                    **_principal_fields(by_principal, surface=surface),
+                })
+            else:
+                event = effect()
+        finally:
+            turn = _current_turn(conn)
+            if turn is not None and turn.numbers:
+                ordinal = turn.ordinal
+        result = ApplyOutcome('applied' if stale is None else 'stale', f'{chain_id}:{event}', stale)
+        _execute(conn, 'INSERT INTO apply_outcomes'
+                 ' (apply_key,project_id,call,arguments_sha256,status,receipt_id,stale_pin,recorded_at)'
+                 ' VALUES (?,?,?,?,?,?,?,?)',
+                 (apply_key, project_id, call, digest, result.status, result.receipt_id, stale, at))
+        commit(conn)
+        return result
+    except BaseException as fault:
+        if conn.in_transaction:
+            _execute(conn, 'ROLLBACK')
+        if ordinal is not None and isinstance(fault, Exception):
+            try:
+                _execute(conn, 'BEGIN IMMEDIATE')
+                void_own_open(conn, project_id, occasion='prompt', transaction=ordinal)
+                commit(conn)
+            except Exception as unresolved:
+                if conn.in_transaction:
+                    _execute(conn, 'ROLLBACK')
+                raise OutcomeUnknown('authority.outcome-unknown') from unresolved
+        raise
+
+
 def _current_chain(conn, project_id: str) -> str:
     row = _fetchone(conn, 'SELECT chain_id FROM approval_chains WHERE project_id = ?'
                          ' ORDER BY rowid DESC LIMIT 1', (project_id,))
@@ -189,6 +289,7 @@ _SUBJECT_FIELDS = {
     'merge-claim-closed': 'claim_id',
     'merge-requested': 'claim_id',
     'merge-go-ahead': 'claim_id',
+    'apply-stale': 'apply_key',
     'merge-target-changed': 'slip_id',
     'verification-approved': 'claim_relay_id',
     'verification-objected': 'claim_relay_id',

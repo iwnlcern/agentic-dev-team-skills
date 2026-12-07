@@ -392,45 +392,103 @@ class Waiver:
     after_handle: int
 
 
+def _waiver_claim(conn, claim_relay_id, kind):
+    with submit.read_guard(conn):
+        return conn.execute(
+            'SELECT r.project_id, r.body_sha256, v.request_relay_id FROM verification_requests v'
+            ' JOIN relays r ON r.id=v.claim_relay_id WHERE v.claim_relay_id=? AND v.kind=?'
+            ' ORDER BY v.rowid LIMIT 1', (claim_relay_id, kind)
+        ).fetchone()
+
+
+def _insert_waiver(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: str) -> None:
+    if not conn.in_transaction or by_principal != 'operator' or kind not in WAIVABLE_KINDS or not words:
+        raise ValueError('a waiver needs a transaction, operator, supported claim and recorded words')
+    approvals._principal_fields(by_principal, surface=surface)
+    claim = _waiver_claim(conn, claim_relay_id, kind)
+    if claim is None:
+        raise ValueError('the claim has no verification row')
+    conn.execute(
+        'INSERT INTO waivers (claim_relay_id,kind,by_special,words,created_at,after_handle)'
+        " SELECT ?,?,'operator',?,?,coalesce(max(handle),0) FROM relays WHERE project_id=?",
+        (claim_relay_id, kind, words, now_ms, claim[0])
+    ).close()
+
+
+def _record_waiver(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface, **apply):
+    _insert_waiver(conn, claim_relay_id, kind, by_principal, words, now_ms, surface=surface)
+    project_id, digest, _ = _waiver_claim(conn, claim_relay_id, kind)
+    after_handle, = conn.execute('SELECT after_handle FROM waivers WHERE claim_relay_id=? AND kind=?',
+                                (claim_relay_id, kind)).fetchone()
+    event = approvals.record(conn, project_id, 'waiver', {
+        'claim_relay_id': claim_relay_id, 'body_sha256': digest, 'kind': kind, 'words': words,
+        'created_at': now_ms, 'after_handle': after_handle,
+        **approvals._principal_fields(by_principal, surface=surface), **apply,
+    })
+    return event, Waiver(claim_relay_id, kind, words, now_ms, after_handle)
+
+
 def waive(conn, claim_relay_id, kind, by_principal, words, now_ms, *, surface: str | None = None):
     if conn.in_transaction:
         raise ValueError('waiver needs a clean connection')
     if by_principal != 'operator' or kind not in WAIVABLE_KINDS or not words:
         raise ValueError('only the operator waives a supported claim with recorded words')
-    principal = approvals._principal_fields(by_principal, surface=surface)
-    conn.execute('BEGIN IMMEDIATE')
+    approvals._principal_fields(by_principal, surface=surface)
+    conn.execute('BEGIN IMMEDIATE').close()
     try:
         with submit.read_guard(conn):
             existing = conn.execute('SELECT words, created_at, after_handle FROM waivers'
-                                    ' WHERE claim_relay_id = ? AND kind = ?', (claim_relay_id, kind)).fetchone()
+                                    ' WHERE claim_relay_id=? AND kind=?', (claim_relay_id, kind)).fetchone()
             if existing is not None:
                 conn.execute('ROLLBACK').close()
                 return Waiver(claim_relay_id, kind, *existing)
-            claim = conn.execute(
-                'SELECT r.project_id, r.body_sha256 FROM verification_requests v JOIN relays r'
-                ' ON r.id = v.claim_relay_id WHERE v.claim_relay_id = ? AND v.kind = ?',
-                (claim_relay_id, kind)).fetchone()
+            claim = _waiver_claim(conn, claim_relay_id, kind)
             if claim is None:
                 raise ValueError('the claim has no verification row')
-            after_handle = conn.execute(
-                'SELECT coalesce(max(handle), 0) FROM relays WHERE project_id = ?',
-                (claim[0],)).fetchone()[0]
 
-            def write():
-                conn.execute('INSERT INTO waivers (claim_relay_id, kind, by_special, words,'
-                             ' created_at, after_handle)'
-                             " VALUES (?, ?, 'operator', ?, ?, ?)",
-                             (claim_relay_id, kind, words, now_ms, after_handle)).close()
-                return Waiver(claim_relay_id, kind, words, now_ms, after_handle)
-
-            return _record_writer(conn, claim[0], 'waiver', {
-                'claim_relay_id': claim_relay_id, 'body_sha256': claim[1], 'kind': kind,
-                'words': words, 'created_at': now_ms, 'after_handle': after_handle, **principal,
-            }, write)
+            return _commit_recorded_change(conn, claim[0], lambda: _record_waiver(
+                conn, claim_relay_id, kind, by_principal, words, now_ms, surface=surface
+            )[1])
     except BaseException:
         if conn.in_transaction:
-            conn.execute('ROLLBACK')
+            conn.execute('ROLLBACK').close()
         raise
+
+
+def apply_waiver(conn, claim_relay_id, kind, words, by_principal, now_ms, *, surface, apply_key,
+                 expected_request_relay_id) -> approvals.ApplyOutcome:
+    if conn.in_transaction:
+        raise ValueError('apply requires a clean connection')
+    with submit.read_guard(conn):
+        owner = conn.execute('SELECT project_id FROM relays WHERE id=?', (claim_relay_id,)).fetchone()
+    project_id = None if owner is None else owner[0]
+    claim = None
+    arguments = dict(claim_relay_id=claim_relay_id, kind=kind, words=words, apply_key=apply_key,
+                     expected_request_relay_id=expected_request_relay_id)
+
+    def refuse():
+        nonlocal claim
+        claim = _waiver_claim(conn, claim_relay_id, kind)
+        if kind not in WAIVABLE_KINDS or claim is None or claim[0] != project_id:
+            raise approvals.ApplyRefused('subject-unknown')
+        if not words:
+            raise ValueError('a waiver needs recorded words')
+
+    def pins():
+        if claim[2] != expected_request_relay_id:
+            return 'request_changed'
+        if verification_state(conn, claim_relay_id) != 'pending':
+            return 'verification_resolved'
+        return None
+
+    def effect():
+        digest = approvals._apply_digest(arguments, by_principal, surface)
+        number, _ = _record_waiver(conn, claim_relay_id, kind, by_principal, words, now_ms,
+                                   surface=surface, apply_key=apply_key, arguments_sha256=digest)
+        return number
+
+    return approvals._apply(conn, 'apply_waiver', project_id, apply_key, arguments,
+                            by_principal=by_principal, surface=surface, refuse=refuse, pins=pins, effect=effect)
 
 
 def on_stamped(conn, stamp: stamps.Stamp, ctx: submit.SubmitContext) -> None:
