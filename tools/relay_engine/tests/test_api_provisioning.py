@@ -327,7 +327,9 @@ class ProvisioningTests(unittest.TestCase):
         key_bytes = f'adt-seat-key-v1 {self.key_id} {secret}\n'.encode()
         files.publish_file(str(self.key_path()), key_bytes)
         files.publish_file(str(self.boot_path()),
-                           files.boot_bytes(SKILL, ADDRESS, str(self.key_path()), self.boot))
+                           files.boot_bytes(SKILL, ADDRESS, str(store_layout.key_path(
+                               store_layout.resolve_root(self.root), read_fixture.PROJECT, TARGET, self.key_id)),
+                                            self.boot))
         occupied = self.success(self.issue(key_id=submit.new_uuid7(next(self.clock))))
         self.refuse(self.issue(), 'E_API_CONFLICT', 'seat_occupied')
         self.assertEqual(self.key_path().read_bytes(), key_bytes)
