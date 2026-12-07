@@ -170,24 +170,25 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(self.session().key_path.encode(), key)
         self.assertEqual(adapter.resolve_key_path(None, {}, lambda: self.session()).encode(), key)
 
-    def test_doorbell_without_note_rings_for_no_seat(self):
+    def test_doorbell_without_window_record_rings_for_no_seat(self):
         rm = load_script()
         with (mock.patch.object(rm, "note_dir", return_value=self.home),
               mock.patch.dict(os.environ, self.env, clear=True)):
-            store = rm.NoteStore("resolver-test")
-            store.update(lambda note: note.update({"seat": "fixture.implementer", "root": str(self.home)}))
-            last = rm.resolve_binding(store.load(), {}, None)
-            self.assertIsNotNone(last)
-            store.path.unlink()
+            store = rm.NoteStore(THREAD)
+            store.update(lambda note: note.update(seat="fixture.implementer", root=str(self.home)))
             lock = rm.WindowLock(rm.session_window_key(store.session), home=self.home)
             self.assertTrue(lock.acquire())
             self.addCleanup(lock.release)
             me = rm.leader_record()
             lock.stamp(me["instance"], me["pid"], me["start_time"])
-            store.update(lambda note: note.update({"leader": me, "phase": "waiting-for-binding"}))
-            binding = rm.resolve_binding(store.load(), {}, None)
+            store.update(lambda note: note.update(leader=me, phase="waiting-for-binding"))
+            binding = rm.resolve_binding("cx-" + THREAD, "codex", home=self.home, session=THREAD)
             self.assertIsNone(binding)
-            self.assertIn("waiting-for-binding", rm.status_line(store, None))
+            with mock.patch.object(rm, "check_identity", return_value=("hand-root", {}, None)):
+                status = rm.status_line(store, None, host="codex")
+            self.assertIn("waiting-for-binding", status)
+            self.assertIn(rm.NOT_CONNECTED, status.splitlines())
+            self.assertNotIn("fixture.implementer", status)
 
     def test_tools_adt_wires_the_resolver(self):
         parsed = ast.parse(LAUNCHER.read_bytes())

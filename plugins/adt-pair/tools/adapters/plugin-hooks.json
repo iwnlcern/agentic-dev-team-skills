@@ -20,10 +20,6 @@
           {
             "type": "command",
             "command": "RELAY_LINT_SKILLS_ROOT=\"${CLAUDE_PLUGIN_ROOT}\" bash \"${CLAUDE_PLUGIN_ROOT}/tools/adapters/claude-code/bash-relay-guard.sh\""
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/tools/adapters/relay-monitor.py\" bind --host auto --plugin-root \"${CLAUDE_PLUGIN_ROOT}\""
           }
         ]
       }

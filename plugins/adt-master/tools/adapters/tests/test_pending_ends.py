@@ -116,10 +116,11 @@ class PendingEndTests(TmpEnv):
         store = self.rm.NoteStore("pending-budget")
         script_module = importlib.import_module("pending_ends")
         def witness(module):
-            with mock.patch.object(script_module, "_scan", module._scan):
-                with mock.patch.object(self.rm, "readiness", return_value=("armed", {"progress": {}})):
-                    with mock.patch.object(m.time, "monotonic", side_effect=[0.0, 0.0, 0.0, 2.0]):
-                        output = self.rm.status_line(store, None, end=1.0)
+            with (mock.patch.object(script_module, "_scan", module._scan),
+                  mock.patch.object(self.rm, "readiness", return_value=("armed", {"progress": {}})),
+                  mock.patch.object(self.rm, "bounded_root_call", return_value=self.rm.RootResult("ok", None)),
+                  mock.patch.object(m.time, "monotonic", side_effect=[0.0, 0.0, 0.0, 2.0])):
+                output = self.rm.status_line(store, None, end=1.0)
             self.assertIn("pending-ends=- credential-failed=-", output)
             self.assertNotIn("pending-end unreadable:", output)
         witness(m)

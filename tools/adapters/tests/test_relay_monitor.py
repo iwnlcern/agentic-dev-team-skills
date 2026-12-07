@@ -70,13 +70,8 @@ def inline_root_reads(module):
         module.bounded_root_call = original
 
 
-INLINE_ROOT_READS_CLASSES = frozenset({"BindTests", "BindOrderTests", "PanelFoldTests"})
+INLINE_ROOT_READS_CLASSES = frozenset({"PanelFoldTests"})
 REAL_ROOT_READS = {
-    "BindTests.test_discovery_stall_is_typed": "stalled discovery read is the subject",
-    "BindTests.test_path_check_stall_is_typed": "stalled path check or INDEX read is the subject",
-    "BindTests.test_three_concurrent_hooks_one_stalled_child_fails_the_assertion": "a child with a spent budget is the subject",
-    "BindOrderTests.test_hook_stall_points_return_within_bound": "hook stall points answering within the budget are the subject",
-    "BindOrderTests.test_hook_budget_is_shared_across_stall_points": "shared root budget is the subject",
     "PanelFoldTests.test_operator_budget_is_per_root": "per-root budget is the subject",
     "PanelFoldTests.test_failed_thread_start_leaves_no_outstanding_mark": "bounded_root_call thread start is the subject",
 }
@@ -102,11 +97,6 @@ def inline_script_argv(*args: str) -> list[str]:
 
 
 RAW_SCRIPT_LAUNCHES = {
-    "BindTests._b7_bind_probe": "two real-read tests and PR 83's existing inline-thread seam",
-    "BindTests.test_three_concurrent_hooks_one_stalled_child_fails_the_assertion": "deliberately spent child budget",
-    "BindTests.test_inline_seam_control_forced_zero_budget": "forced-zero control's plain-script arm",
-    "BindOrderTests._b7_hook_probe": "two real-read stall/budget tests",
-    "BindOrderTests._race": "member e's existing inline-thread seam and no-op spend",
     "PanelFoldTests.test_operator_budget_is_per_root": "per-root budget witness",
     "PanelFoldTests.test_failed_thread_start_leaves_no_outstanding_mark": "real thread-start witness",
 }
@@ -184,15 +174,6 @@ def script_launch_findings(source: str, classes: frozenset[str], raw: Mapping[st
                     findings.append(f"{key}:{call.lineno}")
     findings.extend(f"stale {key}" for key in raw if key not in launched)
     return findings
-
-
-def run_detached_shell(argv: list[str], script: str | None = None, timeout: float = 10) -> subprocess.CompletedProcess[str]:
-    """Keep interactive probes from opening the caller's controlling terminal."""
-    stdin = {"input": script} if script is not None else {"stdin": subprocess.DEVNULL}
-    return subprocess.run(
-        argv, **stdin, capture_output=True, text=True, timeout=timeout,
-        start_new_session=True,
-    )
 
 
 def ns(**kw):
@@ -348,10 +329,10 @@ class LockHomeCensusTests(TmpEnv):
         source = pathlib.Path(__file__).read_text()
         findings, users = lock_home_census(source)
         self.assertEqual(findings, [])
-        for caller in ("DoorbellExitTests", "ExitRecordTests", "WindowDoorbellTests"):
+        for caller in ("DoorbellExitTests", "WindowDoorbellTests"):
             self.assertIn(caller, users["FollowProcessMixin.spawn"])
-        self.assertIn("DoorbellExitTests", users["FollowProcessMixin.spawn_api_follower"])
-        self.assertIn("run_detached_shell", users)
+        for caller in ("DoorbellExitTests", "ExitRecordTests"):
+            self.assertIn(caller, users["FollowProcessMixin.spawn_api_follower"])
         # Retain the actual transitive caller list in the run output.
         print("LOCK_HOME_HELPER_USERS " + json.dumps(users, sort_keys=True))
         outside = source + "\nclass Unisolated(unittest.TestCase):\n    def test_lock(self):\n        self.rm.WindowLock('cx-unsafe')\n"
@@ -427,16 +408,16 @@ class RootReadSeamTests(unittest.TestCase):
                     if tests_only:
                         self.assertTrue(method.startswith("test_"))
                     self.assertTrue(reason.strip())
-        self.assertTrue(root_reads_inline("BindTests.test_hook_nul_receipt_exits_zero"))
-        self.assertFalse(root_reads_inline("BindTests.test_discovery_stall_is_typed"))
+        self.assertTrue(root_reads_inline("PanelFoldTests.test_healthy_drain_scan_clears_index_reason"))
+        self.assertFalse(root_reads_inline("PanelFoldTests.test_operator_budget_is_per_root"))
         self.assertFalse(root_reads_inline("DrainTests.test_total_deadline_holds_with_lock_held_and_with_index_missing"))
 
     def test_every_script_launch_goes_through_the_seam(self):
         fixtures = (
-            ("class BindTests:\n def probe(self):\n  subprocess.run([sys.executable, str(SCRIPT), 'bind'])\n", {}, ["BindTests.probe:3"]),
-            ("class BindTests:\n def probe(self):\n  subprocess.run(inline_script_argv('bind'))\n", {}, []),
-            ("class BindTests:\n def probe(self):\n  FifoCallersTests._child(self, 'pass')\n", {}, ["BindTests.probe:3"]),
-            ("class BindTests:\n def probe(self):\n  pass\n", {"BindTests.probe": "fixture"}, ["stale BindTests.probe"]),
+            ("class PanelFoldTests:\n def probe(self):\n  subprocess.run([sys.executable, str(SCRIPT), 'operator'])\n", {}, ["PanelFoldTests.probe:3"]),
+            ("class PanelFoldTests:\n def probe(self):\n  subprocess.run(inline_script_argv('operator'))\n", {}, []),
+            ("class PanelFoldTests:\n def probe(self):\n  FifoCallersTests._child(self, 'pass')\n", {}, ["PanelFoldTests.probe:3"]),
+            ("class PanelFoldTests:\n def probe(self):\n  pass\n", {"PanelFoldTests.probe": "fixture"}, ["stale PanelFoldTests.probe"]),
         )
         for source, raw, expected in fixtures:
             with self.subTest(source=source):
@@ -508,16 +489,6 @@ class SessionIdentityTests(TmpEnv):
                 env["CLAUDE_CODE_SESSION_ID"] = "valid-fallback"
             else:
                 env[source] = session
-            if mode == "bind" and source != "payload":
-                cmd.extend(
-                    [
-                        "--manual",
-                        "--root",
-                        str(self.root),
-                        "--anchor",
-                        "lane/r1.md",
-                    ]
-                )
             try:
                 result = subprocess.run(
                     cmd,
@@ -533,7 +504,7 @@ class SessionIdentityTests(TmpEnv):
             return result
 
     def test_invalid_hook_sessions_exit_zero_without_writes(self):
-        for mode in ("bind", "drain", "session-start", "session-end"):
+        for mode in ("drain", "session-start", "session-end"):
             for session in ("../../escaped-note", ""):
                 for source in (
                     "payload",
@@ -543,11 +514,8 @@ class SessionIdentityTests(TmpEnv):
                 ):
                     with self.subTest(mode=mode, session=session, source=source):
                         result = self.invalid_entry(mode, session, source)
-                        if mode == "bind" and source != "payload":
-                            self.assertEqual(result.returncode, 2, result.stderr)
-                            self.assertIn("invalid-session-id", result.stderr)
-                        else:
-                            self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+
 
     def test_invalid_cli_sessions_report_reason_and_refuse(self):
         for mode in ("status", "follow"):
@@ -1234,7 +1202,7 @@ class DeliveryTests(TmpEnv):
 
     def deliver(self, sink=None, deadline=ROOMY_DEADLINE_S, snap=None, **kw):
         sink = sink if sink is not None else self.rm.ByteSink()
-        binding = kw.pop("binding", None) or self.rm.resolve_binding(
+        binding = kw.pop("binding", None) or self.rm.legacy_drain_binding(
             self.store.load(), {}, None
         )
         snap = snap or self.rm.read_index(self.index)
@@ -1258,11 +1226,11 @@ class DeliveryTests(TmpEnv):
         with mock.patch.dict(
             os.environ, {"ADT_SEAT": "z.planner", "ADT_RELAY_ROOT": "/other"}
         ):
-            b = self.rm.resolve_binding(self.store.load(), os.environ, None)
+            b = self.rm.legacy_drain_binding(self.store.load(), os.environ, None)
             self.assertEqual((b.seat, b.root, b.source), ("z.planner", "/other", "env"))
         with mock.patch.dict(os.environ, {"ADT_SEAT": "z.planner"}):
             note = self.store.load()
-            b = self.rm.resolve_binding(note, os.environ, None)
+            b = self.rm.legacy_drain_binding(note, os.environ, None)
             self.assertEqual(b.source, "hook")
             self.assertEqual(note["reason"], "override-incomplete")
 
@@ -1343,7 +1311,7 @@ class DeliveryTests(TmpEnv):
         self.bind()
         write_index(self.index, row(1, to="b.implementer"))
         snap = self.rm.read_index(self.index)
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
         first_sink, second_sink, results = GateSink(), self.rm.ByteSink(), {}
         second_store = self.rm.NoteStore("sess")
         attempt = threading.Event()
@@ -1396,7 +1364,7 @@ class DeliveryTests(TmpEnv):
         self.bind()
         write_index(self.index, row(1, to="b.implementer"))
         snap = self.rm.read_index(self.index)
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
         self.store.update(
             lambda n: n.update({"seat": "z.planner"})
         )  # same root, seat switched, gen unchanged
@@ -1427,7 +1395,7 @@ class DeliveryTests(TmpEnv):
                 ),
             )
         )
-        return self.rm.resolve_binding(self.store.load(), {}, None)
+        return self.rm.legacy_drain_binding(self.store.load(), {}, None)
 
     def interleave_before_lock(self, nth, action):
         """
@@ -1470,7 +1438,7 @@ class DeliveryTests(TmpEnv):
         )
         self.assertNotEqual(n.get("reason"), "rebased")
         patcher.stop()
-        r2, sink = self.deliver(binding=self.rm.resolve_binding(n, {}, None))
+        r2, sink = self.deliver(binding=self.rm.legacy_drain_binding(n, {}, None))
         self.assertEqual((r2.emitted, r2.aborted), (0, None))
         self.assertEqual(
             self.files(sink), []
@@ -2449,6 +2417,16 @@ if engine == "late-answer":
                 cache_writes.append(note["identity_cache"])
         return real_update(self, fn, *args, **kwargs)
     m.NoteStore.update = record_update
+    # Find no connected window promptly, then stall the retained legacy root diagnostic.
+    root_call = m.bounded_root_call
+    first = True
+    def with_fast_window(fn, *args, **kwargs):
+        global first
+        if first:
+            first = False
+            return m.RootResult("ok", None)
+        return root_call(fn, *args, **kwargs)
+    m.bounded_root_call = with_fast_window
     # Install after exec_module: bounded_root_call keeps its real _root_gate lock.
     real_threading = m.threading
     class RootEvent:
@@ -3236,6 +3214,10 @@ class IdleCostTests(FollowProcessMixin, TmpEnv):
 
 
 class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
+    def setUp(self):
+        super().setUp()
+        self.store = self.rm.NoteStore("psess")
+
     def _await(self, proc, condition, assertion, timeout=8):
         end = time.monotonic() + timeout
         while time.monotonic() < end and proc.poll() is None:
@@ -3260,7 +3242,7 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
         self.assertEqual(state["marks"], [])
         self.assertFalse(select.select([proc.stdout], [], [], 0)[0])
 
-    def test_doorbell_started_before_connect_rings_in_same_process(self):
+    def test_unconnected_window_rings_nothing_and_says_so(self):
         gate = self.base / "after-connect"
         ack = self.base / "connect-ack"
         proc = self.spawn_api_follower(os.getpid(), wait=False, connected=False,
@@ -3268,6 +3250,9 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
         self.wait_note(lambda n: (n.get("leader") or {}).get("pid") == proc.pid)
         self.assertIsNone(proc.poll(), "doorbell exited before the window connected")
         self.assertFalse(select.select([proc.stdout], [], [], 0.1)[0])
+        status = self.rm.status_line(self.store, None, host="claude-code")
+        self.assertIn(self.rm.NOT_CONNECTED, status.splitlines())
+        self.assertIn("binding=none", status)
         self.connect_api_fixture(os.getpid())
         gate.touch()
         self._await(proc, ack.exists, "same process did not ring and acknowledge after connect")
@@ -3275,6 +3260,19 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
         output, error = proc.communicate(timeout=8)
         self.assertEqual(proc.returncode, 0, error)
         self.assertEqual(output.count(b"relay: fixture-row from operator:"), 1)
+
+    def test_follow_binds_from_window_record(self):
+        self.store.update(lambda note: note.update(seat="legacy.planner", root=str(self.root)))
+        proc = self.spawn_api_follower(os.getpid(), extra_env={
+            "ADT_SEAT": "env.planner", "ADT_RELAY_ROOT": str(self.root),
+        })
+        self.assertIsNone(proc.poll())
+        status = self.rm.status_line(self.store, None, host="claude-code")
+        self.assertIn("relay-monitor: armed ", status)
+        self.assertIn("seat=b.implementer", status)
+        self.assertIn("binding=window", status)
+        self.assertNotIn("legacy.planner", status)
+        self.assertNotIn("env.planner", status)
 
     def test_retry_reasons_are_visible_and_clear_on_good_answer(self):
         for cause in ("endpoint_mismatch", "ready_file_invalid", "key_rejected",
@@ -3550,2236 +3548,10 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
         self.assertEqual(payload["reread"], [extra])
 
 
-class BindTests(TmpEnv):
-    def _b7_bind_probe(self, body):
-        setup="""
-index.write_text(header+one);(root/'lane'/'r1.md').write_text('relay')
-store=m.NoteStore('fifo')
-payload=dict(session_id='fifo',cwd=str(root),hook_event_name='PostToolUse',tool_input={'command':'tools/relay submit d.md --root '+str(root)},tool_response={'stdout':json.dumps(dict(path='lane/r1.md',render_state='rendered',duplicate=False))})
-output=io.StringIO();errors=io.StringIO()
-def invoke(mode):
-    with __import__('contextlib').redirect_stdout(output),__import__('contextlib').redirect_stderr(errors):
-        if mode=='manual': return m.bind(args(manual=True,root=str(root),anchor='lane/r1.md'))
-        sys.stdin=io.StringIO(json.dumps(payload));return m.bind(args())
-"""
-        FifoCallersTests._child(self,setup+body)
-
-    def test_bind_refusal_names_index_condition(self):
-        for token in ('index-unreadable','index-missing','index-malformed','root-stalled'):
-            for mode in ('manual','hook'):
-                with self.subTest(token=token,mode=mode):
-                    self._b7_bind_probe(f"""
-m.read_index=lambda path:m.IndexSnapshot(error={token!r})
-real_threading = m.threading
-class RootThread:
-    def __init__(self, *, target, **kwargs): self.target = target
-    def start(self): self.target()
-class Threading:
-    def Thread(self, *args, **kwargs): return RootThread(*args, **kwargs)
-    def __getattr__(self, name): return getattr(real_threading, name)
-# Root reads run inline so the result does not depend on the 1.0 s root budget.
-m.threading = Threading()
-rc=invoke({mode!r})
-if {mode!r}=='manual':
-    t.assertEqual(rc,1);t.assertEqual(errors.getvalue(),'relay-monitor: manual bind refused: '+{token!r}+'\\n')
-else:
-    t.assertEqual(rc,0);t.assertEqual(store.load()['bind_observation']['reason'],{token!r})
-t.assertIsNone(store.load().get('seat'))
-""")
-
-    def test_discovery_stall_is_typed(self):
-        for mode in ('manual','hook'):
-            with self.subTest(mode=mode):
-                self._b7_bind_probe(f"""
-m.discover_root_like_cli=lambda operand,cwd,plugin_root:blocked()
-start=time.monotonic();rc=invoke({mode!r})
-t.assertLess(time.monotonic()-start,1.5);t.assertTrue(entered.is_set())
-if {mode!r}=='manual':
-    t.assertEqual(rc,1);t.assertEqual(errors.getvalue(),'relay-monitor: manual bind refused: root-stalled\\n')
-else:
-    t.assertEqual(rc,0);t.assertEqual(store.load()['bind_observation']['reason'],'root-stalled')
-t.assertIsNone(store.load().get('seat'));t.assertIsNone(store.load().get('root'))
-""")
-
-    def test_path_check_stall_is_typed(self):
-        for mode,site in (('manual','path'),('hook','path'),('hook','read')):
-            with self.subTest(mode=mode,site=site):
-                self._b7_bind_probe(f"""
-site={site!r}
-if site=='path': m.path_under_root=lambda root,rel:blocked()
-with __import__('contextlib').ExitStack() as stack:
-    if site=='read':
-        stack.enter_context(mock.patch.object(m.os,'open',track_open));stack.enter_context(mock.patch.object(m.os,'read',stalled_read))
-    start=time.monotonic();rc=invoke({mode!r})
-    t.assertLess(time.monotonic()-start,1.5);t.assertTrue(entered.is_set())
-    if {mode!r}=='manual':
-        t.assertEqual(rc,1);t.assertEqual(errors.getvalue(),'relay-monitor: manual bind refused: root-stalled\\n')
-    else:
-        t.assertEqual(rc,0);t.assertEqual(store.load()['bind_observation']['reason'],'root-stalled')
-""")
-
-    def test_rebind_checks_observation_root_instead_of_bound_root(self):
-        import shlex
-        observed = self.other_root()
-        self.store.update(lambda note: note.update(root=str(self.root)))
-        for provenance in ("command", "inferred"):
-            for row_in_observation in (False, True):
-                with self.subTest(provenance=provenance, row_in_observation=row_in_observation):
-                    write_index(self.index, "" if row_in_observation else row(1))
-                    write_index(observed / "INDEX.md", row(1) if row_in_observation else "")
-                    self.store.update(lambda note: note.update(bind_observation={"root": str(observed), "root_provenance": provenance, "receipts": ["lane/r1.md"]}))
-                    line = self.rm.rebind_line(self.store.load(), "sess")
-                    if row_in_observation:
-                        prefix = "rebind, may need operator approval: " if provenance == "command" else "rebind (root inferred, check it, may need operator approval): "
-                        self.assertTrue(line.startswith(prefix))
-                        words = shlex.split(line.removeprefix(prefix))
-                        self.assertEqual(words[words.index("--root") + 1], str(observed))
-                        self.assertEqual(words[words.index("--anchor") + 1], "lane/r1.md")
-                    else:
-                        self.assertTrue(line.startswith("# rebind: incomplete"))
-                        self.assertNotIn("bind --manual", line)
-                    self.assertEqual(self.store.load()["root"], str(self.root))
-
-    def test_lookup_rejects_nul_root_and_requires_exact_file_cell(self):
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root) + "\0", "lane/r1.md"), "unreadable")
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/r1.md"), "match")
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/./r1.md"), "no-match")
-
-    def test_nonrow_receipt_under_command_provenance_gets_incomplete_hint(self):
-        (self.root / "lane/missing.md").write_text("not filed")
-        rc, output = self._hook_output(self._submit(anchor="lane/missing.md"))
-        self.assertEqual(rc, 0)
-        record = self.store.load()["bind_observation"]
-        self.assertEqual((record["reason"], record["root_provenance"]), ("receipt-mismatch", "command"))
-        hint = json.loads(output)["hookSpecificOutput"]["additionalContext"]
-        self.assertTrue(hint.startswith("# rebind: incomplete"))
-        self.assertNotIn("bind --manual", hint)
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            status = self.rm.status_line(self.store, None)
-        self.assertIn("# rebind: incomplete", status)
-        self.assertNotIn("bind --manual", status)
-
-    def test_complete_hint_appears_once_row_exists(self):
-        import shlex
-        self._hook_output(self._submit(anchor="lane/missing.md"))
-        before = self.store.load()["bind_observation"]
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("# rebind: incomplete"))
-        with self.index.open("a") as stream:
-            stream.write(row(2, file="lane/missing.md"))
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            status = self.rm.status_line(self.store, None)
-        hint = next(line for line in status.splitlines() if line.startswith("rebind, may need operator approval: "))
-        words = shlex.split(hint.removeprefix("rebind, may need operator approval: "))
-        self.assertEqual(words[-4:], ["--root", str(self.root), "--anchor", "lane/missing.md"])
-        self.assertEqual(self.store.load()["bind_observation"], before)
-
-    def test_command_observation_with_unreadable_index_gets_incomplete_hint(self):
-        self._hook_output(self._submit(anchor="lane/missing.md"))
-        with mock.patch.object(self.rm, "read_index", side_effect=PermissionError("fixture unreadable")):
-            hint = self.rm.rebind_line(self.store.load(), "sess")
-        self.assertTrue(hint.startswith("# rebind: incomplete"))
-        self.assertNotIn("bind --manual", hint)
-
-    def test_inferred_observation_follows_index_readability(self):
-        self._hook_output(self._miss())
-        record = self.store.load()["bind_observation"]
-        self.assertEqual(record["root_provenance"], "inferred")
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("rebind (root inferred, check it, may need operator approval): "))
-        with mock.patch.object(self.rm, "read_index", side_effect=PermissionError("fixture unreadable")):
-            self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("# rebind: incomplete"))
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("rebind (root inferred, check it, may need operator approval): "))
-        self.assertEqual(self.store.load()["bind_observation"], record)
-
-    def test_refused_manual_bind_exits_one_with_reason(self):
-        self._manual()
-        before = self.store.path.read_bytes()
-        (self.root / "lane/missing.md").write_text("not filed")
-        result = subprocess.run(inline_script_argv("bind", "--manual", "--session", "sess", "--root", str(self.root), "--anchor", "lane/missing.md"), capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr, "relay-monitor: manual bind refused: receipt-mismatch\n")
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_manual_bind_usage_and_session_errors_exit_two(self):
-        before = set(self.base.rglob("*"))
-        for operands, reason in ((["--root", str(self.root)], "manual bind needs"), (["--anchor", "lane/r1.md"], "manual bind needs"), (["--root", str(self.root), "--anchor", "lane/r1.md", "--session", "../bad"], "invalid-session-id")):
-            with self.subTest(operands=operands):
-                result = subprocess.run(inline_script_argv("bind", "--manual", "--session", "sess", *operands), capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stdout, "")
-                self.assertEqual(len(result.stderr.splitlines()), 1)
-                self.assertIn(reason, result.stderr)
-                self.assertEqual(set(self.base.rglob("*")), before)
-
-    def test_successful_manual_bind_is_silent(self):
-        result = subprocess.run(inline_script_argv("bind", "--manual", "--session", "sess", "--root", str(self.root), "--anchor", "lane/r1.md"), capture_output=True, text=True, timeout=10)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
-        self.assertEqual(self.store.load()["anchor"], "lane/r1.md")
-        self.assertEqual(self.store.load()["seat"], "a.planner")
-
-    def test_manual_bind_unexpected_error_is_not_swallowed(self):
-        bootstrap = """import importlib.util, sys
-from pathlib import Path
-spec = importlib.util.spec_from_file_location('fault_adapter', sys.argv[1])
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
-""" + INLINE_ROOT_READS_SOURCE + """
-def fail(*args, **kwargs):
-    Path(sys.argv[2]).write_text('bind fault reached')
-    raise RuntimeError('injected bind fault')
-m.bind_from_receipt = fail
-raise SystemExit(m.main(sys.argv[3:]))
-"""
-        for manual in (False, True):
-            with self.subTest(manual=manual):
-                marker = self.base / ("manual-fault" if manual else "hook-fault")
-                self.assertFalse(marker.exists())
-                args = ["bind", "--host", "codex"]
-                if manual:
-                    args += ["--manual", "--session", "sess", "--root", str(self.root), "--anchor", "lane/r1.md"]
-                result = subprocess.run([sys.executable, "-c", bootstrap, str(SCRIPT), str(marker), *args], input=self._submit(), capture_output=True, text=True, timeout=10)
-                self.assertEqual(marker.read_text(), "bind fault reached")
-                self.assertEqual(result.stdout, "")
-                if manual:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("RuntimeError: injected bind fault", result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0)
-                    self.assertNotIn("Traceback", result.stderr)
-
-    def test_probe_shells_report_interactive(self):
-        # Dropping -i would make the comment probes vacuous.
-        self.assertTrue(callable(globals().get("run_detached_shell")), "missing run_detached_shell")
-        check = "case $- in *i*) printf 'INTERACTIVE\\n';; *) printf 'NOT_INTERACTIVE\\n';; esac\nexit\n"
-        shapes = (["zsh", "-f", "-i"], ["bash", "--noprofile", "--norc", "-i"], ["zsh", "-f", "-i", "-c"])
-        for shell in shapes:
-            for interactive in (True, False):
-                with self.subTest(shell=shell, interactive=interactive):
-                    argv = shell if interactive else [arg for arg in shell if arg != "-i"]
-                    result = run_detached_shell([*argv, check]) if "-c" in argv else run_detached_shell(argv, check)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, "INTERACTIVE\n" if interactive else "NOT_INTERACTIVE\n", result.stderr)
-
-    def test_probe_launch_completes_under_a_controlling_terminal(self):
-        # Removing detachment must fail even when the outer runner has no tty.
-        self.assertTrue(callable(globals().get("run_detached_shell")), "missing run_detached_shell")
-        report = self.base / "pty-probe.json"
-        harness = r'''
-import errno, importlib.util, json, os, pathlib, pty, select, signal, subprocess, sys, time
-report = pathlib.Path(sys.argv[2])
-state = {}
-def interrupted(signum, frame):
-    raise RuntimeError("harness interrupted")
-signal.signal(signal.SIGTERM, interrupted)
-pid, fd = pty.fork()
-if pid == 0:
-    children = []
-    real_popen = subprocess.Popen
-    class ObservedPopen(real_popen):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            children.append(self)
-    try:
-        state["isatty"] = os.isatty(0)
-        tty = os.open("/dev/tty", os.O_RDWR)
-        os.close(tty)
-        state["controlling_terminal"] = True
-        assert state["isatty"]
-        spec = importlib.util.spec_from_file_location("b12_probe_tests", sys.argv[1])
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        subprocess.Popen = ObservedPopen  # observe real child handles for reaping proof
-        script = "printf 'AFTER_HINT\\n'\nexit\n"
-        try:
-            result = module.run_detached_shell(["zsh", "-f", "-i"], script)
-            state["main"] = {"stdout": result.stdout, "returncode": result.returncode}
-        except subprocess.TimeoutExpired:
-            state["main"] = {"error": "TimeoutExpired"}
-        state["control_launch_reached"] = True
-        report.write_text(json.dumps(state))
-        try:
-            subprocess.run(["zsh", "-f", "-i"], input=script, capture_output=True, text=True, timeout=3)
-            state["control"] = "unexpected completion"
-        except subprocess.TimeoutExpired:
-            state["control"] = "TimeoutExpired from shell launch"
-    except BaseException as exc:
-        state["error"] = repr(exc)
-    finally:
-        subprocess.Popen = real_popen
-        for child in children:
-            if child.poll() is None:
-                child.kill()
-            child.wait()
-        state["children"] = [{"pid": child.pid, "returncode": child.returncode} for child in children]
-        state["shells_reaped"] = all(child.returncode is not None for child in children)
-        report.write_text(json.dumps(state))
-    os._exit(0 if "error" not in state else 1)
-status = None
-try:
-    deadline = time.monotonic() + 25
-    while status is None:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("pty harness budget expired")
-        if select.select([fd], [], [], .1)[0]:
-            try:
-                os.read(fd, 65536)
-            except OSError as exc:
-                if exc.errno != errno.EIO:
-                    raise
-        done, value = os.waitpid(pid, os.WNOHANG)
-        if done:
-            status = value
-finally:
-    if status is None:
-        os.kill(pid, signal.SIGTERM)  # grandchild finally kills and waits for its shells
-        deadline = time.monotonic() + float(sys.argv[3])
-        while status is None and time.monotonic() < deadline:
-            done, value = os.waitpid(pid, os.WNOHANG)
-            if done:
-                status = value
-            else:
-                time.sleep(.05)
-        if status is None:
-            os.kill(pid, signal.SIGKILL)
-            _, status = os.waitpid(pid, 0)
-    os.close(fd)
-state = json.loads(report.read_text())
-state["pty_child_reaped"] = True
-state["pty_child_exit"] = os.waitstatus_to_exitcode(status)
-report.write_text(json.dumps(state))
-'''
-        process = subprocess.Popen(
-            [sys.executable, "-c", harness, str(pathlib.Path(__file__).resolve()), str(report), str(STARTUP_WAIT_SECONDS)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
-        )
-        try:
-            stdout, stderr = process.communicate(timeout=40)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.communicate(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.communicate()
-        self.assertEqual(process.returncode, 0, stderr)
-        self.assertEqual(stdout, "")
-        result = json.loads(report.read_text())
-        self.assertNotIn("error", result)
-        self.assertTrue(result["isatty"])
-        self.assertTrue(result["controlling_terminal"])
-        self.assertTrue(result["control_launch_reached"])
-        self.assertEqual(result["control"], "TimeoutExpired from shell launch")
-        self.assertTrue(result["pty_child_reaped"])
-        self.assertEqual(result["pty_child_exit"], 0)
-        self.assertTrue(result["shells_reaped"])
-        self.assertEqual(len(result["children"]), 2)
-        self.assertEqual(result["main"], {"stdout": "AFTER_HINT\n", "returncode": 0})
-
-    def test_every_hint_form_is_inert_or_runnable_in_shells(self):
-        import shlex
-        marker = self.base / "must-not-exist"
-        shells = (["sh", "-c"], ["bash", "-c"], ["zsh", "-f", "-i", "-c"])
-        for provenance in ("none", "command", "inferred"):
-            record = dict(root=str(self.root), root_provenance=provenance, receipts=["lane/r1.md"])
-            if provenance == "none":
-                record["receipts"] = [f"$(touch {marker})", f"`touch {marker}`", "a'; touch nope; '"]
-            hint = self.rm.rebind_line({"bind_observation": record}, "sess")
-            if provenance == "none":
-                for shell in shells:
-                    result = run_detached_shell([*shell, hint], timeout=10)
-                    self.assertFalse(marker.exists())
-                    self.assertEqual(result.stdout, "")
-            else:
-                prefix = "rebind, may need operator approval: " if provenance == "command" else "rebind (root inferred, check it, may need operator approval): "
-                words = shlex.split(hint.removeprefix(prefix))
-                self.assertEqual(words, ["python3", str(SCRIPT.resolve()), "bind", "--manual", "--session", "sess", "--root", str(self.root), "--anchor", "lane/r1.md"])
-                for shell in shells:
-                    # Shell parsing, without executing a real manual bind.
-                    result = run_detached_shell([*shell, "printf '%s\\n' " + hint.removeprefix(prefix)], timeout=10)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.splitlines(), words)
-
-    def _assert_incomplete_in_interactive_shells(self, hint):
-        import shlex
-        # Sentinel executables cover all fixed words, including an old separator
-        # mutant and the dropped-value marker, without defining a hash command.
-        sentinels = self.base / "hint-sentinels"
-        sentinels.mkdir(exist_ok=True)
-        names = ["rebind:", "incomplete", "incomplete,", "supply", "--root",
-                 "and", "--anchor", "seen=", "command", "text="]
-        names += [word for word in shlex.split(hint) if word.startswith("dropped=")]
-        for name in names:
-            executable = sentinels / name
-            executable.write_text("#!/bin/sh\nprintf 'FIXED_WORD_EXECUTED\\n'\n")
-            executable.chmod(0o755)
-        modes = [(["zsh", "-f", "-i"], "unsetopt interactivecomments"),
-                 (["zsh", "-f", "-i"], "setopt interactivecomments"),
-                 (["bash", "--noprofile", "--norc", "-i"], "shopt -u interactive_comments"),
-                 (["bash", "--noprofile", "--norc", "-i"], "shopt -s interactive_comments"),
-                 (["sh"], "")]
-        for shell, option in modes:
-            with self.subTest(shell=shell, option=option, hint=hint):
-                script = option + "\nPATH=" + shlex.quote(str(sentinels)) + ":$PATH\n"
-                script += hint + "\nprintf 'AFTER_HINT\\n'\nexit\n"
-                result = run_detached_shell(shell, script, timeout=10)
-                self.assertEqual(result.stdout, "AFTER_HINT\n", result.stderr)
-                self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_incomplete_hint_fixed_words_are_inert_with_comments_disabled(self):
-        marker = self.base / "incomplete-hostile-marker"
-        cases = [(["lane/r1.md"], []),
-                 ([f"$(touch {marker})", f"`touch {marker}`", f"a'; touch {marker}; '"],
-                  [f"$(touch {marker})", "a|b&c;d<e>f(g)\nnext"])]
-        for receipts, operands in cases:
-            hint = self.rm.rebind_line({"bind_observation": dict(
-                receipts=receipts, command_roots=operands, root_provenance="none")}, "sess")
-            self._assert_incomplete_in_interactive_shells(hint)
-            self.assertFalse(marker.exists())
-            self.assertNotIn("\n", hint)
-
-    def test_incomplete_hint_truncation_keeps_complete_quoted_values(self):
-        import shlex
-        prefix = "# rebind: incomplete, supply --root and --anchor seen="
-        # A quoted value exactly fills the bound; the next value forces a cut.
-        value = "a b" + "x" * (1024 - len(prefix) - 2 - 3)
-        exact = self.rm.rebind_line({"bind_observation": dict(receipts=[value])}, "sess")
-        self.assertEqual(len(exact), 1024)
-        self.assertEqual(shlex.split(exact)[-1], "seen=" + value)
-        self._assert_incomplete_in_interactive_shells(exact)
-        for receipts, operands in [([value, "last"], []),
-                                    (["lane/r1.md", value], ["root with spaces"]),
-                                    (["lane/r1.md"], [value, "last"])]:
-            with self.subTest(receipts=receipts, operands=operands):
-                hint = self.rm.rebind_line({"bind_observation": dict(
-                    receipts=receipts, command_roots=operands)}, "sess")
-                self.assertLessEqual(len(hint), 1024)
-                try:
-                    words = shlex.split(hint)
-                except ValueError as error:
-                    self.fail(f"truncation left an open quote: {error}")
-                self.assertRegex(words[-1], r"^dropped=[1-9][0-9]*$")
-                self._assert_incomplete_in_interactive_shells(hint)
-
-    def test_runnable_approval_prefixes_preserve_hook_and_status_arguments(self):
-        import shlex
-        root = self.base / "root with ' quote: text"
-        (root / ".engine").mkdir(parents=True)
-        receipt = "lane/it's a: receipt.md"
-        write_index(root / "INDEX.md", row(1, file=receipt))
-        response = json.dumps(dict(path=receipt, render_state="rendered", duplicate=False))
-        expected = ["python3", str(SCRIPT.resolve()), "bind", "--manual", "--session", "sess",
-                    "--root", str(root), "--anchor", receipt]
-        for provenance, prefix in [("command", "rebind, may need operator approval: "),
-                                   ("inferred", "rebind (root inferred, check it, may need operator approval): ")]:
-            with self.subTest(provenance=provenance):
-                command = ("tools/relay submit d.md --root " + shlex.quote(str(root))
-                           if provenance == "command" else "time tools/relay submit d.md")
-                payload = json.loads(self.payload(command, response, call_id=provenance))
-                payload["cwd"] = str(root)
-                rc, output = self._hook_output(json.dumps(payload))
-                self.assertEqual(rc, 0)
-                self.assertEqual(self.store.load()["bind_observation"]["root_provenance"], provenance)
-                context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
-                with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-                    status = self.rm.status_line(self.store, None).splitlines()[-1]
-                for line in (context, status):
-                    self.assertTrue(line.startswith(prefix))
-                    self.assertEqual(shlex.split(line.split(": ", 1)[1]), expected)
-                    self.assertLessEqual(len(line), 1024)
-                    self.assertTrue(all(32 <= ord(c) <= 126 for c in line))
-
-    def test_runnable_approval_prefixes_count_toward_line_bound(self):
-        import shlex
-        for provenance, prefix in [("command", "rebind, may need operator approval: "),
-                                   ("inferred", "rebind (root inferred, check it, may need operator approval): ")]:
-            with self.subTest(provenance=provenance):
-                record = dict(root=str(self.root), root_provenance=provenance, receipts=["lane/r1.md"])
-                args = ["python3", str(SCRIPT.resolve()), "bind", "--manual", "--session", "s",
-                        "--root", str(self.root), "--anchor", "lane/r1.md"]
-                session = "s" + "x" * (1024 - len(prefix + shlex.join(args)))
-                args[args.index("--session") + 1] = session
-                line = self.rm.rebind_line({"bind_observation": record}, session)
-                self.assertTrue(line.startswith(prefix))
-                self.assertEqual(len(line), 1024)
-                self.assertEqual(shlex.split(line.split(": ", 1)[1]), args)
-                overflow = self.rm.rebind_line({"bind_observation": record}, session + "x")
-                self.assertTrue(overflow.startswith("# rebind: incomplete, supply "))
-                self.assertNotIn("bind --manual", overflow)
-                self.assertLessEqual(len(overflow), 1024)
-
-    def test_lookup_reports_match_no_match_and_unreadable(self):
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/r1.md"), "match")
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/missing.md"), "no-match")
-        with mock.patch.object(self.rm, "read_index", side_effect=PermissionError("fixture unreadable")):
-            self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/r1.md"), "unreadable")
-        self.index.unlink()
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/r1.md"), "unreadable")
-        self.index.write_text("malformed index\n")
-        self.assertEqual(self.rm.receipt_row_lookup(str(self.root), "lane/r1.md"), "unreadable")
-
-    def test_inference_allows_readable_nonmatching_second_candidate(self):
-        other = self.other_root()
-        write_index(other / "INDEX.md", "")
-        with mock.patch.object(self.rm, "discover_root_like_cli", return_value=str(other)):
-            result = self.rm.attribute_root(self.rm.SubmitParse(False), str(other), {"root": str(self.root)}, [{"path": "lane/r1.md"}], None, ([], False))
-        self.assertEqual(result, (str(self.root), "inferred"))
-
-    def test_inference_withheld_when_second_candidate_unreadable_in_either_order(self):
-        other = self.other_root()
-        real_read = self.rm.read_index
-        ordered = []
-        def observe_order(path):
-            ordered.append(str(path.parent))
-            return real_read(path)
-        with mock.patch.object(self.rm, "discover_root_like_cli", return_value=str(self.root)), mock.patch.object(self.rm, "read_index", side_effect=observe_order):
-            self.rm.attribute_root(self.rm.SubmitParse(False), str(self.root), {"root": str(other)}, [{"path": "lane/r1.md"}], None, ([], False))
-        self.assertEqual(len(ordered), 2)
-        self.assertEqual(set(ordered), {str(self.root), str(other)})
-        for bad_position in (0, 1):
-            for malformed in (False, True):
-                with self.subTest(bad_position=bad_position, malformed=malformed):
-                    bad = ordered[bad_position]
-                    good = ordered[1 - bad_position]
-                    write_index(pathlib.Path(good) / "INDEX.md", row(1))
-                    pathlib.Path(bad, "INDEX.md").write_text("malformed\n")
-                    reads = []
-                    def read(path):
-                        reads.append(str(path.parent))
-                        if str(path.parent) == bad and not malformed:
-                            raise PermissionError("fixture unreadable")
-                        return real_read(path)
-                    with mock.patch.object(self.rm, "discover_root_like_cli", return_value=str(self.root)), mock.patch.object(self.rm, "read_index", side_effect=read):
-                        result = self.rm.attribute_root(self.rm.SubmitParse(False), str(self.root), {"root": str(other)}, [{"path": "lane/r1.md"}], None, ([], False))
-                    self.assertEqual(result, (None, "none"))
-                    self.assertEqual(reads, ordered[:bad_position + 1])
-
-    def _advance_stamps(self):
-        # A stray save must change persisted bytes even within one real second.
-        import itertools
-        ticks = itertools.count()
-        patcher = mock.patch.object(self.rm, "now_stamp", side_effect=lambda: f"test-stamp-{next(ticks):08d}")
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def test_fd_duplication_before_submit_verb_binds(self):
-        command = f"tools/relay 2>&1 submit d.md --root {self.root} --key {self.key}"
-        self.assertTrue(self.rm.parse_submit_command(command).ok)
-        rc, out = self._hook_output(self.payload(command, self.receipt))
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "")
-        self.assertEqual(self.store.load()["anchor"], "lane/r1.md")
-        self.assertEqual(self.store.load()["binding_gen"], 1)
-
-    def test_hook_context_escapes_non_ascii_and_control_receipts(self):
-        for char in ("\v", "\f", "\x85", "\u2028", "\x1b", "é"):
-            with self.subTest(char=repr(char)):
-                receipt = json.dumps(dict(path=f"lane/a{char}b.md", render_state="rendered", duplicate=False))
-                rc, out = self._hook_output(self.payload(f"tools/relay submit d.md --root {self.root}", receipt))
-                self.assertEqual(rc, 0)
-                hint = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-                self.assertEqual(len(hint.splitlines()), 1)
-                self.assertTrue(all(32 <= ord(c) <= 126 for c in hint))
-                self.assertNotIn("bind --manual", hint)
-                self.assertIn(ascii(char)[1:-1], hint)
-
-    def test_hook_context_escapes_non_ascii_and_control_roots(self):
-        import shlex
-        for char in ("\v", "\f", "\x85", "\u2028", "\x1b", "é"):
-            with self.subTest(char=repr(char)):
-                root = self.base / f"root{char}name"
-                (root / ".engine").mkdir(parents=True)
-                rc, out = self._hook_output(self.payload(f"tools/relay submit d.md --root {shlex.quote(str(root))}", self.receipt))
-                self.assertEqual(rc, 0)
-                self.assertEqual(self.store.load()["bind_observation"]["root"], str(root))
-                hint = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-                self.assertEqual(len(hint.splitlines()), 1)
-                self.assertTrue(all(32 <= ord(c) <= 126 for c in hint))
-                self.assertNotIn("bind --manual", hint)
-                self.assertIn(ascii(char)[1:-1], hint)
-
-    def _assert_hook_input_is_total(self, payload, mode="bind"):
-        result = subprocess.run(inline_script_argv(mode, "--host", "codex"),
-                                input=payload, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        if result.stdout.strip():
-            self.assertIsInstance(json.loads(result.stdout), dict)
-
-    def _assert_hook_observation(self, payload, reason, provenance, receipt_path, *, argv: list[str] | None = None):
-        self.store.path.unlink(missing_ok=True)
-        if argv is None:
-            argv = inline_script_argv("bind", "--host", "codex")
-        result = subprocess.run(argv,
-                                input=payload, capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertTrue(result.stdout.strip(), "seen receipt must produce a hint")
-        context = json.loads(result.stdout)["hookSpecificOutput"]
-        self.assertEqual(context["hookEventName"], "PostToolUse")
-        hint = context["additionalContext"]
-        self.assertTrue(hint.startswith("# rebind: incomplete"))
-        self.assertIn("seen=", hint)
-        self.assertEqual(len(hint.splitlines()), 1)
-        self.assertTrue(self.store.path.exists(), "seen receipt must record an observation")
-        observation = self.store.load()["bind_observation"]
-        self.assertEqual(observation["reason"], reason)
-        self.assertEqual(observation["root_provenance"], provenance)
-        self.assertEqual(observation["receipts"], [receipt_path])
-        self.assertEqual(observation["root"], str(self.root) if provenance == "command" else None)
-
-    def test_inline_seam_control_forced_zero_budget(self):
-        receipt = json.dumps(dict(path="lane/nu\0l.md", render_state="rendered", duplicate=False))
-        payload = self.payload(f"tools/relay submit d.md --root {self.root}", receipt)
-        with mock.patch.dict(os.environ, {"ADT_TEST_ROOT_BUDGET": "0"}):
-            self.store.path.unlink(missing_ok=True)
-            subprocess.run(
-                [sys.executable, str(SCRIPT), "bind", "--host", "codex"],
-                input=payload, capture_output=True, text=True, timeout=10,
-            )
-            self.assertEqual(self.store.load()["bind_observation"]["reason"], "root-stalled")
-            self._assert_hook_observation(
-                payload, "receipt-mismatch", "command", "lane/nu\0l.md",
-                argv=inline_script_argv("bind", "--host", "codex"),
-            )
-
-    def test_setup_default_reads_inline_under_a_spent_budget(self):
-        with self.rm.root_budget(0.0):
-            actual = self.rm.bounded_root_call(lambda: "value")
-        reference = load_script()
-        with reference.root_budget(0.0):
-            control = reference.bounded_root_call(lambda: "value")
-        self.assertEqual(control.kind, "stalled")
-        self.assertEqual(actual.kind, "ok")
-        self.assertEqual(actual.value, "value")
-
-    def test_hook_nul_receipt_exits_zero(self):
-        receipt = json.dumps(dict(path="lane/nu\0l.md", render_state="rendered", duplicate=False))
-        self._assert_hook_observation(self.payload(f"tools/relay submit d.md --root {self.root}", receipt),
-                                      "receipt-mismatch", "command", "lane/nu\0l.md")
-
-    def test_hook_nul_root_and_cwd_exit_zero(self):
-        for field in ("root", "cwd"):
-            with self.subTest(field=field):
-                payload = json.loads(self.payload("tools/relay submit d.md", self.receipt))
-                if field == "root":
-                    payload["tool_input"]["command"] += " --root '/nu\0l'"
-                else:
-                    payload["cwd"] = "/nu\0l"
-                self._assert_hook_observation(json.dumps(payload), "no-root", "none", "lane/r1.md")
-
-    def test_hook_overlong_root_and_cwd_exit_zero(self):
-        for field in ("root", "cwd"):
-            with self.subTest(field=field):
-                payload = json.loads(self.payload("tools/relay submit d.md", self.receipt))
-                value = "/" + "x" * 300
-                if field == "root":
-                    payload["tool_input"]["command"] += " --root " + value
-                else:
-                    payload["cwd"] = value
-                self._assert_hook_observation(json.dumps(payload), "no-root", "none", "lane/r1.md")
-
-    def test_hook_deep_json_exits_zero(self):
-        # Inject the decoder failure: actual depth thresholds vary by interpreter.
-        for mode in ("bind", "drain", "session-start", "session-end"):
-            with self.subTest(mode=mode):
-                output, errors = io.StringIO(), io.StringIO()
-                with (
-                    mock.patch.object(self.rm.json, "load", side_effect=RecursionError("injected payload recursion")),
-                    mock.patch("sys.stdin", io.StringIO("{}")),
-                    mock.patch("sys.stdout", output),
-                    mock.patch("sys.stderr", errors),
-                ):
-                    self.assertEqual(self.rm.main([mode, "--host", "codex"]), 0)
-                if mode in ("bind", "session-end"):
-                    self.assertEqual(output.getvalue(), "")
-                elif mode == "drain":
-                    self.assertEqual(json.loads(output.getvalue()), {})
-                else:
-                    self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "relay-monitor: no-session-identity"}})
-                self.assertNotIn("Traceback", errors.getvalue())
-                self.assertFalse(self.store.path.exists())
-
-    def test_hook_deep_receipt_json_exits_zero(self):
-        # Initial payload decoding remains real; inject only receipt decoding.
-        decoder = json.JSONDecoder()
-        output, errors = io.StringIO(), io.StringIO()
-        with (
-            mock.patch.object(decoder, "raw_decode", side_effect=RecursionError("injected receipt recursion")),
-            mock.patch.object(self.rm.json, "JSONDecoder", return_value=decoder),
-            mock.patch("sys.stdin", io.StringIO(self.payload("tools/relay submit d.md", self.receipt))),
-            mock.patch("sys.stdout", output),
-            mock.patch("sys.stderr", errors),
-        ):
-            self.assertEqual(self.rm.main(["bind", "--host", "codex"]), 0)
-        self.assertEqual(output.getvalue(), "")
-        self.assertNotIn("Traceback", errors.getvalue())
-        self.assertFalse(self.store.path.exists())
-
-    def test_quoted_equals_root_option_is_not_an_indication(self):
-        command = "tools/relay submit d.md '--root=/B' | cat"
-        self.assertEqual(self.rm.root_indications(command), ([], False))
-        self.assertEqual(self._indicated_miss(command)["root_provenance"], "inferred")
-
-    def test_submit_ending_in_fd_duplication_parses(self):
-        for suffix in ("2>&1", ">&2", "2>&-", "1>&-"):
-            with self.subTest(suffix=suffix):
-                parsed = self.rm.parse_submit_command(
-                    "tools/relay submit d.md --key K --root R " + suffix)
-                self.assertTrue(parsed.ok)
-                self.assertEqual((parsed.key, parsed.root_operand), ("K", "R"))
-
-    def test_adjacent_fd_is_consumed_separated_number_is_argument(self):
-        p = self.rm.parse_submit_command
-        for suffix in ("2>&1", "2 >&1"):
-            self.assertTrue(p("tools/relay submit d.md " + suffix).ok)
-        self.assertIsNone(p("tools/relay submit d.md --root 2>&1").root_operand)
-        self.assertEqual(p("tools/relay submit d.md --root 2 >&1").root_operand, "2")
-        self.assertEqual(p("tools/relay submit d.md --root '2'>&1").root_operand, "2")
-
-    def test_separated_gt_amp_is_backgrounding(self):
-        self.assertEqual(self.rm.parse_submit_command(
-            "tools/relay submit d.md > &1").reason, "unsupported-syntax")
-
-    def test_dup_operand_may_follow_blanks(self):
-        self.assertTrue(self.rm.parse_submit_command("tools/relay submit d.md 2>& 1").ok)
-
-    def test_dup_with_non_fd_operand_refused(self):
-        for suffix in (">&out.txt", ">&", ">&; echo hi"):
-            self.assertEqual(self.rm.parse_submit_command(
-                "tools/relay submit d.md " + suffix).reason, "unsupported-syntax")
-
-    def test_submit_with_ampersand_redirect_refused(self):
-        for suffix in ("&>out", "&>>out"):
-            self.assertEqual(self.rm.parse_submit_command(
-                "tools/relay submit d.md " + suffix).reason, "unsupported-syntax")
-
-    def test_submit_backgrounded_refused(self):
-        self.assertEqual(self.rm.parse_submit_command(
-            "tools/relay submit d.md &").reason, "unsupported-syntax")
-
-    def test_heredoc_controls_report_unsupported_syntax(self):
-        for suffix in ("<<EOF\nx\nEOF", "<<<x"):
-            self.assertEqual(self.rm.parse_submit_command(
-                "tools/relay submit d.md " + suffix).reason, "unsupported-syntax")
-
+class HookCompatibilityTests(TmpEnv):
     def setUp(self):
         super().setUp()
-        write_index(self.index, row(1, frm="a.planner", to="orch.orchestrator-planner"))
-        (self.root / "lane" / "r1.md").write_text("x\n")
         self.store = self.rm.NoteStore("sess")
-        self.receipt = (
-            '{"advisories":[],"duplicate":false,"path":"lane/r1.m'
-            'd","render_state":"rendered"}'
-        )
-        self.key = str(self.root / ".engine" / "seats" / "a.planner" / "k.key")
-
-    def payload(self, command, stdout=None, host="claude", call_id=None):
-        base = {
-            "session_id": "sess",
-            "cwd": str(self.root),
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": command},
-        }
-        if host == "claude":
-            base["prompt_id"] = "p"
-            base["tool_response"] = {
-                "stdout": stdout or "",
-                "stderr": "",
-                "interrupted": False,
-            }
-        else:
-            base.update(
-                {
-                    "turn_id": "t",
-                    "tool_use_id": "u",
-                    "transcript_path": None,
-                    "model": "m",
-                    "permission_mode": "default",
-                }
-            )
-            base["tool_response"] = {
-                "output": stdout or "",
-                "metadata": {"exit_code": 0},
-            }
-        if call_id is not None:
-            base["tool_use_id"] = call_id
-        return json.dumps(base)
-
-    def run_bind(self, payload_text):
-        with mock.patch("sys.stdin", io.StringIO(payload_text)):
-            return self.rm.bind(ns())
-
-    def test_submit_parse_table(self):
-        cases = (
-            ("tools/relay submit d.md --key K --root R", "K", "R"),
-            ("relay submit d.md --root R --key K", "K", "R"),
-            ("/opt/relay submit d.md --key K --root R", "K", "R"),
-            ("RELAY_KEY=K tools/relay submit d.md --root R", "K", "R"),
-            ("X=1 RELAY_KEY=K tools/relay submit d.md --root R", "K", "R"),
-            (
-                "tools/relay submit d.md --admits-against boot.md --key K --root R",
-                "K",
-                "R",
-            ),
-        )
-        for bare, key, root in cases:
-            for cd in ("", "cd X && "):
-                for interpreter in (
-                    "",
-                    "python3 ",
-                    "python ",
-                    "py ",
-                    "python3.12 ",
-                    "/usr/bin/python3 ",
-                ):
-                    with self.subTest(bare=bare, cd=cd, interpreter=interpreter):
-                        words = bare.split(" ")
-                        prefix = next(
-                            (
-                                i
-                                for i, word in enumerate(words)
-                                if word.endswith("relay")
-                            ),
-                            0,
-                        )
-                        command = cd + " ".join(
-                            words[:prefix]
-                            + ([interpreter.strip()] if interpreter else [])
-                            + words[prefix:]
-                        )
-                        got = self.rm.parse_submit_command(command)
-                        self.assertEqual(
-                            (
-                                got.ok,
-                                got.reason,
-                                got.key,
-                                got.root_operand,
-                                got.cd_prefix,
-                            ),
-                            (True, None, key, root, "X" if cd else None),
-                        )
-        for command in (
-            "python3 tools/relay submit d.md --key K --admits-against boot.md --root R",
-            "python3 tools/relay submit d.md --admits-against boot.md --root R --key K",
-        ):
-            with self.subTest(command=command):
-                got = self.rm.parse_submit_command(command)
-                self.assertEqual((got.ok, got.key, got.root_operand), (True, "K", "R"))
-
-    def test_interpreter_prefixed_submit_binds(self):
-        command = f"python3 tools/relay submit d.md --key {self.key} --root {self.root}"
-        self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-        note = self.store.load()
-        self.assertEqual(
-            (note["seat"], note["binding_source"], note["bind_observation"]),
-            ("a.planner", "hook", None),
-        )
-
-    def test_near_miss_reason(self):
-        for command in (
-            "python3 -B tools/relay submit d.md",
-            "env python3 tools/relay submit d.md",
-            "/usr/bin/env python3 tools/relay submit d.md",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(
-                    self.rm.parse_submit_command(command).reason, "submit-near-miss"
-                )
-
-    def test_near_miss_requires_executed_relay(self):
-        for command in (
-            "python3 other.py tools/relay submit d.md",
-            "python3 -c 'pass' tools/relay submit d.md",
-            "python3 -cpass tools/relay submit d.md",
-            "python3 -mhttp.server tools/relay submit d.md",
-            "env echo tools/relay submit d.md",
-            "echo tools/relay submit d.md",
-            "python3 -B 'tools/relay' submit d.md",
-            "python3 -B tools/relay 'submit' d.md",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(
-                    self.rm.parse_submit_command(command).reason, "no-submit"
-                )
-
-    def test_launcher_and_option_operand_near_misses(self):
-        commands = (
-            "uv run tools/relay submit d.md",
-            "uv run python3 tools/relay submit d.md",
-            "/usr/bin/uv run python3 -W ignore tools/relay submit d.md",
-            "python3 -W ignore tools/relay submit d.md",
-            "python3 -X dev tools/relay submit d.md",
-            "python3 -BW ignore -Xdev tools/relay submit d.md",
-            "env python3 -W ignore tools/relay submit d.md",
-            "python3 -- tools/relay submit d.md",
-        )
-        for command in commands:
-            with self.subTest(command=command, bound=False):
-                self.store.path.unlink(missing_ok=True)
-                self.assertEqual(
-                    self.rm.parse_submit_command(command).reason, "submit-near-miss"
-                )
-                before = self.rm.readiness(self.store)[0]
-                self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-                self.assertEqual(self.rm.readiness(self.store)[0], before)
-                self.assertEqual(self.store.load()["bind_observation"]["reason"], "submit-near-miss")
-                self.assertRegex(
-                    self.rm.status_line(self.store, None).splitlines()[0],
-                    r" binding=none .* miss=submit-near-miss$",
-                )
-        self.store.path.unlink(missing_ok=True)
-        self._bound_following()
-        fields = (
-            "seat",
-            "root",
-            "anchor",
-            "binding_source",
-            "binding_gen",
-            "phase",
-            "leader",
-            "progress",
-            "printed",
-        )
-        before = self.store.load()
-        for command in commands:
-            with self.subTest(command=command, bound=True):
-                self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-                after = self.store.load()
-                self.assertEqual(
-                    {field: after[field] for field in fields},
-                    {field: before[field] for field in fields},
-                )
-                self.assertEqual(after["bind_observation"]["reason"], "submit-near-miss")
-                self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-                with mock.patch.object(
-                    self.rm, "check_identity", return_value=("ok", {}, {})
-                ):
-                    self.assertTrue(
-                        self.rm.status_line(self.store, None)
-                        .splitlines()[0]
-                        .endswith("miss=submit-near-miss")
-                    )
-
-    def test_terminal_combined_and_launcher_data_stay_silent(self):
-        self._advance_stamps()
-        commands = (
-            "python3 -Bcpass tools/relay submit d.md",
-            "python3 -Bmhttp.server tools/relay submit d.md",
-            "python3 -V tools/relay submit d.md",
-            "python3 -BV tools/relay submit d.md",
-            "python3 --version tools/relay submit d.md",
-            "python3 -h tools/relay submit d.md",
-            "python3 --help tools/relay submit d.md",
-            "python3 -W tools/relay submit d.md",
-            "python3 -X tools/relay submit d.md",
-            "uv run echo tools/relay submit d.md",
-            "uv run python3 -Bcpass tools/relay submit d.md",
-            "uv run python3 -V tools/relay submit d.md",
-            "uv run 'tools/relay' submit d.md",
-            "uv run tools/relay 'submit' d.md",
-            "env -u tools/relay submit d.md",
-        )
-        for bound in (False, True):
-            if bound:
-                self._bound_following()
-            for command in commands:
-                with self.subTest(command=command, bound=bound):
-                    self.assertEqual(
-                        self.rm.parse_submit_command(command).reason, "no-submit"
-                    )
-                    before = (
-                        self.store.path.read_bytes()
-                        if self.store.path.exists()
-                        else None
-                    )
-                    binding_before = self.store.load()
-                    readiness_before = self.rm.readiness(self.store)[0]
-                    self.assertEqual(
-                        self.run_bind(self.payload(command, self.receipt)), 0
-                    )
-                    after = (
-                        self.store.path.read_bytes()
-                        if self.store.path.exists()
-                        else None
-                    )
-                    if "'tools/relay'" in command or "'submit'" in command:
-                        self.assertEqual(after, before)
-                    else:
-                        note = self.store.load()
-                        self.assertEqual(note["bind_observation"]["reason"], "submit-near-miss")
-                        for field in ("seat", "root", "anchor", "binding_source", "binding_gen", "progress", "printed"):
-                            self.assertEqual(note[field], binding_before[field])
-                        self.assertEqual(self.rm.readiness(self.store)[0], readiness_before)
-
-    def test_launcher_near_miss_preserves_mixed_precedence(self):
-        good = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        for bad in (
-            "uv run tools/relay submit other.md",
-            "python3 -W ignore tools/relay submit other.md",
-        ):
-            for command in (f"{good}; {bad}", f"{bad}; {good}"):
-                with self.subTest(command=command):
-                    self.store.path.unlink(missing_ok=True)
-                    self.assertTrue(self.rm.parse_submit_command(command).ok)
-                    self.assertEqual(
-                        self.run_bind(self.payload(command, self.receipt)), 0
-                    )
-                    note = self.store.load()
-                    self.assertEqual(note["seat"], "a.planner")
-                    self.assertIsNone((note.get("bind_observation") or {}).get("reason"))
-                    self.assertIsNone(note["bind_observation"])
-
-    def test_unrelated_commands_stay_silent(self):
-        self._advance_stamps()
-        for command in (
-            "git status",
-            "tools/relay show d.md",
-            "python3 tools/relay lint d.md",
-            "python3 tools/adapters/relay-monitor.py status",
-            "echo 'tools/relay submit d.md'",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(
-                    self.rm.parse_submit_command(command).reason, "no-submit"
-                )
-                before = (
-                    self.store.path.read_bytes() if self.store.path.exists() else None
-                )
-                self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-                after = (
-                    self.store.path.read_bytes() if self.store.path.exists() else None
-                )
-                self.assertEqual(after, before)
-
-    def test_near_miss_visible_when_unbound(self):
-        before = self.rm.readiness(self.store)[0]
-        self.assertEqual(
-            self.run_bind(
-                self.payload("python3 -B tools/relay submit d.md", self.receipt)
-            ),
-            0,
-        )
-        self.assertEqual(self.rm.readiness(self.store)[0], before)
-        self.assertEqual(self.store.load()["bind_observation"]["reason"], "submit-near-miss")
-        self.assertRegex(
-            self.rm.status_line(self.store, None).splitlines()[0],
-            r" binding=none .* miss=submit-near-miss$",
-        )
-
-    def _bound_following(self):
-        command = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-        leader = {**self.rm.leader_record(), "doorbell_armed": True}
-        lock = self.rm.WindowLock("sess-sess")
-        self.assertTrue(lock.acquire())
-        self.addCleanup(lock.release)
-        lock.stamp(leader["instance"])
-        self.store.update(
-            lambda note: note.update({"leader": leader, "phase": "following"})
-        )
-
-    def test_near_miss_leaves_bound_seat_delivering(self):
-        self._bound_following()
-        fields = (
-            "seat",
-            "root",
-            "anchor",
-            "binding_source",
-            "binding_gen",
-            "phase",
-            "leader",
-            "progress",
-            "printed",
-        )
-        before = self.store.load()
-        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-        self.assertEqual(
-            self.run_bind(
-                self.payload("env python3 tools/relay submit d.md", self.receipt)
-            ),
-            0,
-        )
-        after = self.store.load()
-        self.assertEqual(
-            {field: after[field] for field in fields},
-            {field: before[field] for field in fields},
-        )
-        self.assertEqual(after["bind_observation"]["reason"], "submit-near-miss")
-        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            self.assertTrue(
-                self.rm.status_line(self.store, None)
-                .splitlines()[0]
-                .endswith("miss=submit-near-miss")
-            )
-
-    def test_successful_bind_clears_miss(self):
-        self.assertEqual(
-            self.run_bind(
-                self.payload("python3 -B tools/relay submit d.md", self.receipt)
-            ),
-            0,
-        )
-        self.assertTrue(
-            self.rm.status_line(self.store, None)
-            .splitlines()[0]
-            .endswith("miss=submit-near-miss")
-        )
-        command = f"python3 tools/relay submit d.md --key {self.key} --root {self.root}"
-        self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            self.assertNotIn("miss=", self.rm.status_line(self.store, None))
-
-        self.run_bind(self._miss())
-        self.assertEqual(self._manual(), 0)
-        self.assertIsNone(self.store.load().get("bind_observation"))
-
-    def test_later_near_miss_survives_successful_bind(self):
-        first_miss = "python3 -B tools/relay submit first.md"
-        later_miss = "env python3 tools/relay submit later.md"
-        self.assertEqual(self.run_bind(self.payload(first_miss, self.receipt)), 0)
-        original = self.rm.bind_from_receipt
-
-        def bind_then_miss(*args, **kwargs):
-            result = original(*args, **kwargs)
-            self.assertTrue(result[0])
-            self.assertEqual(self.run_bind(self.payload(later_miss, self.receipt)), 0)
-            return result
-
-        command = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        with mock.patch.object(
-            self.rm, "bind_from_receipt", side_effect=bind_then_miss
-        ):
-            self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-        note = self.store.load()
-        self.assertEqual(
-            (note["seat"], note["binding_source"], note["bind_observation"]["reason"]),
-            ("a.planner", "hook", "submit-near-miss"),
-        )
-        self.assertEqual((note.get("bind_observation") or {}).get("reason"), "submit-near-miss")
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            self.assertTrue(
-                self.rm.status_line(self.store, None)
-                .splitlines()[0]
-                .endswith("miss=submit-near-miss")
-            )
-
-    def test_earlier_near_miss_clears_at_successful_bind(self):
-        command = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        prior = "python3 -B tools/relay submit prior.md"
-        just_before = "env python3 tools/relay submit just-before.md"
-        original = self.rm.bind_from_receipt
-        for has_prior in (False, True):
-            with self.subTest(has_prior=has_prior):
-                self.store.path.unlink(missing_ok=True)
-                if has_prior:
-                    self.assertEqual(
-                        self.run_bind(self.payload(prior, self.receipt)), 0
-                    )
-
-                def miss_then_bind(*args, **kwargs):
-                    self.assertEqual(
-                        self.run_bind(self.payload(just_before, self.receipt)), 0
-                    )
-                    return original(*args, **kwargs)
-
-                with mock.patch.object(
-                    self.rm, "bind_from_receipt", side_effect=miss_then_bind
-                ):
-                    self.assertEqual(
-                        self.run_bind(self.payload(command, self.receipt)), 0
-                    )
-                    self.assertEqual(self._manual(), 0)
-                note = self.store.load()
-                self.assertEqual((note["seat"], note["binding_gen"]), ("a.planner", 1))
-                self.assertIsNone((note.get("bind_observation") or {}).get("reason"))
-                with mock.patch.object(
-                    self.rm, "check_identity", return_value=("ok", {}, {})
-                ):
-                    self.assertNotIn("miss=", self.rm.status_line(self.store, None))
-
-    def test_mixed_accepted_and_near_miss_keep_todays_result(self):
-        good = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        bad = "python3 -B tools/relay submit other.md"
-        for command in (f"{good}; {bad}", f"{bad}; {good}", f"{good} && {bad}"):
-            with self.subTest(command=command):
-                self.store.path.unlink(missing_ok=True)
-                parsed = self.rm.parse_submit_command(command)
-                self.assertEqual(
-                    (parsed.ok, parsed.key, parsed.root_operand),
-                    (True, self.key, str(self.root)),
-                )
-                self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-                note = self.store.load()
-                self.assertEqual(
-                    (note["seat"], note["bind_observation"], (note.get("bind_observation") or {}).get("reason")),
-                    ("a.planner", None, None),
-                )
-                self.assertEqual(
-                    self.run_bind(
-                        self.payload(command, self.receipt + "\n" + self.receipt)
-                    ),
-                    0,
-                )
-                self.assertEqual(
-                    self.store.load()["bind_observation"]["reason"], "ambiguous-receipt"
-                )
-
-    def test_interpreter_submits_follow_bare_rules(self):
-        for command, reason in (
-            (
-                "python3 tools/relay submit a; python3 tools/relay submit b",
-                "ambiguous-command",
-            ),
-            ("python3 tools/relay submit a --key K | tail -3", "unsupported-syntax"),
-        ):
-            with self.subTest(command=command):
-                bare = command.replace("python3 tools/relay", "tools/relay")
-                self.assertEqual(self.rm.parse_submit_command(command).reason, reason)
-                self.assertEqual(self.rm.parse_submit_command(bare).reason, reason)
-
-    def test_near_miss_inside_unsupported_shell(self):
-        for command in (
-            "python3 -B tools/relay submit a 2>&1 | tail -3",
-            "python3 -B tools/relay submit a; python3 -B tools/relay submit b",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(
-                    self.rm.parse_submit_command(command).reason, "submit-near-miss"
-                )
-        self._bound_following()
-        self.assertEqual(
-            self.run_bind(
-                self.payload(
-                    "python3 -B tools/relay submit a 2>&1 | tail -3", self.receipt
-                )
-            ),
-            0,
-        )
-        self.assertEqual(self.store.load()["bind_observation"]["reason"], "submit-near-miss")
-        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-        with mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})):
-            self.assertTrue(
-                self.rm.status_line(self.store, None)
-                .splitlines()[0]
-                .endswith("miss=submit-near-miss")
-            )
-
-    def test_lexer_and_grammar(self):
-        p = self.rm.parse_submit_command
-        self.assertTrue(p("tools/relay submit .engine/drafts/x.md --key K --root R").ok)
-        self.assertEqual(
-            p(
-                "tools/relay submit a.md --key K\ntools/relay submit b.md --key K"
-            ).reason,
-            "ambiguous-command",
-        )  # newline-separated submits (P5)
-        self.assertEqual(
-            p("tools/relay submit d.md --root ';' --key K").root_operand, ";"
-        )  # quoted punctuation is an operand
-        self.assertEqual(
-            p("ls\ncd /w && tools/relay submit d.md --key K").reason,
-            "unsupported-syntax",
-        )  # non-leading cd after a newline
-        self.assertTrue(p("cd /w && tools/relay submit d.md --key K").ok)
-        self.assertTrue(p("RELAY_KEY=K tools/relay submit d.md").ok)
-        self.assertEqual(p("RELAY_KEY='K' tools/relay submit d.md").key, "K")
-        self.assertEqual(p('RELAY_KEY="K" tools/relay submit d.md').key, "K")
-        self.assertEqual(
-            p("RELAY_KEY='/p/with space/k' ADT_X=1 tools/relay submit d.md").key,
-            "/p/with space/k",
-        )
-        self.assertEqual(p('"RELAY_KEY=K" tools/relay submit d.md').reason, "no-submit")
-        self.assertEqual(
-            p("echo 'RELAY_KEY=K tools/relay submit d.md'").reason, "no-submit"
-        )
-        for bad in (
-            'RELAY_"KEY"=K tools/relay submit d.md',
-            'RELAY_KEY"="K tools/relay submit d.md',
-            "RELAY_KEY\\=K tools/relay submit d.md",
-            "\\RELAY_KEY=K tools/relay submit d.md",
-        ):
-            self.assertEqual(p(bad).reason, "no-submit", bad)
-        self.assertEqual(
-            p('tools/relay submit d.md --root "/p/with space" --key K').root_operand,
-            "/p/with space",
-        )
-        self.assertEqual(p("echo 'tools/relay submit d.md'").reason, "no-submit")
-        self.assertEqual(
-            p("tools/relay submit a.md --key K;tools/relay submit b.md --key K").reason,
-            "ambiguous-command",
-        )
-        self.assertEqual(
-            p(
-                "tools/relay submit a.md --key K; tools/relay submit b.md --key K"
-            ).reason,
-            "ambiguous-command",
-        )
-        self.assertEqual(
-            p("(cd /x; tools/relay submit d.md --key K)").reason, "unsupported-syntax"
-        )
-        self.assertEqual(
-            p("cat d.md | tools/relay submit - --key K").reason, "unsupported-syntax"
-        )
-        self.assertEqual(
-            p("tools/relay submit d.md --key K 2>&1 | tail -3").reason,
-            "unsupported-syntax",
-        )
-        self.assertEqual(
-            p("echo x; cd /w && tools/relay submit d.md --key K").reason,
-            "unsupported-syntax",
-        )
-        self.assertEqual(
-            p("tools/relay submit d.md --key K # --root R").root_operand, None
-        )
-        self.assertEqual(p("tools/relay submit 'd#1.md' --key K").ok, True)
-        self.assertEqual(p("tools/relay submit d.md --key K >/dev/null").ok, True)
-        self.assertEqual(p("tools/relay submit d.md a=b --key K").key, "K")
-        self.assertEqual(
-            p("tools/relay submit d.md --key K; echo 'a\"b").reason, "unsupported-syntax"
-        )
-
-    def test_quoted_assignment_key_binds_and_a_quoted_foreign_key_degrades(self):
-        self.assertEqual(
-            self.run_bind(
-                self.payload(
-                    f"RELAY_KEY='{self.key}' tools/relay submit d.md "
-                    f"--root "
-                    f"{self.root}",
-                    self.receipt,
-                )
-            ),
-            0,
-        )
-        n = self.store.load()
-        self.assertEqual(
-            (n["seat"], n["binding_gen"], n.get("bind_observation")),
-            ("a.planner", 1, None),
-        )
-        foreign = (
-            f'RELAY_KEY="{self.root}/.engine/seats/z.planner/k.key" '
-            f"tools/relay submit d.md --root "
-            f"{self.root}"
-        )
-        self.run_bind(self.payload(foreign, self.receipt))
-        n = self.store.load()
-        self.assertEqual(n["bind_observation"]["reason"], "key-mismatch")
-        self.assertEqual(n["binding_gen"], 1)
-
-    def test_plain_submit_binds_and_initializes_progress_once(self):
-        self._advance_stamps()
-        cmd = f"tools/relay submit d.md --key {self.key} --root {self.root}"
-        self.assertEqual(self.run_bind(self.payload(cmd, self.receipt)), 0)
-        n = self.store.load()
-        self.assertEqual(
-            (n["seat"], n["root"], n["anchor"], n["binding_gen"], n["binding_source"]),
-            ("a.planner", str(self.root), "lane/r1.md", 1, "hook"),
-        )
-        self.assertEqual(
-            n["progress"][str(self.root)], {"file": "lane/r1.md", "position": 1}
-        )
-        self.store.update(
-            lambda x: (
-                x["progress"].__setitem__(
-                    str(self.root), {"file": "lane/r9.md", "position": 9}
-                ),
-                x["printed"].__setitem__(str(self.root), ["lane/r9.md"]),
-            )
-        )
-        before_repeat = self.store.path.read_bytes()
-        self.run_bind(self.payload(cmd, self.receipt))
-        self.assertEqual(self.store.path.read_bytes(), before_repeat)
-        n = self.store.load()
-        self.assertEqual(n["binding_gen"], 1)
-        self.assertEqual(n["progress"][str(self.root)]["file"], "lane/r9.md")
-        self.assertEqual(n["printed"][str(self.root)], ["lane/r9.md"])
-
-    def other_root(self):
-        other = self.base / "other" / ".relays" / "v2"
-        (other / ".engine" / "seats" / "a.planner").mkdir(parents=True)
-        (other / "lane").mkdir()
-        write_index(other / "INDEX.md", row(1, frm="a.planner", to="orch"))
-        (other / "lane" / "r1.md").write_text("y\n")
-        return other
-
-    def test_root_or_seat_change_resets_progress_and_ring_but_leaves_frame(self):
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-            )
-        )
-        frame = {
-            "identity": {
-                "root": str(self.root),
-                "seat": "a.planner",
-                "binding_gen": 1,
-                "leader": "L",
-                "file": "lane/r9.md",
-            },
-            "data": "00",
-            "accepted": 1,
-        }
-        self.store.update(
-            lambda x: (
-                x["printed"].__setitem__(str(self.root), ["lane/r1.md"]),
-                x.__setitem__("frame", frame),
-            )
-        )
-        other = self.other_root()
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key "
-                f"{other}/.engine/seats/a.planner/k.key --root "
-                f"{other}",
-                self.receipt,
-            )
-        )
-        n = self.store.load()
-        self.assertEqual(n["root"], str(other))
-        self.assertEqual(n["frame"], frame)
-        self.assertEqual(n["printed"].get(str(other), []), [])
-        self.assertEqual(n["progress"][str(other)]["file"], "lane/r1.md")
-
-    def _real_bind_mid_frame(self, other_rows):
-        # follower bound to root1, addressed row r2 from orch; the bind then switches to
-        # a root whose index holds `other_rows`
-        write_index(
-            self.index,
-            row(1, frm="a.planner", to="orch")
-            + row(2, frm="orch.orchestrator-planner", to="a.planner"),
-        )
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-            )
-        )
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
-        snap = self.rm.read_index(self.index)
-        sink = StallingSink(accept_first=5)
-        r = self.rm.deliver_once(
-            self.store,
-            sink,
-            binding,
-            snap,
-            end=time.monotonic() + ROOMY_DEADLINE_S,
-            leader_instance="L",
-        )
-        self.assertEqual(r.aborted, "output-stalled")
-        other = self.other_root()
-        write_index(other / "INDEX.md", other_rows)
-        ok, _ = self.rm.bind_from_receipt(
-            self.store,
-            root=str(other),
-            receipt_path="lane/r1.md",
-            key_seat=None,
-            source="hook",
-        )
-        self.assertTrue(ok)
-        self.assertIsNotNone(
-            self.store.load()["frame"]
-        )  # the real bind left the prefix evidence in place
-        sink.released = True
-        new_binding = self.rm.resolve_binding(self.store.load(), {}, None)
-        with self.assertRaises(self.rm.TransportFailed):
-            self.rm.deliver_once(
-                self.store,
-                sink,
-                new_binding,
-                self.rm.read_index(other / "INDEX.md"),
-                end=time.monotonic() + ROOMY_DEADLINE_S,
-                leader_instance="L",
-            )
-        self.assertEqual(len(sink.buf), 5)  # no new-root bytes on the damaged stream
-
-    def test_real_bind_during_paused_follower_frame_abandons_with_empty_tail(self):
-        self._real_bind_mid_frame(
-            row(1, frm="a.planner", to="orch")
-        )  # only the anchor: zero candidates, still abandons (R2)
-
-    def test_real_bind_during_paused_follower_frame_abandons_with_addressed_row_control(
-        self,
-    ):
-        self._real_bind_mid_frame(
-            row(1, frm="a.planner", to="orch")
-            + row(2, frm="orch.orchestrator-planner", to="a.planner")
-        )  # an addressed row waits in the new root: still abandons, still no bytes
-
-    def test_discovery_forms(self):
-        below = self.root / "lane"
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {below}", self.receipt
-            )
-        )
-        self.assertEqual(self.store.load()["root"], str(self.root))
-        self.store.path.unlink()
-        self.run_bind(
-            self.payload(f"tools/relay submit d.md --key {self.key}", self.receipt)
-        )
-        self.assertEqual(self.store.load()["root"], str(self.root))
-        self.store.path.unlink()
-        self.run_bind(
-            self.payload(f"cd {self.root} && tools/relay submit d.md", self.receipt)
-        )
-        self.assertEqual(self.store.load()["seat"], "a.planner")
-
-    def test_codex_shaped_payload_binds_through_string_leaves(self):
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-                host="codex",
-            )
-        )
-        self.assertEqual(self.store.load()["seat"], "a.planner")
-
-    def test_response_strings_keeps_document_order_and_every_leaf(self):  # T4-R1
-        rs = self.rm.response_strings
-        self.assertEqual(
-            rs({"z": "first", "a": "second"}), ["first", "second"]
-        )  # insertion order, not sorted
-        self.assertEqual(
-            rs({"output": "same", "metadata": {"repeat": "same"}}), ["same", "same"]
-        )  # equal strings at distinct leaves stay distinct
-        self.assertEqual(
-            rs({"stdout": "s", "stderr": "e", "nested": {"stdout": "inner"}}),
-            ["s", "e", "inner"],
-            # prioritized top-level stdout once; a nested key named stdout is an
-            # ordinary
-            # leaf
-        )
-        self.assertEqual(rs("bare"), ["bare"])
-        self.assertEqual(rs({"a": ["x", {"b": "y"}]}), ["x", "y"])
-
-    def test_equal_receipts_are_ambiguous_and_single_stdout_is_scanned_once(
-        self,
-    ):  # T4-R1
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-            )
-        )
-        before = self.store.load()
-        self.assertEqual(
-            len(
-                self.rm.response_strings(
-                    json.loads(self.payload("x", self.receipt))["tool_response"]
-                )
-            ),
-            2,
-        )  # stdout once, stderr once; interrupted is a boolean, not a leaf
-        self.assertEqual(before["binding_gen"], 1)
-        self.assertIsNone(
-            before["bind_observation"]
-        )  # the single-stdout control: bound exactly once
-        codex = json.loads(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-                host="codex",
-            )
-        )
-        codex["tool_response"]["metadata"]["repeat"] = (
-            self.receipt
-        )  # the same receipt at a second leaf
-        self.assertEqual(self.run_bind(json.dumps(codex)), 0)
-        n = self.store.load()
-        self.assertEqual(n["bind_observation"]["reason"], "ambiguous-receipt")
-        self.assertEqual(
-            (n["seat"], n["root"], n["binding_gen"]),
-            (before["seat"], before["root"], before["binding_gen"]),
-        )  # prior binding preserved
-
-    def test_negatives_preserve_prior_binding(self):
-        self._advance_stamps()
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-            )
-        )
-        before = self.store.load()
-        cases = {
-            "quoted": (
-                f"echo 'tools/relay submit d.md --key {self.key}'",
-                self.receipt,
-                None,
-            ),
-            "two-attached": (
-                f"tools/relay submit a.md --key "
-                f"{self.key};tools/relay submit b.md --key "
-                f"{self.key}",
-                self.receipt + "\n" + self.receipt,
-                "ambiguous-command",
-            ),
-            "two-newline": (
-                f"tools/relay submit a.md --key "
-                f"{self.key}\ntools/relay submit b.md --key "
-                f"{self.key}",
-                self.receipt + "\n" + self.receipt,
-                "ambiguous-command",
-            ),
-            "subshell": (
-                f"(tools/relay submit d.md --key {self.key})",
-                self.receipt,
-                "unsupported-syntax",
-            ),
-            "key-mismatch": (
-                f"tools/relay submit d.md --key "
-                f"{self.root}/.engine/seats/z.planner/k.key",
-                self.receipt,
-                "key-mismatch",
-            ),
-            "foreign-row": (
-                f"tools/relay submit d.md --key {self.key}",
-                self.receipt.replace("lane/r1.md", "lane/nope.md"),
-                "receipt-mismatch",
-            ),
-            "escape-path": (
-                f"tools/relay submit d.md --key {self.key}",
-                self.receipt.replace("lane/r1.md", "../../x.md"),
-                "receipt-mismatch",
-            ),
-            "redirected": (
-                f"tools/relay submit d.md --key {self.key} >/dev/null",
-                "",
-                "no-receipt",
-            ),
-            "escaped-envelope": (
-                f"tools/relay submit d.md --key {self.key}",
-                json.dumps(self.receipt),
-                "no-receipt",
-            ),
-            "failed": (
-                f"tools/relay submit d.md --key {self.key}",
-                '{"code":"E-ENVELOPE"}',
-                "no-receipt",
-            ),
-            "two-receipts": (
-                f"tools/relay submit d.md --key {self.key}",
-                self.receipt + "\n" + self.receipt,
-                "ambiguous-receipt",
-            ),
-        }
-        for name, (cmd, out, reason) in cases.items():
-            with self.subTest(name):
-                prior_bytes = self.store.path.read_bytes()
-                self.assertEqual(self.run_bind(self.payload(cmd, out)), 0)
-                n = self.store.load()
-                self.assertEqual(
-                    (n["seat"], n["root"], n["binding_gen"]),
-                    (before["seat"], before["root"], before["binding_gen"]),
-                )
-                if reason is None or reason == "no-receipt":
-                    self.assertEqual(self.store.path.read_bytes(), prior_bytes)
-                else:
-                    self.assertEqual(n["bind_observation"]["reason"], reason)
-
-    def test_non_submit_shell_commands_preserve_note_bytes(self):
-        self._advance_stamps()
-        self.run_bind(
-            self.payload(
-                f"tools/relay submit d.md --key {self.key} --root {self.root}",
-                self.receipt,
-            )
-        )
-        before = self.store.path.read_bytes()
-        commands = (
-            "ls | head",
-            "sleep 5 &",
-            "(cd x && make)",
-            "cat < f",
-            "echo 'unfinished",
-            'echo "unfinished',
-            "echo 'tools/relay submit unfinished",
-            "echo tools/relay submit | head",
-            "ls; cd x",
-            "cat <<'EOF'\ntools/relay submit draft.md\nEOF\n",
-            "cat <<EOF\ntools/relay submit draft.md\nEOF\n",
-            "cat <<-EOF\n\ttools/relay submit draft.md\n\tEOF\n",
-        )
-        for command in commands:
-            with self.subTest(command=command):
-                self.store.path.write_bytes(before)
-                self.assertEqual(self.run_bind(self.payload(command)), 0)
-                self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_heredoc_data_preserves_binding_and_pending_stop_delivery(self):
-        self._advance_stamps()
-        commands = (
-            "cat <<'EOF'\ntools/relay submit draft.md\nEOF\n",
-            "cat <<EOF\ntools/relay submit draft.md\nEOF\n",
-            "cat <<-EOF\n\ttools/relay submit draft.md\n\tEOF\n",
-        )
-        for command in commands:
-            with self.subTest(command=command):
-                self.store.path.unlink(missing_ok=True)
-                write_index(self.index, row(1, frm="a.planner", to="orch"))
-                self.assertEqual(
-                    self.run_bind(
-                        self.payload(
-                            f"tools/relay submit d.md --key {self.key} "
-                            f"--root {self.root}",
-                            self.receipt,
-                        )
-                    ),
-                    0,
-                )
-                before = self.store.path.read_bytes()
-                write_index(
-                    self.index,
-                    row(1, frm="a.planner", to="orch")
-                    + row(2, frm="b.planner", to="a.planner"),
-                )
-                self.assertEqual(self.run_bind(self.payload(command)), 0)
-                self.assertEqual(self.store.path.read_bytes(), before)
-                self.assertIsNone(self.store.load()["bind_observation"])
-                drain = subprocess.run(
-                    inline_script_argv("drain",
-                        "--host",
-                        "codex",
-                        "--session",
-                        "sess",
-                    ),
-                    input=json.dumps({"session_id": "sess", "turn_id": "t"}),
-                    capture_output=True,
-                    text=True,
-                    env=dict(os.environ),
-                    timeout=5,
-                )
-                self.assertEqual(drain.returncode, 0, drain.stderr)
-                document = json.loads(drain.stdout)
-                self.assertEqual(document["decision"], "block")
-                self.assertIn('"file":"lane/r2.md"', document["reason"])
-                self.assertEqual(
-                    self.store.load()["progress"][str(self.root)],
-                    {"file": "lane/r2.md", "position": 2},
-                )
-
-    def test_submit_after_heredoc_and_uncertainty_controls(self):
-        parse = self.rm.parse_submit_command
-        for command in (
-            "cat <<'EOF'\ndata\nEOF\ntools/relay submit draft.md",
-            "cat <<EOF\ntools/relay submit draft.md\n",
-            "tools/relay submit draft.md; cat <<'EOF\ndata",
-            "cat <<$'E\\x4fF'\ntools/relay submit draft.md\nEOF\n",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(parse(command).reason, "unsupported-syntax")
-        for command in (
-            "cat <<EOF\nordinary data\n",
-            "cat <<'EOF\nordinary data\n",
-            "cat <<$'E\\x4fF'\nordinary data\nEOF\n",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(parse(command).reason, "no-submit")
-        self.assertEqual(
-            parse("tools/relay submit a.md; tools/relay submit b.md").reason,
-            "ambiguous-command",
-        )
-
-    def test_unreadable_submit_with_receipt_records_observation(self):
-        commands = (
-            "tools/relay submit d.md | head",
-            "ls | tools/relay submit d.md",
-            "(tools/relay submit d.md)",
-            "tools/relay submit 'unfinished",
-        )
-        self.run_bind(self._submit())
-        before = self.store.load()
-        for command in commands:
-            with self.subTest(command=command):
-                self.assertEqual(self.run_bind(self.payload(command, self.receipt)), 0)
-                self.assertEqual(
-                    self.store.load()["bind_observation"]["reason"],
-                    "unsupported-syntax",
-                )
-
-                for field in ("seat", "root", "anchor", "binding_gen", "progress"):
-                    self.assertEqual(self.store.load()[field], before[field])
-
-    def test_failure_payload_is_negative_control_and_manual_rebind_works(self):
-        failure = {
-            "session_id": "sess",
-            "cwd": str(self.root),
-            "hook_event_name": "PostToolUseFailure",
-            "tool_name": "Bash",
-            "tool_input": {
-                "command": f"tools/relay submit d.md --key {self.key}; false"
-            },
-            "error": "Command failed: ...interleaved " + self.receipt[:20],
-            "prompt_id": "p",
-        }
-        self.assertEqual(self.run_bind(json.dumps(failure)), 0)
-        self.assertIsNone(self.store.load()["seat"])
-        self.assertEqual(
-            self.rm.bind(
-                ns(
-                    session="sess",
-                    manual=True,
-                    root=str(self.root),
-                    anchor="lane/r1.md",
-                )
-            ),
-            0,
-        )
-        self.assertEqual(self.store.load()["seat"], "a.planner")
-
-    def _hook_output(self, payload):
-        output = io.StringIO()
-        with mock.patch("sys.stdout", output):
-            rc = self.run_bind(payload)
-        return rc, output.getvalue()
-
-    def test_hook_emits_additional_context_on_new_observation(self):
-        rc, text = self._hook_output(self._miss("one"))
-        self.assertEqual(rc, 0)
-        doc = json.loads(text)
-        self.assertEqual(set(doc), {"hookSpecificOutput"})
-        self.assertEqual(doc["hookSpecificOutput"], {"hookEventName": "PostToolUse", "additionalContext": self.rm.rebind_line(self.store.load(), "sess")})
-        self.assertTrue(doc["hookSpecificOutput"]["additionalContext"].startswith("rebind"))
-
-    def test_hook_emits_nothing_for_handled_call(self):
-        first = self._miss("one")
-        self._hook_output(first)
-        self.assertEqual(self._hook_output(first), (0, ""))
-        self._manual()
-        self.assertEqual(self._hook_output(first), (0, ""))
-
-    def test_hook_emits_nothing_on_successful_bind(self):
-        self.assertEqual(self._hook_output(self._submit("one")), (0, ""))
-        self.assertEqual(self._hook_output(self._submit("one")), (0, ""))
-
-    def test_hook_never_blocks(self):
-        outcomes = ["invalid-json", "[]", self.payload("tools/relay submit d.md"), self.payload("ls", self.receipt), self._submit("ok"), self._miss("miss"), self.payload("tools/relay submit d.md | head", self.receipt), self.payload("tools/relay submit d.md --root /missing", self.receipt), self.payload("tools/relay submit d.md", self.receipt + self.receipt), self.payload("tools/relay submit d.md", self.receipt.replace("r1.md", "missing.md")), self.payload("tools/relay submit d.md --key /x/.engine/seats/z.planner/key", self.receipt)]
-        emitted = 0
-        for payload in outcomes:
-            rc, text = self._hook_output(payload)
-            self.assertEqual(rc, 0)
-            if text:
-                doc = json.loads(text)
-                self.assertEqual(set(doc), {"hookSpecificOutput"})
-                self.assertEqual(set(doc["hookSpecificOutput"]), {"hookEventName", "additionalContext"})
-                self.assertEqual(doc["hookSpecificOutput"]["hookEventName"], "PostToolUse")
-                self.assertLessEqual(len(doc["hookSpecificOutput"]["additionalContext"]), 1024)
-                emitted += 1
-        self.assertEqual(emitted, 6)
-
-    def test_second_call_same_display_emits_again(self):
-        rc, first = self._hook_output(self._miss("one"))
-        rc2, second = self._hook_output(self._miss("two"))
-        self.assertEqual((rc, rc2), (0, 0))
-        self.assertEqual(json.loads(first), json.loads(second))
-        self.assertNotEqual(self.rm.call_identity("sess", {"tool_use_id": "one"}), self.rm.call_identity("sess", {"tool_use_id": "two"}))
-
-    def _submit(self, call=None, root=None, anchor="lane/r1.md"):
-        root = root or self.root
-        command = f"tools/relay submit d.md --root {root}"
-        receipt = self.receipt.replace("lane/r1.md", anchor)
-        return self.payload(command, receipt, call_id=call)
-
-    def _manual(self, root=None, anchor="lane/r1.md"):
-        return self.rm.bind(ns(manual=True, session="sess", root=str(root or self.root), anchor=anchor))
-
-    def _miss(self, call=None):
-        return self.payload("env tools/relay submit d.md", self.receipt, call_id=call)
-
-    def _observation(self, *, include_seq=False):
-        value = self.store.load().get("bind_observation")
-        self.assertIsInstance(value, dict)
-        expected = {"reason", "stamp", "receipts", "root", "root_provenance", "call"}
-        if include_seq:
-            expected.add("seq")
-            self.assertIsInstance(value["seq"], int)
-            self.assertGreater(value["seq"], 0)
-        self.assertEqual(set(value), expected)
-        return value
-
-    def test_help_piped_to_head_leaves_armed_note_unchanged(self):
-        self._advance_stamps()
-        self._bound_following()
-        before = self.store.path.read_bytes()
-        self.assertEqual(self.run_bind(self.payload("tools/relay submit --help | head")), 0)
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
-
-    def test_refused_submit_records_nothing(self):
-        self._advance_stamps()
-        for bound in (False, True):
-            if bound:
-                self.run_bind(self._submit())
-            before = self.store.path.read_bytes() if self.store.path.exists() else None
-            self.assertEqual(self.run_bind(self.payload("tools/relay submit bad.md", '{"code":"E-ENVELOPE"}')), 0)
-            self.assertEqual(self.store.path.read_bytes() if self.store.path.exists() else None, before)
-
-    def test_near_miss_shapes_record_observation(self):
-        for command in ("py -3 tools/relay submit d.md", "for x in a; do tools/relay submit d.md; done", "if tools/relay submit d.md; then true; fi", "time tools/relay submit d.md"):
-            with self.subTest(command=command):
-                self.store.path.unlink(missing_ok=True)
-                self.run_bind(self.payload(command, self.receipt))
-                self.assertEqual(self._observation(include_seq=True)["reason"], "submit-near-miss")
-                self.assertIsNone(self.store.load()["seat"])
-
-    def test_verb_in_heredoc_body_is_not_a_verb(self):
-        for command in ("cat <<EOF\ntools/relay submit d.md\nEOF\n", "echo 'tools/relay submit d.md'"):
-            self.run_bind(self.payload(command, self.receipt))
-            self.assertFalse(self.store.path.exists())
-
-    def test_displayed_receipt_without_verb_records_nothing(self):
-        for command in ("echo receipt", "tools/relay show d.md", "git status"):
-            self.run_bind(self.payload(command, self.receipt))
-            self.assertFalse(self.store.path.exists())
-
-    def test_unterminated_quote_naming_verb_exits_zero(self):
-        self.assertEqual(self.run_bind(self.payload("tools/relay submit d.md 'unfinished", self.receipt)), 0)
-        self.assertEqual(self._observation(include_seq=True)["reason"], "unsupported-syntax")
-        self.store.path.unlink()
-        self.run_bind(self.payload("echo 'tools/relay submit unfinished", self.receipt))
-        self.assertFalse(self.store.path.exists())
-
-    def test_echo_with_fabricated_receipt_records_suspicion_only(self):
-        self.run_bind(self.payload("echo tools/relay submit d.md", self.receipt.replace("r1.md", "fake.md")))
-        record = self._observation(include_seq=True)
-        self.assertEqual((record["root"], record["root_provenance"], record["receipts"]), (None, "none", ["lane/fake.md"]))
-        self.assertIsNone(self.store.load()["seat"])
-
-    def test_unexecuted_branch_beside_receipt_binds_nothing(self):
-        self.run_bind(self.payload("if false; then tools/relay submit d.md; fi; echo receipt", self.receipt))
-        self.assertEqual(self._observation(include_seq=True)["reason"], "submit-near-miss")
-        self.assertIsNone(self.store.load()["seat"])
-
-    def _indicated_miss(self, command, cwd=None):
-        payload = json.loads(self.payload(command, self.receipt))
-        if cwd is not None:
-            payload["cwd"] = str(cwd)
-        self.run_bind(json.dumps(payload))
-        return self.store.load()["bind_observation"]
-
-    def test_unreadable_other_root_with_colliding_path_gets_incomplete_hint(self):
-        self.run_bind(self._submit("initial"))
-        other = self.other_root()
-        before = self.store.load()
-        record = self._indicated_miss(f"tools/relay submit d.md --root {other} | cat")
-        self.assertEqual(record["root_provenance"], "none")
-        self.assertEqual(record["command_roots"], [str(other)])
-        line = self.rm.rebind_line(self.store.load(), "sess")
-        self.assertIn("command text", line)
-        self.assertIn(str(other), line)
-        self.assertNotIn("bind --manual", line)
-        for key in ("seat", "root", "anchor", "binding_gen", "progress"):
-            self.assertEqual(self.store.load()[key], before[key])
-
-    def test_unreadable_same_root_operand_keeps_inferred_hint(self):
-        record = self._indicated_miss(f"tools/relay submit d.md --root {self.root} | cat")
-        self.assertEqual(record["root_provenance"], "inferred")
-
-    def test_quoted_and_equals_root_spellings_withhold_inference(self):
-        for operand in ('--root "/B with space"', '--root=/B', '--root="/B with space"'):
-            with self.subTest(operand=operand):
-                record = self._indicated_miss(f"tools/relay submit d.md {operand} | cat")
-                self.assertEqual(record["root_provenance"], "none")
-
-    def test_dynamic_root_operand_withholds_inference(self):
-        record = self._indicated_miss('tools/relay submit d.md --root "$R" | cat')
-        self.assertEqual(record["root_provenance"], "none")
-        self.assertEqual(record["command_roots"], ['"$R"'])
-
-    def test_single_quoted_dollar_is_static_double_quoted_is_dynamic(self):
-        candidate = self.base / "$literal"
-        (candidate / ".engine").mkdir(parents=True)
-        write_index(candidate / "INDEX.md", row(1))
-        for quote, provenance in (("'", "inferred"), ('"', "none")):
-            command = f"tools/relay submit d.md --root {quote}{candidate}{quote} | cat"
-            record = self._indicated_miss(command, candidate)
-            self.assertEqual(record["root_provenance"], provenance)
-            indications, directory = self.rm.root_indications(command)
-            self.assertEqual(indications, [(f"{quote}{candidate}{quote}", str(candidate), quote == '"')])
-            self.assertFalse(directory)
-
-    def test_quoted_static_operand_resolves_without_its_quotes(self):
-        candidate = self.base / "root with space"
-        (candidate / ".engine").mkdir(parents=True)
-        write_index(candidate / "INDEX.md", row(1))
-        record = self._indicated_miss(f'tools/relay submit d.md --root "{candidate}" | cat', candidate)
-        self.assertEqual(record["root_provenance"], "inferred")
-        self.assertEqual(record["command_roots"], [f'"{candidate}"'])
-
-    def test_multiple_distinct_root_operands_withhold_inference(self):
-        record = self._indicated_miss(f"tools/relay submit d.md --root {self.root} --root {self.root}/. | cat")
-        self.assertEqual(record["root_provenance"], "none")
-        self.assertEqual(record["command_roots"], [str(self.root), str(self.root) + "/."])
-
-    def test_directory_word_withholds_inference(self):
-        for word in ("cd", "pushd"):
-            record = self._indicated_miss(f"{word} /B; time tools/relay submit d.md")
-            self.assertEqual(record["root_provenance"], "none")
-
-    def test_quoted_root_option_token_is_not_an_indication(self):
-        command = "tools/relay submit d.md '--root' /B | cat"
-        self.assertEqual(self.rm.root_indications(command), ([], False))
-        self.assertEqual(self._indicated_miss(command)["root_provenance"], "inferred")
-
-    def test_inference_uses_untruncated_operand(self):
-        candidate = self.base / ("a" * 80) / ("b" * 80) / ("c" * 80)
-        (candidate / ".engine").mkdir(parents=True)
-        write_index(candidate / "INDEX.md", row(1))
-        record = self._indicated_miss(f"tools/relay submit d.md --root {candidate} | cat", candidate)
-        self.assertEqual(record["root_provenance"], "inferred")
-        self.assertEqual(record["root"], str(candidate))
-        self.assertEqual(record["command_roots"], [str(candidate)[:200]])
-
-    def test_indications_never_bind(self):
-        self._indicated_miss(f"time tools/relay submit d.md --root {self.root}")
-        self.assertIsNone(self.store.load()["seat"])
-        self.assertEqual(self.store.load()["binding_gen"], 0)
-
-    def test_bound_to_a_filing_to_b_records(self):
-        self.run_bind(self._submit())
-        before = self.store.load()
-        self.run_bind(self.payload("ssh elsewhere tools/relay submit d.md", self.receipt.replace("r1.md", "r99.md")))
-        record = self._observation(include_seq=True)
-        self.assertEqual((record["root"], record["root_provenance"]), (None, "none"))
-        self.assertEqual(self.store.load()["anchor"], before["anchor"])
-
-    def test_same_path_in_two_roots_is_not_duplicate(self):
-        self.run_bind(self._submit())
-        other = self.other_root()
-        payload = json.loads(self._miss())
-        payload["cwd"] = str(other)
-        self.run_bind(json.dumps(payload))
-        record = self._observation(include_seq=True)
-        self.assertEqual((record["root"], record["root_provenance"]), (None, "none"))
-        self.assertEqual(self.store.load()["root"], str(self.root))
-
-    def test_unreadable_index_and_unrendered_row_still_record(self):
-        for unreadable in (False, True):
-            with self.subTest(unreadable=unreadable):
-                self.store.path.unlink(missing_ok=True)
-                if unreadable:
-                    self.index.unlink()
-                else:
-                    write_index(self.index, "")
-                self.run_bind(self._miss())
-                self.assertEqual(self._observation(include_seq=True)["root_provenance"], "none")
-
-    def test_manual_bind_to_current_anchor_clears_without_advancing(self):
-        self.run_bind(self._submit("file"))
-        self.run_bind(self._miss("miss"))
-        self._observation(include_seq=True)
-        before = self.store.load()
-        self.assertEqual(self._manual(), 0)
-        after = self.store.load()
-        self.assertIsNone(after.get("bind_observation"))
-        self.assertEqual(after["binding_gen"], before["binding_gen"])
-        self.assertEqual(after["progress"], before["progress"])
-
-    def test_delayed_duplicate_hook_leaves_newer_observation(self):
-        self._advance_stamps()
-        payload = self._submit("file")
-        self.run_bind(payload)
-        self.run_bind(self._miss("miss"))
-        before = self.store.path.read_bytes()
-        self.run_bind(payload)
-        self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_repeat_r_then_s_then_delayed_repeat_keeps_s(self):
-        self._advance_stamps()
-        write_index(self.index, row(1) + row(2))
-        (self.root / "lane/r2.md").write_text("r2\n")
-        self.run_bind(self._submit("initial"))
-        repeat = self._submit("repeat")
-        self.run_bind(repeat)
-        self.run_bind(self._submit("later", anchor="lane/r2.md"))
-        self.run_bind(self._miss("observation"))
-        before = self.store.path.read_bytes()
-        self.run_bind(repeat)
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.assertEqual(self.store.load()["anchor"], "lane/r2.md")
-        self.assertEqual(self.store.load()["binding_gen"], 2)
-
-    def test_bind_s_clears_observation_recorded_before_it(self):
-        write_index(self.index, row(1) + row(2))
-        (self.root / "lane/r2.md").write_text("r2\n")
-        self.run_bind(self._submit("initial"))
-        self.run_bind(self._submit("repeat"))
-        self.run_bind(self._miss("observation"))
-        self.assertIsNotNone(self.store.load()["bind_observation"])
-        self.run_bind(self._submit("later", anchor="lane/r2.md"))
-        self.assertIsNone(self.store.load()["bind_observation"])
-        self.assertEqual(self.store.load()["binding_gen"], 2)
-
-    def test_repeat_sequence_across_root_change_keeps_new_binding(self):
-        self._advance_stamps()
-        self.run_bind(self._submit("initial"))
-        repeat = self._submit("repeat")
-        self.run_bind(repeat)
-        other = self.other_root()
-        self.run_bind(self._submit("later", root=other))
-        self.run_bind(self._miss("observation"))
-        before = self.store.path.read_bytes()
-        self.run_bind(repeat)
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.assertEqual(self.store.load()["root"], str(other))
-        self.assertEqual(self.store.load()["binding_gen"], 2)
-
-    def test_same_anchor_identified_call_records_only_its_identity(self):
-        self.run_bind(self._submit("initial"))
-        self.run_bind(self._miss("observation"))
-        before = self.store.load()
-        with mock.patch.object(self.rm, "now_stamp", return_value="later-stamp"):
-            self.run_bind(self._submit("repeat"))
-        expected = dict(before)
-        expected["handled_calls"] = before["handled_calls"] + [
-            self.rm.call_identity("sess", {"tool_use_id": "repeat"})
-        ]
-        self.assertEqual(self.store.load(), expected)
-
-    def test_same_anchor_without_identifier_is_byte_identical(self):
-        self._advance_stamps()
-        self.run_bind(self._submit("initial"))
-        self.run_bind(self._miss("observation"))
-        before = self.store.path.read_bytes()
-        self.run_bind(self._submit())
-        self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_identified_help_and_refused_submit_not_remembered(self):
-        self._advance_stamps()
-        self.run_bind(self._submit("initial"))
-        before = self.store.path.read_bytes()
-        for command, response in (("tools/relay submit --help", "usage"),
-                                  ("tools/relay submit bad.md", '{"code":"E-ENVELOPE"}')):
-            self.run_bind(self.payload(command, response, call_id=command))
-            self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_eight_unrelated_identified_calls_do_not_evict(self):
-        self._advance_stamps()
-        original = self._submit("initial")
-        self.run_bind(original)
-        before = self.store.path.read_bytes()
-        for i in range(8):
-            self.run_bind(self.payload("echo unrelated", self.receipt, call_id=f"unrelated-{i}"))
-            self.assertEqual(self.store.path.read_bytes(), before)
-        self.run_bind(original)
-        self.assertEqual(self.store.path.read_bytes(), before)
-
-    def test_r_then_s_then_delayed_r_keeps_s(self):
-        self._advance_stamps()
-        write_index(self.index, row(1) + row(2))
-        (self.root / "lane/r2.md").write_text("r2\n")
-        first = self._submit("r")
-        self.run_bind(first)
-        self.run_bind(self._submit("s", anchor="lane/r2.md"))
-        before = self.store.path.read_bytes()
-        self.run_bind(first)
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.assertEqual(self.store.load()["binding_gen"], 2)
-        self.assertEqual(self.store.load()["anchor"], "lane/r2.md")
-
-    def test_separate_call_same_content_binds_again(self):
-        self.run_bind(self._submit("first"))
-        self._manual(root=self.other_root())
-        self.run_bind(self._submit("second"))
-        self.assertEqual(self.store.load()["root"], str(self.root))
-        self.assertEqual(self.store.load()["binding_gen"], 3)
-
-    def test_separate_call_same_display_records_again(self):
-        self._advance_stamps()
-        self.run_bind(self._submit("file"))
-        first = self._miss("first")
-        self.run_bind(first)
-        self._manual()
-        before = self.store.path.read_bytes()
-        self.run_bind(first)
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.run_bind(self._miss("second"))
-        self.assertEqual(self._observation(include_seq=True)["call"], self.rm.call_identity("sess", {"tool_use_id": "second"}))
-
-    def test_same_anchor_absent_progress_establishes_progress(self):
-        self.run_bind(self._submit())
-        self.store.update(lambda n: n["progress"].clear())
-        self.run_bind(self._submit())
-        self.assertEqual(self.store.load()["progress"][str(self.root)], {"file": "lane/r1.md", "position": 1})
-        self.assertEqual(self.store.load()["binding_gen"], 2)
-
-    def test_miss_after_bind_survives(self):
-        for source in ("hook", "manual"):
-            with self.subTest(source=source):
-                self.store.path.unlink(missing_ok=True)
-                if source == "hook":
-                    self.run_bind(self._submit())
-                else:
-                    self._manual()
-                self.run_bind(self._miss())
-                self.assertEqual(self._observation(include_seq=True)["reason"], "submit-near-miss")
-                self.assertEqual(self.store.load()["binding_source"], source)
-
-    def test_three_concurrent_hooks_one_call_advance_once(self):
-        # Children read the root inline under this plan; the 5 s budget no longer bounds them.
-        # Adapter 174510 and root 174740: known on v3 until delivery plan r3 Task 6
-        # removes bind. A tier hook whose root read stalls can mark the call handled
-        # before a sibling binds, and the sibling then does not bind.
-        # 5 s is a finite test budget, not shown to be enough: session L measured
-        # failures at 1.0 s, and no run has measured the longest root-read delay on
-        # a saturated Linux leg.
-        # A child past 5 s takes the degraded path: if it records first, its hint
-        # fails the tuple assertion and prevents sibling binding. If a sibling
-        # binds first, it returns without output and the method can pass.
-        # communicate(timeout=10) waits on each child in turn, each with its own
-        # 10 s from when that wait begins, after the previous wait ended.
-        # Either failure is reported with Tests' in-run load under root 174740
-        # item 4: no retry, pair classification or budget increase without a grant.
-        payload = self._submit("concurrent")
-        env = dict(os.environ, ADT_TEST_ROOT_BUDGET="5")
-        children = [subprocess.Popen(inline_script_argv("bind"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for _ in range(3)]
-        for child in children:
-            self.addCleanup(lambda p=child: p.kill() if p.poll() is None else None)
-            child.stdin.write(payload)
-            child.stdin.close()
-            child.stdin = None
-        for child in children:
-            out, err = child.communicate(timeout=10)
-            self.assertEqual((child.returncode, out, err), (0, "", ""))
-        self.assertEqual(self.store.load()["binding_gen"], 1)
-        self.assertEqual(len(self.store.load()["handled_calls"]), 1)
-
-    def test_three_concurrent_hooks_one_stalled_child_fails_the_assertion(self):
-        # Adapter 174510, root 174740: the first hook handles the call without
-        # binding; its siblings do not bind. Known until delivery plan r3 Task 6.
-        # binding_gen == 0 witnesses that fault only when both siblings finish their root reads within 5 s.
-        payload = self._submit("concurrent")
-        first = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "bind"], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=dict(os.environ, ADT_TEST_ROOT_BUDGET="0"),
-        )
-        self.addCleanup(lambda: first.kill() if first.poll() is None else None)
-        out, err = first.communicate(payload, timeout=10)
-        self.assertEqual((first.returncode, err), (0, ""))
-        self.assertEqual(len(out.splitlines()), 1)
-        context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
-        self.assertTrue(context.startswith("# rebind: incomplete"), context)
-        self.assertNotEqual((first.returncode, out, err), (0, "", ""))
-        children = [subprocess.Popen(
-            [sys.executable, str(SCRIPT), "bind"], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=dict(os.environ, ADT_TEST_ROOT_BUDGET="5"),
-        ) for _ in range(2)]
-        for child in children:
-            self.addCleanup(lambda p=child: p.kill() if p.poll() is None else None)
-            child.stdin.write(payload)
-            child.stdin.close()
-            child.stdin = None
-        for child in children:
-            out, err = child.communicate(timeout=10)
-            self.assertEqual((child.returncode, out, err), (0, "", ""))
-        self.assertEqual(self.store.load()["binding_gen"], 0)
 
     def test_root_budget_knob_parsing(self):
         for value, expected in ((None, None), ("", None), ("abc", None),
@@ -5790,43 +3562,27 @@ report.write_text(json.dumps(state))
                     os.environ["ADT_TEST_ROOT_BUDGET"] = value
                 self.assertEqual(load_script().TEST_ROOT_BUDGET, expected)
 
-    def test_no_call_id_only_consecutive_duplicates_collapse(self):
-        # Deliberately exercise the weaker guarantee of hosts without a call id.
-        self._advance_stamps()
-        self.run_bind(self._submit())
-        before = self.store.path.read_bytes()
-        self.run_bind(self._submit())
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self.run_bind(self._miss())
-        before = self.store.path.read_bytes()
-        self.run_bind(self._miss())
-        self.assertEqual(self.store.path.read_bytes(), before)
-        self._manual()
-        self.run_bind(self._miss())
-        self._observation(include_seq=True)
-        self.assertEqual(self.store.load()["handled_calls"], [])
 
-    def test_ninth_call_evicts_oldest(self):
-        for i in range(9):
-            self.run_bind(self._miss(str(i)))
-        self.assertEqual(self.store.load()["handled_calls"], [self.rm.call_identity("sess", {"tool_use_id": str(i)}) for i in range(1, 9)])
-        self.run_bind(self._miss("0"))
-        self.assertEqual(self._observation(include_seq=True)["call"], self.rm.call_identity("sess", {"tool_use_id": "0"}))
-
-    def test_receipt_with_findings_and_routed_notice_binds_author_relay(self):
-        output = '{"findings":[{"path":"other.md"}]}\n' + self.receipt + '\nMONITOR-NOTICE: {"file":"lane/notice.md"}'
-        self.run_bind(self.payload("tools/relay submit d.md", output))
-        self.assertEqual(self.store.load()["anchor"], "lane/r1.md")
-        self.assertIsNone(self.store.load().get("bind_observation"))
-
-    def test_legacy_note_keys_read_and_cleared(self):
-        self.run_bind(self._submit())
-        self.store.update(lambda n: n.update(binding_degraded={"reason": "no-receipt", "stamp": "old"}, submit_miss="submit-near-miss", submit_miss_binding_gen=1))
-        self.assertEqual(self.store.load()["submit_miss"], "submit-near-miss")
-        self._manual()
-        raw = json.loads(self.store.path.read_text())
-        for key in ("binding_degraded", "submit_miss", "submit_miss_binding_gen"):
-            self.assertNotIn(key, raw)
+    def test_hook_deep_json_exits_zero(self):
+        # Inject the decoder failure: actual depth thresholds vary by interpreter.
+        for mode in ("drain", "session-start", "session-end"):
+            with self.subTest(mode=mode):
+                output, errors = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(self.rm.json, "load", side_effect=RecursionError("injected payload recursion")),
+                    mock.patch("sys.stdin", io.StringIO("{}")),
+                    mock.patch("sys.stdout", output),
+                    mock.patch("sys.stderr", errors),
+                ):
+                    self.assertEqual(self.rm.main([mode, "--host", "codex"]), 0)
+                if mode == "session-end":
+                    self.assertEqual(output.getvalue(), "")
+                elif mode == "drain":
+                    self.assertEqual(json.loads(output.getvalue()), {})
+                else:
+                    self.assertEqual(json.loads(output.getvalue()), {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "relay-monitor: no-session-identity"}})
+                self.assertNotIn("Traceback", errors.getvalue())
+                self.assertFalse(self.store.path.exists())
 
 
 
@@ -5863,7 +3619,7 @@ else:
     t.assertGreater(reads[0][1],times[0]+.45)
 """)
 
-    def test_recovered_empty_scan_restores_phase_with_observation(self):
+    def test_recovered_empty_scan_restores_phase_and_keeps_cursor(self):
         for path in ("shared-follower", "codex-drain"):
             with self.subTest(path=path):
                 self.store.path.unlink(missing_ok=True)
@@ -5873,12 +3629,12 @@ else:
                 if path == "shared-follower":
                     self.assertTrue(lock.acquire())
                     lock.stamp(leader["instance"])
-                observation = {"reason": "submit-near-miss", "receipts": ["lane/seen.md"], "root_provenance": "none"}
-                self.store.update(lambda n: (n.update(phase="unavailable", reason="index-missing", leader=leader if path == "shared-follower" else None, bind_observation=observation), n["progress"].update({str(self.root): {"file": "lane/r1.md", "position": 1}})))
+                cursor = {"file": "lane/r1.md", "position": 1}
+                self.store.update(lambda n: (n.update(phase="unavailable", reason="index-missing", leader=leader if path == "shared-follower" else None), n["progress"].update({str(self.root): cursor})))
                 try:
                     if path == "shared-follower":
                         sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, self.rm.resolve_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
+                        result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
                         self.assertEqual(result.emitted, 0)
                         self.assertEqual(bytes(sink.buf), b"")
                     else:
@@ -5886,7 +3642,7 @@ else:
                         self.assertEqual(rc, 0)
                         self.assertEqual(json.loads(out), {})
                     self.assertEqual(self.store.load()["phase"], "following")
-                    self.assertEqual(self.store.load()["bind_observation"], observation)
+                    self.assertEqual(self.store.load()["progress"][str(self.root)], cursor)
                 finally:
                     lock.release()
 
@@ -5936,7 +3692,7 @@ else:
                     if case == "foreign":
                         owner = self.rm.stream_owner(self.store, time.monotonic() + 2)
                         self.assertIsNotNone(owner)
-                        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+                        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
                         frame = {"identity": self.rm.frame_identity(binding, owner["instance"], "lane/r2.md", owner), "data": "00", "accepted": 0}
                         self.store.update(lambda n: n.update(frame=frame))
                     expected = case not in ("unbound", "missing-index", "malformed-index", "lost", "foreign") and (has_leader or path == "codex-drain")
@@ -5953,7 +3709,7 @@ else:
                     else:
                         sink = self.rm.ByteSink()
                         if has_leader:
-                            result = self.rm.deliver_once(self.store, sink, self.rm.resolve_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"], limit=1 if case == "sentinel" else None)
+                            result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"], limit=1 if case == "sentinel" else None)
                             self.assertEqual(result.emitted, int(expected))
                         lines = bytes(sink.buf).decode().splitlines()
                         self.assertEqual([json.loads(line)["file"] for line in lines], [wanted_file] if expected else [])
@@ -6028,7 +3784,7 @@ else:
                     for number in range(1, 4):
                         write_index(self.index, "".join(row(i, to="b.implementer") for i in range(1, number + 1)))
                         sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, self.rm.resolve_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
+                        result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
                         self.assertEqual(result.emitted, 1)
                         self.assertEqual(json.loads(bytes(sink.buf))["file"], f"lane/r{number}.md")
                         self.assertEqual(self.rm.readiness(self.store)[0], "armed")
@@ -6189,7 +3945,7 @@ else:
 
     def test_frame_created_between_load_and_lock_is_frame_busy(self):
         self.bind_and_rows(1)
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
         snap = self.rm.read_index(self.index)
         pre_read = dict(
             self.store.load()["progress"][str(self.root)]
@@ -6240,7 +3996,7 @@ else:
 
     def test_two_stops_two_sinks_never_resume_each_others_prefix(self):
         self.bind_and_rows(1)
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
         snap = self.rm.read_index(self.index)
         far = time.monotonic() + 5.0
         a_owner, b_owner = (
@@ -6547,10 +4303,10 @@ else:
             self.store.load()["progress"][str(self.root)], self.rm.SENTINEL
         )
 
-    def test_concurrent_follow_and_bind_around_stop(self):
+    def test_concurrent_legacy_delivery_and_note_refresh_around_stop(self):
         self.bind_and_rows(1)
         (self.root / "lane" / "r1.md").write_text("x\n")
-        binding = self.rm.resolve_binding(self.store.load(), {}, None)
+        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
         snap = self.rm.read_index(self.index)
         held = GateSink()
         res = {}
@@ -6575,14 +4331,10 @@ else:
         attempt = threading.Event()
         bind_store.observer = lambda ev: attempt.set()
         tb = threading.Thread(
-            target=lambda: self.rm.bind_from_receipt(
-                bind_store,
-                root=str(self.root),
-                receipt_path="lane/r1.md",
-                key_seat=None,
-                source="hook",
+            target=lambda: bind_store.update(
+                lambda n: n.update(anchor="lane/r1.md", binding_gen=n["binding_gen"] + 1)
             )
-        )  # a real bind arrives concurrently
+        )  # simulate a mixed-version legacy note refresh during Stop
         tb.start()
         self.assertTrue(attempt.wait(5.0))
         self.addCleanup(lambda: tb.join(5))
@@ -6694,7 +4446,8 @@ class SessionStartTests(TmpEnv):
             with self.subTest(fields=fields):
                 ctx = self.run_ss(self.b11_payload(fields), {"ADT_HOST": "codex"})
                 expected = self.B11_BOOT if label is None else self.B11_NON_BOOT.replace("<label>", label)
-                self.assertEqual(ctx.splitlines()[1], expected)
+                self.assertEqual(ctx.splitlines()[1], self.rm.NOT_CONNECTED)
+                self.assertEqual(ctx.splitlines()[2], expected)
 
     def test_non_boot_wording_asks_for_no_acknowledgment(self):
         for fields, label in self.B11_CASES:
@@ -6721,7 +4474,7 @@ class SessionStartTests(TmpEnv):
                 clauses = []
                 for root in ("/a", "/b", "/c"):
                     ctx = self.b11_run_ss_at_root(self.b11_payload(fields), {"ADT_HOST": "codex"}, root)
-                    self.assertEqual(len(ctx.splitlines()), 2)
+                    self.assertEqual(len(ctx.splitlines()), 3)
                     self.assertIn("only if no watch is running", ctx)
                     start = ctx.index("only if no watch is running")
                     self.assertIn("command,", ctx[start:])
@@ -6749,9 +4502,9 @@ class SessionStartTests(TmpEnv):
     def test_repeated_same_source_start_emits_again(self):
         contexts = [self.run_ss(self.b11_payload({"source": "compact"}), {"ADT_HOST": "codex"}) for _ in range(2)]
         for ctx in contexts:
-            self.assertEqual(len(ctx.splitlines()), 2)
-            self.assertIn("action `start`", ctx.splitlines()[1])
-        self.assertEqual(contexts[0].splitlines()[1], contexts[1].splitlines()[1])
+            self.assertEqual(len(ctx.splitlines()), 3)
+            self.assertIn("action `start`", ctx.splitlines()[2])
+        self.assertEqual(contexts[0].splitlines()[2], contexts[1].splitlines()[2])
 
     def test_override_falls_back_on_every_non_boot_source(self):
         for fields, label in self.B11_CASES:
@@ -6772,7 +4525,7 @@ class SessionStartTests(TmpEnv):
                     self.b11_payload({"source": source}), {"ADT_HOST": "codex"}
                 )
                 self.assertEqual(
-                    ctx.splitlines()[1], self.B11_NON_BOOT.replace("<label>", "restart")
+                    ctx.splitlines()[2], self.B11_NON_BOOT.replace("<label>", "restart")
                 )
 
     def run_ss(self, payload, env):
@@ -6804,9 +4557,11 @@ class SessionStartTests(TmpEnv):
     def test_session_start_context_uses_new_grammar(self):
         self.rm.NoteStore("sess").update(lambda n: n.update(binding_source="hook", binding_degraded={"reason": "unsupported-shell"}))
         ctx = self.run_ss(self.FRESH_CODEX, {"ADT_HOST": "codex"})
-        self.assertIn("binding=hook", ctx.splitlines()[0])
-        self.assertIn("last-bind=unsupported-shell", ctx.splitlines()[0])
-        self.assertTrue(ctx.splitlines()[1].startswith("# rebind: incomplete"))
+        self.assertIn("binding=none", ctx.splitlines()[0])
+        self.assertNotIn("last-bind=", ctx)
+        self.assertNotIn("rebind", ctx)
+        self.assertEqual(ctx.splitlines()[1], self.rm.NOT_CONNECTED)
+
 
     def test_fresh_codex_arms_under_plugin_route_env_and_under_launcher(self):
         ctx = self.run_ss(
@@ -6896,15 +4651,14 @@ class StatusTests(TmpEnv):
     def _b7_status_probe(self,body):
         setup="""
 index.write_text(header+one);(root/'lane'/'r1.md').write_text('relay')
-store=m.NoteStore('fifo');store.update(lambda n:n.update(identity_cache=None,seat='b.implementer',root=str(root),binding_source='hook',bind_observation=dict(reason='unsupported-syntax',root=str(root),root_provenance='command',receipts=['lane/r1.md'])))
-commands=[];hint_calls=[];old_hint=m.rebind_line
+store=m.NoteStore('fifo');store.update(lambda n:n.update(identity_cache=None,seat='b.implementer',root=str(root),binding_source='hook'))
+commands=[]
 engine=str(root/'.engine');isdir=m.os.path.isdir
 def relay(plugin_root,*argv,**kw):
     commands.append(argv[0])
     return ({'kit':'v','fingerprint':'fp'} if argv[0]=='version' else {'daemon':{'identity':{'kit':'v','fp':'fp'}}}),0
 m.run_relay=relay
-def hint(note,session): hint_calls.append(session);return old_hint(note,session)
-m.rebind_line=hint;m.read_payload=lambda:{}
+m.read_payload=lambda:{}
 def invoke(mode):
     output=io.StringIO()
     with __import__('contextlib').redirect_stdout(output):
@@ -6926,28 +4680,7 @@ m.os.path.isdir=check
 start=time.monotonic();output=invoke({mode!r})
 t.assertLess(time.monotonic()-start,1.5);t.assertTrue(entered.is_set())
 t.assertIn('daemon=-',output);t.assertNotIn('hand-root',output)
-t.assertEqual(commands,['version']);t.assertEqual(hint_calls,['fifo'])
-""")
-
-    def test_status_hint_lookup_stall_is_bounded(self):
-        for mode in ('status','session'):
-            for delay in (0.0,0.6):
-                with self.subTest(mode=mode,engine_delay=delay):
-                    self._b7_status_probe(f"""
-def check(path):
-    if str(path)==engine: threading.Event().wait({delay!r})
-    return isdir(path)
-m.os.path.isdir=check
-old_read=m.read_index;durations=[]
-def read(path):
-    start=time.monotonic();snap=old_read(path);durations.append(time.monotonic()-start);return snap
-m.read_index=read
-with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',stalled_read):
-    start=time.monotonic();output=invoke({mode!r})
-    t.assertLess(time.monotonic()-start,1.5)
-t.assertIn('# rebind: incomplete',output);t.assertEqual(hint_calls,['fifo'])
-t.assertEqual(len(durations),1);t.assertLess(durations[0],1.0-{delay!r}+.15)
-t.assertGreater(durations[0],1.0-{delay!r}-.2)
+t.assertEqual(commands,['version'])
 """)
 
     def test_identity_subprocess_time_does_not_consume_budget(self):
@@ -6970,62 +4703,17 @@ class Threading:
     def Thread(self, *args, **kwargs): return RootThread(*args, **kwargs)
     def __getattr__(self, name): return getattr(real_threading, name)
 # Engine calls spend 1.10 virtual seconds, exceeding the 1.0 s root pool;
-# the hint retains 0.20 s of status time and a full pool, with root reads inline.
+# later status reads retain the remaining overall status time.
 m.time, m.threading = Clock(), Threading()
 m.run_relay=slow_relay
 output=invoke({mode!r})
-t.assertIn('rebind, may need operator approval:',output)
-t.assertNotIn('# rebind: incomplete',output)
-t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
+t.assertIn('not connected',output)
+t.assertEqual(commands,['version','status'])
 """)
-
-    def test_incomplete_hint_is_inert_in_shell(self):
-        marker = self.base / "must-not-exist"
-        for value in (f"lane/`touch {marker}`.md", f"lane/$(touch {marker}).md", "lane/a\nb\x1b.md"):
-            with self.subTest(value=value):
-                self._record(provenance="none", receipts=[value])
-                hint = self.rm.rebind_line(self.store.load(), "sess")
-                parsed = subprocess.run(["sh", "-n"], input=hint, text=True, capture_output=True)
-                self.assertEqual(parsed.returncode, 0, parsed.stderr)
-                ran = subprocess.run(["sh", "-c", hint], cwd=self.base, text=True, capture_output=True)
-                self.assertEqual(ran.returncode, 0, ran.stderr)
-                self.assertFalse(marker.exists())
-                self.assertEqual(ran.stdout, "")
-                self.assertTrue(hint.startswith("#"))
-                self.assertEqual(len(hint.splitlines()), 1)
-
-    def test_status_escapes_non_ascii_and_control_arguments(self):
-        for char in ("\v", "\f", "\x85", "\u2028", "\x1b", "é"):
-            for provenance, field in ((p, f) for p in ("command", "inferred") for f in ("root", "receipt")):
-                with self.subTest(char=repr(char), provenance=provenance):
-                    root = f"/a{char}b" if field == "root" else "/a/b"
-                    receipt = f"lane/a{char}b.md" if field == "receipt" else "lane/r1.md"
-                    self._record(provenance=provenance, root=root, receipts=[receipt])
-                    self.store.update(lambda n: (n.update(root=root), n["progress"].update({root: {"file": receipt, "position": 1}})))
-                    status = self._status()
-                    self.assertEqual(len(status.splitlines()), 2)
-                    self.assertTrue(all(c == "\n" or 32 <= ord(c) <= 126 for c in status))
-                    self.assertNotIn("bind --manual", status)
-                    self.assertIn(ascii(char)[1:-1], status)
 
     def setUp(self):
         super().setUp()
         self.store = self.rm.NoteStore("sess")
-
-    def test_record_without_command_roots_renders_hint(self):
-        self._record(provenance="none")
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("# rebind: incomplete"))
-
-    def test_incomplete_hint_shows_operands_as_command_text_on_one_line(self):
-        self._record(provenance="none")
-        self.store.update(lambda n: n["bind_observation"].update(command_roots=["/B with space", "line\nnext", "x" * 200] * 10))
-        line = self.rm.rebind_line(self.store.load(), "sess")
-        self.assertIn("command text", line)
-        self.assertIn("'/B with space'", line)
-        self.assertNotIn("\n", line)
-        self.assertNotIn("\r", line)
-        self.assertLessEqual(len(line), 1024)
-        self.assertNotIn("bind --manual", line)
 
     def _live_status(self, phase="following", bound=True):
         lock = self.rm.WindowLock("sess-sess")
@@ -7042,89 +4730,20 @@ t.assertEqual(commands,['version','status']);t.assertEqual(hint_calls,['fifo'])
                 note["progress"][str(self.root)] = {"file": "lane/r1.md", "position": 1}
         self.store.update(seed)
 
-    def _record(self, reason="unsupported-syntax", provenance="command", root=None, receipts=None):
-        self.store.update(lambda n: n.update(bind_observation={"reason": reason, "root": str(root or self.root) if provenance != "none" else None, "root_provenance": provenance, "receipts": receipts or ["lane/r1.md"], "stamp": "s", "call": None}))
-
     def _status(self, identity="ok"):
         with mock.patch.object(self.rm, "check_identity", return_value=(identity, {"kit": "new", "fp": "aa"}, {"kit": "old" if identity == "version-mismatch" else "new", "fp": "bb"})):
             return self.rm.status_line(self.store, None)
-
-    def test_observation_does_not_produce_unavailable(self):
-        self._live_status()
-        self._record()
-        self.store.update(lambda n: n.update(binding_degraded={"reason": "no-receipt"}))
-        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
 
     def test_phase_unavailable_still_reads_unavailable(self):
         self._live_status(phase="unavailable")
         self.assertEqual(self.rm.readiness(self.store)[0], "unavailable")
 
-    def test_unbound_live_follower_reads_waiting_for_binding_after_any_command(self):
+    def test_unbound_live_follower_reports_waiting_and_not_connected(self):
         self._live_status(phase="waiting-for-binding", bound=False)
-        for command, response in (("ls", ""), ("tools/relay submit d.md", ""), ("time tools/relay submit d.md", '{"path":"lane/r1.md","render_state":"rendered","duplicate":false}')):
-            payload = dict(session_id="sess", cwd=str(self.root), hook_event_name="PostToolUse", tool_input={"command": command}, tool_response=response)
-            with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
-                self.assertEqual(self.rm.bind(ns()), 0)
-            self.assertEqual(self.rm.readiness(self.store)[0], "waiting-for-binding")
-
-    def test_binding_cell_reports_source_only(self):
-        self.store.update(lambda n: n.update(binding_degraded={"reason": "no-receipt"}))
-        for source in (None, "hook", "manual", "env"):
-            self.store.update(lambda n: n.update(binding_source=source))
-            self.assertEqual(next(x for x in self._status().splitlines()[0].split() if x.startswith("binding=")), "binding=" + (source or "none"))
-
-    def test_one_record_prints_one_cell(self):
-        for reason, cell, absent in (("submit-near-miss", "miss=submit-near-miss", "last-bind="), ("unsupported-syntax", "last-bind=unsupported-syntax", "miss=")):
-            self._record(reason=reason)
-            first = self._status().splitlines()[0]
-            self.assertEqual(first.split().count(cell), 1)
-            self.assertNotIn(absent, first)
-
-    def test_legacy_degraded_beside_new_record_prints_new_only(self):
-        self._record()
-        self.store.update(lambda n: n.update(binding_degraded={"reason": "unsupported-shell"}))
-        self.assertEqual([v for v in self._status().splitlines()[0].split() if v.startswith("last-bind=")], ["last-bind=unsupported-syntax"])
-
-    def test_legacy_miss_and_new_last_bind_can_coexist(self):
-        self._record()
-        self.store.update(lambda n: n.update(submit_miss="submit-near-miss"))
-        first = self._status().splitlines()[0]
-        self.assertIn(" miss=submit-near-miss last-bind=unsupported-syntax", first)
-
-    def test_rebind_complete_form_round_trips_shell_quoting(self):
-        import shlex
-        root = "/a space/it's-root"
-        self._record(root=root, receipts=["lane/it's here.md"])
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "session quoted").startswith("# rebind: incomplete"))
-        fixture = self.base / "quoting-index.md"
-        write_index(fixture, row(1, file="lane/it's here.md"))
-        snapshot = self.rm.read_index(fixture)
-        with mock.patch.object(self.rm, "read_index", return_value=snapshot) as reader:
-            line = self.rm.rebind_line(self.store.load(), "session quoted")
-        reader.assert_called_once_with(pathlib.Path(root) / "INDEX.md")
-        self.assertTrue(line.startswith("rebind, may need operator approval: "))
-        words = shlex.split(line[len("rebind, may need operator approval: "):])
-        self.assertEqual(words[words.index("--root") + 1], root)
-        self.assertEqual(words[words.index("--anchor") + 1], "lane/it's here.md")
-        self.assertEqual(words[words.index("--session") + 1], "session quoted")
-        self.assertIn("--manual", words)
-
-    def test_rebind_inferred_form_is_labelled(self):
-        self._record(provenance="inferred")
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("# rebind: incomplete"))
-        write_index(self.index, row(1))
-        self.assertTrue(self.rm.rebind_line(self.store.load(), "sess").startswith("rebind (root inferred, check it, may need operator approval): "))
-
-    def test_rebind_incomplete_form_is_not_runnable_and_omits_anchor(self):
-        self.store.update(lambda n: n.update(anchor="lane/old-anchor.md"))
-        self._record(provenance="none", receipts=["lane/seen.md"])
-        line = self.rm.rebind_line(self.store.load(), "sess")
-        self.assertTrue(line.startswith("# rebind: incomplete, supply "))
-        self.assertNotIn("lane/old-anchor.md", line)
-        self.assertNotIn("--manual", line)
-        self.assertIn("lane/seen.md", line)
-        self._record(provenance="none", receipts=["x" * 5000])
-        self.assertLessEqual(len(self.rm.rebind_line(self.store.load(), "sess")), 1024)
+        lines = self._status().splitlines()
+        self.assertTrue(lines[0].startswith("relay-monitor: waiting-for-binding "))
+        self.assertIn("binding=none", lines[0])
+        self.assertIn(self.rm.NOT_CONNECTED, lines)
 
     def test_mismatch_on_armed_seat_reads_armed_with_cell_and_remedy(self):
         self._live_status()
@@ -7480,7 +5099,6 @@ class CliSmokeTests(TmpEnv):
         self.assertEqual(p.returncode, 0)
         for mode in (
             "follow",
-            "bind",
             "drain",
             "session-start",
             "session-end",
@@ -7863,7 +5481,7 @@ def fail(*args, **kwargs):
         holder = subprocess.Popen([sys.executable, "-c", "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()", str(m.NoteStore('psess').path.parent / 'psess.state')], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         assert holder.stdout.readline() == b'ready\\n'
     raise ValueError("original-loop-error")
-m._read_matching_window = lambda *a, **kw: SimpleNamespace(connected=True)
+m.resolve_binding = lambda *a, **kw: SimpleNamespace(connected=True)
 m._serve_api_doorbell = fail
 try:
     m.follow(SimpleNamespace(session="psess", host="claude-code", root=None, anchor=None, plugin_root=None))
@@ -7980,14 +5598,6 @@ finally:
         self.assertFalse(self.store.load().get("exit"))
         self.assertIn("relay-monitor: not-started", self._status())
 
-    def _bind(self, receipt=False):
-        if receipt:
-            write_index(self.index, row(1))
-            (self.root / "lane" / "r1.md").write_text("relay\n")
-        payload = dict(session_id="psess", cwd=str(self.root), hook_event_name="PostToolUse", tool_name="Bash", prompt_id="p", tool_input={"command": f"tools/relay submit d.md --root {self.root}"}, tool_response={"stdout": json.dumps(dict(path="lane/r1.md" if receipt else "lane/missing.md", render_state="rendered", duplicate=False)), "stderr": "", "interrupted": False})
-        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(io.StringIO()):
-            self.rm.bind(ns())
-
     def test_legacy_note_loads_in_every_mode(self):
         note = self.store.load()
         for key in ("exit", "reason_detail", "observation_seq", "seq"):
@@ -7997,287 +5607,9 @@ finally:
         with mock.patch.object(self.rm, "read_payload", return_value={}), mock.patch.object(self.rm, "check_identity", return_value=("ok", {}, {})), contextlib.redirect_stdout(io.StringIO()):
             self.rm.session_start(ns(session="psess", host="claude-code"))
         self._drain()
-        self._bind()
-        self.spawn()
-        self.wait_note(lambda n: n.get("phase") == "following")
-
-    def test_bind_hook_never_writes_top_level_reason(self):
-        for receipt in (False, True):
-            self._seed_exit()
-            self._legacy_exit()
-            before = self.store.load()
-            self._bind(receipt)
-            after = self.store.load()
-            if receipt:
-                self.assertEqual(after["anchor"], "lane/r1.md")
-            else:
-                self.assertIsNotNone(after.get("bind_observation"))
-            self.assertEqual(after["reason"], before["reason"])
-            self.assertEqual(after["exit"], before["exit"])
-
-
-class BindOrderTests(TmpEnv):
-    def _b7_hook_probe(self,body):
-        setup="""
-index.write_text(header+one);(root/'lane'/'r1.md').write_text('relay')
-store=m.NoteStore('fifo');store.path.unlink(missing_ok=True)
-store.update(lambda n:n.update(seat='a.planner',root=str(root),anchor='lane/r1.md',binding_source='hook',binding_gen=1))
-payload=dict(session_id='fifo',cwd=str(root),hook_event_name='PostToolUse',tool_input={'command':'tools/relay submit d.md | cat'},tool_response={'stdout':json.dumps(dict(path='lane/r1.md',render_state='rendered',duplicate=False))})
-active=None;old_attr=m.attribute_root;old_hint=m.rebind_line
-m.discover_root_like_cli=lambda operand,cwd,plugin_root:str(root)
-def attribute(*a,**k):
-    global active
-    active='attribute'
-    try: return old_attr(*a,**k)
-    finally: active=None
-def hint(*a,**k):
-    global active
-    active='hint'
-    try: return old_hint(*a,**k)
-    finally: active=None
-m.attribute_root=attribute;m.rebind_line=hint
-output=io.StringIO()
-def invoke():
-    sys.stdin=io.StringIO(json.dumps(payload))
-    with __import__('contextlib').redirect_stdout(output): rc=m.bind(args())
-    t.assertEqual(rc,0)
-    return store.load()['bind_observation']
-"""
-        FifoCallersTests._child(self,setup+body)
-
-    def test_hook_stall_points_return_within_bound(self):
-        for stage in ('discovery','lookup','realpath','hint'):
-            with self.subTest(stage=stage):
-                self._b7_hook_probe(f"""
-stage={stage!r};realpath=m.os.path.realpath
-if stage=='discovery': m.discover_root_like_cli=lambda operand,cwd,plugin_root:blocked()
-def real(path,*a,**k):
-    if stage=='realpath' and active=='attribute' and str(path)==str(root): blocked()
-    return realpath(path,*a,**k)
-def reading(fd,*a,**k):
-    if fd in fds and ((stage=='lookup' and active=='attribute') or (stage=='hint' and active=='hint')): blocked()
-    return raw_read(fd,*a,**k)
-with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',reading),mock.patch.object(m.os.path,'realpath',real):
-    start=time.monotonic();observation=invoke()
-    t.assertLess(time.monotonic()-start,1.5);t.assertTrue(entered.is_set())
-if stage=='hint':
-    t.assertIn('# rebind: incomplete',json.loads(output.getvalue())['hookSpecificOutput']['additionalContext'])
-    t.assertEqual(observation['root_provenance'],'inferred')
-else:
-    t.assertIsNone(observation['root']);t.assertEqual(observation['root_provenance'],'none')
-""")
-
-    def test_hook_budget_is_shared_across_stall_points(self):
-        first_case = """
-first=True;old_read=m.read_index;durations=[]
-def discover(operand,cwd,plugin_root):
-    global first
-    if first: first=False;threading.Event().wait(.6)
-    return str(root)
-def reading(fd,*a,**k):
-    if fd in fds and active=='hint': blocked()
-    return raw_read(fd,*a,**k)
-def read(path):
-    start=time.monotonic();snap=old_read(path)
-    if active=='hint': durations.append(time.monotonic()-start)
-    return snap
-m.discover_root_like_cli=discover;m.read_index=read
-with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',reading):
-    start=time.monotonic();invoke();t.assertLess(time.monotonic()-start,1.25)
-t.assertEqual(len(durations),1);t.assertLess(durations[0],.55);t.assertGreater(durations[0],.2)
-t.assertIn('# rebind: incomplete',output.getvalue())
-"""
-        second_case = """
-other=root.parent/'candidate-b';other.mkdir();(other/'INDEX.md').write_text(header+one)
-m.discover_root_like_cli=lambda operand,cwd,plugin_root:str(other)
-by_fd={};delayed=set();original=m.read_index;results=[]
-def opening(path,*a,**k):
-    fd=raw_open(path,*a,**k)
-    if str(path) in (str(index),str(other/'INDEX.md')): by_fd[fd]=str(path);delayed.discard(fd)
-    return fd
-def reading(fd,*a,**k):
-    if fd in by_fd and fd not in delayed: delayed.add(fd);threading.Event().wait(.6)
-    return raw_read(fd,*a,**k)
-def read(path):
-    snap=original(path);results.append((str(path),snap.error));return snap
-m.read_index=read
-with mock.patch.object(m.os,'open',opening),mock.patch.object(m.os,'read',reading):
-    start=time.monotonic();observation=invoke();t.assertLess(time.monotonic()-start,1.15)
-t.assertEqual(len(results),2);t.assertEqual([error for _,error in results],[None,'root-stalled'])
-t.assertEqual({path for path,_ in results},{str(index),str(other/'INDEX.md')})
-t.assertIsNone(observation['root']);t.assertEqual(observation['root_provenance'],'none')
-"""
-
-        for name, body in (("discovery-hint", first_case), ("two-candidates", second_case)):
-            with self.subTest(case=name):
-                self._b7_hook_probe(body)
-
-    def setUp(self):
-        super().setUp()
-        write_index(self.index, row(1) + row(2))
-        for n in (1, 2):
-            (self.root / 'lane' / f'r{n}.md').write_text('relay\n')
-        self.store = self.rm.NoteStore('order')
-        self.store.update(lambda n: n.update(seat='a.planner', root=str(self.root), anchor='lane/r1.md', binding_source='hook', binding_gen=1))
-
-    def _ready(self, child):
-        ready, _, _ = select.select([child.stderr], [], [], 10)
-        self.assertTrue(ready, 'child did not reach barrier')
-        line = child.stderr.readline()
-        if line == b'':
-            out, _ = child.communicate(timeout=STARTUP_WAIT_SECONDS)
-            self.fail(f'child closed stderr before READY: returncode={child.returncode} stdout={out.decode(errors="replace")[:2000]!r}')
-        self.assertEqual(line, b'READY\n')
-
-    def _race(self, stage, change=None, call=None):
-        # Child setup is outside the measured interval. Raw root operations are
-        # stalled individually; their callers and the real flock remain intact.
-        code = f'''
-import importlib.util,sys,os,io,json
-from types import SimpleNamespace
-spec=importlib.util.spec_from_file_location('relay_monitor',{str(SCRIPT)!r})
-m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
-root={str(self.root)!r}; stage={stage!r}; active=None; used=False
-real_threading = m.threading
-class RootThread:
-    def __init__(self, *, target, **kwargs): self.target = target
-    def start(self): self.target()
-class Threading:
-    def Thread(self, *args, **kwargs): return RootThread(*args, **kwargs)
-    def __getattr__(self, name): return getattr(real_threading, name)
-# Root reads run inline and the budget debits nothing, so the barrier does not depend on time.
-m.threading = Threading()
-m.RootBudget.spend = lambda self, waited: None
-old_attr=m.attribute_root; old_hint=m.rebind_line; old_discover=m.discover_root_like_cli; old_lookup=m.receipt_row_lookup; old_real=m.os.path.realpath
-def barrier():
-    global used
-    if not used:
-        used=True
-        os.write(2,b'READY\\n')
-        assert os.read(0,1)==b'x'
-def attr(*a,**k):
-    global active
-    active='attr'
-    try:
-        if stage=='attr': barrier()
-        return old_attr(*a,**k)
-    finally: active=None
-def hint(*a,**k):
-    global active
-    active='hint'
-    try: return old_hint(*a,**k)
-    finally: active=None
-def discover(*a,**k):
-    if (stage=='discover' and active=='attr') or (stage=='initial' and active is None): barrier()
-    return old_discover(*a,**k)
-def lookup(*a,**k):
-    if (stage=='lookup' and active=='attr') or (stage=='hint' and active=='hint'): barrier()
-    return old_lookup(*a,**k)
-def real(path,*a,**k):
-    if stage=='realpath' and active=='attr' and str(path)==root: barrier()
-    return old_real(path,*a,**k)
-m.attribute_root=attr;m.rebind_line=hint;m.discover_root_like_cli=discover;m.receipt_row_lookup=lookup;m.os.path.realpath=real
-m.now_stamp=lambda:'20261015-000000'
-command='tools/relay submit d.md' + (' --root '+root if stage=='initial' else ' | cat')
-payload=dict(session_id='order',cwd=root,hook_event_name='PostToolUse',tool_input={{'command':command}},tool_response={{'stdout':json.dumps(dict(path='lane/r1.md',render_state='rendered',duplicate=False))}})
-if {call!r}: payload['tool_use_id']={call!r}
-sys.stdin=io.StringIO(json.dumps(payload))
-m.bind(SimpleNamespace(manual=False,session=None,plugin_root=None,host='auto',root=None,anchor=None))
-'''
-        probe_code = r'''
-import fcntl,os,sys,time,json
-f=open(sys.argv[1],'a');os.write(2,b'READY\n');sys.stdin.readline();start=time.monotonic();ok=False
-while time.monotonic()-start < 1.0:  # A held lock stays held until the parent's signal.
-    try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);ok=True;break
-    except BlockingIOError: time.sleep(.001)
-print(json.dumps(dict(ok=ok,elapsed=time.monotonic()-start)),flush=True)
-'''
-        probe = subprocess.Popen([sys.executable, '-c', probe_code, str(self.store._state_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        child = None
-        try:
-            self._ready(probe)
-            child = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            self._ready(child)
-            signalled = time.monotonic()
-            probe_out, probe_err = probe.communicate(b'go\n', timeout=STARTUP_WAIT_SECONDS)  # A held lock stays held until the parent's signal.
-            elapsed = time.monotonic() - signalled
-            result = json.loads(probe_out)
-            self.assertTrue(result['ok'], 'state_lock held across raw root call')
-            self.assertLess(elapsed, 2.0)  # A held lock stays held until the parent's signal.
-            if change:
-                change()
-            out, err = child.communicate(b'x', timeout=STARTUP_WAIT_SECONDS)
-            self.assertEqual(child.returncode, 0, err.decode())
-            return out.decode()
-        finally:
-            for process in (child, probe):
-                if process is None:
-                    continue
-                if process.poll() is None:
-                    try:
-                        process.communicate(b'x\n', timeout=STARTUP_WAIT_SECONDS)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.communicate(timeout=STARTUP_WAIT_SECONDS)
-                for stream in (process.stdin, process.stdout, process.stderr):
-                    if stream and not stream.closed:
-                        stream.close()
-
-    def test_bind_hook_stall_points_hold_no_lock(self):
-        for stage in ('initial', 'discover', 'lookup', 'realpath', 'hint'):
-            with self.subTest(stage=stage):
-                self.store.update(lambda n: n.update(bind_observation=None))
-                self._race(stage)
-
-    def _change(self, kind):
-        if kind == 'manual':
-            ok, why = self.rm.bind_from_receipt(self.store, root=str(self.root), receipt_path='lane/r2.md', key_seat=None, source='manual')
-            self.assertTrue(ok, why)
-        elif kind == 'env':
-            self.store.update(lambda n: n.update(root=str(self.base/'another'), binding_source='env'))
-        elif kind == 'observation':
-            with mock.patch.object(self.rm, 'now_stamp', return_value='20261015-000000'):
-                self.store.update(lambda n: self.rm.record_observation(n, reason='unsupported-syntax', receipts=['lane/r2.md'], root=str(self.root), provenance='inferred', call=None))
-        elif kind == 'legacy':
-            self.store.update(lambda n: n['bind_observation'].pop('seq', None))
-
-    def _reset(self):
-        self.store.update(lambda n: n.update(seat='a.planner',root=str(self.root),anchor='lane/r1.md',binding_source='hook',binding_gen=1,bind_observation=None,handled_calls=[]))
-
-    def test_superseded_hint_is_not_emitted(self):
-        for kind in ('manual', 'env', 'observation'):
-            with self.subTest(kind=kind):
-                self._reset()
-                self.assertEqual(self._race('hint', lambda: self._change(kind)), '')
-
-    def test_superseded_attribution_is_not_recorded(self):
-        for kind in ('manual', 'env'):
-            with self.subTest(kind=kind):
-                self._reset()
-                self.assertEqual(self._race('attr', lambda: self._change(kind), call='a'), '')
-                note = self.store.load()
-                self.assertIsNone(note.get('bind_observation'))
-                self.assertIn('["order","a"]', note['handled_calls'])
-
-    def test_observation_without_seq_suppresses_hint(self):
-        self.assertEqual(self._race('hint', lambda: self._change('legacy')), '')
-
-    def test_observation_seq_changes_only_on_replace_or_clear(self):
-        args = dict(reason='unsupported-syntax',receipts=['lane/r1.md'],root=str(self.root),provenance='inferred',call=None)
-        note = self.store.load()
-        initial = note.get('observation_seq', 0)
-        self.assertTrue(self.rm.record_observation(note, **args))
-        self.assertEqual(note['observation_seq'], initial+1)
-        self.assertEqual(note['bind_observation']['seq'], initial+1)
-        self.assertFalse(self.rm.record_observation(note, **args))
-        self.assertEqual(note['observation_seq'], initial+1)
-        args['call']='handled'
-        note['handled_calls']=['handled']
-        self.assertFalse(self.rm.record_observation(note, **args))
-        self.assertEqual(note['observation_seq'], initial+1)
-        self.rm.clear_observations(note)
-        self.assertEqual(note['observation_seq'], initial+2)
-        self.assertIsNone(note['bind_observation'])
+        self.spawn_api_follower(os.getpid())
+        self.wait_note(lambda n: (n.get("leader") or {}).get("doorbell_armed"))
+        self.assertEqual(self.rm.readiness(self.store)[0], "armed")
 
 
 class FifoCallersTests(FollowProcessMixin, TmpEnv):
@@ -8403,7 +5735,7 @@ with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',sta
 store=m.NoteStore('fifo')
 for token in ('index-missing','index-malformed','index-unreadable','root-stalled'):
     store.update(lambda n:n.update(seat='b.implementer',root=str(root),binding_source='hook',anchor='lane/r1.md',progress={str(root):dict(file='lane/r1.md',position=1)},printed={str(root):['lane/r1.md']},frame={'identity':{'leader':'old'},'sent':2}))
-    before=store.load();binding=m.resolve_binding(before,{},None)
+    before=store.load();binding=m.legacy_drain_binding(before,{},None)
     snap=m.IndexSnapshot(error=token);snap.detail='diagnostic'
     result=m.deliver_once(store,m.ByteSink(),binding,snap,end=time.monotonic()+2,leader_instance='new')
     after=store.load()
@@ -8414,12 +5746,12 @@ for token in ('index-missing','index-malformed','index-unreadable','root-stalled
 
     def test_fifo_index_never_blocks_any_caller(self):
         # Each short-lived command gets an independent external supervisor.
-        for mode in ('status', 'session-start', 'session-end', 'bind-manual', 'bind-hook', 'drain'):
+        for mode in ('status', 'session-start', 'session-end', 'drain'):
             with self.subTest(mode=mode):
                 self.index.unlink(missing_ok=True)
                 os.mkfifo(self.index)
                 self._child(f'''
-store=m.NoteStore('fifo');store.update(lambda n:n.update(identity_cache=None,seat='b.implementer',root=str(root),binding_source='hook',progress={{str(root):dict(file=None,position=0)}},bind_observation=dict(reason='unsupported-syntax',receipts=['lane/r1.md'],root=str(root),root_provenance='command')))
+store=m.NoteStore('fifo');store.update(lambda n:n.update(identity_cache=None,seat='b.implementer',root=str(root),binding_source='hook',progress={{str(root):dict(file=None,position=0)}}))
 (root/'lane'/'r1.md').write_text('relay')
 m.run_relay=lambda *a,**k:({{}},0)
 mode={mode!r};start=time.monotonic()
@@ -8428,10 +5760,6 @@ elif mode=='session-start':
     m.read_payload=lambda:{{}};m.session_start(args())
 elif mode=='session-end':
     m.read_payload=lambda:{{'session_id':'fifo'}};m.session_end(args(host='codex'))
-elif mode=='bind-manual': m.bind(args(manual=True,root=str(root),anchor='lane/r1.md'))
-elif mode=='bind-hook':
-    sys.stdin=io.StringIO(json.dumps(dict(session_id='fifo',cwd=str(root),hook_event_name='PostToolUse',tool_input={{'command':'tools/relay submit d.md --root '+str(root)}},tool_response={{'stdout':json.dumps(dict(path='lane/r1.md',render_state='rendered',duplicate=False))}})))
-    m.bind(args())
 else: m.read_payload=lambda:{{}};m.drain(args())
 t.assertLess(time.monotonic()-start,1.25)
 ''')
@@ -8486,81 +5814,6 @@ t.assertEqual(len(notifications),2)
 
 class PanelFoldTests(TmpEnv):
     """Regression witnesses for the PR #33 panel's six bounded folds."""
-
-    def test_failed_discovery_and_path_check_propagate(self):
-        # A fault at an earlier discovery must not mask the attribution sites.
-        for site in ('manual-discovery', 'manual-path', 'hook-discovery',
-                     'hook-path', 'command-attribution', 'inferred-attribution'):
-            with self.subTest(site=site):
-                write_index(self.index, row(1))
-                (self.root / 'lane/r1.md').write_text('relay')
-                marker = self.base / 'fault-reached'
-                marker.unlink(missing_ok=True)
-                store = self.rm.NoteStore('panel')
-                before = {k: store.load().get(k) for k in ('bind_observation', 'observation_seq', 'reason')}
-                code = f'''
-import importlib.util,sys,json,io
-from pathlib import Path
-spec=importlib.util.spec_from_file_location('panel_monitor',{str(SCRIPT)!r})
-m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
-{INLINE_ROOT_READS_SOURCE}
-site={site!r};root={str(self.root)!r};marker=Path({str(marker)!r})
-def fail(*a,**k):
-    marker.write_text(site)
-    raise RuntimeError('panel escaped fault')
-manual=site.startswith('manual')
-if site.endswith('path'):
-    m.discover_root_like_cli=lambda *a,**k:root
-    m.path_under_root=fail
-else:
-    m.discover_root_like_cli=fail
-command='tools/relay submit d.md --root '+root
-if site.endswith('attribution'):
-    # A named submit in a pipeline is a near miss: no initial discovery.
-    command=('tools/relay submit d.md --root '+root if site=='command-attribution' else 'tools/relay submit d.md')+' | cat'
-payload=dict(session_id='panel',cwd=root,hook_event_name='PostToolUse',tool_input=dict(command=command),tool_response=dict(stdout=json.dumps(dict(path='lane/r1.md',render_state='rendered',duplicate=False))))
-sys.stdin=io.StringIO(json.dumps(payload))
-argv=['bind','--session','panel']+(['--manual','--root',root,'--anchor','lane/r1.md'] if manual else [])
-raise SystemExit(m.main(argv))
-'''
-                result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=10)
-                self.assertTrue(marker.exists(), result.stdout + result.stderr)
-                self.assertEqual(marker.read_text(), site)
-                if site.startswith('manual'):
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn('RuntimeError: panel escaped fault', result.stderr)
-                    self.assertNotIn('refused', result.stderr)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout, '')
-                    self.assertEqual({k: store.load().get(k) for k in before}, before)
-
-    def test_unsearchable_root_bind_names_index_unreadable(self):
-        for form in ('mode', 'file', 'absent-receipt', 'removed-receipt'):
-            with self.subTest(form=form):
-                write_index(self.index, row(1))
-                receipt = self.root / 'lane/r1.md'
-                receipt.write_text('relay')
-                backup = self.root.with_name('saved-root')
-                anchor = 'lane/r1.md'
-                try:
-                    if form == 'mode': self.root.chmod(0)
-                    elif form == 'file':
-                        self.root.rename(backup)
-                        self.root.write_text('not a directory')
-                    elif form == 'absent-receipt': anchor = 'lane/absent.md'
-                    else: receipt.unlink()
-                    result = subprocess.run(inline_script_argv('bind', '--manual', '--session', 'panel', '--root', str(self.root), '--anchor', anchor), capture_output=True, text=True, timeout=10)
-                finally:
-                    if form == 'mode': self.root.chmod(0o700)
-                    elif form == 'file':
-                        self.root.unlink()
-                        backup.rename(self.root)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                token = 'index-unreadable' if form in ('mode', 'file') else 'receipt-mismatch'
-                self.assertEqual(result.stderr, 'relay-monitor: manual bind refused: '+token+'\n')
-                self.assertEqual(result.stdout, '')
-                self.assertIsNone(self.rm.NoteStore('panel').load().get('seat'))
 
     def test_operator_budget_is_per_root(self):
         # Sharing A's budget with B loses B's notification or shortens its wait.
@@ -8676,22 +5929,19 @@ class NewlineCompatibilityTests(TmpEnv):
                 snap = self.rm.read_index(self.index)
                 self.assertEqual((snap.error, snap.detail), ('index-unreadable', detail))
 
-    def test_crlf_and_cr_index_bind_and_deliver(self):
+    def test_crlf_and_cr_index_legacy_stop_delivers_once(self):
         for label, ending in [('CRLF', '\r\n'), ('CR', '\r')]:
             with self.subTest(ending=label):
                 session = 'newline-' + label.lower()
-                # The own receipt anchors binding; a separate addressed row is pending.
+                # Legacy Stop starts at a stored cursor, with a separate addressed row pending.
                 text = HEADER + row(1) + row(2, frm='b.implementer', to='a.planner')
                 self.index.write_bytes(text.replace('\n', ending).encode())
                 (self.root / 'lane/r1.md').write_text('receipt')
-                result = subprocess.run(
-                    [sys.executable, str(SCRIPT), 'bind', '--manual', '--session', session,
-                     '--root', str(self.root), '--anchor', 'lane/r1.md'],
-                    capture_output=True, text=True, timeout=10)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, '', ''))
                 store = self.rm.NoteStore(session)
-                self.assertEqual(store.load()['seat'], 'a.planner')
-                self.assertEqual(store.load()['progress'][str(self.root)]['file'], 'lane/r1.md')
+                store.update(lambda n: n.update(
+                    seat="a.planner", root=str(self.root), anchor="lane/r1.md",
+                    binding_source="manual", progress={str(self.root): dict(file="lane/r1.md", position=1)},
+                ))
                 for scan in range(2):
                     with tempfile.TemporaryFile(mode='w+') as output:
                         with (
@@ -9163,12 +6413,158 @@ def _legacy_index_consumers(source, *, note_keys=True):
     return uses
 
 
+class WindowRecordBindingTests(TmpEnv):
+    NOT_CONNECTED = "not connected — ask for your seat name and key"
+    NO_ANSWER = ("remedy: the engine check did not answer within 1.0 s; "
+                 "run adt engine status to see the service's state")
+
+    def test_no_shell_text_reader_remains(self):
+        forbidden = {"bind", "parse_submit_command", "root_indications", "attribute_root", "rebind_line"}
+        found = {node.name for path in SCRIPT.parent.rglob("*.py")
+                 if "tests" not in path.relative_to(SCRIPT.parent).parts
+                 for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and (node.name in forbidden if path == SCRIPT else node.name in forbidden - {"bind"})}
+        self.assertEqual(found, set())
+        self.assertNotIn("bind", load_script().MODES)
+        hooks = json.loads((SCRIPT.parent / "plugin-hooks.json").read_text())["hooks"]
+        self.assertFalse(any('relay-monitor.py" bind' in hook["command"]
+                             for matcher in hooks["PostToolUse"] for hook in matcher["hooks"]))
+
+    def test_unconnected_window_status_and_notice_ignore_legacy_binding(self):
+        m = load_script()
+        store = m.NoteStore("task6-no-window")
+        store.update(lambda note: note.update(seat="wrong.implementer", root="/legacy"))
+        with (mock.patch.object(m, "check_identity", return_value=("hand-root", {}, None)),
+              mock.patch.object(m, "read_payload", return_value={"source": "startup"}),
+              mock.patch.dict(os.environ, {"ADT_SEAT": "wrong.env", "ADT_RELAY_ROOT": "/legacy"})):
+            text = m.status_line(store, None)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(m.session_start(ns(session=store.session, host="codex", plugin_root=None)), 0)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        for actual in (text, context):
+            self.assertIn(self.NOT_CONNECTED, actual.splitlines())
+            self.assertNotIn("wrong.", actual)
+            self.assertNotIn("root=/legacy", actual)
+
+    def test_status_no_answer_names_watched_service(self):
+        m = load_script()
+        import window_record
+        store = m.NoteStore("task6-bound-window")
+        key = "cx-" + store.session
+        record = window_record.WindowRecord(
+            key, "codex", store.session, "seat-id", "correct.implementer", "project-id",
+            "/unused/key", "service-session", 2, "/pinned/endpoint.ready", True, 1,
+        )
+        window_record.write(record, home=pathlib.Path.home())
+        store.update(lambda note: note.update(host="codex", window=key, seat="wrong.implementer", root="/legacy"))
+        # The v3 check is stand-in here; the record read and status rendering are real.
+        api = m._session_api()
+        with (mock.patch.object(m, "check_identity", return_value=("no-answer", {}, None)),
+              mock.patch.object(api, "read_ready_file", side_effect=api.EndpointUnavailable("not_performed")) as ready):
+            text = m.status_line(store, None)
+        self.assertIn(self.NO_ANSWER, text.splitlines())
+        self.assertIn("seat=correct.implementer", text)
+        self.assertNotIn("wrong.implementer", text)
+        ready.assert_called_once_with(record.ready_path)
+
+
+    def test_connected_status_uses_bounded_discovery_and_closes_client(self):
+        m = self.rm
+        import window_record
+        store = m.NoteStore("task6-connected-status")
+        key = "cx-" + store.session
+        record = window_record.WindowRecord(
+            key, "codex", store.session, "seat-id", "correct.implementer", "project-id",
+            "/unused/key", "service-session", 2, "/pinned/endpoint.ready", True, 1,
+        )
+        window_record.write(record, home=pathlib.Path.home())
+        client = mock.Mock(spec=["close"])
+        api = m._session_api()
+        deadline = time.monotonic() + m.STATUS_BUDGET
+        with (mock.patch.object(m, "check_identity", side_effect=AssertionError("legacy identity check")),
+              mock.patch.object(api, "read_ready_file", return_value=mock.sentinel.ready) as ready,
+              mock.patch.object(api.ApiClient, "open", return_value=client) as open_client):
+            text = m.status_line(store, None, host="codex", end=deadline)
+        self.assertIn("binding=window", text)
+        self.assertIn("daemon=v3", text)
+        self.assertNotIn(self.NOT_CONNECTED, text)
+        ready.assert_called_once_with(record.ready_path)
+        open_client.assert_called_once()
+        self.assertEqual(open_client.call_args.args, (mock.sentinel.ready,))
+        self.assertLessEqual(open_client.call_args.kwargs["deadline"], deadline)
+        client.close.assert_called_once_with()
+
+
+class LandedWindowBindingTests(TmpEnv):
+    def test_cc_relay_never_rings(self):
+        from base64 import b64encode
+        from relay_engine.tests.test_api_service import ApiServiceTests, draft
+
+        # Use the real service fixture's disposable store, socket and credentials.
+        scratch = ApiServiceTests()
+        self.addCleanup(scratch.doCleanups)
+        scratch.setUp()
+        ready, _ = scratch.start()
+        adt = SCRIPT.parents[1] / "adt"
+
+        def connect_as(role, session):
+            key = scratch.keys[role]
+            key_path = scratch.home / f"{role}.key"
+            with os.fdopen(os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
+                file.write(f"adt-seat-key-v1 {key['key_id']} {key['key_secret']}\n")
+            env = dict(os.environ, HOME=str(scratch.home), TMPDIR=str(scratch.home),
+                       ADT_HOST="codex", CODEX_SESSION_ID=session, CODEX_THREAD_ID=session,
+                       ADT_READY_FILE=str(ready))
+            result = subprocess.run([sys.executable, str(adt), "connect", "--key", str(key_path)],
+                                    env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return env
+
+        import window_record
+        session = "task6-cc-control"
+        env = connect_as("implementer", session)
+        sender_session = "task6-cc-sender"
+        connect_as("planner", sender_session)
+        record = window_record.read("cx-" + sender_session, home=scratch.home)
+        self.assertIsNotNone(record)
+        sender = scratch.connect()
+        resumed = sender.call("session.resume", dict(scratch.keys["planner"], session_id=record.session_id))
+        self.assertIn("result", resumed, resumed)
+
+        def submit(counter, to, cc=None):
+            receipt = sender.call("relay.submit", {
+                "draft_base64": b64encode(draft(to=to, cc=cc, subject=f"doorbell {counter}")).decode(),
+                "submission_key": f"task6-delivery-{counter}",
+            })
+            self.assertIn("result", receipt, receipt)
+            return receipt["result"]["relay_id"]
+
+        cc_only = submit(1, "platform.planner", cc="platform.implementer")
+        addressed = submit(2, "platform.implementer")
+        command = [sys.executable, str(SCRIPT), "follow", "--host", "codex", "--session", session]
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as follower:
+            try:
+                self.assertTrue(select.select([follower.stdout], [], [], 10)[0],
+                                "positive control never reached the doorbell")
+                line = follower.stdout.readline().decode()
+                self.assertIn(f"adt read {addressed}", line)
+                self.assertNotIn(cc_only, line)
+                self.assertFalse(select.select([follower.stdout], [], [], 0.2)[0],
+                                 "unexpected extra ring after the addressed relay")
+            finally:
+                if follower.poll() is None:
+                    follower.terminate()
+                actual, errors = follower.communicate(timeout=10)
+            self.assertEqual(follower.returncode, 0, errors)
+            self.assertNotIn(cc_only.encode(), actual)
+
+
 class ApiIndexBoundaryTests(unittest.TestCase):
-    # Task 7's interim inventory. The follower has no allowance.
+    # Joint Tasks 6 and 7 inventory. Stop is moved off INDEX only by Task 8.
     _TASK7_INDEX_CONSUMERS = {
         "default_note": {"progress", "printed"},
-        "receipt_row_lookup": {"read_index"},
-        "bind_from_receipt": {"read_index", "progress", "printed"},
         "drain": {"read_index"},
         "_drain_locked": {"deliver_once"},
         "deliver_once": {"progress", "printed"},
@@ -9201,11 +6597,11 @@ class ApiIndexBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch, mock.patch.dict(os.environ, {"TMPDIR": scratch}):
             monitor = load_script()
             store = monitor.NoteStore("retired-floor")
-            store.path.write_text(json.dumps({"floors": [{"position": 1}], "adopted": True}))
+            store.path.write_text(json.dumps({"floors": [{"position": 1}], "seat": "a.planner"}))
             note = store.update(lambda n: None)
             self.assertNotIn("floors", note)
             self.assertNotIn("floors", json.loads(store.path.read_text()))
-            self.assertTrue(note["adopted"])
+            self.assertEqual(note["seat"], "a.planner")
 
     def test_legacy_replay_mode_is_retired(self):
         monitor = load_script()
