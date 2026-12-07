@@ -1887,7 +1887,6 @@ class StoreWriter:
     def request_project_stop(self, project_id: str, principal: str) -> ProjectStopResult:
         with self._project_request_lock(project_id):
             with self._changed:
-                was = self._project_admission.get(project_id, 'open')
                 self._stop_epochs[project_id] = self._stop_epochs.get(project_id, 0) + 1
                 self._project_admission[project_id] = 'stopping'
                 self._release_intent.pop(project_id, None)
@@ -1904,14 +1903,17 @@ class StoreWriter:
             if outcome.commit:
                 self._post_project_stop(project_id)
                 return 'stopped'
-            row = self._project_stop_row(project_id)
-            if row is None:
+            try:
+                rows = self.read_catalogue(store_layout.open_stops)
+            except Exception:
                 return 'not_known'
-            if row:
+            if any(row.scope == 'project' and row.project_id == project_id for row in rows):
                 self._post_project_stop(project_id)
                 return 'stopped' if outcome.indeterminate else 'already_stopped'
-            with self._lock:
-                self._project_admission[project_id] = was
+            if not any(row.scope == 'store' for row in rows):
+                with self._lock:
+                    self._project_admission[project_id] = (
+                        'starting' if project_id in self._pending_project_start else 'open')
             return 'not_recorded'
 
     def request_project_start(self, project_id: str, principal: str) -> ProjectStartResult:

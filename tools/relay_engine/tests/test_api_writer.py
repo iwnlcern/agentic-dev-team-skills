@@ -2258,6 +2258,9 @@ class ProjectStopTests(ProjectWriterFixture):
         writer._phase_hook = phases.append
         self.assertEqual(stop(P, self.principal), 'stopped')
         self.assertEqual(stop(P, 'different'), 'already_stopped')
+        self.assertEqual(writer._project_admission[P], 'stopping')
+        self.assert_unavailable(lambda: writer.submit(P, self.job(self.success)),
+                                'project_not_served')
         self.flush(writer)
         self.assertEqual(phases.count('project_stop'), 1)
         self.assertEqual(self.stops(writer)[0].stopped_by, self.principal)
@@ -2280,6 +2283,7 @@ class ProjectStopTests(ProjectWriterFixture):
         writer = self.writer(opened=False)
         stop = writer.request_project_stop
         with writer._lock:
+            writer._pending_project_start.add(P)
             writer._project_admission[P] = 'starting'
         with self.fail_record('record_stop'):
             self.assertEqual(stop(P, self.principal), 'not_recorded')
@@ -2328,16 +2332,60 @@ class ProjectStopTests(ProjectWriterFixture):
         self.assertNotIn(P, writer._served)
         self.assertEqual(len(self.stops(writer)), 1)
 
-    def test_not_recorded_restores_stopping(self):
-        writer = self.writer_pair()
+    def service_writer_for_project_stop(self):
+        writer = api_writer.StoreWriter(self.root, runtime_instance_id='project-stop-service')
+        self.addCleanup(writer.close)
+        writer.start(mode='service')
+        started = writer.wait_started()
+        self.assertEqual(started.state, 'serving')
+        self.assertIsNotNone(started.port)
+        self.assertEqual(writer.join_project(P).wait(time.monotonic() + 3).state, 'served')
+        return writer, started.port
+
+    def test_second_stop_after_not_known_reopens(self):
+        writer, port = self.service_writer_for_project_stop()
         stop = writer.request_project_stop
+        for indeterminate in (False, True):
+            with self.subTest(indeterminate=indeterminate):
+                with (mock.patch.object(store_layout, 'record_stop', self.indeterminate),
+                      mock.patch.object(store_layout, 'open_stops',
+                                        side_effect=OSError('unreadable'))):
+                    self.assertEqual(stop(P, self.principal), 'not_known')
+                self.assert_unavailable(lambda: port.submit(P, self.job(self.success)),
+                                        'project_not_served')
+                record = (mock.patch.object(store_layout, 'record_stop', self.indeterminate)
+                          if indeterminate else self.fail_record('record_stop'))
+                with record:
+                    self.assertEqual(stop(P, self.principal), 'not_recorded')
+                self.assertEqual(tuple(self.stops(writer)), ())
+                self.assertTrue(port.submit(P, self.job(self.success)).commit)
+
+    def test_not_recorded_with_open_row_stays_stopping(self):
+        writer, port = self.service_writer_for_project_stop()
+        self.row(None)
+        with self.fail_record('record_stop'):
+            self.assertEqual(writer.request_project_stop(P, self.principal), 'not_recorded')
+        self.assertEqual([(row.scope, row.project_id) for row in self.stops(writer)],
+                         [('store', None)])
+        self.assertEqual(writer._project_admission[P], 'stopping')
+        self.assert_unavailable(lambda: port.submit(P, self.job(self.success)),
+                                'project_not_served')
+
+    def test_not_recorded_after_unknown_stop_with_pending_start(self):
+        writer, port = self.service_writer_for_project_stop()
+        with writer._lock:
+            writer._pending_project_start.add(P)
+            writer._project_admission[P] = 'starting'
         with (mock.patch.object(store_layout, 'record_stop', self.indeterminate),
               mock.patch.object(store_layout, 'open_stops', side_effect=OSError('unreadable'))):
-            self.assertEqual(stop(P, self.principal), 'not_known')
+            self.assertEqual(writer.request_project_stop(P, self.principal), 'not_known')
         with self.fail_record('record_stop'):
-            self.assertEqual(stop(P, self.principal), 'not_recorded')
-        self.assertEqual(writer._project_admission[P], 'stopping')
-        self.assert_unavailable(lambda: writer.submit(P, self.job(self.success)), 'project_not_served')
+            self.assertEqual(writer.request_project_stop(P, self.principal), 'not_recorded')
+        self.assertEqual(tuple(self.stops(writer)), ())
+        self.assertEqual(writer._project_admission[P], 'starting')
+        self.assertIn(P, writer._pending_project_start)
+        self.assert_unavailable(lambda: port.submit(P, self.job(self.success)),
+                                'project_not_served')
 
     def test_indeterminate_recorded_stop_answers_stopped(self):
         writer = self.writer_pair()
