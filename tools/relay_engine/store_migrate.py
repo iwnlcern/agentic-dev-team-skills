@@ -17,7 +17,7 @@ import stat
 import tempfile
 import time
 
-from relay_engine import identity_import, imports, store_backup, store_import, store_layout, store_steps, submit
+from relay_engine import identity_import, imports, store_backup, store_import, store_layout, store_steps, strings, submit
 from relay_engine.store_evidence import _sync_dir, _sync_file
 
 
@@ -103,7 +103,10 @@ def _identity(conn):
 def _bound_turn(turns, data, action=lambda: None):
     def checked(conns):
         if _identity(conns['catalogue']) != data['store_id']:
-            raise JobOrphaned(f"Store changed for migration {data['job_id']}")
+            raise strings.named_refusal(
+                JobOrphaned(f"Store changed for migration {data['job_id']}"),
+                'store-migration-refusal-orphan', job=data['job_id'],
+            )
         return action()
     return turns.run(store_steps.Declared('read', {}), checked)
 
@@ -151,7 +154,10 @@ def _eligible(conn, root, manifest):
             raise store_layout.NameTaken(name, row[0])
         return store_id, None, None
     if row is None or row[1] != 'creating' or row[2] is None:
-        raise ValueError(f'no inert migration reservation for {name!r}')
+        raise strings.named_refusal(
+            ValueError(f'no inert migration reservation for {name!r}'),
+            'store-migration-refusal-no-reservation',
+        )
 
     project_id, _, prior_job = row
     scope = store_layout.project_scope(project_id)
@@ -167,11 +173,17 @@ def _eligible(conn, root, manifest):
         with closing(store_steps.open_journal(_job_path(root, prior_job))) as journal:
             checkpoint = journal.last_checkpoint()
     except sqlite3.OperationalError as error:
-        raise ValueError(f'cannot verify previous migration {prior_job}') from error
+        raise strings.named_refusal(
+            ValueError(f'cannot verify previous migration {prior_job}'),
+            'store-migration-refusal-prior-unreadable', job=prior_job,
+        ) from error
     if checkpoint is None or (
             checkpoint[0] not in ('undo', 'cancel')
             and checkpoint[1].get('store_id') in (None, store_id)):
-        raise ValueError(f'prior migration {prior_job} is still in progress or unverifiable')
+        raise strings.named_refusal(
+            ValueError(f'prior migration {prior_job} is still in progress or unverifiable'),
+            'store-migration-refusal-prior-open', job=prior_job,
+        )
     return store_id, project_id, prior_job
 
 
@@ -187,9 +199,15 @@ def _descriptor(name, flags, *, parent=None, display=None):
             except FileNotFoundError:
                 info = None
             if error.errno == errno.ELOOP or (info is not None and stat.S_ISLNK(info.st_mode)):
-                raise LegacySourceLink(f'legacy source link: {display}') from error
+                raise strings.named_refusal(
+                    LegacySourceLink(f'legacy source link: {display}'),
+                    'store-migration-refusal-source-link', path=display,
+                ) from error
         if error.errno in (errno.ENOENT, errno.ENOTDIR):
-            raise NotQuiet(f'legacy source moved: {display}') from error
+            raise strings.named_refusal(
+                NotQuiet(f'legacy source moved: {display}'),
+                'store-migration-refusal-source-moved', path=display,
+            ) from error
         raise
     try:
         yield fd
@@ -220,9 +238,15 @@ def _entry(parent, name, display):
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError as error:
-        raise NotQuiet(f'legacy source moved: {display}') from error
+        raise strings.named_refusal(
+            NotQuiet(f'legacy source moved: {display}'),
+            'store-migration-refusal-source-moved', path=display,
+        ) from error
     if stat.S_ISLNK(info.st_mode):
-        raise LegacySourceLink(f'legacy source link: {display}')
+        raise strings.named_refusal(
+            LegacySourceLink(f'legacy source link: {display}'),
+            'store-migration-refusal-source-link', path=display,
+        )
     return info
 
 
@@ -234,7 +258,10 @@ def _match_entry(parent, name, display, previous, *, content=True):
     current = _entry(parent, name, display)
     unchanged = _signature(current) == _signature(previous) if content else os.path.samestat(current, previous)
     if not unchanged:
-        raise NotQuiet(f'legacy source moved: {display}')
+        raise strings.named_refusal(
+            NotQuiet(f'legacy source moved: {display}'),
+            'store-migration-refusal-source-moved', path=display,
+        )
 
 
 def _read_file(parent, name, display, previous, output=None, *, observe_mtime=None):
@@ -243,14 +270,20 @@ def _read_file(parent, name, display, previous, output=None, *, observe_mtime=No
     with _descriptor(name, _READ, parent=parent, display=display) as fd:
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode) or _signature(opened) != _signature(previous):
-            raise NotQuiet(f'legacy source moved: {display}')
+            raise strings.named_refusal(
+                NotQuiet(f'legacy source moved: {display}'),
+                'store-migration-refusal-source-moved', path=display,
+            )
         while chunk := os.read(fd, _CHUNK_SIZE):
             digest.update(chunk)
             size += len(chunk)
             if output is not None:
                 output.write(chunk)
         if size != opened.st_size or _signature(os.fstat(fd)) != _signature(opened):
-            raise NotQuiet(f'legacy source moved: {display}')
+            raise strings.named_refusal(
+                NotQuiet(f'legacy source moved: {display}'),
+                'store-migration-refusal-source-moved', path=display,
+            )
         _match_entry(parent, name, display, opened)
         if observe_mtime is not None:
             observe_mtime(opened.st_mtime_ns)
@@ -278,7 +311,10 @@ def _legacy_meta(path):
             if marker is not None:
                 digest = _read_file(engine, daemon.name, daemon, marker)['sha256']
                 if digest == _MOVED_MARKER_SHA256:
-                    raise ValueError(f'legacy root already carries the moved-layout marker: {path}')
+                    raise strings.named_refusal(
+                        ValueError(f'legacy root already carries the moved-layout marker: {path}'),
+                        'store-migration-refusal-already-moved', path=path,
+                    )
             for relative in _LEDGER_FILES:
                 f = path / relative
                 try:
@@ -294,7 +330,10 @@ def _legacy_meta(path):
             with closing(conn.execute("SELECT key,value FROM meta WHERE key IN ('root_uuid','run_id')")) as rows:
                 meta = dict(rows)
     if set(meta) != {'root_uuid', 'run_id'} or not meta['run_id']:
-        raise ValueError(f'missing legacy migration identity: {path}')
+        raise strings.named_refusal(
+            ValueError(f'missing legacy migration identity: {path}'),
+            'store-migration-refusal-source-no-id', path=path,
+        )
     store_layout._canonical_id(meta['root_uuid'])
     return {'path': str(path), **meta}
 
@@ -302,18 +341,30 @@ def _legacy_meta(path):
 def start(root, turns: store_steps.TurnRunner, manifest: MigrationManifest, now_ms: int) -> str:
     """Record the selected roots and the current Store's identity."""
     if manifest.mode not in ('new-project', 'takeover'):
-        raise ValueError(f'unknown migration mode: {manifest.mode!r}')
+        raise strings.named_refusal(
+            ValueError(f'unknown migration mode: {manifest.mode!r}'),
+            'store-migration-refusal-mode',
+        )
     name = manifest.project_name
     if not isinstance(name, str) or not name.strip() or not name.isprintable():
-        raise ValueError('migration needs a nonempty project name')
+        raise strings.named_refusal(
+            ValueError('migration needs a nonempty project name'),
+            'store-migration-refusal-project-name',
+        )
     paths = tuple(Path(path).absolute() for path in manifest.roots)
     if not paths or len(set(paths)) != len(paths) or any('..' in path.parts for path in paths):
-        raise ValueError('migration needs unique lexical legacy roots')
+        raise strings.named_refusal(
+            ValueError('migration needs unique lexical legacy roots'),
+            'store-migration-refusal-root-unique',
+        )
     # Migration owns only its Store's job directories; a source cannot overlap
     # the directory where we will create or publish one of those jobs.
     jobs = store_layout.resolve_root(root) / 'migrations'
     if any(jobs.is_relative_to(path) or path.is_relative_to(jobs) for path in paths):
-        raise ValueError('legacy root overlaps the migration job area')
+        raise strings.named_refusal(
+            ValueError('legacy root overlaps the migration job area'),
+            'store-migration-refusal-root-overlap',
+        )
 
     def check(conns):
         return _eligible(conns['catalogue'], root, manifest)
@@ -323,7 +374,10 @@ def start(root, turns: store_steps.TurnRunner, manifest: MigrationManifest, now_
     store_id, project_id, prior_job = eligibility
     sources = [_legacy_meta(path) for path in paths]
     if len({source['root_uuid'] for source in sources}) != len(sources):
-        raise ValueError('duplicate legacy root identity')
+        raise strings.named_refusal(
+            ValueError('duplicate legacy root identity'),
+            'store-migration-refusal-root-alias',
+        )
     job_id = submit.new_uuid7(now_ms)
     data = {
         'job_id': job_id,
@@ -354,18 +408,30 @@ def _walk(fd, root, relative, records, observe, *, directories=None):
         entry = _entry(fd, name, path)
         if stat.S_ISDIR(entry.st_mode):
             if directories is not None and rel.as_posix() not in directories:
-                raise ValueError(f'unexpected copied directory: {path}')
+                raise strings.named_refusal(
+                    ValueError(f'unexpected copied directory: {path}'),
+                    'store-migration-refusal-copy-unexpected-directory', path=path,
+                )
             with _descriptor(name, _DIRECTORY, parent=fd, display=path) as child:
                 if _signature(os.fstat(child)) != _signature(entry):
-                    raise NotQuiet(f'legacy source moved: {path}')
+                    raise strings.named_refusal(
+                        NotQuiet(f'legacy source moved: {path}'),
+                        'store-migration-refusal-source-moved', path=path,
+                    )
                 _walk(child, root, rel, records, observe, directories=directories)
                 _match_entry(fd, name, path, entry)
         elif stat.S_ISREG(entry.st_mode):
             records[rel.as_posix()] = observe(rel, fd, name, path, entry)
         else:
-            raise NotQuiet(f'unsupported legacy source entry: {path}')
+            raise strings.named_refusal(
+                NotQuiet(f'unsupported legacy source entry: {path}'),
+                'store-migration-refusal-source-unsupported', path=path,
+            )
     if _signature(os.fstat(fd)) != _signature(before):
-        raise NotQuiet(f'legacy directory moved: {root / relative}')
+        raise strings.named_refusal(
+            NotQuiet(f'legacy directory moved: {root / relative}'),
+            'store-migration-refusal-source-directory-moved', path=root / relative,
+        )
 
 
 def _fingerprint(root, mtimes, *, rendered=None, selected=()):
@@ -388,14 +454,20 @@ def _fingerprint(root, mtimes, *, rendered=None, selected=()):
     with _legacy_dir(root) as fd:
         _walk(fd, root, Path(), records, observe)
     if _LEDGER not in records:
-        raise NotQuiet(f'legacy source moved: {root / _LEDGER}')
+        raise strings.named_refusal(
+            NotQuiet(f'legacy source moved: {root / _LEDGER}'),
+            'store-migration-refusal-source-moved', path=root / _LEDGER,
+        )
     return records
 
 
 def _match_fingerprint(root, expected, actual):
     for name in sorted(expected.keys() | actual.keys()):
         if expected.get(name) != actual.get(name):
-            raise NotQuiet(f'legacy source moved: {root / name}')
+            raise strings.named_refusal(
+                NotQuiet(f'legacy source moved: {root / name}'),
+                'store-migration-refusal-source-moved', path=root / name,
+            )
 
 
 def quiet(root, turns: store_steps.TurnRunner, job_id: str,
@@ -410,7 +482,10 @@ def quiet(root, turns: store_steps.TurnRunner, job_id: str,
             def sample():
                 for path in paths:
                     if status_reader(path) is not False:
-                        raise NotQuiet(f'legacy daemon not confirmed down: {path}')
+                        raise strings.named_refusal(
+                            NotQuiet(f'legacy daemon not confirmed down: {path}'),
+                            'store-migration-refusal-legacy-running', path=path,
+                        )
                 times = [{} for _ in paths]
                 fingerprints = [_fingerprint(path, mtimes) for path, mtimes in zip(paths, times, strict=True)]
                 return fingerprints, times
@@ -426,7 +501,10 @@ def quiet(root, turns: store_steps.TurnRunner, job_id: str,
                           'fingerprint_mtimes': [first_times, second_times]},
             ))
         elif phase not in ('quiet', 'copy'):
-            raise ValueError(f'migration {job_id} cannot enter quiet from {phase}')
+            raise strings.named_refusal(
+                ValueError(f'migration {job_id} cannot enter quiet from {phase}'),
+                'store-migration-refusal-quiet-phase', job=job_id, phase=phase,
+            )
         return QuietResult(job_id)
 
 
@@ -448,10 +526,16 @@ def _copy_ledger(path, dest, expected):
             file = path / relative
             with _private_file(dest / file.name) as output:
                 if _read_at(parent, file, output) != expected[relative]:
-                    raise NotQuiet(f'legacy source moved: {file}')
+                    raise strings.named_refusal(
+                        NotQuiet(f'legacy source moved: {file}'),
+                        'store-migration-refusal-source-moved', path=file,
+                    )
                 _sync_file(output)
         if _signature(os.fstat(parent)) != _signature(before):
-            raise NotQuiet(f'legacy directory moved: {engine}')
+            raise strings.named_refusal(
+                NotQuiet(f'legacy directory moved: {engine}'),
+                'store-migration-refusal-source-directory-moved', path=engine,
+            )
 
 
 def _verified_ledger(parent, folder, item, expected):
@@ -463,10 +547,16 @@ def _verified_ledger(parent, folder, item, expected):
             path = folder / Path(relative).name
             with _private_file(duplicate / path.name) as output:
                 if _read_at(parent, path, output) != expected[relative]:
-                    raise ValueError(f'copied bytes failed verification: {path}')
+                    raise strings.named_refusal(
+                        ValueError(f'copied bytes failed verification: {path}'),
+                        'store-migration-refusal-copy-bytes', path=path,
+                    )
         ledger = store_import._read_ledger(duplicate)
     if any(ledger[0][key] != item[key] for key in ('root_uuid', 'run_id')):
-        raise ValueError(f'copied ledger identity differs from fixed job input: {folder / "ledger.db"}')
+        raise strings.named_refusal(
+            ValueError(f'copied ledger identity differs from fixed job input: {folder / "ledger.db"}'),
+            'store-migration-refusal-copy-ledger-id', path=folder / "ledger.db",
+        )
     return ledger
 
 
@@ -485,14 +575,20 @@ def _quiet_evidence(data, index):
     if (not isinstance(records, dict) or _LEDGER not in records
             or not isinstance(before, dict) or not isinstance(after, dict)
             or before.keys() != records.keys() or after.keys() != records.keys()):
-        raise ValueError('quiet file and mtime records differ')
+        raise strings.named_refusal(
+            ValueError('quiet file and mtime records differ'),
+            'store-migration-refusal-quiet-records',
+        )
     for name, record in records.items():
         if (not _canonical_path(name) or not isinstance(record, dict)
                 or record.keys() != {'size', 'sha256'} or type(record['size']) is not int
                 or record['size'] < 0 or not isinstance(record['sha256'], str)
                 or _DIGEST.fullmatch(record['sha256']) is None
                 or type(before[name]) is not int or type(after[name]) is not int):
-            raise ValueError(f'invalid quiet file or mtime record: {name}')
+            raise strings.named_refusal(
+                ValueError(f'invalid quiet file or mtime record: {name}'),
+                'store-migration-refusal-quiet-record-invalid', path=name,
+            )
     return records, before, after
 
 
@@ -503,7 +599,10 @@ def _render_receipt(item, ledger, expected, before, after, root):
     for row in ledger[1]:
         seq, literal = row['seq'], row['rendered_path']
         if type(seq) is not int or (previous_seq is not None and seq <= previous_seq):
-            raise ValueError('invalid or duplicate copied ledger sequence')
+            raise strings.named_refusal(
+                ValueError('invalid or duplicate copied ledger sequence'),
+                'store-migration-refusal-copy-ledger-sequence',
+            )
         previous_seq = seq
         if not _canonical_path(literal) or literal in _LEDGER_FILES:
             reason = 'unsafe rendered path in ledger'
@@ -511,7 +610,10 @@ def _render_receipt(item, ledger, expected, before, after, root):
             reason = 'rendered path missing from source manifest'
         else:
             if before[literal] != after[literal]:
-                raise NotQuiet(f'legacy source mtime changed: {root / literal}')
+                raise strings.named_refusal(
+                    NotQuiet(f'legacy source mtime changed: {root / literal}'),
+                    'store-migration-refusal-source-time', path=root / literal,
+                )
             selected[literal] = {**expected[literal], 'mtime_ns': after[literal]}
             continue
         defects[seq] = {**identity, 'seq': seq, 'path': literal, 'reason': reason}
@@ -544,7 +646,10 @@ def _copy_root(path, dest, item, records, before, after):
     _match_fingerprint(path, records, actual)
     for name in selected:
         if captured_times[name] != after[name]:
-            raise NotQuiet(f'legacy source mtime changed: {path / name}')
+            raise strings.named_refusal(
+                NotQuiet(f'legacy source mtime changed: {path / name}'),
+                'store-migration-refusal-source-time', path=path / name,
+            )
     for name in reversed(directories):
         _sync_dir(rendered / name)
     _write_metadata(dest / _COPY_MANIFEST, _canonical_bytes(actual))
@@ -562,7 +667,10 @@ def copy(root, turns: store_steps.TurnRunner, job_id: str) -> None:
         if phase == 'copy':
             return
         if phase != 'quiet':
-            raise ValueError(f'migration {job_id} has no quiet checkpoint')
+            raise strings.named_refusal(
+                ValueError(f'migration {job_id} has no quiet checkpoint'),
+                'store-migration-refusal-quiet-missing', job=job_id,
+            )
         published = job / 'source'
         with tempfile.TemporaryDirectory(prefix='.source-', dir=job) as staging:
             candidate = Path(staging) / 'source'
@@ -597,18 +705,27 @@ def _read_rendered(root, selected):
     def observe(relative, parent, name, path, entry):
         key = relative.as_posix()
         if key not in selected:
-            raise ValueError(f'unexpected copied render: {path}')
+            raise strings.named_refusal(
+                ValueError(f'unexpected copied render: {path}'),
+                'store-migration-refusal-copy-extra-render', path=path,
+            )
         with io.BytesIO() as output:
             record = _read_file(parent, name, path, entry, output)
             payloads[key] = output.getvalue()
         if any(selected[key][field] != value for field, value in record.items()):
-            raise ValueError(f'copied render bytes failed verification: {path}')
+            raise strings.named_refusal(
+                ValueError(f'copied render bytes failed verification: {path}'),
+                'store-migration-refusal-copy-render-bytes', path=path,
+            )
         return record
 
     with _legacy_dir(root) as parent:
         _walk(parent, root, Path(), {}, observe, directories=_render_dirs(selected))
     if missing := selected.keys() - payloads.keys():
-        raise ValueError(f'missing copied render: {root / min(missing)}')
+        raise strings.named_refusal(
+            ValueError(f'missing copied render: {root / min(missing)}'),
+            'store-migration-refusal-copy-missing-render', path=root / min(missing),
+        )
     return payloads
 
 
@@ -620,20 +737,35 @@ def _read_copy_root(folder, data, index):
         names = {Path(name).name for name in _LEDGER_FILES if name in records}
         names.update((_RENDERED, _RECEIPT, _COPY_MANIFEST))
         if extras := set(os.listdir(parent)) ^ names:
-            raise ValueError(f'missing or unexpected committed copy inputs: {sorted(extras)}')
+            raise strings.named_refusal(
+                ValueError(f'missing or unexpected committed copy inputs: {sorted(extras)}'),
+                'store-migration-refusal-copy-members', count=len(extras),
+            )
         _, manifest_bytes = _contents(parent, folder / _COPY_MANIFEST)
         if manifest_bytes != _canonical_bytes(records):
-            raise ValueError(f'copy manifest differs from checkpoint: {folder / _COPY_MANIFEST}')
+            raise strings.named_refusal(
+                ValueError(f'copy manifest differs from checkpoint: {folder / _COPY_MANIFEST}'),
+                'store-migration-refusal-copy-manifest', path=folder / _COPY_MANIFEST,
+            )
         receipt_record, receipt_bytes = _contents(parent, folder / _RECEIPT)
         if receipt_record['sha256'] != data['rendered_receipts'][index]:
-            raise ValueError(f'copy receipt digest differs from checkpoint: {folder / _RECEIPT}')
+            raise strings.named_refusal(
+                ValueError(f'copy receipt digest differs from checkpoint: {folder / _RECEIPT}'),
+                'store-migration-refusal-copy-receipt', path=folder / _RECEIPT,
+            )
         ledger = _verified_ledger(parent, folder, item, records)
         receipt, selected, defects = _render_receipt(item, ledger, records, before, after, folder)
         if receipt_bytes != _canonical_bytes(receipt):
-            raise ValueError(f'copy receipt contradicts verified ledger or quiet evidence: {folder / _RECEIPT}')
+            raise strings.named_refusal(
+                ValueError(f'copy receipt contradicts verified ledger or quiet evidence: {folder / _RECEIPT}'),
+                'store-migration-refusal-copy-receipt-evidence', path=folder / _RECEIPT,
+            )
         payloads = _read_rendered(folder / _RENDERED, selected)
         if _signature(os.fstat(parent)) != _signature(snapshot):
-            raise ValueError(f'committed copy directory changed during verification: {folder}')
+            raise strings.named_refusal(
+                ValueError(f'committed copy directory changed during verification: {folder}'),
+                'store-migration-refusal-copy-directory-changed', path=folder,
+            )
 
     def rendered(row):
         if defect := defects.get(row['seq']):
@@ -674,10 +806,16 @@ def _read_committed_sources(job, phase, data, job_id, *, prepared_ok=False):
             not isinstance(records, list) or len(records) != count for records in
             (data['fingerprints'], first, second, data['rendered_receipts'])
         )):
-            raise ValueError('source root, fingerprint and receipt counts differ')
+            raise strings.named_refusal(
+                ValueError('source root, fingerprint and receipt counts differ'),
+                'store-migration-refusal-source-counts',
+            )
         with _legacy_dir(job / 'source') as parent:
             if set(os.listdir(parent)) != {str(index) for index in range(count)}:
-                raise ValueError('committed source root roster differs')
+                raise strings.named_refusal(
+                    ValueError('committed source root roster differs'),
+                    'store-migration-refusal-source-list',
+                )
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise CopiedSourceError(invalid, job_id, 0, _RECEIPT, str(exc)) from exc
     sources = []
@@ -751,15 +889,24 @@ def _discard_staging(staging):
 def _prepared_receipt(staging, ledger):
     with _legacy_dir(staging) as parent:
         if set(os.listdir(parent)) != {ledger.name}:
-            raise ValueError('prepared import staging contains unexpected files')
+            raise strings.named_refusal(
+                ValueError('prepared import staging contains unexpected files'),
+                'store-migration-refusal-import-extra-files',
+            )
         with _descriptor(ledger.name, _READ, parent=parent, display=ledger) as file_fd:
             info = os.fstat(file_fd)
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError('prepared import ledger is not a regular file')
+                raise strings.named_refusal(
+                    ValueError('prepared import ledger is not a regular file'),
+                    'store-migration-refusal-import-ledger-type',
+                )
             with os.fdopen(file_fd, 'rb', closefd=False) as file:
                 digest = hashlib.file_digest(file, 'sha256').hexdigest()
             if _signature(os.fstat(file_fd)) != _signature(info):
-                raise ValueError('prepared import ledger changed during verification')
+                raise strings.named_refusal(
+                    ValueError('prepared import ledger changed during verification'),
+                    'store-migration-refusal-import-ledger-changed',
+                )
         return {'size': info.st_size, 'sha256': digest}
 
 
@@ -779,13 +926,19 @@ def _import_staging(job, journal, turns, phase, data, sources):
     attempt = data.get('import_attempt')
     if attempt is None:
         if phase in ('import', 'check'):
-            raise ValueError('prepared import checkpoint has no fixed attempt inputs')
+            raise strings.named_refusal(
+                ValueError('prepared import checkpoint has no fixed attempt inputs'),
+                'store-migration-refusal-import-inputs-missing',
+            )
         decisions = json.loads(_canonical_bytes(data.get('decisions', {})))
         attempt = {**fixed, 'decisions': decisions}
         data = {**data, 'import_attempt': attempt}
         _bound_turn(turns, data, lambda: journal.checkpoint('copy', data))
     elif attempt != {**fixed, 'decisions': attempt['decisions']}:
-        raise ValueError('fixed import attempt inputs differ from the job checkpoint')
+        raise strings.named_refusal(
+            ValueError('fixed import attempt inputs differ from the job checkpoint'),
+            'store-migration-refusal-import-inputs-changed',
+        )
 
     planned = store_import.plan_relays(sources)
     identities = store_import.plan_identities(sources, attempt['decisions'])
@@ -797,7 +950,10 @@ def _import_staging(job, journal, turns, phase, data, sources):
 
     if phase in ('import', 'check'):
         if _prepared_receipt(staging, ledger) != data.get('prepared'):
-            raise ValueError('prepared import ledger differs from the import checkpoint')
+            raise strings.named_refusal(
+                ValueError('prepared import ledger differs from the import checkpoint'),
+                'store-migration-refusal-import-digest',
+            )
         return report(planned)
 
     _discard_staging(staging)
@@ -871,7 +1027,10 @@ def decide(root, turns: store_steps.TurnRunner, job_id: str,
             try:
                 actual = _fingerprint(path, {})
             except LegacySourceLink as error:
-                raise NotQuiet(str(error)) from error
+                raise strings.named_refusal(
+                    NotQuiet(str(error)),
+                    'store-migration-refusal-source-files-check',
+                ) from error
             _match_fingerprint(path, expected, actual)
 
         choices = json.loads(_canonical_bytes(dict(decisions)))
@@ -905,7 +1064,10 @@ def _cutover_log(journal, step, target=None):
     if target is not None:
         found = [entry for entry in found if target(entry[0].target)]
     if len(found) > 1:
-        raise ValueError(f'duplicate cutover journal step: {step}')
+        raise strings.named_refusal(
+            ValueError(f'duplicate cutover journal step: {step}'),
+            'store-migration-refusal-cutover-duplicate',
+        )
     return found[0] if found else (None, False)
 
 
@@ -949,9 +1111,15 @@ def _preflight_marker_sources(roots):
                     except FileNotFoundError:
                         continue
                     if not stat.S_ISDIR(info.st_mode):
-                        raise NotQuiet(f'marker source entry is not a directory: {engine / name}')
+                        raise strings.named_refusal(
+                            NotQuiet(f'marker source entry is not a directory: {engine / name}'),
+                            'store-migration-refusal-marker-entry-type', path=engine / name,
+                        )
         except LegacySourceLink as error:
-            raise NotQuiet(str(error)) from error
+            raise strings.named_refusal(
+                NotQuiet(str(error)),
+                'store-migration-refusal-marker-source-check',
+            ) from error
 
 
 def _cutover_marker(data, job, journal, index, item, expected):
@@ -967,7 +1135,10 @@ def _cutover_marker(data, job, journal, index, item, expected):
         try:
             _match_fingerprint(path, expected, _fingerprint(path, {}))
         except LegacySourceLink as error:
-            raise NotQuiet(str(error)) from error
+            raise strings.named_refusal(
+                NotQuiet(str(error)),
+                'store-migration-refusal-marker-copy-check',
+            ) from error
         original = job / 'originals' / str(index)
         if os.path.lexists(original):
             inventory, _ = store_steps._marker_preimage(original)
@@ -1008,9 +1179,15 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
 
         def check(conn, *, require_hold=False):
             if _identity(conn) != data['store_id']:
-                raise JobOrphaned(f'Store changed for migration {job_id}')
+                raise strings.named_refusal(
+                    JobOrphaned(f'Store changed for migration {job_id}'),
+                    'store-migration-refusal-orphan', job=job_id,
+                )
             if require_hold and _cutover_holders(conn, scopes) != held:
-                raise HoldMissing(f'cutover holds missing for migration {job_id}')
+                raise strings.named_refusal(
+                    HoldMissing(f'cutover holds missing for migration {job_id}'),
+                    'store-migration-refusal-cutover-holds', job=job_id,
+                )
 
         def turn(access, action, *, require_hold=True):
             def body(conns):
@@ -1057,7 +1234,10 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
         if phase == 'cutover':
             return
         if phase != 'check':
-            raise ValueError(f'cutover requires a validated check checkpoint, not {phase}')
+            raise strings.named_refusal(
+                ValueError(f'cutover requires a validated check checkpoint, not {phase}'),
+                'store-migration-refusal-cutover-phase', phase=phase,
+            )
 
         refused, refusal_done = _cutover_log(journal, 'cutover-refuse')
         if refused is not None:
@@ -1225,7 +1405,10 @@ def undo(root, turns: store_steps.TurnRunner, job_id: str, *,
         if _cancel_intent_exists(journal, 'cancel-route'):
             raise CancelRefused('cancel-in-progress', job=job_id)
         if phase not in ('cutover', 'undo'):
-            raise ValueError(f'undo requires a completed cutover, not {phase}')
+            raise strings.named_refusal(
+                ValueError(f'undo requires a completed cutover, not {phase}'),
+                'store-migration-refusal-undo-phase', phase=phase,
+            )
         project, name = data['project_id'], data['project_name']
         paths = tuple(Path(item['path']) for item in data['roots'])
         result = UndoResult(job_id, project, paths)
@@ -1245,7 +1428,10 @@ def undo(root, turns: store_steps.TurnRunner, job_id: str, *,
         def checked_cat(conns):
             cat = conns['catalogue']
             if _identity(cat) != data['store_id']:
-                raise JobOrphaned(f'Store changed for migration {job_id}')
+                raise strings.named_refusal(
+                    JobOrphaned(f'Store changed for migration {job_id}'),
+                    'store-migration-refusal-orphan', job=job_id,
+                )
             return cat
 
         def observe(cat):
@@ -1310,7 +1496,10 @@ def undo(root, turns: store_steps.TurnRunner, job_id: str, *,
         prepare, prepared_done = _cutover_log(journal, 'undo-prepare')
         if prepare is not None and (prepare.target, prepare.before, prepare.after) != (
                 str(ledger), None, 'prepared'):
-            raise ValueError('undo prepare journal does not match the ledger')
+            raise strings.named_refusal(
+                ValueError('undo prepare journal does not match the ledger'),
+                'store-migration-refusal-undo-ledger',
+            )
         if not prepared_done:
             def prepare_ledger(_cat):
                 nonlocal prepare
@@ -1354,7 +1543,10 @@ def undo(root, turns: store_steps.TurnRunner, job_id: str, *,
                 if release is None:
                     release = _cutover_intent(journal, 'undo-release', job_id, after, released_state)
                 if store_layout.release_holds(cat, job_id) != len(held):
-                    raise HoldMissing(f'undo holds missing for migration {job_id}')
+                    raise strings.named_refusal(
+                        HoldMissing(f'undo holds missing for migration {job_id}'),
+                        'store-migration-refusal-undo-holds', job=job_id,
+                    )
             step('written', release_holds, require_hold=False)
             journal.receipt(release.id, release.after)
         observed = step('read', observe, require_hold=False)
@@ -1378,7 +1570,10 @@ def _undo_root(data, job, journal, index, item, expected):
     try:
         _match_fingerprint(path, expected, _fingerprint(path, {}))
     except LegacySourceLink as error:
-        raise NotQuiet(str(error)) from error
+        raise strings.named_refusal(
+            NotQuiet(str(error)),
+            'store-migration-refusal-legacy-check',
+        ) from error
 
 
 @dataclass(frozen=True)
@@ -1519,7 +1714,10 @@ def _cancel_dir(path, *, create=False):
             yield from descend(child, rest)
             current = os.stat(name, dir_fd=parent, follow_symlinks=False)
             if not os.path.samestat(current, os.fstat(child)):
-                raise ValueError('directory changed during observation')
+                raise strings.named_refusal(
+                    ValueError('directory changed during observation'),
+                    'store-migration-refusal-directory-changed', path=path,
+                )
         finally:
             os.close(child)
 
@@ -1670,7 +1868,10 @@ def _cancel_exterior(path, slots, expected):
             elif stat.S_ISREG(info.st_mode):
                 actual[name] = observe(relative, folder, name, display, info)
             else:
-                raise NotQuiet(f'unsupported legacy source entry: {display}')
+                raise strings.named_refusal(
+                    NotQuiet(f'unsupported legacy source entry: {display}'),
+                    'store-migration-refusal-source-unsupported', path=display,
+                )
     _match_fingerprint(path, {key: value for key, value in expected.items()
                               if Path(key).parts[0] not in slots}, actual)
 
@@ -1701,10 +1902,16 @@ def _cancel_root(journal, data, job, index, item, *, check_only):
                         actual = observed.get(slot)
                         if actual is None or recorded is None:
                             if actual != recorded:
-                                raise NotQuiet(f'presence changed: {path / name}')
+                                raise strings.named_refusal(
+                                    NotQuiet(f'presence changed: {path / name}'),
+                                    'store-migration-refusal-marker-entry-presence', path=path / name,
+                                )
                             continue
                         if actual.get('identity') != recorded['identity']:
-                            raise NotQuiet(f'identity changed: {path / name}')
+                            raise strings.named_refusal(
+                                NotQuiet(f'identity changed: {path / name}'),
+                                'store-migration-refusal-marker-entry-id', path=path / name,
+                            )
                         files = actual.get('inventory')
                         kind = recorded['kind']
                         if files is not None and not store_steps._marker_match_inventory(
@@ -1716,8 +1923,14 @@ def _cancel_root(journal, data, job, index, item, *, check_only):
                             right = {row['path']: row for row in files}
                             which = next((part for part in sorted(left.keys() | right.keys())
                                           if left.get(part) != right.get(part)), '.')
-                            raise NotQuiet(f'contents or mode changed: {path / name / which}')
-                    raise NotQuiet(f'marker observation changed: {path}')
+                            raise strings.named_refusal(
+                                NotQuiet(f'contents or mode changed: {path / name / which}'),
+                                'store-migration-refusal-marker-entry-bytes', path=path / name / which,
+                            )
+                    raise strings.named_refusal(
+                        NotQuiet(f'marker observation changed: {path}'),
+                        'store-migration-refusal-marker-observation', path=path,
+                    )
             _cancel_exterior(path, seen.target['slots'].values(), data['fingerprints'][index])
             return
         if progress.phase == 'forward':
@@ -1770,7 +1983,10 @@ def _cancel_admit_route(journal, state, data, scopes, current):
     if owned not in (None, creating, active, inherited):
         raise CancelRefused('unsafe-state', job=job)
     if current['holds'] != scopes and not (owned == active and not current['holds'] and state == 'C'):
-        raise HoldMissing(f'cancel holds missing for migration {job}')
+        raise strings.named_refusal(
+            HoldMissing(f'cancel holds missing for migration {job}'),
+            'store-migration-refusal-cancel-holds', job=job,
+        )
     return {'route': creating if owned == active else owned, 'holds': scopes}
 
 
@@ -1785,7 +2001,10 @@ def _cancel_preflight(root, job, job_id, journal):
     store_backup._ordinary_file(path, root)
     with closing(store_backup._offline_read(path)) as cat:
         if _identity(cat) != data['store_id']:
-            raise JobOrphaned(f'Store changed for migration {job_id}')
+            raise strings.named_refusal(
+                JobOrphaned(f'Store changed for migration {job_id}'),
+                'store-migration-refusal-orphan', job=job_id,
+            )
         state = _cancel_classify(journal, phase, data, cat)
         route = _cutover_route(cat, name)
         seen = _cutover_holders(cat, scopes)
@@ -1843,7 +2062,10 @@ def cancel(root, turns: store_steps.TurnRunner, job_id: str, *,
         def checked(conns):
             cat = conns['catalogue']
             if _identity(cat) != data['store_id']:
-                raise JobOrphaned(f'Store changed for migration {job_id}')
+                raise strings.named_refusal(
+                    JobOrphaned(f'Store changed for migration {job_id}'),
+                    'store-migration-refusal-orphan', job=job_id,
+                )
             return cat
 
         def observation(cat):
@@ -1925,7 +2147,10 @@ def cancel(root, turns: store_steps.TurnRunner, job_id: str, *,
             if released is None:
                 released = _cutover_intent(journal, 'cancel-release', job_id, after, final)
             if store_layout.release_holds(cat, job_id) != len(scopes):
-                raise HoldMissing(f'cancel holds missing for migration {job_id}')
+                raise strings.named_refusal(
+                    HoldMissing(f'cancel holds missing for migration {job_id}'),
+                    'store-migration-refusal-cancel-holds', job=job_id,
+                )
 
         if not release_done:
             turns.run(store_steps.Declared('written', {}), release)
@@ -1962,6 +2187,7 @@ class UnmarkResult:
     route_state: str | None = None
     owner_job: str | None = None
     detail: str | None = None
+    refusal: ValueError | None = None
 
 
 def _unmark_route(cat, confirmation):
@@ -1996,14 +2222,17 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
                          unmark_job_id: str, now_ms: int) -> UnmarkResult:
     """Restore only the confirmed orphan's marked roots, via a separate inverse journal."""
     if not isinstance(confirmation, UnmarkConfirmation):
-        return UnmarkResult(True, detail='unmarking needs operator confirmation')
+        return UnmarkResult(True, detail='unmarking needs operator confirmation',
+                            refusal=strings.named_refusal(ValueError(),
+                                                          'store-unmark-refusal-confirmation'))
     root = store_layout.resolve_root(root)
     old_job = store_layout._canonical_job(confirmation.job_id)
     unmark_id = store_layout._canonical_job(unmark_job_id)
     expected = (confirmation.store_id, confirmation.route_state, confirmation.owner_job)
 
-    def lapsed(observed, detail):
-        return UnmarkResult(True, *observed, detail)
+    def lapsed(observed, detail, *, key='store-unmark-refusal-saved', error=None):
+        return UnmarkResult(True, *observed, detail,
+                            error if error is not None else strings.named_refusal(ValueError(), key))
 
     def route_now(conns):
         return _unmark_route(conns['catalogue'], confirmation)
@@ -2014,11 +2243,13 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
 
     observed = turns.run(store_steps.Declared('read', {}), route_now)
     if not allowed(observed):
-        return lapsed(observed, 'the confirmed Store or route has changed')
+        return lapsed(observed, 'the confirmed Store or route has changed',
+                      key='store-unmark-refusal-route')
     orphan = root / 'migrations' / old_job
     unmark = root / 'migrations' / unmark_id
     if old_job == unmark_id or any(p.is_symlink() for p in (orphan.parent, orphan, unmark)):
-        return lapsed(observed, 'unmark journal must be separate from its source')
+        return lapsed(observed, 'unmark journal must be separate from its source',
+                      key='store-unmark-refusal-journal')
     unmark = store_steps.migration_dir(root, unmark_id)
     db = unmark / 'job.sqlite3'
     if os.path.lexists(db):
@@ -2030,14 +2261,21 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
         with closing(journal._conn.execute('SELECT phase,data FROM checkpoints ORDER BY id')) as rows:
             for label, raw in rows:
                 if label in recorded:
-                    raise ValueError(f'duplicate unmark checkpoint: {label}')
+                    raise strings.named_refusal(
+                        ValueError(f'duplicate unmark checkpoint: {label}'),
+                        'store-migration-refusal-unmark-duplicate',
+                    )
                 recorded[label] = json.loads(raw)
         if recorded and 'unmark-confirmation' not in recorded:
-            raise ValueError('journal is not an unmark job')
+            raise strings.named_refusal(
+                ValueError('journal is not an unmark job'),
+                'store-migration-refusal-unmark-journal',
+            )
         if 'unmark-confirmation' not in recorded:
             journal.checkpoint('unmark-confirmation', vars(confirmation))
         elif recorded['unmark-confirmation'] != vars(confirmation):
-            return lapsed(observed, 'unmark job already binds a different confirmation')
+            return lapsed(observed, 'unmark job already binds a different confirmation',
+                      key='store-unmark-refusal-reused')
         if 'unmark-refused' in recorded:
             return lapsed(observed, recorded['unmark-refused'])
 
@@ -2045,7 +2283,10 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
             data, targets = _unmark_source_manifest(source, orphan)
             if (data['job_id'] != old_job or data['project_name'] != confirmation.project_name
                     or data['store_id'] == confirmation.store_id):
-                raise ValueError('confirmation does not name an orphaned migration for this project')
+                raise strings.named_refusal(
+                    ValueError('confirmation does not name an orphaned migration for this project'),
+                    'store-migration-refusal-unmark-confirmation',
+                )
             return data, targets
 
         if 'unmark-source' not in recorded:
@@ -2059,18 +2300,27 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
                         try:
                             phase = store_steps.source_marker_phase(source, target)
                         except store_steps.StepStateUnknown as error:
-                            raise ValueError(f'{target.root_path}: {error}') from error
+                            raise strings.named_refusal(
+                                ValueError(f'{target.root_path}: {error}'),
+                                'store-migration-refusal-unmark-marker-check', path=target.root_path,
+                            ) from error
                         if phase == 'unfinished':
-                            raise ValueError(f'unfinished forward work: {target.root_path}')
+                            raise strings.named_refusal(
+                                ValueError(f'unfinished forward work: {target.root_path}'),
+                                'store-migration-refusal-unmark-forward-work', path=target.root_path,
+                            )
                         if phase == 'marked':
                             marked.append(target.root_index)
                     if not marked:
-                        raise ValueError('no marked roots to restore')
+                        raise strings.named_refusal(
+                            ValueError('no marked roots to restore'),
+                            'store-migration-refusal-unmark-no-folders',
+                        )
                 finally:
                     store_steps.close_source(source)
             except (OSError, TypeError, ValueError, KeyError, store_steps.StepStateUnknown) as error:
                 journal.checkpoint('unmark-refused', str(error))
-                return lapsed(observed, str(error))
+                return lapsed(observed, str(error), error=error)
             record = dict(snapshot=vars(snapshot), targets=marked)
             journal.checkpoint('unmark-source', record)
         else:
@@ -2078,7 +2328,10 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
             snapshot = store_steps.SourceSnapshot(**record['snapshot'])
         marked = record['targets']
         if not marked or list(marked) != sorted(set(marked)):
-            raise ValueError('invalid pinned unmark target set')
+            raise strings.named_refusal(
+                ValueError('invalid pinned unmark target set'),
+                'store-migration-refusal-unmark-targets',
+            )
 
         @contextmanager
         def bound_source():
@@ -2097,19 +2350,29 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
         release_intent, release_done = _cutover_log(journal, 'unmark-release')
         if holds_intent is not None and (holds_intent.target, holds_intent.before, holds_intent.after) != (
                 unmark_id, [], scopes):
-            raise ValueError('unmark hold intent does not bind the pinned scopes')
+            raise strings.named_refusal(
+                ValueError('unmark hold intent does not bind the pinned scopes'),
+                'store-migration-refusal-unmark-hold-record',
+            )
         if release_intent is not None and (
                 release_intent.target, release_intent.before, release_intent.after) != (
                 unmark_id, scopes, []):
-            raise ValueError('unmark release intent does not bind the pinned scopes')
+            raise strings.named_refusal(
+                ValueError('unmark release intent does not bind the pinned scopes'),
+                'store-migration-refusal-unmark-release-record',
+            )
 
         def checked(conns, *, require_holds=True):
             cat = conns['catalogue']
             current = _unmark_route(cat, confirmation)
             if not allowed(current):
-                return cat, lapsed(current, 'the confirmed Store or route has changed')
+                return cat, lapsed(current, 'the confirmed Store or route has changed',
+                      key='store-unmark-refusal-route')
             if require_holds and store_layout.holds_of(cat, unmark_id) != required:
-                raise HoldMissing(f'unmark holds missing for migration {unmark_id}')
+                raise strings.named_refusal(
+                    HoldMissing(f'unmark holds missing for migration {unmark_id}'),
+                    'store-migration-refusal-unmark-holds', job=unmark_id,
+                )
             return cat, None
 
         def release(refusal=False):
@@ -2124,11 +2387,17 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
                 if release_intent is not None and not held:
                     return None
                 if held != required:
-                    raise HoldMissing(f'unmark holds missing for migration {unmark_id}')
+                    raise strings.named_refusal(
+                        HoldMissing(f'unmark holds missing for migration {unmark_id}'),
+                        'store-migration-refusal-unmark-holds', job=unmark_id,
+                    )
                 if release_intent is None:
                     release_intent = _cutover_intent(journal, 'unmark-release', unmark_id, scopes, [])
                 if store_layout.release_holds(cat, unmark_id) != len(required):
-                    raise HoldMissing(f'unmark holds missing for migration {unmark_id}')
+                    raise strings.named_refusal(
+                        HoldMissing(f'unmark holds missing for migration {unmark_id}'),
+                        'store-migration-refusal-unmark-holds', job=unmark_id,
+                    )
                 return None
             stale = turns.run(store_steps.Declared('written', {}), turn)
             if stale is not None:
@@ -2156,7 +2425,10 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
                 if hold_id is not None and held == required:
                     return None
                 if held:
-                    raise HoldMissing(f'unmark holds differ for migration {unmark_id}')
+                    raise strings.named_refusal(
+                        HoldMissing(f'unmark holds differ for migration {unmark_id}'),
+                        'store-migration-refusal-unmark-holds-differ', job=unmark_id,
+                    )
                 if hold_id is None:
                     hold_id = journal.intent('unmark-holds', unmark_id, [], scopes)
                 store_layout.take_holds(cat, unmark_id, 'unmark', scopes, now_ms)
@@ -2166,7 +2438,7 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
                 stale = turns.run(store_steps.Declared('written', {}), acquire)
             except store_layout.HoldConflict as error:
                 journal.checkpoint('unmark-refused', str(error))
-                return lapsed(observed, str(error))
+                return lapsed(observed, str(error), key='store-unmark-refusal-hold')
             if stale is not None:
                 return stale
             journal.receipt(hold_id, scopes)

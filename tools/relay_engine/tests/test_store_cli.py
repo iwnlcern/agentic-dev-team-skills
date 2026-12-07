@@ -499,6 +499,159 @@ class TestMigrationCommands(unittest.TestCase):
             self.assertEqual(lock.read_bytes(), record)
         self.assertEqual(self.fixtures._migration_journal_rows(root, job), rows)
 
+    def test_migration_refusals_are_named_lines(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli
+
+        migrate, root, _, legacy, job = self.fixtures._cutover_fixture('s18-named-refusal')
+        cases = (
+            (('start', 'fixture', str(legacy), str(legacy)), {},
+             'Migration needs unique legacy root paths without "..".'),
+            (('continue', job), {'job_state': (None, None, False)},
+             f'Migration {job} has no committed manifest.'),
+            (('undo', job), {'job_state': ('check', {}, False)},
+             'Undo requires a completed cutover, not check.'),
+        )
+        for argv, traps, expected in cases:
+            with self.subTest(argv=argv):
+                state = traps.get('job_state')
+                if state is None:
+                    status, out = self.command(root, *argv)
+                else:
+                    with patch.object(store_cli, '_job_state', return_value=state):
+                        status, out = self.command(root, *argv)
+                self.assertEqual(status, 1, out)
+                self.assertEqual(out.splitlines()[-1], expected)
+        f = self.fixtures._cancel_cutover('s18-step-state', 'move', after=True)
+        migrate, root, _, legacy, job = f
+        path = legacy / 'ledger.db'
+        expected = {str(path): {'sha256': 'a' * 64}}
+        observed = {str(path): {'sha256': 'b' * 64}}
+        for typ in (store_steps.StepStateUnknown, store_steps.FenceBreach):
+            with self.subTest(error=typ):
+                with patch.object(migrate, 'cutover', side_effect=typ(expected, expected, observed)):
+                    status, out = self.command(root, 'continue', job)
+                self.assertEqual(status, 1, out)
+                self.assertIn(f'Job {job} stopped for you: a step found its files in a state it did '
+                              'not expect, so nothing more was changed.', out)
+                self.assertNotIn('{', out)
+                self.assertNotIn(typ.__name__, out)
+
+    def test_migration_stop_prints_three_lines(self):
+        from unittest.mock import patch
+
+        for started in (True, False):
+            with self.subTest(started=started):
+                label = 's18-stop-moving' if started else 's18-stop-restore-alpha'
+                f = self.fixtures._cancel_cutover(label, 'move', after=True)
+                migrate, root, turns, legacy, job = f
+                if not started:
+                    turns.run(store_steps.Declared('written', {}), lambda conns:
+                              store_layout.release_holds(conns['catalogue'], job))
+                path = legacy / 'ledger.db'
+                digest = 'c' * 64
+                expected = {str(path): {'sha256': digest}}
+                found = {str(path): None}
+                err = store_steps.FenceBreach(expected, expected, found)
+                before = self.fixtures._migration_journal_rows(root, job)
+                chosen = migrate.migration_next_command(root, turns, job)
+                self.assertEqual(chosen, 'cancel' if started else 'restore')
+                with patch.object(migrate, 'cutover', side_effect=err):
+                    status, out = self.command(root, 'continue', job, answers='yes\n')
+                self.assertEqual(status, 1, out)
+                stop, match, step = out.splitlines()[-3:]
+                self.assertEqual(stop, f'Job {job} stopped for you: a step found its files in a '
+                                 'state it did not expect, so nothing more was changed.')
+                self.assertTrue(match.startswith('Expected: '), match)
+                self.assertIn('. Found: ', match)
+                expected_text, found_text = match.split('. Found: ')
+                self.assertEqual(expected_text.count(str(path)), 1)
+                self.assertIn(digest, expected_text)
+                self.assertEqual(found_text.count(str(path)), 1)
+                self.assertIn('absent', found_text)
+                for marker in ('{', '}', 'FenceBreach', 'StepStateUnknown'):
+                    self.assertNotIn(marker, '\n'.join((stop, match, step)))
+                if started:
+                    self.assertEqual(step, 'To put this project back as it was before the move, '
+                                     f'run: adt store migrate cancel {job}')
+                else:
+                    self.assertIn('restore comes with the full release', step.lower())
+                    self.assertNotIn('adt store restore', step)
+                self.assertEqual(self.fixtures._migration_journal_rows(root, job), before)
+
+    def test_migration_stop_past_release_retries_its_command(self):
+        from unittest.mock import patch
+
+        for action in ('continue', 'undo'):
+            with self.subTest(action=action):
+                f = (self.fixtures._cancel_cutover('s18-past-cutover-release', 'cutover-release',
+                                                   'receipt')
+                     if action == 'continue' else self.fixtures._cancel_interrupted_undo(
+                         's18-past-undo-release', 'undo-release'))
+                migrate, root, turns, legacy, job = f
+                self.assertEqual(migrate.migration_next_command(root, turns, job), action)
+                path = str(legacy / 'ledger.db')
+                state = {path: None}
+                method = 'cutover' if action == 'continue' else 'undo'
+                with patch.object(migrate, method, side_effect=store_steps.FenceBreach(state, state, state)):
+                    status, out = self.command(root, action, job)
+                self.assertEqual(status, 1, out)
+                step = 'Cutover' if action == 'continue' else 'Undo'
+                self.assertEqual(out.splitlines()[-1], f'{step} of {job} has nearly finished; '
+                                 f'run adt store migrate {action} {job} again to finish it.')
+
+    def test_migration_stop_before_backup_line(self):
+        from unittest.mock import patch
+
+        f = self.fixtures._cancel_cutover('s18-stop-before-backup', 'cutover-backup', after=True)
+        migrate, root, turns, legacy, job = f
+        self.assertEqual(migrate.migration_next_command(root, turns, job), 'cancel')
+        path = str(legacy / 'ledger.db')
+        state = {path: None}
+        with patch.object(migrate, 'cutover', side_effect=store_steps.FenceBreach(state, state, state)):
+            status, out = self.command(root, 'continue', job)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-1], 'To put this project back as it was before the move, '
+                         f'run: adt store migrate cancel {job}')
+
+    def test_unmark_stop_line(self):
+        from unittest.mock import patch
+        from relay_engine import store_migrate
+
+        _, root, _, bound, _, _, paths, _ = self.fixtures._unmark_fixture('s18-unmark-stop')
+        path = str(paths[0])
+        expected = {path: {'sha256': 'd' * 64}}
+        found = {path: None}
+        out = io.StringIO()
+        with patch.object(store_migrate, 'unmark_after_restore',
+                          side_effect=store_steps.StepStateUnknown(expected, expected, found)):
+            status = self.unmark_command(root, bound.job_id, out)
+        self.assertEqual(status, 1, out.getvalue())
+        self.assertEqual(out.getvalue().splitlines()[-1], f'v3 cannot put back {path} safely, '
+                         'because it was changed after the move; it is left as it is, and '
+                         'nothing else was changed.')
+
+    def test_migration_stop_names_actual_move_files(self):
+        f = self.fixtures._cancel_cutover('s18-live-move-fence', 'move', after=True)
+        migrate, root, turns, _, job = f
+        ledger, staging, _ = self.fixtures._cancel_lanes(f)
+        wal = Path(str(staging) + '-wal')
+        wal.write_bytes(b'new side file')
+        digest = hashlib.sha256(staging.read_bytes()).hexdigest()
+        rows = self.fixtures._migration_journal_rows(root, job)
+
+        status, out = self.command(root, 'continue', job)
+        self.assertEqual(status, 1, out)
+        states = out.splitlines()[-2]
+        self.assertIn('. Found: ', states)
+        expected, found = states.split('. Found: ')
+        self.assertEqual(expected.count(str(staging) + ' '), 1)
+        self.assertIn(digest, expected)
+        self.assertIn(str(ledger) + ' absent', found)
+        self.assertIn(str(wal) + ' could not be verified', found)
+        self.assertNotIn('{', states)
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), rows)
+
     def test_ask_preserves_literal_answer(self):
         from relay_engine import store_cli
 
