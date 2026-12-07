@@ -65,25 +65,38 @@ class ConnectTests(unittest.TestCase):
     def record(self):
         return seat_record.read(HOST, HOST_SESSION, home=self.home)
 
-    def _run_list(self, rows):
+    def _run_list(self, rows, *, pages=None, acks=(), resume=SIGNED, connected=True, fail_output=False):
         module = self.module()
-        self.assertEqual(self.run_connect()[0], 0)
+        if connected and window_record.read(WINDOW, home=self.home) is None:
+            self.assertEqual(self.run_connect()[0], 0)
         before = window_record.read(WINDOW, home=self.home)
-        out, err = io.StringIO(), io.StringIO()
+
+        class Output(io.StringIO):
+            def write(inner, data):
+                if fail_output:
+                    raise BrokenPipeError()
+                return super().write(data)
+
+        out, err = Output(), io.StringIO()
         trace = []
         holder = None
+        responses = iter(pages if pages is not None else [{"rows": rows, "more": "0"}])
+        acknowledgements = iter(acks)
 
         class Client:
             def call(self, operation, args, *, deadline):
                 nonlocal holder
                 trace.append((operation, dict(args), out.getvalue()))
                 if operation == "session.resume":
-                    return SIGNED
+                    return resume
                 if operation == "delivery.list":
                     holder = args["holder_id"]
-                    return {"rows": rows, "more": "0"}
+                    return next(responses)
                 if operation == "delivery.acknowledge":
-                    return {"delivered_at": "1"}
+                    result = next(acknowledgements, {"outcome": "first"})
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
                 raise AssertionError(operation)
 
             def close(self):
@@ -113,19 +126,23 @@ class ConnectTests(unittest.TestCase):
     def test_connect_list_acknowledges_printed_rows(self):
         from adapters.delivery_lines import arrival_line
 
-        rows = [
-            {"relay_id": "relay-a", "sender": "lane-a.planner", "subject": "First"},
-            {"relay_id": "relay-b", "sender": None, "subject": "Second"},
-        ]
+        from tools.adapters.tests.test_delivery_lines import ROW, TAIL
+
+        senders = [(ROW["sender"], ROW["sender"]), ("operator", "operator"),
+                   ("system", "system"), (None, "a closed team")]
+        rows = [{**ROW, "sender": sender, "path": "/legacy/relay.md",
+                 "relay_id": "relay-01" if i == 0 else f"relay-0{i + 1}"}
+                for i, (sender, _) in enumerate(senders)]
         rc, out, err, trace, holder = self._run_list(rows)
         self.assertEqual((rc, err), (0, ""))
         lines = out.splitlines()
         self.assertEqual(lines, [arrival_line(row) for row in rows])
-        for row, line in zip(rows, lines, strict=True):
-            self.assertIn("read it with adt read " + row["relay_id"], line)
-            self.assertNotIn(".md", line)
+        for row, line, (_, label) in zip(rows, lines, senders, strict=True):
+            tail = TAIL.replace(ROW["relay_id"], row["relay_id"])
+            self.assertEqual(line, f"relay: {row['relay_id']} from {label}: Review ready" + tail)
+            self.assertNotIn(row["path"], line)
         self.assertEqual([event[0] for event in trace], [
-            "session.resume", "delivery.list", "delivery.acknowledge", "delivery.acknowledge", "replay", "closed",
+            "session.resume", "delivery.list", *["delivery.acknowledge"] * len(rows), "replay", "closed",
         ])
         self.assertEqual(trace[1][1]["claim"], "true")
         self.assertEqual(trace[1][1]["holder_kind"], "list")
@@ -139,6 +156,63 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual((rc, out, err), (0, "", ""))
         self.assertEqual([event[0] for event in trace], ["session.resume", "delivery.list", "replay", "closed"])
         self.assertEqual(trace[0][1]["session_id"], SIGNED["session_id"])
+
+    def test_connect_list_ack_retry_preserves_row_and_holder(self):
+        row = {"relay_id": "r", "sender": None, "subject": "Review"}
+        transient = api_client.ApiErrorValue("E_API_UNAVAILABLE", "temporary",
+                                            {"kind": "runtime_not_ready"}, "retry")
+        for first, reconnect in ((transient, False), (api_client.EndpointUnavailable("unknown"), True)):
+            with self.subTest(reconnect=reconnect):
+                rc, out, err, trace, holder = self._run_list([row], acks=(first,))
+                self.assertEqual((rc, err), (0, ""))
+                self.assertEqual(len(out.splitlines()), 1)
+                acks = [(args, printed) for op, args, printed in trace if op == "delivery.acknowledge"]
+                self.assertEqual(acks, [({"relay_id": "r", "holder_id": holder}, out)] * 2)
+                self.assertEqual(sum(op == "session.resume" for op, _, _ in trace), 1 + reconnect)
+                self.assertEqual(sum(op == "delivery.list" for op, _, _ in trace), 1)
+
+    def test_connect_list_broken_stdout_does_not_acknowledge(self):
+        row = {"relay_id": "r", "sender": None, "subject": "Review"}
+        rc, out, _, trace, _ = self._run_list([row], fail_output=True)
+        self.assertEqual((rc, out), (1, ""))
+        self.assertEqual([op for op, _, _ in trace], ["session.resume", "delivery.list", "closed"])
+
+    def test_connect_list_pages_until_more_is_zero(self):
+        rows = [{"relay_id": relay, "sender": None, "subject": "Review"} for relay in ("a", "b")]
+        pages = [{"rows": [row], "more": str(more)} for row, more in zip(rows, (1, 0), strict=True)]
+        rc, out, err, trace, holder = self._run_list(rows, pages=pages)
+        self.assertEqual((rc, err, len(out.splitlines())), (0, "", 2))
+        self.assertEqual([args["holder_id"] for op, args, _ in trace if op == "delivery.list"], [holder, holder])
+        self.assertEqual([args["relay_id"] for op, args, _ in trace if op == "delivery.acknowledge"], ["a", "b"])
+
+    def test_connect_list_refuses_unconnected_without_wire_calls(self):
+        disconnected = window_record.WindowRecord(WINDOW, HOST, HOST_SESSION, SIGNED["seat_id"],
+                                                   IDENTITY["seat_address"], SIGNED["project_id"], str(self.key),
+                                                   SIGNED["session_id"], SIGNED["generation"], self.ready, False, 1)
+        window_record.write(disconnected, home=self.home)
+        rc, out, err, trace, _ = self._run_list([], connected=False)
+        self.assertEqual((rc, out, trace), (1, "", []))
+        self.assertIn("this window is not connected", err)
+
+    def test_connect_list_refuses_changed_resumed_window_without_claim(self):
+        for attr, value in (("session_id", "other"), ("generation", 3), ("seat_id", "other"),
+                            ("project_id", "other")):
+            with self.subTest(attribute=attr):
+                rc, out, err, trace, _ = self._run_list([], resume={**SIGNED, attr: value})
+                self.assertEqual((rc, out), (1, ""))
+                self.assertIn("this window's session changed", err)
+                self.assertEqual([op for op, _, _ in trace], ["session.resume", "closed"])
+
+    def test_connect_list_filters_only_final_row_refusals(self):
+        rows = [{"relay_id": relay, "sender": None, "subject": "Review"} for relay in ("a", "b")]
+        cases = (("claim_not_held", 0, 2), ("not_a_recipient", 0, 2), ("session_not_current", 1, 1))
+        for kind, expected_rc, expected_acks in cases:
+            with self.subTest(kind=kind):
+                refusal = api_client.ApiErrorValue("E_API_AUTH", "auth", {"kind": kind}, "sign_in")
+                rc, out, _, trace, _ = self._run_list(rows, acks=(refusal,))
+                self.assertEqual((rc, len(out.splitlines())), (expected_rc, expected_acks))
+                self.assertEqual([args["relay_id"] for op, args, _ in trace if op == "delivery.acknowledge"],
+                                 [row["relay_id"] for row in rows[:expected_acks]])
 
     def _list_during_doorbell_rearm(self, *, expired):
         from adapters.delivery_lines import arrival_line

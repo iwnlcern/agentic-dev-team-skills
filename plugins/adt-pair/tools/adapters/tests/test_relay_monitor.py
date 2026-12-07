@@ -311,7 +311,7 @@ class TmpEnv(unittest.TestCase):
         self.base = pathlib.Path(self.tmp.name).resolve()
         self.env = mock.patch.dict(
             os.environ,
-            {"HOME": str(self.base / "home"), "TMPDIR": str(self.base), "ADT_PACE_WINDOW": "0.5", "ADT_PACE_LINES": "5"},
+            {"HOME": str(self.base / "home"), "TMPDIR": str(self.base)},
             clear=False,
         )
         self.env.start()
@@ -1206,97 +1206,6 @@ class DeliveryTests(TmpEnv):
         }
         self.store.update(lambda n: n.__setitem__("frame", frame))
         return frame
-
-    def test_owner_probe_is_repeatable_and_reclaim_saves_before_unlink(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        unheld = self.store.owner_lock_path("drain-unheld")
-        unheld.touch()
-        frame = self.plant_owner_frame(unheld)
-        with self.store.state_lock():
-            self.assertEqual(self.rm.owner_state(frame), "dead")
-            self.assertTrue(unheld.exists())
-            self.assertEqual(self.rm.owner_state(frame), "dead")
-            self.assertTrue(
-                unheld.exists()
-            )  # observational: the evidence survives repeated probes
-            saved = []
-            real_save = self.store.save
-
-            def save_then_check(note):
-                real_save(note)
-                saved.append(
-                    unheld.exists()
-                )  # the file must still exist at the moment of the durable save
-
-            with mock.patch.object(self.store, "save", side_effect=save_then_check):
-                self.rm.reclaim_frame(self.store, self.store.load(), frame)
-        self.assertEqual(saved, [True])
-        self.assertFalse(unheld.exists())
-        self.assertIsNone(self.store.load()["frame"])  # unlink only after the save
-
-    def test_failure_between_detection_and_durable_clear_is_recoverable(self):
-        self.bind()
-        write_index(self.index, row(1, to="b.implementer"))
-        unheld = self.store.owner_lock_path("drain-unheld")
-        unheld.touch()
-        frame = self.plant_owner_frame(unheld)
-        with mock.patch.object(
-            self.rm.NoteStore,
-            "save",
-            side_effect=OSError("simulated crash before the durable clear"),
-        ):
-            with self.assertRaises(OSError):
-                with self.store.state_lock():
-                    self.rm.reclaim_frame(self.store, self.store.load(), frame)
-        self.assertEqual(self.store.load()["frame"], frame)
-        self.assertTrue(unheld.exists())  # detection consumed nothing
-        with self.store.state_lock():
-            self.rm.reclaim_frame(self.store, self.store.load(), frame)
-        self.assertIsNone(self.store.load()["frame"])
-        self.assertFalse(unheld.exists())  # the next invocation reclaims
-
-    def test_owner_creation_is_invisible_to_the_sweep(self):
-        opened, resume, result = threading.Event(), threading.Event(), {}
-
-        def between():
-            opened.set()
-            resume.wait(5.0)
-
-        t = threading.Thread(
-            target=lambda: result.update(
-                me=self.rm.stream_owner(
-                    self.store, time.monotonic() + 5.0, _between=between
-                )
-            )
-        )
-        self.addCleanup(lambda: (resume.set(), t.join(5)))
-        t.start()
-        self.assertTrue(opened.wait(5.0))  # creator parked between open and flock
-        sweeper = self.rm.NoteStore("sess")
-        with self.assertRaises(self.rm.LockTimeout):
-            with sweeper.state_lock(timeout=0.3):
-                self.rm.sweep_owner_files(
-                    sweeper
-                )  # the actual sweep cannot run: the creator holds the state lock
-        resume.set()
-        t.join(5)
-        me = result["me"]
-        self.assertIsNotNone(me)
-        path = pathlib.Path(me["lock"])
-        self.assertTrue(path.exists())
-        frame = {"identity": {"owner": {"lock": str(path)}}}
-        with self.store.state_lock():
-            self.assertEqual(self.rm.owner_state(frame), "alive")  # published and held
-            self.assertEqual(self.rm.sweep_owner_files(self.store), 0)
-            self.assertTrue(path.exists())  # a held file is never swept
-        me["_lock"].release(unlink=False)
-        with self.store.state_lock():
-            self.assertEqual(self.rm.owner_state(frame), "dead")
-            self.assertEqual(
-                self.rm.sweep_owner_files(self.store), 1
-            )  # released: reclaimable, then swept as unreferenced
-        self.assertFalse(path.exists())
 
     def test_sweep_removes_only_unreferenced_acquirable_owner_files(self):
         self.bind()
@@ -3051,6 +2960,7 @@ class DrainTests(TmpEnv):
             ("unknown host", True, "1", False, 5.0, False, False, "ok", [], 0),
             ("deadline expired", True, "1", False, 0.0, True, False, "ok", [], 0),
             ("session no longer current", True, "1", False, 5.0, True, False, "stale", ["session.resume"], 0),
+            ("session identity mismatch", True, "1", False, 5.0, True, False, "wrong-id", ["session.resume"], 0),
             ("no rows", True, "1", True, 5.0, True, False, "empty", ["session.resume", "delivery.list"], 0),
             ("claims with a live follower", True, "1", True, 5.0, True, False, "ok",
              ["session.resume", "delivery.list", "row-1", "row-2"], 0),
@@ -3083,7 +2993,8 @@ class DrainTests(TmpEnv):
                         if op == "session.resume":
                             if response == "stale":
                                 return api.ApiErrorValue("E_API_AUTH", "auth", {"kind": "session_not_current"}, "sign_in")
-                            return {"session_id": "api-session", "generation": "1", "project_id": "p", "seat_id": "seat-a"}
+                            return {"session_id": "other" if response == "wrong-id" else "api-session",
+                                    "generation": "1", "project_id": "p", "seat_id": "seat-a"}
                         if op == "delivery.list":
                             self.assertEqual((args["holder_kind"], args["claim"]), ("drain", "true"))
                             claimed_holder = args["holder_id"]
@@ -3104,6 +3015,7 @@ class DrainTests(TmpEnv):
                         mock.patch.object(api, "read_key_file", return_value=api.SeatKey("id", "test-only")),
                         mock.patch.object(api.ApiClient, "open", return_value=Client()),
                         mock.patch.object(rm, "FdSink", return_value=sink),
+                        mock.patch.object(rm, "bounded_root_call", side_effect=self.read_root),
                         mock.patch.object(rm, "read_index", side_effect=AssertionError("Stop read INDEX")),
                     ):
                         env = {**stop_environment(self.root), "CODEX_THREAD_ID": "sess", "ADT_CODEX_FORK": fork}
@@ -3126,7 +3038,13 @@ class DrainTests(TmpEnv):
                 finally:
                     lock.release()
 
-    def test_codex_stop_claim_prints_before_ack(self):
+    def read_root(self, fn):
+        try:
+            return self.rm.RootResult("ok", fn())
+        except Exception as exc:
+            return self.rm.RootResult("failed", exc=exc)
+
+    def _stop_claim(self, *, acks=(), timeout_clock=None):
         from window_record import WindowRecord, write
 
         api = self.rm._session_api()
@@ -3135,9 +3053,10 @@ class DrainTests(TmpEnv):
         record = WindowRecord("cx-sess", "codex", "sess", "seat-a", "lane.implementer", "p",
                               key, "api-session", 1, ready, True, 1)
         write(record, home=home)
-        trace = []
+        trace, ack_calls = [], []
         args = None
         sink = self.rm.ByteSink()
+        answers = iter(acks)
 
         class Client:
             def call(inner, op, request, *, deadline):
@@ -3152,7 +3071,14 @@ class DrainTests(TmpEnv):
                     self.assertEqual(request, {"relay_id": "abc", "holder_id": args["holder_id"]})
                     doc = json.loads(bytes(sink.buf))
                     self.assertIn("read it with adt read abc", doc["reason"])
-                    return {"outcome": "first"}
+                    ack_calls.append((request, deadline))
+                    if timeout_clock is not None:
+                        timeout_clock.now = deadline
+                        raise api.EndpointUnavailable("unknown")
+                    answer = next(answers, {"outcome": "first"})
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
                 raise AssertionError(op)
 
             def close(inner):
@@ -3164,11 +3090,43 @@ class DrainTests(TmpEnv):
             mock.patch.object(api.ApiClient, "open", return_value=Client()),
             mock.patch.object(self.rm, "FdSink", return_value=sink),
             mock.patch.object(self.rm, "read_index", side_effect=AssertionError("Stop read INDEX")),
+            mock.patch.object(self.rm, "bounded_root_call", side_effect=self.read_root),
+            mock.patch.object(self.rm, "time", timeout_clock) if timeout_clock else contextlib.nullcontext(),
         ):
-            self.run_drain(self.codex_stop(), env={"CODEX_THREAD_ID": "sess", "ADT_CODEX_FORK": "1"})
+            # No explicit test deadline. Exercise the production default.
+            rc, out = self.run_drain(self.codex_stop(), deadline=8.0,
+                                     env={"CODEX_THREAD_ID": "sess", "ADT_CODEX_FORK": "1"})
+        return rc, trace, args, ack_calls, json.loads(bytes(sink.buf))
+
+    def test_codex_stop_claim_prints_before_ack(self):
+        rc, trace, args, _, _ = self._stop_claim()
+        self.assertEqual(rc, 0)
         self.assertEqual(trace, ["session.resume", "delivery.list", "delivery.acknowledge", "closed"])
         self.assertEqual(args["holder_kind"], "drain")
         self.assertEqual(args["claim"], "true")
+
+    def test_stop_ack_hangs_leave_startup_and_exit_reserve(self):
+        clock = mock.Mock(wraps=time)
+        clock.now = 100.0
+        clock.monotonic.side_effect = lambda: clock.now
+        rc, _, _, acks, doc = self._stop_claim(timeout_clock=clock)
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc["decision"], "block")
+        self.assertTrue(acks)
+        self.assertLessEqual(clock.now, 104.0)
+        self.assertTrue(all(deadline <= 104.0 for _, deadline in acks))
+
+    def test_stop_ack_retry_preserves_the_printed_row_and_holder(self):
+        api = self.rm._session_api()
+        transient = api.ApiErrorValue("E_API_UNAVAILABLE", "temporary", {"kind": "runtime_not_ready"}, "retry")
+        for first, reconnect in ((transient, False), (api.EndpointUnavailable("unknown"), True)):
+            with self.subTest(reconnect=reconnect):
+                rc, trace, args, acks, doc = self._stop_claim(acks=(first,))
+                self.assertEqual(rc, 0)
+                self.assertEqual(doc["reason"].count("read it with adt read abc"), 1)
+                self.assertEqual([req for req, _ in acks], [{"relay_id": "abc", "holder_id": args["holder_id"]}] * 2)
+                self.assertEqual(trace.count("session.resume"), 1 + reconnect)
+                self.assertEqual(trace.count("delivery.list"), 1)
 
     def test_codex_stop_rearm_once_per_absence(self):
         from window_record import WindowRecord, write
@@ -3203,6 +3161,7 @@ class DrainTests(TmpEnv):
             mock.patch.object(api, "read_ready_file", return_value=api.ReadyFile(str(ready), "/scratch/api", "store", "build", "schema", 1)),
             mock.patch.object(api, "read_key_file", return_value=api.SeatKey("id", "test-only")),
             mock.patch.object(api.ApiClient, "open", return_value=Client()),
+            mock.patch.object(rm, "bounded_root_call", side_effect=self.read_root),
         ):
             for stage, env, expected in (
                 ("stock", {"ADT_CODEX_FORK": "0"}, False),
@@ -3237,12 +3196,48 @@ class DrainTests(TmpEnv):
             mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "sess", "source": "resume"}))),
             mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "sess", "CODEX_SESSION_ID": "sess", "ADT_CODEX_FORK": "1"}),
             mock.patch.object(self.rm, "emit_json", return_value=0) as emit,
+            mock.patch.object(self.rm, "bounded_root_call", side_effect=self.read_root),
         ):
             self.assertEqual(self.rm.session_start(ns(host="codex")), 0)
         context = emit.call_args.args[0]["hookSpecificOutput"]["additionalContext"]
         self.assertIn("If the `monitor` tool is present", context)
         self.assertIn("follow --host codex --session sess", context)
 
+
+    def test_sessionstart_live_dead_and_uncertain_doorbell(self):
+        rm = self.rm
+        record = {"pid": os.getpid(), "start_time": rm.process_start_time(os.getpid())}
+        cases = (("stalled", None, rm.PROC_UNKNOWN, True),
+                 ("ok", {}, rm.PROC_UNKNOWN, True),
+                 ("ok", record, rm.PROC_UNKNOWN, True),
+                 ("ok", record, rm.PROC_ALIVE, False),
+                 ("ok", record, rm.PROC_DEAD, True))
+        for kind, stamp, liveness, hint in cases:
+            with (
+                self.subTest(kind=kind, stamp=stamp, liveness=liveness),
+                mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "sess", "source": "resume"}))),
+                mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "sess", "CODEX_SESSION_ID": "sess", "ADT_CODEX_FORK": "1"}),
+                mock.patch.object(rm, "status_line", return_value="status"),
+                mock.patch.object(rm, "bounded_root_call", return_value=rm.RootResult(kind, stamp)),
+                mock.patch.object(rm, "process_liveness", return_value=liveness),
+                mock.patch.object(rm, "emit_json", return_value=0) as emit,
+            ):
+                self.assertEqual(rm.session_start(ns(host="codex")), 0)
+                context = emit.call_args.args[0]["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual("If the `monitor` tool is present" in context, hint)
+
+    def test_stop_rearms_for_dead_stamp_but_not_uncertain_stamp(self):
+        rm = self.rm
+        stamp = {"pid": os.getpid(), "start_time": rm.process_start_time(os.getpid())}
+        for liveness, hint in ((rm.PROC_UNKNOWN, False), (rm.PROC_DEAD, True)):
+            with (
+                self.subTest(liveness=liveness),
+                mock.patch.object(rm.WindowLock, "holder", return_value=stamp),
+                mock.patch.object(rm, "process_liveness", return_value=liveness),
+            ):
+                rc, _, _, _, doc = self._stop_claim()
+                self.assertEqual(rc, 0)
+                self.assertEqual("If the `monitor` tool is present" in doc["reason"], hint)
 
     def codex_stop(self, active=False):
         return {

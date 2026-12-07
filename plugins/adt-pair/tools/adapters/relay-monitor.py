@@ -73,23 +73,14 @@ SIGNATURE_STALLED = object()
 NOTE_VERSION = 1
 RING_SIZE = 64
 FOLLOW_OUTPUT_DEADLINE = 2.0
-DRAIN_DEADLINE = 8.0
-PACE_LINES = int(os.environ.get("ADT_PACE_LINES") or 100)
-PACE_WINDOW = float(os.environ.get("ADT_PACE_WINDOW") or 10.0)
+DRAIN_DEADLINE = 5.0  # The hook has 8 s from process launch, not from drain().
+DRAIN_EXIT_RESERVE = 1.0
 POLL_INDEX = 1.0
 POLL_NOTE = 2.0
 BACKOFF = 5.0
 LOCK_STEP = 0.01
-TEST_CRASH_AFTER_FLUSH = os.environ.get("ADT_TEST_CRASH_AFTER_FLUSH") == "1"
-TEST_CRASH_BEFORE_OUTPUT = os.environ.get("ADT_TEST_CRASH_BEFORE_OUTPUT") == "1"
-TEST_CRASH_AFTER_OUTPUT = os.environ.get("ADT_TEST_CRASH_AFTER_OUTPUT") == "1"
 TEST_SINK_ACCEPT = int(os.environ.get("ADT_TEST_SINK_ACCEPT") or 0)
-TEST_PAUSE_BEFORE_CLEANUP = os.environ.get("ADT_TEST_PAUSE_BEFORE_CLEANUP") or None
 TEST_STARTUP_DELAY = float(os.environ.get("ADT_TEST_STARTUP_DELAY") or 0)  # test-only: widen the startup gap (G1)
-# test-only: hold after this process's first written row until a stop arrives or this many seconds pass, so a
-# test's stop lands mid-backlog on any machine load (G-A1 linux leg)
-TEST_PAUSE_AFTER_FIRST_ROW = float(os.environ.get("ADT_TEST_PAUSE_AFTER_FIRST_ROW") or 0)
-_PAUSED: list[bool] = []
 CLAUDE_PAYLOAD_FIELDS = (
     "prompt_id",
     "effort",
@@ -929,11 +920,6 @@ def locate(snapshot: IndexSnapshot, cursor: dict) -> int | None:
     )
 
 
-def start_position(snapshot: IndexSnapshot, cursor: dict, anchor: str | None) -> int | None:
-    start = locate(snapshot, cursor)
-    return start if start is not None else locate(snapshot, {"file": anchor}) if anchor else None
-
-
 @dataclass
 class Binding:
     seat: str
@@ -941,135 +927,6 @@ class Binding:
     anchor: str | None
     binding_gen: int
     source: str
-
-
-
-
-
-
-def frame_identity(
-    binding: Binding, leader_instance: str, row_file: str, owner: dict | None = None
-) -> dict:
-    identity = {
-        "root": binding.root,
-        "seat": canonical(binding.seat),
-        "binding_gen": binding.binding_gen,
-        "leader": leader_instance,
-        "file": row_file,
-    }
-    if owner:
-        identity["owner"] = {"lock": owner["lock"]}
-    return identity
-
-
-class OwnerLock:
-    """
-    A kernel flock held for the life of one Stop invocation; its release at process exit
-    is the only death evidence used.
-    """
-
-    def __init__(self, path: Path):
-        self.path, self.fd = path, None
-
-    def hold(self, _between=None) -> bool:
-        """
-        Call only under the state lock: the sweep runs under that lock too, so the
-        open-to-flock window is never observable (P6-R1).
-        """
-        try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        except OSError:
-            return False
-        if _between is not None:
-            _between()
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            os.close(fd)
-            return False
-        self.fd = fd
-        return True
-
-    def release(self, unlink: bool) -> None:
-        if self.fd is None:
-            return
-        if unlink:
-            with contextlib.suppress(OSError):
-                os.unlink(self.path)
-        with contextlib.suppress(OSError):
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
-        os.close(self.fd)
-        self.fd = None
-
-
-def stream_owner(store: NoteStore, end: float, _between=None) -> dict | None:
-    instance = f"drain-{uuid.uuid4().hex[:8]}"
-    lock = OwnerLock(store.owner_lock_path(instance))
-    try:
-        with store.state_lock(
-            _remaining(end)
-        ):  # serialized with sweep_owner_files; bounded by the original budget
-            if not lock.hold(_between):
-                return None
-    except LockTimeout:
-        return None
-    return {"instance": instance, "lock": str(lock.path), "_lock": lock}
-
-
-OWNER_ALIVE, OWNER_DEAD, OWNER_UNKNOWN = "alive", "dead", "unknown"
-
-
-def owner_state(frame: dict) -> str:
-    """
-    Non-blocking; call only under the state lock. Only a successful acquisition is death
-    evidence (P4-R1).
-    """
-    owner = (frame or {}).get("identity", {}).get("owner") or {}
-    path = owner.get("lock")
-    if not path:
-        return OWNER_UNKNOWN
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except OSError:
-        return OWNER_UNKNOWN  # missing or unreadable: not proof of death
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        os.close(fd)
-        return (
-            OWNER_ALIVE
-            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN)
-            else OWNER_UNKNOWN
-        )
-    with contextlib.suppress(OSError):
-        fcntl.flock(
-            fd,
-            fcntl.LOCK_UN,
-            # acquired: the holder is gone; release at once, leave the file (evidence)
-            # in
-            # place
-        )
-    os.close(fd)
-    return OWNER_DEAD
-
-
-def frame_is_stale(frame: dict) -> bool:
-    return owner_state(frame) == OWNER_DEAD
-
-
-def reclaim_frame(store: NoteStore, note: dict, frame: dict) -> None:
-    """
-    Under the state lock, after frame_is_stale: clear, persist, then remove the owner
-    file (P5-R1 ordering).
-    """
-    path = frame.get("identity", {}).get("owner", {}).get("lock")
-    note["frame"] = None
-    store.save(note)  # durable first
-    if path:
-        with contextlib.suppress(OSError):
-            os.unlink(
-                path
-            )  # a crash before this line leaves only an unreferenced file for the sweep
 
 
 def sweep_owner_files(store: NoteStore) -> int:
@@ -1100,64 +957,6 @@ def sweep_owner_files(store: NoteStore) -> int:
             fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     return removed
-
-
-class Pacer:
-    def __init__(self, lines: int = PACE_LINES, window: float = PACE_WINDOW):
-        self.lines, self.window, self.stamps = lines, window, []
-
-    def _trim(self):
-        now = time.monotonic()
-        self.stamps = [t for t in self.stamps if now - t < self.window]
-
-    def allow(self) -> bool:
-        self._trim()
-        return len(self.stamps) < self.lines
-
-    def record(self) -> None:
-        self.stamps.append(time.monotonic())
-
-    def wait_time(self) -> float:
-        self._trim()
-        return (
-            0.0
-            if len(self.stamps) < self.lines
-            else max(0.0, self.window - (time.monotonic() - self.stamps[0]))
-        )
-
-
-class FrameBusy(Exception):
-    pass
-
-
-def write_frame(sink, note: dict, identity: dict, data: bytes, end: float) -> bool:
-    frame = note.get("frame")
-    if frame:
-        if frame.get("identity", {}).get("leader") != identity["leader"]:
-            raise FrameBusy()
-        if frame.get("identity") != identity:
-            raise TransportFailed("frame-invalidated")
-        accepted = int(frame["accepted"])
-        data = bytes.fromhex(frame["data"])
-    else:
-        accepted = 0
-    while accepted < len(data) and time.monotonic() < end:
-        try:
-            n = sink.write(data[accepted:])
-        except OSError as exc:
-            raise TransportFailed(str(exc)) from exc
-        if not n:
-            break  # zero progress: never wait under the state lock (P2b)
-        accepted += int(n)
-    if accepted < len(data):
-        note["frame"] = {"identity": identity, "data": data.hex(), "accepted": accepted}
-        return False
-    try:
-        sink.flush()
-    except OSError as exc:
-        raise TransportFailed(str(exc)) from exc
-    note["frame"] = None
-    return True
 
 
 def _remaining(end: float) -> float:
@@ -1732,12 +1531,16 @@ def _window_has_doorbell(key, end):
     with root_budget(cap=min(end, time.monotonic() + 0.1)):
         observed = bounded_root_call(lambda: WindowLock(key).holder())
     if observed.kind != "ok":
-        return True  # Uncertainty must not ask for a second doorbell.
+        return None
     stamp = observed.value
     if stamp is None:
         return False
-    # A writer partway through stamping still owns the lock; do not ask for a second.
-    return stamp.get("pid") is None or process_liveness(stamp, min(0.1, _remaining(end))) != PROC_DEAD
+    if stamp.get("pid") is None:
+        return None
+    liveness = process_liveness(stamp, min(0.1, _remaining(end)))
+    if liveness == PROC_UNKNOWN:
+        return None
+    return liveness == PROC_ALIVE
 
 
 def _emit_stop(store, record, args, lines, end):
@@ -1746,11 +1549,14 @@ def _emit_stop(store, record, args, lines, end):
     try:
         with store.state_lock(timeout=min(WRITE_BUDGET, _remaining(end))):
             note = store.load()
-            if _window_has_doorbell(record.window_key, end):
+            held = _window_has_doorbell(record.window_key, end)
+            # Silence on an uncertain Stop read. Only a confirmed holder resets
+            # the marker; SessionStart can instead emit the guarded arming text.
+            if held is True:
                 if note.get("stop_rearm") is not None:
                     note["stop_rearm"] = None
                     store.save(note)
-            elif note.get("stop_rearm") != marker:
+            elif held is False and note.get("stop_rearm") != marker:
                 plugin_root = (getattr(args, "plugin_root", None) or os.environ.get("PLUGIN_ROOT")
                                or str(Path(__file__).resolve().parents[2]))
                 output = [*lines, arming_text(plugin_root, store.session, "resume")]
@@ -1766,6 +1572,7 @@ def _emit_stop(store, record, args, lines, end):
 
 def drain(args) -> int:
     end = time.monotonic() + min(DRAIN_DEADLINE, float(getattr(args, "deadline", DRAIN_DEADLINE)))
+    call_end = end - DRAIN_EXIT_RESERVE
     payload = read_payload()
     if (decide_host(args, payload, os.environ) != "codex"
             or os.environ.get("ADT_CODEX_FORK") == "0"):
@@ -1787,7 +1594,7 @@ def drain(args) -> int:
         return _emit_stop(store, record, args, lines, end)
 
     try:
-        with root_budget(cap=min(end - 1.0, time.monotonic() + ROOT_BUDGET)):
+        with root_budget(cap=min(call_end, time.monotonic() + ROOT_BUDGET)):
             target = bounded_root_call(lambda: resolve_binding(window_key, "codex", home=home, session=session))
             if target.kind != "ok" or target.value is None:
                 return emit_json({})
@@ -1795,20 +1602,34 @@ def drain(args) -> int:
             selected = bounded_root_call(lambda: (api.read_ready_file(record.ready_path), api.read_key_file(record.key_path)))
         if selected.kind != "ok":
             return int(not emit([]))
+        from adapters.connect import acknowledge_delivery, delivery_session_matches
+
         ready, key = selected.value
-        deadline = min(time.monotonic() + 5.0, end - 1.0)
-        if deadline <= time.monotonic():
-            return emit_json({})
+        credentials = {"session_id": record.session_id, "key_id": key.key_id, "key_secret": key.key_secret}
+
+        def ack_deadline():
+            now = time.monotonic()
+            if now >= call_end:
+                raise api.EndpointUnavailable("not_performed")
+            return min(now + 5.0, call_end)
+
+        def reconnect(bound):
+            nonlocal client
+            client.close()
+            client = api.ApiClient.open(ready, deadline=bound)
+            resumed = client.call("session.resume", credentials, deadline=bound)
+            if isinstance(resumed, api.ApiErrorValue) or not delivery_session_matches(record, resumed):
+                raise api.EndpointUnavailable("unknown")
+            return client
+
+        deadline = ack_deadline()
         client = api.ApiClient.open(ready, deadline=deadline)
-        resumed = client.call("session.resume", {
-            "session_id": record.session_id, "key_id": key.key_id, "key_secret": key.key_secret,
-        }, deadline=deadline)
+        resumed = client.call("session.resume", credentials, deadline=deadline)
         if isinstance(resumed, api.ApiErrorValue):
             if resumed.cause.get("kind") == "runtime_not_ready":
                 return int(not emit([]))
             return emit_json({})
-        if (str(resumed["generation"]) != str(record.generation) or resumed["session_id"] != record.session_id
-                or resumed["seat_id"] != record.seat_id or resumed["project_id"] != record.project_id):
+        if not delivery_session_matches(record, resumed):
             return emit_json({})
         holder = uuid.uuid4().hex
         page = client.call("delivery.list", {"claim": "true", "holder_kind": "drain", "holder_id": holder},
@@ -1824,12 +1645,12 @@ def drain(args) -> int:
         if not emit([arrival_line(row) for row in rows]):
             return 1
         for row in rows:
-            if _remaining(end) <= 0:
+            if _remaining(call_end) <= 0:
                 break
             # The one Stop document is fully written before any claimed row is acknowledged.
-            client.call("delivery.acknowledge", {"relay_id": row["relay_id"], "holder_id": holder},
-                        deadline=min(time.monotonic() + 5.0, end))
-        share = min(2.0, _remaining(end) - 1.0)
+            acknowledge_delivery(client, {"relay_id": row["relay_id"], "holder_id": holder},
+                                 deadline=ack_deadline, reconnect=reconnect, clock=time)
+        share = min(2.0, _remaining(call_end))
         if share > 0:
             drain_share(ready_path=ready.path, home=home, share_s=share, clock=time,
                         open_record=lambda *, deadline: api.ApiClient.open(ready, deadline=deadline))

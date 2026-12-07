@@ -196,7 +196,7 @@ Use `python3 <plugin-root>/tools/adapters/relay-monitor.py status --session <ses
 Set `--host` or `ADT_HOST` when you need to choose the host explicitly.
 A dash in the pending-end or credential-failed counts means status could not finish counting within its deadline.
 
-Test instrumentation (read once at import, default off, never set in production): `ADT_TEST_CRASH_BEFORE_OUTPUT`, `ADT_TEST_CRASH_AFTER_FLUSH`, `ADT_TEST_CRASH_AFTER_OUTPUT` exit the process with status 9 at the named point; `ADT_TEST_SINK_ACCEPT` caps, process-wide, the total number of bytes the delivery sink accepts (a write is truncated to the remaining room and reports zero progress once the cap is spent), which the tests use to force an output stall; `ADT_TEST_PAUSE_BEFORE_CLEANUP` names a file that a Stop drain aborted by an output stall waits for, at most ten seconds, before its stall cleanup, which the tests use to hold the drain at that point; `ADT_PACE_LINES` and `ADT_PACE_WINDOW` override the pacing budget.
+Test instrumentation (read once at import, default off): `ADT_TEST_SINK_ACCEPT` caps the bytes the follower's delivery sink accepts, so tests can force an output stall.
 
 Operator notifications on macOS: run `python3 <plugin-root>/tools/adapters/relay-monitor.py operator --root <run-root>` in a terminal, or install this launch agent as `~/Library/LaunchAgents/com.adt.relay-monitor.operator.plist` (validate with `plutil -lint`, load with `launchctl load`):
 
