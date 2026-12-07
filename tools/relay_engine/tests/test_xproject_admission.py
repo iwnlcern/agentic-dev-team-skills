@@ -159,6 +159,75 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         self.refused(self.send(), 'admission_not_stored')
         self.assertEqual(self.counts(), (0,) * len(TABLES))
 
+    def sender_dump(self):
+        path = store_layout.ledger_path(self.root, P)
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            return tuple(conn.iterdump())
+
+    def receiver_refusal(self, expected, remedy):
+        real = self.writer.submit_transfer
+        before = self.sender_dump()
+        for raised in (False, True):
+            def submit_transfer(job):
+                outcome = real(job)
+                self.assertEqual((outcome.commit, outcome.fault), (False, 'receiver_required'))
+                if raised:
+                    raise outcome.value
+                return outcome
+
+            with self.subTest(raised=raised), mock.patch.object(
+                    self.writer, 'submit_transfer', side_effect=submit_transfer):
+                reply = self.send(key=f'receiver-{raised}')
+                self.assertEqual(reply['error'], {
+                    'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+                    'cause': {'kind': expected}, 'remedy': remedy,
+                })
+                self.assertEqual(self.sender_dump(), before)
+
+    def test_held_receiver_escalates_on_both_reply_routes(self):
+        self.seed(served=False)
+        # The CLI witness exercises the actual held join; drive both handler
+        # reply shapes here from the writer's resulting state.
+        with mock.patch.dict(self.writer._held, {Q: api_writer.Hold('other', 'fixture')}):
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+
+    def test_queued_receiver_still_retries_on_both_reply_routes(self):
+        self.seed(served=False)
+        slot = api_writer._JoinSlot(Q, api_writer.JoinTicket())
+        with (mock.patch.dict(self.writer._held, {Q: api_writer.Hold('other', 'fixture')}),
+              mock.patch.dict(self.writer._join_slot, {Q: slot})):
+            self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
+    def test_receiver_rollback_failed_escalates_on_both_reply_routes(self):
+        self.seed()
+        # Stand in for an unresolved close recorded by the writer.
+        with mock.patch.dict(self.writer._rollback_errors, {Q: OSError('fixture-close')}):
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+
+    def test_receiver_identity_changed_escalates_on_both_reply_routes(self):
+        self.seed()
+        path = store_layout.ledger_path(self.root, Q)
+        os.rename(path, path.with_suffix('.orig'))
+        try:
+            path.touch(mode=0o600)
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+        finally:
+            path.with_suffix('.orig').replace(path)
+
+    def test_receiver_read_error_still_retries_on_both_reply_routes(self):
+        self.seed()
+        with mock.patch.object(submit, 'check_project', side_effect=sqlite3.OperationalError('busy')):
+            self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
+    def test_retryable_layout_discriminators_keep_wire_remedy(self):
+        self.seed()
+        # The guarded writer tests independently reach both source sites.
+        for reason in ('stopped_read_changed', 'guard_catalogue_unavailable', 'layout_fault'):
+            with self.subTest(reason=reason), mock.patch.object(
+                    self.writer, '_transfer_read_receiver',
+                    return_value=api_writer.ReceiverUnavailable(Q, reason)):
+                self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
     def test_route_changed_not_stored(self):
         self.seed()
         real = self.writer.submit_transfer
