@@ -11366,7 +11366,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/queries.py",
-    "sha256": "bb5e348fe31b221829a179697978e6ccb4514c8b86b2fe4ad96e7c3559be7f0d",
+    "sha256": "2ca84f54f37e71707dab4a9f9f584ad583c1a8300cb4543225dcdd3dc740ba61",
     "source": "tools/relay_engine/queries.py"
   },
   {
@@ -11408,7 +11408,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/schema.py",
-    "sha256": "863be987f707c805fa2fa04ec72c466b542bc571de7dc65eef4648359c1c8020",
+    "sha256": "a87674a52baeaf7e1cf4b7f53d84d912fa54afd2b9b2412d129bc47a2fd7a38b",
     "source": "tools/relay_engine/schema.py"
   },
   {
@@ -22820,7 +22820,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/queries.py",
-    "sha256": "bb5e348fe31b221829a179697978e6ccb4514c8b86b2fe4ad96e7c3559be7f0d",
+    "sha256": "2ca84f54f37e71707dab4a9f9f584ad583c1a8300cb4543225dcdd3dc740ba61",
     "source": "tools/relay_engine/queries.py"
   },
   {
@@ -22862,7 +22862,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/schema.py",
-    "sha256": "863be987f707c805fa2fa04ec72c466b542bc571de7dc65eef4648359c1c8020",
+    "sha256": "a87674a52baeaf7e1cf4b7f53d84d912fa54afd2b9b2412d129bc47a2fd7a38b",
     "source": "tools/relay_engine/schema.py"
   },
   {
@@ -34178,7 +34178,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/queries.py",
-    "sha256": "bb5e348fe31b221829a179697978e6ccb4514c8b86b2fe4ad96e7c3559be7f0d",
+    "sha256": "2ca84f54f37e71707dab4a9f9f584ad583c1a8300cb4543225dcdd3dc740ba61",
     "source": "tools/relay_engine/queries.py"
   },
   {
@@ -34220,7 +34220,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/schema.py",
-    "sha256": "863be987f707c805fa2fa04ec72c466b542bc571de7dc65eef4648359c1c8020",
+    "sha256": "a87674a52baeaf7e1cf4b7f53d84d912fa54afd2b9b2412d129bc47a2fd7a38b",
     "source": "tools/relay_engine/schema.py"
   },
   {
