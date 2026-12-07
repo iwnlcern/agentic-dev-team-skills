@@ -97,6 +97,14 @@ E-AUTHORITY-DESIGN-CHANGED [command]
   cause: the working design differs from its bound approved bytes or cannot be read
   remedy: re-request design review of the current copy, then ask the pair Planner for a fresh go
   explanation: a plan approval cannot substitute for the qualifying design decision
+E-AUTHORITY-FINDINGS-OPEN [command]
+  cause: the bundle has an open blocking finding
+  remedy: resolve the finding, then merge
+  explanation: a merge waits until no blocking finding is open, except those a waiver listed
+E-AUTHORITY-HEAD-MOVED [command]
+  cause: the pull request's head is not the head this merge was claimed and approved at
+  remedy: claim the merge again at the new head
+  explanation: a go-ahead covers one head
 E-AUTHORITY-HOOK-BYPASS [command]
   cause: a seat may not skip the kit's hooks for a command
   remedy: run the command without the bypass
@@ -121,6 +129,10 @@ E-AUTHORITY-MERGE-HEAD-UNPINNED [command]
   cause: this merge does not pin the pull request's head
   remedy: merge with the head your merge slip names
   explanation: a merge slip allows one head
+E-AUTHORITY-MERGE-TARGET-UNMEASURED [command]
+  cause: the merge hook could not read the pull request's target branch
+  remedy: try the merge again; if it repeats, ask the operator
+  explanation: a merge is checked against the branch it lands on, read at the merge
 E-AUTHORITY-NO-BUNDLE [command]
   cause: this relay's chain has no bundle, so no approval or go-ahead is recorded on it
   remedy: ask your planner to file the plan again with NEEDS review and a new BUNDLE beside its PARENT, then review or act on that plan
@@ -137,6 +149,10 @@ E-AUTHORITY-OPERATOR-ONLY [command]
   cause: this command is the operator's alone
   remedy: ask the operator to run it from their own terminal
   explanation: stopping, starting, updating or installing the engine, registering or unregistering a checkout, unseating a session, claiming a seat from a session that is already one, and opening the next team decide what every agent may do
+E-AUTHORITY-OPERATOR-PENDING [command]
+  cause: this merge waits for the operator's go-ahead
+  remedy: wait for the operator's answer in the queue
+  explanation: merges into the release branch, every merge during a restore hold, and every merge of a pull request claimed before a restore, need the operator
 E-AUTHORITY-PLAN-CHANGED [command]
   cause: the working plan differs from its bound approved bytes or cannot be read
   remedy: re-request review of the current plan, then ask the pair Planner for a fresh go
@@ -149,6 +165,10 @@ E-AUTHORITY-PROTECTED-REF-PUSH [command]
   cause: a seat may not push to a protected branch
   remedy: merge through the pinned PR merge
   explanation: protected branches change only by a pinned merge
+E-AUTHORITY-RELEASE-NEEDS-OPERATOR [command]
+  cause: this pull request targets the release branch, which only the operator's go-ahead merges
+  remedy: ask the operator for a go-ahead on this pull request
+  explanation: the orchestrator's own merge slip never merges into the release branch
 E-AUTHORITY-RESERVATION-UNRESOLVED [command]
   cause: an earlier approval change for project {project} is not resolved
   remedy: ask the operator to finish settlement before trying again
@@ -173,6 +193,10 @@ E-AUTHORITY-STORE-REVERTED [command]
   cause: the approval records for project {project} no longer match their current state
   remedy: ask the operator to check the project before trying again
   explanation: approval changes stop when the current project records cannot be confirmed
+E-AUTHORITY-TARGET-MOVED [command]
+  cause: the pull request's target branch is not the one claimed
+  remedy: claim again at the PR's present target
+  explanation: a go-ahead covers one target
 E-AUTHORITY-VERIFICATION-OBJECTED [command]
   cause: the recorded reviewer answered the verification other than approve
   remedy: ask the pair Planner to resolve the objection, or the operator when a human decision is required

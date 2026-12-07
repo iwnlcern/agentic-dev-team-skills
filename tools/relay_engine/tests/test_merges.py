@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from relay_engine import approval_seal, approvals, claims, errors, merges, restore_cancel, schema, slips, strings, submit
+from relay_engine import approval_seal, approvals, claims, errors, merges, queries, restore_cancel, schema, slips, strings, submit
 from relay_engine.tests import records_support
 from relay_engine.tests.test_claims import REVIEWER, SECOND
 from relay_engine.tests.test_records_slips import attach_renderer
@@ -140,6 +140,7 @@ class TestMergeClaims(SlipStore):
         _, _, grant = self.build(bundle='merge-work', prefix=start.relay_id)
         self.assertEqual(self.act(branch=self.head_branch).outcome, 'allow')
         self.bundle_id = self.relay(grant.relay_id)['bundle_id']
+        self.merge_grant = grant.relay_id
 
     def merge_claim(self, *, sender=PLANNER, repo=None, head=None, branch=None, pr=None, target=None,
                     sender_check=_read_fixture_session, now_ms=None, restore_authorizer=None):
@@ -448,6 +449,7 @@ class TestMergeClaims(SlipStore):
     def assert_operator_pending(self, answer):
         self.assertEqual((answer.outcome, answer.code, answer.unblocker, answer.slip_id),
                          ('held', 'authority.operator-pending', 'operator', None))
+        self.assertEqual(answer.reason, errors.error_for('E-AUTHORITY-OPERATOR-PENDING').cause)
 
     def restore(self):
         restore_cancel.cancel_all(self.conn, PROJECT, 'task5-restore', self.clock)
@@ -467,7 +469,8 @@ class TestMergeClaims(SlipStore):
         self.assertEqual(self.conn.execute(
             'SELECT source, waive, slip_id FROM merge_intents WHERE claim_id = ?', (claim,)).fetchone(),
             ('orchestrator', 0, sid))
-        effect = slips.Effect('pr-merge', self.repository, pr=self.pr, head=self.head)
+        effect = slips.Effect('pr-merge', self.repository, pr=self.pr, head=self.head,
+                              target=self.target_branch)
         self.assertEqual(answer, slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None))
         before = self.conn.total_changes
         self.assertEqual(self.request_merge(claim), answer)
@@ -529,6 +532,380 @@ class TestMergeClaims(SlipStore):
         self.assertEqual([item.claim_id for item in self.pending()], [moved])
         merges.pr_closed(self.conn, ORCH.seat_id, moved, self.clock)
         self.assertEqual(self.pending(), [])
+
+    def record_operator_go_ahead(self, claim, *, waive=False, shown=()):
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE').close()
+            sid = merges._record_go_ahead(
+                self.conn, claim, waive=waive, shown_findings=shown,
+                words='fixture operator waiver' if waive else None,
+                surface='page', apply_key=f'fixture-{claim}', arguments_sha256='1' * 64,
+                now_ms=self.clock)
+            self.assertTrue(self.conn.in_transaction)
+            approvals.commit(self.conn)
+        return sid
+
+    def merge_effect_answer(self, *, target='v3', head=None, seat=ORCH):
+        effect = slips.Effect('pr-merge', self.repository, pr=self.pr,
+                              head=self.head if head is None else head, target=target)
+        return slips.act(self.conn, seat.seat_id, effect, self.clock, digest=None)
+
+    def test_merge_target_unmeasured_denied(self):
+        self.request_merge(self.merge_claim())
+        effect = slips.Effect('pr-merge', self.repository, pr=self.pr, head=self.head)
+        result = slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None)
+        self.assertEqual((result.outcome, result.code, result.unblocker),
+                         ('deny', 'authority.merge-target-unmeasured', 'operator'))
+
+    def test_go_ahead_clears_pending(self):
+        claim = self.merge_claim(target='main')
+        self.assert_operator_pending(self.request_merge(claim))
+        self.assertEqual([item.claim_id for item in self.pending()], [claim])
+        slip = self.record_operator_go_ahead(claim)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.live_merge_slips(), (slip,))
+        self.assertEqual(self.merge_effect_answer(target='main').code,
+                         'authority.verification-pending')
+
+    def test_request_answers_from_own_claim_slip(self):
+        first = self.merge_claim(target='main')
+        self.assert_operator_pending(self.request_merge(first))
+        first_slip = self.record_operator_go_ahead(first, waive=True)
+        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+        self.restore()
+        second = self.merge_claim(target='main')
+        self.assertNotEqual(first, second)
+        self.assert_operator_pending(self.request_merge(second))
+        second_slip = self.record_operator_go_ahead(second, waive=True)
+        before = self.conn.total_changes
+        denied = self.request_merge(first)
+        allowed = self.request_merge(second)
+        self.assertEqual(self.conn.total_changes, before)
+        self.assertEqual((denied.outcome, denied.code, denied.slip_id),
+                         ('deny', 'authority.slip-invalid', first_slip))
+        self.assertEqual((allowed.outcome, allowed.slip_id), ('allow', second_slip))
+
+    def test_withdrawn_close_revokes_live_slip(self):
+        first = self.merge_claim()
+        self.restore()
+        self.assert_operator_pending(self.request_merge(first))
+        sid = self.record_operator_go_ahead(first, waive=True)
+        self.assertEqual(self.merge_effect_answer().outcome, 'allow')
+        second = self.merge_claim()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.conn.execute(
+            'SELECT state, close_reason FROM merge_claims WHERE id = ?', (first,)).fetchone(),
+            ('closed', 'withdrawn'))
+        self.assertEqual(self.conn.execute(
+            'SELECT state FROM slips WHERE id = ?', (sid,)).fetchone(), ('revoked',))
+        event, = [event for event in self.events('slip-revoked') if event.payload['slip_id'] == sid]
+        self.assertEqual(event.payload['reason'], 'withdrawn')
+        denied = self.merge_effect_answer()
+        self.assertEqual((denied.outcome, denied.code, denied.slip_id),
+                         ('deny', 'authority.slip-invalid', sid))
+
+    def assign_merge_reviewer(self):
+        claims.assign_reviewer(self.conn, PLANNER.team_instance_id, SECOND.seat_id,
+                               'operator', self.clock, surface='page')
+
+    def verify_merge_claim(self, claim, verdict='approve', **kwargs):
+        request, seat = self.conn.execute(
+            'SELECT request_relay_id,reviewer_seat_id FROM verification_requests WHERE claim_relay_id=?',
+            (claim,)).fetchone()
+        self.assertEqual(seat, SECOND.seat_id)
+        return self.submit(draft(kind='REVIEW', parent=request, verdict=verdict, to=PLANNER.address,
+                                 **kwargs), SECOND)
+
+    def merge_report(self):
+        return self.submit(draft(kind='IMPL', needs='review', parent=self.merge_grant), IMPL).relay_id
+
+    def test_pr_merge_answers(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim()
+        self.assertEqual(self.merge_effect_answer().code, 'authority.slip-missing')
+        effect = slips.Effect('pr-merge', self.repository, pr=self.pr, target='v3')
+        self.assertEqual(slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None).code,
+                         'authority.merge-head-unpinned')
+        with self.assertRaises(ValueError):
+            slips.Effect('api-ref-write', self.repository, target='v3')
+        requested = self.request_merge(claim)
+        self.assertEqual(requested.code, 'authority.verification-pending')
+        self.assertEqual(requested.unblocker, SECOND.address)
+        self.assertIsNotNone(requested.slip_id)
+        forbidden = self.merge_effect_answer(seat=PLANNER)
+        self.assertEqual((forbidden.outcome, forbidden.code), ('deny', 'authority.slip-missing'))
+        # The seat check must precede even head validation, not just slip lookup.
+        forbidden_unpinned = slips.act(self.conn, PLANNER.seat_id, effect, self.clock, digest=None)
+        self.assertEqual((forbidden_unpinned.outcome, forbidden_unpinned.code),
+                         ('deny', 'authority.slip-missing'))
+        moved = self.merge_effect_answer(head='b' * 40)
+        self.assertEqual((moved.code, moved.unblocker), ('authority.head-moved', PLANNER.address))
+        self.verify_merge_claim(claim, 'must-revise')
+        revision = self.merge_effect_answer()
+        self.assertEqual((revision.code, revision.unblocker),
+                         ('authority.verification-objected', PLANNER.address))
+        self.verify_merge_claim(claim, 'human-decision-required')
+        objection = self.merge_effect_answer()
+        self.assertEqual((objection.code, objection.unblocker),
+                         ('authority.verification-objected', 'operator'))
+        self.verify_merge_claim(claim)
+        self.assertIn('implementation', self.merge_effect_answer().reason)
+        self.verify_merge_claim(self.merge_report())
+        allowed = self.merge_effect_answer()
+        self.assertEqual((allowed.outcome, allowed.slip_id), ('allow', requested.slip_id))
+        other = self.merge_claim(pr=self.pr + 1)
+        self.verify_merge_claim(other, 'must-revise', refs=('file:' + str(self.plan),),
+                                findings=('blocking 1 unwaived finding',))
+        finding, = queries.blocking_findings(self.conn, self.bundle_id)
+        self.assertIsNotNone(finding.id)
+        self.assertIsNone(self.conn.execute('SELECT 1 FROM waivers WHERE claim_relay_id=?',
+                                            (claim,)).fetchone())
+        blocked = self.merge_effect_answer()
+        self.assertEqual((blocked.outcome, blocked.code, blocked.unblocker, blocked.slip_id),
+                         ('held', 'authority.findings-open', PLANNER.address, requested.slip_id))
+
+    def test_go_ahead_for_one_head_never_merges_another(self):
+        first = self.merge_claim(target='main')
+        self.request_merge(first)
+        first_slip = self.record_operator_go_ahead(first, waive=True)
+        moved_head = 'b' * 40
+        held = self.merge_effect_answer(target='main', head=moved_head)
+        self.assertEqual((held.outcome, held.code, held.unblocker),
+                         ('held', 'authority.head-moved', PLANNER.address))
+        self.assertNotEqual(first, self.merge_claim(target='main', head=moved_head))
+        self.assert_merge_slip_ended(first_slip, 'head-moved')
+        self.assertEqual(self.merge_effect_answer(target='main', head=moved_head).code,
+                         'authority.slip-invalid')
+
+    def test_target_measured_at_act(self):
+        claim = self.merge_claim()
+        self.request_merge(claim)
+        release = self.merge_effect_answer(target='main')
+        self.assertEqual((release.outcome, release.code, release.unblocker),
+                         ('deny', 'authority.release-needs-operator', 'operator'))
+        self.assertEqual(self.merge_effect_answer(target='other').code, 'authority.target-moved')
+        self.assertEqual(self.merge_effect_answer(target='refs/heads/main').code,
+                         'authority.release-needs-operator')
+        merges.pr_closed(self.conn, ORCH.seat_id, claim, self.clock)
+        operator_claim = self.merge_claim(target='main')
+        self.request_merge(operator_claim)
+        self.record_operator_go_ahead(operator_claim, waive=True)
+        measured = self.merge_effect_answer()
+        self.assertEqual((measured.outcome, measured.code, measured.unblocker),
+                         ('held', 'authority.target-moved', PLANNER.address))
+
+    def test_go_ahead_waits_for_verification(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim(target='main')
+        self.request_merge(claim)
+        self.verify_merge_claim(self.merge_report())
+        sid = self.record_operator_go_ahead(claim)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM waivers WHERE claim_relay_id=?',
+                                           (claim,)).fetchone(), (0,))
+        blocked = self.merge_effect_answer(target='main')
+        self.assertEqual((blocked.code, blocked.slip_id), ('authority.verification-pending', sid))
+        self.assertIn('merge', blocked.reason)
+        self.verify_merge_claim(claim)
+        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+
+    def test_go_ahead_needs_implementation_report(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim(target='main')
+        self.request_merge(claim)
+        self.verify_merge_claim(claim)
+        self.record_operator_go_ahead(claim)
+        held = self.merge_effect_answer(target='main')
+        self.assertEqual(held.code, 'authority.verification-pending')
+        self.assertIn('implementation', held.reason)
+        report = self.merge_report()
+        self.assertEqual(self.merge_effect_answer(target='main').code,
+                         'authority.verification-pending')
+        waived = self.merge_claim(target='main', pr=self.pr + 1)
+        self.verify_merge_claim(waived)
+        self.assert_operator_pending(self.request_merge(waived))
+        waived_sid = self.record_operator_go_ahead(waived, waive=True)
+        self.assertEqual(claims.verification_state(self.conn, report), 'pending')
+        allowed_waived = self.request_merge(waived)
+        self.assertEqual((allowed_waived.outcome, allowed_waived.slip_id), ('allow', waived_sid))
+        self.verify_merge_claim(report)
+        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+
+    def test_newer_report_holds_again(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim()
+        self.verify_merge_claim(claim)
+        self.verify_merge_claim(self.merge_report())
+        self.assertEqual(self.request_merge(claim).outcome, 'allow')
+        report = self.merge_report()
+        held = self.merge_effect_answer()
+        self.assertEqual(held.code, 'authority.verification-pending')
+        self.assertIn('implementation', held.reason)
+        self.verify_merge_claim(report)
+        self.assertEqual(self.merge_effect_answer().outcome, 'allow')
+
+    def test_newest_merge_slip_by_issue(self):
+        old = self.merge_claim(target='main')
+        self.request_merge(old)
+        old_slip = self.record_operator_go_ahead(old, waive=True)
+        current = self.merge_claim(target='main', head='b' * 40)
+        self.request_merge(current)
+        sid = self.record_operator_go_ahead(current, waive=True)
+        self.assertNotEqual(sid, old_slip)
+        self.assert_merge_slip_ended(old_slip, 'head-moved')
+        result = self.merge_effect_answer(target='main', head='b' * 40)
+        self.assertEqual((result.outcome, result.slip_id), ('allow', sid))
+
+    def test_without_review_issues_at_once(self):
+        self.assign_merge_reviewer()
+        other = self.merge_claim(pr=self.pr + 1, target='main')
+        self.verify_merge_claim(other, 'must-revise', refs=('file:' + str(self.plan),),
+                                findings=('blocking 1 shown finding',))
+        finding, = queries.blocking_findings(self.conn, self.bundle_id)
+        claim = self.merge_claim(target='main')
+        self.assert_operator_pending(self.request_merge(claim))
+        self.assertEqual(claims.verification_state(self.conn, claim), 'pending')
+        sid = self.record_operator_go_ahead(claim, waive=True, shown=(finding.id,))
+        self.assertEqual(claims.verification_state(self.conn, claim), 'waived')
+        self.assertEqual(self.conn.execute('SELECT kind,words FROM waivers WHERE claim_relay_id=?',
+                                           (claim,)).fetchall(), [('merge', 'fixture operator waiver')])
+        self.assertEqual(set(self.conn.execute(
+            'SELECT finding_id,finding_set FROM waiver_findings WHERE claim_relay_id=?', (claim,))),
+            {(finding.id, 'shown'), (finding.id, 'unresolved-at-apply')})
+        result = self.merge_effect_answer(target='main')
+        self.assertEqual((result.outcome, result.slip_id), ('allow', sid))
+
+    def test_finding_after_waiver_holds(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim(target='main')
+        self.request_merge(claim)
+        self.record_operator_go_ahead(claim, waive=True)
+        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+        self.verify_merge_claim(claim, 'must-revise', refs=('file:' + str(self.plan),),
+                                findings=('blocking 1 not shown before waiver',))
+        result = self.merge_effect_answer(target='main')
+        self.assertEqual((result.outcome, result.code, result.unblocker),
+                         ('held', 'authority.findings-open', PLANNER.address))
+
+    def test_waiver_outranks_later_verdict(self):
+        self.assign_merge_reviewer()
+        claim = self.merge_claim(target='main')
+        self.request_merge(claim)
+        self.record_operator_go_ahead(claim, waive=True)
+        before = self.merge_effect_answer(target='main')
+        self.assertEqual(before.outcome, 'allow')
+        self.verify_merge_claim(claim, 'must-revise')
+        self.assertEqual(claims.verification_state(self.conn, claim), 'waived')
+        self.assertEqual(self.merge_effect_answer(target='main'), before)
+
+    def test_api_ref_write_unchanged(self):
+        effect = slips.Effect('api-ref-write', self.repository, ref='main')
+        answer = slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None)
+        self.assertEqual((answer.code, answer.reason),
+                         ('authority.slip-missing', strings.render('authority-no-merge')))
+
+    def test_go_ahead_issues_during_restore_hold(self):
+        self.assign_merge_reviewer()
+        self.restore()
+        claim = self.merge_claim()
+        self.verify_merge_claim(claim)
+        self.verify_merge_claim(self.merge_report())
+        self.assert_operator_pending(self.request_merge(claim))
+        self.assertEqual([row.claim_id for row in self.pending()], [claim])
+        sid = self.record_operator_go_ahead(claim)
+        allowed = self.merge_effect_answer()
+        self.assertEqual((allowed.outcome, allowed.slip_id), ('allow', sid))
+        before = self.conn.total_changes
+        self.assertEqual(self.request_merge(claim), allowed)
+        self.assertEqual(self.conn.total_changes, before)
+
+    def test_go_ahead_on_cut_claim_holds(self):
+        self.assign_merge_reviewer()
+        a, b, c = (self.merge_claim(pr=self.pr + n, target='main') for n in range(3))
+        self.assertEqual(len({a, b, c}), 3)
+        self.verify_merge_claim(a)
+        for claim in (a, b, c):
+            self.request_merge(claim)
+        old_sid = self.record_operator_go_ahead(c, waive=True)
+        self.restore()
+        report = self.merge_report()
+        self.verify_merge_claim(report)
+        self.assertEqual(claims.verification_state(self.conn, report), 'approved')
+        self.record_operator_go_ahead(a)
+        before_b = self.conn.execute('SELECT count(*) FROM waivers WHERE claim_relay_id=?',
+                                     (b,)).fetchone()[0]
+        self.assertEqual(before_b, 0)
+        live_b = self.record_operator_go_ahead(b, waive=True)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM waivers WHERE claim_relay_id=?',
+                                           (b,)).fetchone()[0], before_b + 1)
+        for released in (False, True):
+            if released:
+                self.release_restore()
+            with self.subTest(released=released):
+                held = self.request_merge(a)
+                self.assertEqual((held.outcome, held.code), ('held', 'authority.verification-pending'))
+                self.assertIn('merge', held.reason)
+            allowed = self.request_merge(b)
+            self.assertEqual((allowed.outcome, allowed.slip_id), ('allow', live_b))
+            self.assertEqual(claims.verification_state(self.conn, c), 'waived')
+            blocked = self.request_merge(c)
+            self.assertEqual((blocked.code, blocked.slip_id), ('authority.slip-invalid', old_sid))
+            self.assertNotIn(old_sid, self.live_merge_slips())
+
+    def test_withdrawn_close_stopped_after_reservations(self):
+        partial = self.merge_claim(pr=self.pr)
+        full = self.merge_claim(pr=self.pr + 1)
+        self.restore()
+        for stopped_kind, claim, pr in (('merge-claim-closed', partial, self.pr),
+                                        ('slip-revoked', full, self.pr + 1)):
+            with self.subTest(stopped_kind=stopped_kind):
+                self.request_merge(claim)
+                sid = self.record_operator_go_ahead(claim, waive=True)
+                chain = approval_seal.current_chain(PROJECT)
+                before = approvals.events_after(self.conn, PROJECT, chain, -1)[-1].number
+                write = approvals._write_event
+
+                def stop(conn, project, chain_id, number, kind, body):
+                    if kind == stopped_kind:
+                        raise SystemExit('fixture stopped after reservation')
+                    return write(conn, project, chain_id, number, kind, body)
+
+                with mock.patch.object(approvals, '_write_event', side_effect=stop):
+                    with self.assertRaisesRegex(SystemExit, 'fixture stopped after reservation'):
+                        self.merge_claim(pr=pr)
+                pending = approval_seal.reservations_above(PROJECT, chain, before)
+                declared = ('merge-claim-closed', 'slip-revoked')
+                self.assertEqual(pending[0].declared_kinds, declared)
+                complete = stopped_kind == 'slip-revoked'
+                self.assertEqual(tuple(reservation.kind for reservation in pending),
+                                 declared if complete else declared[:1])
+                path = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
+                records_support.crash(self)
+                attach_renderer(self, PROJECT, path)
+                result = records_support.StoreSteps(self).start(PROJECT)
+                self.assertEqual((result.outcome, result.numbers),
+                                 ('rolled-forward' if complete else 'voided',
+                                  tuple(reservation.number for reservation in pending)))
+                if not complete:
+                    self.assertEqual(self.conn.execute(
+                        'SELECT state,close_reason FROM merge_claims WHERE id=?', (claim,)).fetchone(),
+                        ('open', None))
+                    # Standing hides all scopes during a hold, including valid operator go-aheads.
+                    self.assertEqual(self.conn.execute(
+                        'SELECT state FROM slips WHERE id=?', (sid,)).fetchone(), ('live',))
+                    self.assertEqual(self.request_merge(claim).slip_id, sid)
+                    self.assertEqual(self.request_merge(claim).outcome, 'allow')
+                    self.assertNotEqual(claim, self.merge_claim(pr=pr))
+                self.assertEqual(self.conn.execute(
+                    'SELECT state,close_reason FROM merge_claims WHERE id=?', (claim,)).fetchone(),
+                    ('closed', 'withdrawn'))
+                self.assertEqual(self.conn.execute(
+                    'SELECT state FROM slips WHERE id=?', (sid,)).fetchone(), ('revoked',))
+                denied = self.request_merge(claim)
+                self.assertEqual((denied.code, denied.slip_id), ('authority.slip-invalid', sid))
+                event, = [event for event in self.events('slip-revoked')
+                          if event.payload['slip_id'] == sid]
+                self.assertEqual((event.payload['reason'], event.payload['by_principal']),
+                                 ('withdrawn', PLANNER.seat_id))
 
     def test_merge_slip_not_superseded(self):
         first = self.merge_claim()
