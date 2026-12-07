@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from relay_engine import approval_seal, approvals, claims, errors, merges, queries, restore_cancel, schema, slips, strings, submit
+from relay_engine import lifecycle_outbox
 from relay_engine.tests import records_support
 from relay_engine.tests.test_claims import REVIEWER, SECOND
 from relay_engine.tests.test_records_slips import attach_renderer
@@ -549,6 +550,342 @@ class TestMergeClaims(SlipStore):
         effect = slips.Effect('pr-merge', self.repository, pr=self.pr,
                               head=self.head if head is None else head, target=target)
         return slips.act(self.conn, seat.seat_id, effect, self.clock, digest=None)
+
+    def report_slip(self, *, pr=None, target=None):
+        claim = self.merge_claim(pr=pr, target=target)
+        answer = self.request_merge(claim)
+        self.assertIsNotNone(answer.slip_id)
+        return claim, answer.slip_id
+
+    def report_landed(self, sid, base, *, commit='c' * 40, seat=ORCH):
+        return merges.merged(self.conn, seat.seat_id, sid, commit, base, self.clock)
+
+    def report_state(self, sid):
+        return self.conn.execute(
+            'SELECT state, end_reason, ended_at, revision FROM slips WHERE id=?', (sid,)).fetchone()
+
+    def assert_report_consumed(self, claim, sid):
+        self.assertEqual(self.report_state(sid), ('consumed', 'merged', self.clock, 2))
+        self.assertEqual(self.conn.execute(
+            'SELECT state, close_reason, closed_at FROM merge_claims WHERE id=?', (claim,)).fetchone(),
+            ('closed', 'merged', self.clock))
+        self.assertEqual(self.conn.execute(
+            'SELECT event, at, by_seat_id, detail FROM slip_events WHERE slip_id=? AND revision=2',
+            (sid,)).fetchall(), [('consume', self.clock, ORCH.seat_id, 'merged')])
+        closed, = [entry for entry in self.events('merge-claim-closed')
+                   if entry.payload['claim_id'] == claim]
+        self.assertEqual((closed.payload['reason'], closed.payload['by_principal']),
+                         ('merged', ORCH.seat_id))
+        return closed
+
+    def report_alarm_rows(self, sid):
+        rows = self.conn.execute(
+            'SELECT project_id, pr, merge_commit, target, measured_base, recorded_at'
+            ' FROM merge_alarms WHERE slip_id=?', (sid,)).fetchall()
+        outbox = self.conn.execute(
+            'SELECT project_id, subkind, seat_id, pr, merge_commit, allowed_target, landed_target,'
+            ' committed_at_ms FROM lifecycle_outbox WHERE slip_id=?', (sid,)).fetchall()
+        return rows, outbox
+
+    def assert_report_rang(self, sid, pr):
+        event, = [entry for entry in self.events('merge-target-changed')
+                  if entry.payload['slip_id'] == sid]
+        self.assertEqual(event.payload, dict(slip_id=sid, pr=pr, merge_commit='c' * 40,
+                                             target='v3', measured_base='main', recorded_at=self.clock))
+        rows, outbox = self.report_alarm_rows(sid)
+        self.assertEqual(rows, [(PROJECT, pr, 'c' * 40, 'v3', 'main', self.clock)])
+        self.assertEqual(outbox, [(PROJECT, 'merge_target_changed', ORCH.seat_id, pr,
+                                  'c' * 40, 'v3', 'main', self.clock)])
+        return event
+
+    def test_merged_consumes(self):
+        self.assign_merge_reviewer()
+        claim, sid = self.report_slip()
+        self.verify_merge_claim(claim)
+        self.verify_merge_claim(self.merge_report())
+        self.assertEqual(self.merge_effect_answer().outcome, 'allow')
+        before = self.conn.total_changes
+        with self.assertRaises(ValueError):
+            self.report_landed(sid, 'v3', seat=PLANNER)
+        self.assertEqual(self.conn.total_changes, before)
+        self.assertEqual(self.report_landed(sid, 'v3'), 'consumed-on-target')
+        self.assert_report_consumed(claim, sid)
+        denied = self.merge_effect_answer()
+        self.assertEqual((denied.outcome, denied.code, denied.slip_id),
+                         ('deny', 'authority.slip-invalid', sid))
+
+    def test_merged_on_other_base_rings(self):
+        claim, sid = self.report_slip()
+        self.assertEqual(self.report_landed(sid, 'main'), 'consumed-target-changed')
+        closed = self.assert_report_consumed(claim, sid)
+        alarm = self.assert_report_rang(sid, self.pr)
+        self.assertEqual(alarm.number, closed.number + 1)
+
+    def test_merged_on_slip_target_consumes_quietly(self):
+        claim, sid = self.report_slip()
+        self.assertEqual(self.report_landed(sid, 'v3'), 'consumed-on-target')
+        self.assert_report_consumed(claim, sid)
+        self.assertEqual(self.events('merge-target-changed'), [])
+        self.assertEqual(self.report_alarm_rows(sid), ([], []))
+
+    def test_merge_report_compares_target_exactly(self):
+        for offset, (base, changed) in enumerate((
+            ('v3', False), ('refs/heads/v3', False), ('heads/v3', True),
+        )):
+            with self.subTest(base=base):
+                pr = self.pr + offset
+                claim, sid = self.report_slip(pr=pr)
+                self.assertEqual(self.report_landed(sid, base),
+                                 'consumed-target-changed' if changed else 'consumed-on-target')
+                self.assert_report_consumed(claim, sid)
+                rows, outbox = self.report_alarm_rows(sid)
+                self.assertEqual(rows, [(PROJECT, pr, 'c' * 40, 'v3', base, self.clock)]
+                                 if changed else [])
+                self.assertEqual(outbox, [(PROJECT, 'merge_target_changed', ORCH.seat_id,
+                                          pr, 'c' * 40, 'v3', base, self.clock)] if changed else [])
+
+    def test_second_report_writes_nothing(self):
+        for pr, (first, second, outcome) in enumerate(
+            (('v3', 'main', 'consumed-on-target'), ('main', 'v3', 'consumed-target-changed')),
+            start=self.pr,
+        ):
+            with self.subTest(first=first):
+                claim, sid = self.report_slip(pr=pr)
+                self.assertEqual(self.report_landed(sid, first), outcome)
+                self.assert_report_consumed(claim, sid)
+                original = self.report_alarm_rows(sid)
+                before = self.conn.total_changes
+                self.assertEqual(self.report_landed(sid, second, commit='d' * 40), 'already-reported')
+                self.assertEqual(self.conn.total_changes, before)
+                self.assertEqual(self.report_alarm_rows(sid), original)
+
+    def test_report_after_end_rings_without_permission(self):
+        old_claim, ended = self.report_slip()
+        self.assertNotEqual(self.merge_claim(head='b' * 40), old_claim)
+        _, revoked = self.report_slip(pr=self.pr + 1)
+        self.restore()
+        for sid, pr, state in ((ended, self.pr, 'ended'), (revoked, self.pr + 1, 'revoked')):
+            with self.subTest(state=state):
+                original = self.report_state(sid)
+                self.assertEqual(original[0], state)
+                count = self.conn.total_changes
+                closed = self.events('merge-claim-closed')
+                self.assertEqual(self.report_landed(sid, 'v3'), 'nothing-to-record')
+                self.assertEqual(self.conn.total_changes, count)
+                self.assertEqual(self.report_landed(sid, 'main'), 'alarm-only')
+                self.assert_report_rang(sid, pr)
+                self.assertEqual(self.report_state(sid), original)
+                self.assertEqual(self.events('merge-claim-closed'), closed)
+                count = self.conn.total_changes
+                self.assertEqual(self.report_landed(sid, 'v3'), 'already-reported')
+                self.assertEqual(self.conn.total_changes, count)
+
+    def test_declarations_one_class(self):
+        path = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
+        attach_renderer(self, PROJECT, path)
+        ended_claim, ended = self.report_slip()
+        self.assertNotEqual(self.merge_claim(head='b' * 40), ended_claim)
+        live_claim, live = self.report_slip(pr=self.pr + 1)
+        chain = approval_seal.current_chain(PROJECT)
+        append = lifecycle_outbox.append_merge_alarm_row
+
+        for claim, sid, kinds in (
+            (live_claim, live, ('merge-claim-closed', 'merge-target-changed')),
+            (ended_claim, ended, ('merge-target-changed',)),
+        ):
+            with self.subTest(kinds=kinds):
+                before = approvals.events_after(self.conn, PROJECT, chain, -1)[-1].number
+                original = self.report_state(sid)
+                claim_before = self.conn.execute(
+                    'SELECT state, close_reason FROM merge_claims WHERE id=?', (claim,)).fetchone()
+                reservations = []
+
+                def append_then_stop(conn, **kwargs):
+                    append(conn, **kwargs)
+                    self.assertTrue(conn.in_transaction)
+                    self.assertEqual(len(self.report_alarm_rows(sid)[1]), 1)
+                    reservations.extend(approval_seal.reservations_above(PROJECT, chain, before))
+                    raise OSError('fixture failed after real alarm outbox append')
+
+                with mock.patch.object(lifecycle_outbox, 'append_merge_alarm_row',
+                                       side_effect=append_then_stop):
+                    with self.assertRaisesRegex(approvals.RecordsFault, 'authority.change-failed'):
+                        self.report_landed(sid, 'main')
+                self.assertEqual(tuple(entry.kind for entry in reservations), kinds)
+                self.assertEqual(reservations[0].declared_kinds, kinds)
+                self.assertEqual({approvals.KINDS[entry.kind] for entry in reservations}, {'removing'})
+                self.assertEqual(reservations[-1].subject, sid)
+                self.assertEqual(self.report_state(sid), original)
+                self.assertEqual(self.conn.execute(
+                    'SELECT state, close_reason FROM merge_claims WHERE id=?', (claim,)).fetchone(),
+                    claim_before)
+                self.assertEqual(self.report_alarm_rows(sid), ([], []))
+                self.assertEqual([e.kind for e in approvals.events_after(self.conn, PROJECT, chain, before)],
+                                 ['void'] * len(kinds))
+                self.assertFalse(self.conn.in_transaction)
+
+    def stop_and_start_report(self, sid, base, stopped_kind, declared, reserved, *, invalid_payload=None, measured_base=None):
+        chain = approval_seal.current_chain(PROJECT)
+        before = approvals.events_after(self.conn, PROJECT, chain, -1)[-1].number
+        write, record = approvals._write_event, approvals.record
+
+        def stop(conn, project, chain_id, number, kind, body):
+            if kind == stopped_kind:
+                raise SystemExit('fixture stopped after report reservation')
+            return write(conn, project, chain_id, number, kind, body)
+
+        def record_payload(conn, project, kind, payload, **kwargs):
+            if kind == 'merge-target-changed':
+                payload = {**payload, 'recorded_at': self.clock, **(invalid_payload or {})}
+                if measured_base is not None:
+                    payload['measured_base'] = measured_base
+            return record(conn, project, kind, payload, **kwargs)
+
+        with mock.patch.object(approvals, '_write_event', side_effect=stop):
+            with mock.patch.object(approvals, 'record', side_effect=(
+                record_payload if invalid_payload or measured_base is not None else record
+            )):
+                with self.assertRaisesRegex(SystemExit, 'fixture stopped after report reservation'):
+                    self.report_landed(sid, base)
+        self.assertEqual(approvals.events_after(self.conn, PROJECT, chain, before), ())
+        self.assertEqual(self.report_alarm_rows(sid), ([], []))
+        pending = approval_seal.reservations_above(PROJECT, chain, before)
+        self.assertEqual(tuple(entry.kind for entry in pending), reserved)
+        self.assertEqual(pending[0].declared_kinds, declared)
+        if invalid_payload:
+            for key, value in invalid_payload.items():
+                self.assertEqual(pending[-1].payload[key], value)
+
+        path = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
+        records_support.crash(self)
+        attach_renderer(self, PROJECT, path)
+        changes = self.conn.total_changes
+        result = records_support.StoreSteps(self).start(PROJECT)
+        self.assertEqual(result.numbers, tuple(entry.number for entry in pending))
+        if invalid_payload:
+            self.assertEqual(self.conn.total_changes, changes)
+        return result
+
+    def test_stopped_on_target_report_rolls_forward(self):
+        self.assign_merge_reviewer()
+        claim, sid = self.report_slip()
+        self.verify_merge_claim(claim)
+        self.verify_merge_claim(self.merge_report())
+        self.assertEqual(self.merge_effect_answer().outcome, 'allow')
+        kinds = ('merge-claim-closed',)
+        result = self.stop_and_start_report(sid, 'v3', kinds[0], kinds, kinds)
+        self.assertEqual(result.outcome, 'rolled-forward')
+        self.assert_report_consumed(claim, sid)
+        self.assertEqual(self.report_alarm_rows(sid), ([], []))
+        denied = self.merge_effect_answer()
+        self.assertEqual((denied.outcome, denied.code, denied.slip_id),
+                         ('deny', 'authority.slip-invalid', sid))
+        changes = self.conn.total_changes
+        self.assertEqual(self.report_landed(sid, 'v3'), 'already-reported')
+        self.assertEqual(self.conn.total_changes, changes)
+
+    def test_stopped_changed_report_rolls_forward(self):
+        claim, sid = self.report_slip()
+        kinds = ('merge-claim-closed', 'merge-target-changed')
+        result = self.stop_and_start_report(sid, 'main', kinds[1], kinds, kinds)
+        self.assertEqual(result.outcome, 'rolled-forward')
+        closed = self.assert_report_consumed(claim, sid)
+        self.assertEqual(self.assert_report_rang(sid, self.pr).number, closed.number + 1)
+
+    def test_stopped_report_restores_exact_branch_alarm(self):
+        claim, sid = self.report_slip()
+        kinds = ('merge-claim-closed', 'merge-target-changed')
+        # Reserve a measured heads/v3 alarm even if the report path regresses,
+        # so this independently exercises the restore-side comparison.
+        result = self.stop_and_start_report(sid, 'main', kinds[1], kinds, kinds,
+                                            measured_base='heads/v3')
+        self.assertEqual(result.outcome, 'rolled-forward')
+        closed = self.assert_report_consumed(claim, sid)
+        alarm, = [event for event in self.events('merge-target-changed')
+                  if event.payload['slip_id'] == sid]
+        self.assertEqual((alarm.payload['measured_base'], alarm.number), ('heads/v3', closed.number + 1))
+        self.assertEqual(self.report_alarm_rows(sid),
+                         ([(PROJECT, self.pr, 'c' * 40, 'v3', 'heads/v3', self.clock)],
+                          [(PROJECT, 'merge_target_changed', ORCH.seat_id, self.pr,
+                            'c' * 40, 'v3', 'heads/v3', self.clock)]))
+
+    def test_stopped_alarm_after_end_rolls_forward(self):
+        claim, sid = self.report_slip()
+        self.assertNotEqual(self.merge_claim(head='b' * 40), claim)
+        state = self.report_state(sid)
+        self.assertEqual(state[:2], ('ended', 'head-moved'))
+        kinds = ('merge-target-changed',)
+        result = self.stop_and_start_report(sid, 'main', kinds[0], kinds, kinds)
+        self.assertEqual(result.outcome, 'rolled-forward')
+        self.assertEqual(self.report_state(sid), state)
+        self.assert_report_rang(sid, self.pr)
+
+    def assert_report_still_open(self, claim, sid, state):
+        self.assertEqual(self.conn.execute(
+            'SELECT state, close_reason, closed_at FROM merge_claims WHERE id=?', (claim,)).fetchone(),
+            ('open', None, None))
+        self.assertEqual(self.report_state(sid), state)
+        self.assertEqual(self.report_alarm_rows(sid), ([], []))
+        self.assertEqual(self.conn.execute(
+            "SELECT count(*) FROM slip_events WHERE slip_id=? AND event='consume'", (sid,)
+        ).fetchone(), (0,))
+
+    def test_stopped_partial_changed_report_voids(self):
+        claim, sid = self.report_slip()
+        state = self.report_state(sid)
+        kinds = ('merge-claim-closed', 'merge-target-changed')
+        result = self.stop_and_start_report(sid, 'main', kinds[0], kinds, kinds[:1])
+        self.assertEqual(result.outcome, 'voided')
+        self.assert_report_still_open(claim, sid, state)
+
+    def test_stopped_invalid_alarm_asks(self):
+        kinds = ('merge-claim-closed', 'merge-target-changed')
+        for offset, (case, payload) in enumerate((
+            ('short-oid', {'merge_commit': 'not-hex'}),
+            ('non-hex-oid', {'merge_commit': 'z' * 40}),
+            ('same-branch', {'target': 'main', 'measured_base': 'refs/heads/main'}),
+        )):
+            with self.subTest(case=case):
+                claim, sid = self.report_slip(pr=self.pr + offset)
+                state = self.report_state(sid)
+                result = self.stop_and_start_report(sid, 'main', kinds[1], kinds, kinds,
+                                                    invalid_payload=payload)
+                self.assertEqual(result.outcome, 'question')
+                self.assert_report_still_open(claim, sid, state)
+                self.assertEqual(records_support.StoreSteps(self).resolve_no(PROJECT).outcome, 'voided')
+
+    def test_report_ref_forms_match(self):
+        for offset, (target, landed) in enumerate((
+            ('v3', 'refs/heads/v3'), ('refs/heads/v3', 'v3'),
+        )):
+            with self.subTest(target=target, landed=landed):
+                claim, sid = self.report_slip(pr=self.pr + offset, target=target)
+                self.assertEqual(self.report_landed(sid, landed), 'consumed-on-target')
+                self.assert_report_consumed(claim, sid)
+                self.assertEqual(self.report_alarm_rows(sid), ([], []))
+        claim, sid = self.report_slip(pr=self.pr + 2)
+        self.assertEqual(self.report_landed(sid, 'main'), 'consumed-target-changed')
+        self.assert_report_consumed(claim, sid)
+        self.assert_report_rang(sid, self.pr + 2)
+
+    def test_merged_refuses_bad_input(self):
+        claim, sid = self.report_slip()
+        implement, = self.conn.execute(
+            "SELECT id FROM slips WHERE issued_in=? AND kind='implement'", (self.merge_grant,)
+        ).fetchone()
+        state = self.report_state(sid)
+        good = dict(slip_id=sid, merge_commit='c' * 40, measured_base='v3', now_ms=self.clock)
+        for invalid in (dict(merge_commit='wrong'), dict(measured_base=''),
+                        dict(measured_base='v3\n'), dict(now_ms=-1),
+                        dict(slip_id='unknown'), dict(slip_id=implement, seat_id=IMPL.seat_id)):
+            with self.subTest(invalid=invalid):
+                changes = self.conn.total_changes
+                params = dict(good, seat_id=ORCH.seat_id)
+                params.update(invalid)
+                with self.assertRaises(ValueError):
+                    merges.merged(self.conn, **params)
+                self.assertEqual(self.conn.total_changes, changes)
+                self.assert_report_still_open(claim, sid, state)
 
     def test_merge_target_unmeasured_denied(self):
         self.request_merge(self.merge_claim())

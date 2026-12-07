@@ -358,6 +358,13 @@ def _command_disable(words: list[str], context: ClassifierContext | None,
     return None
 
 
+def same_branch(a: str, b: str) -> bool:
+    def full_ref(name: str) -> str:
+        return name if name.startswith("refs/") else "refs/heads/" + name
+
+    return full_ref(a) == full_ref(b)
+
+
 def protected(ref: str, protected_refs: Sequence[str]) -> bool:
     canonical = {item if item.startswith("refs/") else "refs/heads/" + item
                  for item in protected_refs}
