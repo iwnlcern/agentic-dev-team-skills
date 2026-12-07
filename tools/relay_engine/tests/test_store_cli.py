@@ -557,7 +557,7 @@ class TestMigrationCommands(unittest.TestCase):
             'm:cli-report-mismatch': 'The report for job {job} does not match the validated report.',
             'm:cli-roots': 'Migration needs unique legacy root paths without "..".',
             'm:cli-unmark-jobs': 'More than one unmark job has the same confirmation for {job}.',
-            'm:copied-source': 'The committed copy for migration {job} could not be verified.',
+            'm:copied-source': 'The saved legacy folder for migration {job} could not be verified.',
             'm:copy-bytes': 'Could not verify the copied file at {path}.',
             'm:copy-directory-changed': 'The copied folder at {path} changed during verification.',
             'm:copy-extra-render': 'The copy contains an unexpected rendered file at {path}.',
@@ -618,7 +618,7 @@ class TestMigrationCommands(unittest.TestCase):
             'm:source-no-id': 'The legacy folder {path} has no migration identity.',
             'm:source-time': 'The modification time changed for {path}.',
             'm:source-unsupported': 'Migration cannot copy the legacy entry at {path}.',
-            'm:start-hold': 'Job {job} already holds this project.',
+            'm:start-hold': 'Migration {job} already holds this project.',
             'm:start-name': 'The project name {project} is already reserved.',
             'm:start-reservation': 'The reservation for project {project} changed before migration could start.',
             'm:undo-holds': 'Migration {job} no longer has the holds it needs for undo.',
@@ -780,7 +780,7 @@ class TestMigrationCommands(unittest.TestCase):
         root, _, legacy = self.fixtures.fixture('s18-start-refusals')
         cases = (
             (store_layout.NameTaken('fixture', JOB), 'The project name fixture is already reserved.'),
-            (store_layout.HoldConflict(JOB, 'internal-scope'), f'Job {JOB} already holds this project.'),
+            (store_layout.HoldConflict(JOB, 'internal-scope'), f'Migration {JOB} already holds this project.'),
             (store_layout.ReservationChanged("internal 'fixture' state"),
              'The reservation for project fixture changed before migration could start.'),
         )
@@ -850,7 +850,7 @@ class TestMigrationCommands(unittest.TestCase):
             (store_migrate.CutoverStarted('internal cutover state'),
              f'Migration {JOB} has already started moving the project and cannot be rebuilt.'),
             (store_migrate.CopiedSourceError('raw-reason', JOB, 0, 'internal-path', 'raw-detail'),
-             f'The committed copy for migration {JOB} could not be verified.'),
+             f'The saved legacy folder for migration {JOB} could not be verified.'),
         ):
             with self.subTest(error=type(error).__name__):
                 with patch.object(store_cli, '_resume', side_effect=error):
@@ -1007,9 +1007,64 @@ class TestMigrationCommands(unittest.TestCase):
                     path.chmod(path.stat().st_mode ^ 0o100)
                 status, out = self.command(root, 'cancel', job)
                 self.assertEqual(status, 1, out)
-                self.assertEqual(out.splitlines()[-1], f'v3 cannot put back {legacy} safely, '
-                                 f'because it was changed after the move. The contents or permissions '
+                self.assertEqual(out.splitlines()[-2], f'v3 cannot put back {legacy} safely. The contents or permissions '
                                  f'at {path} changed. Nothing was changed.')
+
+    def test_cancel_unverified_root_retries_after_cause_is_cleared(self):
+        from unittest.mock import patch
+        from relay_engine import strings
+
+        for kind, detail in (
+            ('permission', 'The original folder could not be verified.'),
+            ('named', 'Could not verify the legacy folder.'),
+        ):
+            with self.subTest(kind=kind):
+                f = self.fixtures._cancel_cutover('s18-j2-unverified-' + kind, 'cutover-activate')
+                migrate, root, turns, legacy, job = f
+                cause = (PermissionError(errno.EACCES, 'private error details') if kind == 'permission'
+                         else strings.named_refusal(migrate.NotQuiet('private error details'),
+                                                    'store-migration-refusal-legacy-check'))
+                before = (self.fixtures._migration_journal_rows(root, job),
+                          self.fixtures._undo_files(legacy), self.fixtures._cutover_holds(turns, job))
+                with patch.object(migrate, '_cancel_exterior', side_effect=cause):
+                    status, out = self.command(root, 'cancel', job)
+                    self.assertEqual(status, 1, out)
+                    self.assertEqual(out.splitlines()[-2:], [
+                        f'v3 cannot put back {legacy} safely. {detail} Nothing was changed.',
+                        f'Once the cause above is cleared, run adt store migrate cancel {job} again.',
+                    ])
+                    self.assertEqual(migrate.migration_next_command(root, turns, job, action='cancel'),
+                                     'cancel')
+                self.assertEqual((self.fixtures._migration_journal_rows(root, job),
+                                  self.fixtures._undo_files(legacy),
+                                  self.fixtures._cutover_holds(turns, job)), before)
+                status, out = self.command(root, 'cancel', job)
+                self.assertEqual(status, 0, out)
+                self.fixtures._cancel_finished(f)
+
+    def test_cancel_observed_root_change_selects_restore_without_writing(self):
+        from relay_engine.tests.test_store_migrate import NOW_MS, PRIOR_JOB
+
+        f = self.fixtures._cancel_cutover('s18-j2-observed', 'cutover-activate')
+        migrate, root, turns, legacy, job = f
+        path = legacy / '.engine.migrated-to-v3' / 'ledger.db'
+        path.write_bytes(b'changed legacy bytes')
+        before = (self.fixtures._migration_journal_rows(root, job),
+                  self.fixtures._undo_files(legacy), self.fixtures._cutover_holds(turns, job))
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-2:], [
+            f'v3 cannot put back {legacy} safely. The contents or permissions at {path} changed. Nothing was changed.',
+            'This job cannot be put back with migration cancel. The store restore comes with the full release.',
+        ])
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='cancel'), 'restore')
+        backup, = (root / 'backups').glob('*-before-move')
+        with self.assertRaises(store_backup.RestoreRefused) as refused:
+            store_backup.restore(root, backup, PRIOR_JOB, serving_stopped=True, confirm=False, now_ms=NOW_MS + 4)
+        self.assertEqual(refused.exception.reason, 'job-open')
+        self.assertEqual((self.fixtures._migration_journal_rows(root, job),
+                          self.fixtures._undo_files(legacy),
+                          self.fixtures._cutover_holds(turns, job)), before)
 
     def test_cancel_unsafe_source_permission_uses_named_line(self):
         from unittest.mock import patch
@@ -1040,8 +1095,9 @@ class TestMigrationCommands(unittest.TestCase):
             'cancel-in-progress': ({}, f'Cancellation of {JOB} has started; run adt store migrate cancel {JOB} again.'),
             'first-v3-write': ({'project': 'fixture'}, 'Project fixture has v3 work since the move, '
                                'so cancel cannot put it back; the way back is restoring the backup taken just before the move.'),
-            'root-drift': ({'path': source, 'detail': "'private info'"}, f'v3 cannot put back {source} safely, '
-                           'because it was changed after the move. The original folder could not be verified. Nothing was changed.'),
+            'root-drift': ({'path': source, 'detail': "'private info'"}, f'v3 cannot put back {source} safely. '
+                           'The original folder could not be verified. Nothing was changed.\n'
+                           f'Once the cause above is cleared, run adt store migrate cancel {JOB} again.'),
             'queue-blocked': ({}, f'Settle or wait out these items, then run adt store migrate cancel {JOB} again.'),
             'other-hold': ({'other': 'other-job', 'scope': 'fixture'}, f'Migration {JOB} cannot be cancelled '
                            'while other-job holds fixture.'),

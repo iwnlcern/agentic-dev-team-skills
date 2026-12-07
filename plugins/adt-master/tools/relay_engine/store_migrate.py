@@ -1672,12 +1672,37 @@ def _cancel_classify(journal, phase, data, cat):
     raise CancelRefused('not-started', job=job_id)
 
 
+_OBSERVED_ROOT_CHANGES = frozenset({
+    'store-migration-refusal-directory-changed',
+    'store-migration-refusal-marker-entry-bytes',
+    'store-migration-refusal-marker-entry-id',
+    'store-migration-refusal-marker-entry-presence',
+    'store-migration-refusal-marker-observation',
+    'store-migration-refusal-source-directory-moved',
+    'store-migration-refusal-source-moved',
+    'store-migration-refusal-source-time',
+})
+
+
+def _cancel_root_next_command(error):
+    # Named evidence of a difference can justify restore. An unreadable or
+    # unclassified observation cannot: retry only after its cause is cleared.
+    cause = error.__cause__
+    key, _ = getattr(cause, 'store_refusal', (None, {}))
+    if not isinstance(cause, OSError) and key in _OBSERVED_ROOT_CHANGES:
+        return 'restore'
+    return 'cancel'
+
+
 def migration_next_command(root, turns, job_id, *, action=None, refusal=None):
     """Select the next command from the stopped job, without changing it."""
     if action == 'unmark':
         return 'unmark'
-    if isinstance(refusal, CancelRefused) and refusal.reason in ('first-v3-write', 'root-drift'):
-        return 'restore'
+    if isinstance(refusal, CancelRefused):
+        if refusal.reason == 'root-drift':
+            return _cancel_root_next_command(refusal)
+        if refusal.reason == 'first-v3-write':
+            return 'restore'
     if isinstance(refusal, UndoRefused) and refusal.reason == 'first-v3-write':
         return 'restore'
     root = store_layout.resolve_root(root)
@@ -1686,6 +1711,8 @@ def migration_next_command(root, turns, job_id, *, action=None, refusal=None):
             _cancel_preflight(root, _job_path(root, job_id), job_id, journal)
         return 'cancel'
     except CancelRefused as error:
+        if error.reason == 'root-drift':
+            return _cancel_root_next_command(error)
         return {'not-started': 'continue', 'cutover-release': 'continue', 'no-job': 'no-job',
                 'undo-release': 'undo', 'finished-cutover': 'undo'}.get(error.reason, 'restore')
     except (JobOrphaned, HoldMissing, store_steps.StepStateUnknown, OSError, sqlite3.Error,

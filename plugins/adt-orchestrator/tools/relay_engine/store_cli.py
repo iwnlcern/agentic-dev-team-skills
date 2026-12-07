@@ -463,7 +463,7 @@ _CANCEL_SOURCE_REASONS = {
 }
 
 
-def _cancel_refusal(error, stdout):
+def _cancel_refusal(error, stdout, *, command_job):
     for item in error.details.get('items', ()):
         strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
                      state=field(item.state), names_as=field(item.names_as), output=stdout)
@@ -489,6 +489,10 @@ def _cancel_refusal(error, stdout):
             strings.emit('stdout', 'store-cancel-root-drift', path=details['path'],
                          detail=strings.refusal_text(error.__cause__, 'store-cancel-root-unverified'),
                          output=stdout)
+            if store_migrate._cancel_root_next_command(error) == 'restore':
+                strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
+            else:
+                strings.emit('stdout', 'store-cancel-root-retry', job=command_job, output=stdout)
         case 'queue-blocked':
             strings.emit('stdout', 'store-cancel-queue', job=job, output=stdout)
         case 'other-hold':
@@ -826,7 +830,7 @@ def _run_migration(args, *, require, prove, stdin, stdout):
     except store_backup.JobsLockError as error:
         strings.emit('stdout', 'store-job-lock-error', error=field(error.errno_name), output=stdout)
     except store_migrate.CancelRefused as error:
-        _cancel_refusal(error, stdout)
+        _cancel_refusal(error, stdout, command_job=job)
     except store_migrate.RestoreOpen as error:
         strings.emit('stdout', 'store-restore-open', job=field(error.job_id), output=stdout)
     except store_migrate.CutoverStarted as error:

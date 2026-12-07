@@ -11510,7 +11510,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/store_cli.py",
-    "sha256": "371debf25ef384128bd0aace0501cba0ba429b5dd9d8d525d433fefada513293",
+    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -11552,7 +11552,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/store_migrate.py",
-    "sha256": "ac0780a1d11925b694ab285ecc9efb22fe6ed713097550825bfa3b13ee4ac2ec",
+    "sha256": "b09b5a0bb956dac02d34d643ecff607aa437b7b501bf737e1c5971a5bc88e8bf",
     "source": "tools/relay_engine/store_migrate.py"
   },
   {
@@ -11564,7 +11564,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/strings.py",
-    "sha256": "596283c6feb77550907244ddf7ad01719edb47e00753353697c3d2cded46ed9c",
+    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -22988,7 +22988,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/store_cli.py",
-    "sha256": "371debf25ef384128bd0aace0501cba0ba429b5dd9d8d525d433fefada513293",
+    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -23030,7 +23030,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/store_migrate.py",
-    "sha256": "ac0780a1d11925b694ab285ecc9efb22fe6ed713097550825bfa3b13ee4ac2ec",
+    "sha256": "b09b5a0bb956dac02d34d643ecff607aa437b7b501bf737e1c5971a5bc88e8bf",
     "source": "tools/relay_engine/store_migrate.py"
   },
   {
@@ -23042,7 +23042,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/strings.py",
-    "sha256": "596283c6feb77550907244ddf7ad01719edb47e00753353697c3d2cded46ed9c",
+    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -34370,7 +34370,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/store_cli.py",
-    "sha256": "371debf25ef384128bd0aace0501cba0ba429b5dd9d8d525d433fefada513293",
+    "sha256": "d37aeebe752b5abb8cce9092d15c59d2ce8faa7f0b9e28d4dd4cc4ac0532f5d8",
     "source": "tools/relay_engine/store_cli.py"
   },
   {
@@ -34412,7 +34412,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/store_migrate.py",
-    "sha256": "ac0780a1d11925b694ab285ecc9efb22fe6ed713097550825bfa3b13ee4ac2ec",
+    "sha256": "b09b5a0bb956dac02d34d643ecff607aa437b7b501bf737e1c5971a5bc88e8bf",
     "source": "tools/relay_engine/store_migrate.py"
   },
   {
@@ -34424,7 +34424,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/strings.py",
-    "sha256": "596283c6feb77550907244ddf7ad01719edb47e00753353697c3d2cded46ed9c",
+    "sha256": "7b5affe0d1cfd6fd7840bdf15867b017f070b03b2016adf67ffd390136e1d0f4",
     "source": "tools/relay_engine/strings.py"
   },
   {
