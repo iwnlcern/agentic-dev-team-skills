@@ -356,7 +356,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/README.md",
-    "sha256": "c3fb0704c4708fc503fff69f2db34a166c6d02c4fd72d03c7a8ded8856e74d49",
+    "sha256": "53c1f084a1f28c479a472f6b822cb18ffeff17fba420445515ebaa354a020531",
     "source": "tools/adapters/README.md"
   },
   {
@@ -385,6 +385,24 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/claude-code/fixtures/clean.md",
+    "sha256": "fafaaa3c2178124e3635e8c545bed6f5ed703b19083679756b336940a7d87e91",
+    "source": "tools/adapters/claude-code/fixtures/clean.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/claude-code/fixtures/empty-final-status.md",
+    "sha256": "2eee8200a1434e00db03ce6281fadd10149fd7878c28190adc8bdf4157d99b82",
+    "source": "tools/adapters/claude-code/fixtures/empty-final-status.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/claude-code/fixtures/no-fold-scope.md",
+    "sha256": "0c5811008d2c8391f389ccf9336993b0f978c1ee822e39d6867a7893ee74cc9a",
+    "source": "tools/adapters/claude-code/fixtures/no-fold-scope.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/relay-guard-destinations.py",
     "sha256": "6058a0766ce43c298ac4e76ff8945c30395bfdc2ba88795767ff0865da1f979b",
     "source": "tools/adapters/claude-code/relay-guard-destinations.py"
@@ -404,7 +422,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
+    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -11912,7 +11930,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/README.md",
-    "sha256": "c3fb0704c4708fc503fff69f2db34a166c6d02c4fd72d03c7a8ded8856e74d49",
+    "sha256": "53c1f084a1f28c479a472f6b822cb18ffeff17fba420445515ebaa354a020531",
     "source": "tools/adapters/README.md"
   },
   {
@@ -11941,6 +11959,24 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/claude-code/fixtures/clean.md",
+    "sha256": "fafaaa3c2178124e3635e8c545bed6f5ed703b19083679756b336940a7d87e91",
+    "source": "tools/adapters/claude-code/fixtures/clean.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/claude-code/fixtures/empty-final-status.md",
+    "sha256": "2eee8200a1434e00db03ce6281fadd10149fd7878c28190adc8bdf4157d99b82",
+    "source": "tools/adapters/claude-code/fixtures/empty-final-status.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/claude-code/fixtures/no-fold-scope.md",
+    "sha256": "0c5811008d2c8391f389ccf9336993b0f978c1ee822e39d6867a7893ee74cc9a",
+    "source": "tools/adapters/claude-code/fixtures/no-fold-scope.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/relay-guard-destinations.py",
     "sha256": "6058a0766ce43c298ac4e76ff8945c30395bfdc2ba88795767ff0865da1f979b",
     "source": "tools/adapters/claude-code/relay-guard-destinations.py"
@@ -11960,7 +11996,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
+    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -23372,7 +23408,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/README.md",
-    "sha256": "c3fb0704c4708fc503fff69f2db34a166c6d02c4fd72d03c7a8ded8856e74d49",
+    "sha256": "53c1f084a1f28c479a472f6b822cb18ffeff17fba420445515ebaa354a020531",
     "source": "tools/adapters/README.md"
   },
   {
@@ -23401,6 +23437,24 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/claude-code/fixtures/clean.md",
+    "sha256": "fafaaa3c2178124e3635e8c545bed6f5ed703b19083679756b336940a7d87e91",
+    "source": "tools/adapters/claude-code/fixtures/clean.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/claude-code/fixtures/empty-final-status.md",
+    "sha256": "2eee8200a1434e00db03ce6281fadd10149fd7878c28190adc8bdf4157d99b82",
+    "source": "tools/adapters/claude-code/fixtures/empty-final-status.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/claude-code/fixtures/no-fold-scope.md",
+    "sha256": "0c5811008d2c8391f389ccf9336993b0f978c1ee822e39d6867a7893ee74cc9a",
+    "source": "tools/adapters/claude-code/fixtures/no-fold-scope.md"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/relay-guard-destinations.py",
     "sha256": "6058a0766ce43c298ac4e76ff8945c30395bfdc2ba88795767ff0865da1f979b",
     "source": "tools/adapters/claude-code/relay-guard-destinations.py"
@@ -23420,7 +23474,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
+    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {

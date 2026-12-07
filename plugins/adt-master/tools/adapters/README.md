@@ -36,7 +36,7 @@ When an active tree exists, the printed `.tools.previous.*` path is the recovera
 `<skills-root>` means the skills root the installed skill tree was resolved from — each generated plugin tree ships its own `tools/`.
 Both hooks lint with the engine CLI, `python3 "$RELAY_LINT_SKILLS_ROOT/tools/relay" lint <file>`, when `$RELAY_LINT_SKILLS_ROOT/tools/relay` and `$RELAY_LINT_SKILLS_ROOT/tools/relay_engine/` are present.
 When `RELAY_LINT_SKILLS_ROOT` is unset, that root defaults to `$HOME/.claude/skills`.
-There is no other location: when the engine CLI is absent, the hooks report the relay `UNLINTED` and exit 2, and a `relay-lint.py` in any older location is never run.
+There is no other location: when the engine CLI is absent, the hooks report the relay `UNLINTED` and exit 2, and a legacy linter file in any location is never run.
 A manual install whose shared root is not `$HOME/.claude/skills`, such as a Codex standalone install under `$HOME/.agents/skills`, sets `RELAY_LINT_SKILLS_ROOT` in each hook command.
 They do not probe `relay-lint` on `PATH`.
 The write-time hook honors `RELAY_LINT_MAX_DRIFT_MINUTES` (widened authoring-drift tolerance) and `RELAY_LINT_NO_FRESHNESS=1` (skip the freshness check when editing an existing older relay); both default to the strict posture.
@@ -124,7 +124,7 @@ bash tools/adapters/claude-code/test-adapter.sh
 ```
 
 The test builds a temporary skills root from this candidate's `tools/`.
-It preserves coverage for clean relay, dirty relay, dirty tripwire relay, non-relay path, non-md relay-root file, `INDEX.md` targets left unlinted, missing-linter degradation (a legacy `relay-lint.py` is never used), and broken-linter attribution.
+It preserves coverage for clean relay, dirty relay, dirty tripwire relay, non-relay path, non-md relay-root file, `INDEX.md` targets left unlinted, missing-linter degradation (a legacy linter file is never used), and broken-linter attribution.
 It also covers literal Bash relay writes, patch-envelope extraction, non-relay writes, heredoc INDEX routing, unresolved move destinations, interpreter residuals, backgrounded writes, write-then-fail delivery, multiple relay targets, exact-basename file routing, additive handler behavior, and the shipped Bash registration under both host events.
 
 ## Authority hooks and their limits
