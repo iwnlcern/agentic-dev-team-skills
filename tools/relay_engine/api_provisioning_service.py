@@ -175,7 +175,57 @@ class ClaimRequest:
     parent: str | None
 
 
-def _claim_target(conn, request):
+_SECOND_SEAT_ROLES = {
+    'master': 'master-reviewer',
+    'domain': 'domain-reviewer',
+    'orchestrator': 'orchestrator-reviewer',
+    'pair': 'implementer',
+}
+
+
+def open_team_step(conn, *, project_id: str, team: str, level: str,
+                   parent_id: str | None, now_ms: int) -> str:
+    """Open a team in the caller's ledger transaction, without committing."""
+    team_id, top_id, second_id = (new_uuid7(now_ms) for _ in range(3))
+    conn.execute('INSERT INTO team_instances(id,project_id,name,level,parent_instance_id,'
+                 " opened_at,opened_by) VALUES (?,?,?,?,?,?,'claim')",
+                 (team_id, project_id, team, level, parent_id, now_ms)).close()
+    conn.executemany("INSERT INTO seats(id,team_instance_id,role,state) VALUES (?,?,?,'vacant')",
+                     ((top_id, team_id, identity_import.TOP_SEAT_ROLES[level]),
+                      (second_id, team_id, _SECOND_SEAT_ROLES[level]))).close()
+    conn.execute('UPDATE projects SET top_seat_id=? WHERE id=? AND top_seat_id IS NULL',
+                 (top_id, project_id)).close()
+    return top_id
+
+
+def _claim_parent(conn, project, parent):
+    return _one(conn, 'SELECT id FROM team_instances'
+                ' WHERE project_id=? AND name=? AND closed_at IS NULL', (project, parent))
+
+
+def _open_claim_team(conn, request, now_ms):
+    project = _one(conn, 'SELECT id FROM projects WHERE name=?', (request.project,))
+    if project is None:
+        return _lookup('project_unknown')
+    project_id = project[0]
+    level = next((level for level, role in identity_import.TOP_SEAT_ROLES.items()
+                  if role == request.role), None)
+    if level is None:
+        return _INVALID
+    parent_id = None
+    if request.parent is not None:
+        parent = _claim_parent(conn, project_id, request.parent)
+        if parent is None:
+            return _lookup('seat_unknown')
+        parent_id = parent[0]
+    top = open_team_step(conn, project_id=project_id, team=request.team, level=level,
+                         parent_id=parent_id, now_ms=now_ms)
+    (team_id,) = _one(conn, 'SELECT team_instance_id FROM seats WHERE id=?', (top,))
+    return _Seat(project_id, request.project, request.team, team_id, level,
+                 None, top, request.role, 'vacant')
+
+
+def _claim_target(conn, request, now_ms):
     levels = identity_import.TOP_SEAT_ROLES
     row = _one(conn, 'SELECT p.id,p.name,t.name,t.id,t.level,t.closed_at'
                ' FROM team_instances t JOIN projects p ON p.id=t.project_id'
@@ -183,15 +233,13 @@ def _claim_target(conn, request):
                ' ORDER BY t.closed_at IS NOT NULL,t.opened_at DESC LIMIT 1',
                (request.project, request.team))
     if row is None:
-        return _lookup('seat_unknown')
+        return _open_claim_team(conn, request, now_ms)
     role = levels.get(row[4])
     if role != request.role:
         return _conflict('top_role_mismatch')
     if row[5] is not None:
         return _auth('seat_stood_down')
-    if request.parent is not None and _one(conn,
-            'SELECT 1 FROM team_instances WHERE project_id=? AND name=? AND closed_at IS NULL',
-            (row[0], request.parent)) is None:
+    if request.parent is not None and _claim_parent(conn, row[0], request.parent) is None:
         return _lookup('seat_unknown')
     seat = _one(conn, 'SELECT id,role,state FROM seats WHERE team_instance_id=? AND role=?',
                 (row[3], role))
@@ -222,7 +270,7 @@ def _end_occupant(conn, occupant, now_ms):
 
 
 def _claim(conn, request, root, now_ms):
-    seat = _claim_target(conn, request)
+    seat = _claim_target(conn, request, now_ms)
     if isinstance(seat, ComponentRefusal):
         return JobOutcome(False, seat)
     key_id = request.key_id
@@ -441,14 +489,22 @@ class ProvisioningService:
             with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
                 route = _one(catalogue, 'SELECT project_id,state,held_by_job FROM project_routes WHERE name=?',
                              (args['project'],))
-            if route is None:
-                return _lookup('project_unknown')
-            project, state, holder = route
-            if state == 'creating':
-                return _conflict('project_held') if holder else _lookup('project_unknown')
-            if project not in port.served_projects():
-                return _NOT_READY
             now = self.context.clock()
+            if route is None or route[1] == 'creating':
+                if route is not None and route[2] is not None:
+                    return _conflict('project_held')
+                creation = port.request_project_create(args['project'], now)
+                if creation.answer == 'project_held':
+                    return _conflict('project_held')
+                if creation.answer in ('refused', 'indeterminate'):
+                    return _FAULT
+                if creation.answer != 'served' or creation.project_id is None:
+                    return _NOT_READY
+                project = creation.project_id
+            else:
+                project = route[0]
+                if project not in port.served_projects():
+                    return _NOT_READY
             refusal = self._reserve(project, key_id, now)
             if refusal is not None:
                 return refusal
