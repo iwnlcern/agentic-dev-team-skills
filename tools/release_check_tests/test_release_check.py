@@ -2002,6 +2002,10 @@ class RealTree(unittest.TestCase):
             "R250.5: mutation battery retired once the live matrix cases move (operator O5); "
             "removed at DD stage 4"
         )
+        expected[root + "test_mtbattery_guard.py"] = (
+            "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
+            "removed with the battery at DD stage 4"
+        )
         expected.update({
             root + name + ".py": (
                 "R250.5: cross-root reader replaced by brief 5.9 (operator O1); removed with its code "
@@ -2012,7 +2016,7 @@ class RealTree(unittest.TestCase):
         exclusions, problems = rc.release_preflight(REPO, steps, rc.EXCLUSIONS)
         self.assertEqual(problems, [])
         self.assertEqual([(entry.path, entry.reason) for entry in exclusions], sorted(expected.items()))
-        expected_omissions = sorted("relay_engine.tests." + name for name in names)
+        expected_omissions = sorted("relay_engine.tests." + name for name in (*names, "test_mtbattery_guard"))
         observed = {}
         for leg in ("mac", "linux"):
             selected = rc._selected_steps(steps, leg, exclusions, exact_exclusions=True)
@@ -2031,6 +2035,15 @@ class RealTree(unittest.TestCase):
                 "expected_omissions_per_leg": expected_omissions,
                 "observed": observed,
             }, indent=2) + "\n")
+
+    def test_release_refuses_battery_guard_exclusion_without_policy(self):
+        guard = "tools/relay_engine/tests/test_mtbattery_guard.py"
+        self.assertIn(guard, {row.path for row in rc.EXCLUSIONS})
+        without_guard = tuple(item for item in rc.RELEASE_POLICY if item[0].path != guard)
+        self.assertEqual(len(without_guard), len(rc.RELEASE_POLICY) - 1)
+        with mock.patch.object(rc, "RELEASE_POLICY", without_guard):
+            _, problems = rc.release_preflight(REPO, rc.step_table(REPO), rc.EXCLUSIONS)
+        self.assertEqual(problems, [f"{guard}: unknown exclusion row"])
 
     def test_sampler_directory_is_covered_on_linux_only(self):
         directory = "tools/release_check_sampler_tests"
@@ -2166,7 +2179,7 @@ class TestingDoc(unittest.TestCase):
             self.assertEqual(excluded, [], glob)
         self.assertIn("test-adapter.sh", self.row("`tools/relay_engine/*.py`"))
         self.assertEqual(set(self.row("`tools/**`")),
-                         {"test_version", "test_identity_matrix", "test_mtbattery_guard", "check-generate-plugins.py"})
+                         {"test_version", "test_identity_matrix", "check-generate-plugins.py"})
         self.assertNotIn("capture_order_baseline", TESTING_MD.read_text())
 
     def test_trap_row_drop_is_not_a_failure(self):

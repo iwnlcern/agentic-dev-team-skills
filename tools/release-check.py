@@ -132,6 +132,9 @@ EXCLUSIONS = (
               "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"),
     Exclusion("tools/mtbattery.py",
               "R250.5: mutation battery retired once the live matrix cases move (operator O5); removed at DD stage 4"),
+    Exclusion("tools/relay_engine/tests/test_mtbattery_guard.py",
+              "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
+              "removed with the battery at DD stage 4"),
     Exclusion("tools/relay_engine/tests/test_xroot*.py",
               "R250.5: cross-root reader replaced by brief 5.9 (operator O1); removed with its code at DD stage 3; "
               "excluded so a leg's cap measures surviving code"),
@@ -168,6 +171,10 @@ RELEASE_POLICY = (
                "R250.5: mutation battery retired once the live matrix cases move (operator O5); "
                "removed at DD stage 4"),
      ("tools/mtbattery.py",)),
+    (Exclusion("tools/relay_engine/tests/test_mtbattery_guard.py",
+               "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
+               "removed with the battery at DD stage 4"),
+     ("tools/relay_engine/tests/test_mtbattery_guard.py",)),
     (Exclusion("tools/relay_engine/tests/test_xroot*.py", _RELEASE_READER_REASON),
      _engine_test_paths("test_xroot", "test_xroot_b9_peer", "test_xroot_cache",
                         "test_xroot_cache_differential", "test_xroot_deadline",
