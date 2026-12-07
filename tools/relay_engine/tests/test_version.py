@@ -32,6 +32,7 @@ EXPECTED_ROSTER = (
     "relay_engine/addresses.py",
     "relay_engine/act_lookup.py",
     "relay_engine/adt_cli.py",
+    "relay_engine/lint_cli.py",
     "relay_engine/api_bridge.py",
     "relay_engine/api_authority.py",
     "relay_engine/api_client.py",

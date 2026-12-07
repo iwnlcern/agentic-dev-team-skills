@@ -359,9 +359,12 @@ def _command_disable(words: list[str], context: ClassifierContext | None,
 
 
 def protected(ref: str, protected_refs: Sequence[str]) -> bool:
-    canonical = ref if ref.startswith("refs/") else "refs/heads/" + ref
-    return any(canonical == (item if item.startswith("refs/") else "refs/heads/" + item)
-               for item in protected_refs)
+    canonical = {item if item.startswith("refs/") else "refs/heads/" + item
+                 for item in protected_refs}
+    if ref.startswith("refs/"):
+        return ref in canonical
+    return any(prefix + ref in canonical
+               for prefix in ("refs/", "refs/tags/", "refs/heads/", "refs/remotes/"))
 
 
 def is_agent_env(env: Mapping[str, str]) -> bool:
@@ -742,7 +745,7 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
         if operation == "push":
             refs = positional if "--repo" in options else positional[1:]
             ref = refs[0].rsplit(":", 1)[-1].lstrip("+") if len(refs) == 1 else None
-            if ref in ("HEAD", "@"):
+            if not ref or ref in ("HEAD", "@") or any(char in ref for char in "*?["):
                 ref = None
             flags = frozenset({"unparsed"}) if ref is None else frozenset()
             return Match("protected-push", ref=ref, flags=flags)

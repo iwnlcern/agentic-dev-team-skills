@@ -338,6 +338,17 @@ def _raise_serve_open_file_limit():
     return resource.getrlimit(limit)[0], failed
 
 
+def read_draft(path):
+    try:
+        with open(path, 'rb') as stream:
+            data = stream.read(131073)
+    except OSError:
+        raise api_client.LocalRefusal('draft_unreadable') from None
+    if len(data) > 131072:
+        raise api_client.LocalRefusal('draft_too_large')
+    return data
+
+
 def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
          resolver: WindowResolver | None = None, queue_notifier: NotifierFactory | None = None,
          stop_report=None, installed_serve_process: bool = False) -> int:
@@ -389,13 +400,7 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
         key = api_client.read_key_file(key_path)
         credentials = {'key_id': key.key_id, 'key_secret': key.key_secret, 'session_id': session_id}
         if args.command == 'submit':
-            try:
-                with open(args.draft, 'rb') as stream:
-                    data = stream.read(131073)
-            except OSError:
-                raise api_client.LocalRefusal('draft_unreadable') from None
-            if len(data) > 131072:
-                raise api_client.LocalRefusal('draft_too_large')
+            data = read_draft(args.draft)
             submission_key = (args.submission_key if args.submission_key is not None
                               else 'sha256:' + hashlib.sha256(data).hexdigest())
             retry = {'submission_key': submission_key}

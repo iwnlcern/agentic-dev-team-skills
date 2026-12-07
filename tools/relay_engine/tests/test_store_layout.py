@@ -1923,6 +1923,172 @@ class TestRuntimeAdmission(unittest.TestCase):
         for suffix in ('-wal', '-shm'):
             self.assertTrue(path.with_name(path.name + suffix).exists())
 
+    def test_runtime_create_refuses_foreign_members(self):
+        store_layout.reserve_project(self.catalogue, K, 'pending', 1)
+        self.catalogue.commit()
+        path = store_layout.ledger_path(self.root, K)
+        path.parent.mkdir(mode=0o700)
+        outside = self.root.parent / 'foreign'
+        outside.write_bytes(b'sentinel')
+        self.assertTrue(hasattr(self.guard, 'runtime_create'), 'guard runtime_create is missing')
+        path.symlink_to(outside)
+        self._fault('member-changed', self.guard.runtime_create, self.armed, K, self.catalogue,
+                    on_failed_close=mock.Mock())
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(outside.read_bytes(), b'sentinel')
+        path.unlink()
+        path.touch(mode=0o600)
+        inode = path.stat().st_ino
+        owned = store_layout._owned_inode
+
+        def ownership(info, *, directory=False):
+            if info.st_ino == inode:
+                info = SimpleNamespace(st_uid=os.getuid() + 1, st_mode=info.st_mode,
+                                       st_dev=info.st_dev, st_ino=info.st_ino,
+                                       st_nlink=info.st_nlink)
+            return owned(info, directory=directory)
+
+        with mock.patch.object(store_layout, '_owned_inode', side_effect=ownership):
+            self._fault('member-changed', self.guard.runtime_create, self.armed, K, self.catalogue,
+                    on_failed_close=mock.Mock())
+        self.assertEqual(path.read_bytes(), b'')
+        file = path.as_uri() + '?mode=rw'
+        with closing(sqlite3.connect(file, uri=True)) as ledger, ledger:
+            schema.init_v3(ledger)
+            ledger.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)',
+                           (Q, 'foreign')).close()
+        before = path.read_bytes()
+        self._fault('wrong-project', self.guard.runtime_create, self.armed, K, self.catalogue,
+                    on_failed_close=mock.Mock())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(store_layout._row(
+            self.catalogue, 'SELECT state FROM project_routes WHERE project_id=?', (K,)),
+            ('creating',))
+
+    def test_runtime_create_refuses_foreign_sidecars(self):
+        store_layout.reserve_project(self.catalogue, K, 'pending', 1)
+        self.catalogue.commit()
+        path = store_layout.ledger_path(self.root, K)
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        sidecar = path.with_name(path.name + '-wal')
+        outside = self.root.parent / 'outside-wal'
+        outside.write_bytes(b'sentinel')
+        owned = store_layout._owned_inode
+
+        for mode in ('link', 'foreign-owner'):
+            with self.subTest(mode=mode):
+                if mode == 'link':
+                    sidecar.symlink_to(outside)
+                else:
+                    sidecar.touch(mode=0o600)
+                observed = []
+                inode = sidecar.lstat().st_ino
+
+                def ownership(info, *, directory=False):
+                    if info.st_ino == inode:
+                        observed.append(info)
+                        if mode == 'foreign-owner':
+                            info = SimpleNamespace(st_uid=os.geteuid() + 1, st_mode=info.st_mode,
+                                                   st_dev=info.st_dev, st_ino=info.st_ino,
+                                                   st_nlink=info.st_nlink)
+                    return owned(info, directory=directory)
+
+                with (mock.patch.object(store_layout, '_owned_inode', side_effect=ownership),
+                      mock.patch.object(store_layout.sqlite3, 'connect') as connect):
+                    self._fault('member-changed', self.guard.runtime_create,
+                                self.armed, K, self.catalogue, on_failed_close=mock.Mock())
+                    connect.assert_not_called()
+                self.assertEqual(sidecar.lstat().st_ino, inode)
+                sidecar.unlink()
+                self.assertEqual(len(observed), 1, 'sidecar must be proved without following links')
+        self.assertEqual(outside.read_bytes(), b'sentinel')
+        self.assertEqual(store_layout._row(
+            self.catalogue, 'SELECT state FROM project_routes WHERE project_id=?', (K,)),
+            ('creating',))
+
+    def _creating_ledger_with_journal(self):
+        store_layout.reserve_project(self.catalogue, K, 'pending', 1)
+        self.catalogue.commit()
+        path = store_layout.ledger_path(self.root, K)
+        path.parent.mkdir(mode=0o700)
+        path.touch(mode=0o600)
+        journal = path.with_name(path.name + '-journal')
+        journal.touch(mode=0o600)
+        return journal
+
+    def test_runtime_create_rechecks_members_before_settling_open(self):
+        self._creating_ledger_with_journal()
+        settle = self.guard._settle_created_journal
+
+        def replace_before_open(*args, **kwargs):
+            self._replace_ledger(K)
+            return settle(*args, **kwargs)
+
+        handoff = mock.Mock()
+        with (mock.patch.object(self.guard, '_settle_created_journal',
+                                side_effect=replace_before_open) as settling,
+              mock.patch.object(store_layout.sqlite3, 'connect',
+                                side_effect=AssertionError('settle opened a changed member')) as connect):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        settling.assert_called_once()
+        connect.assert_not_called()
+        handoff.assert_not_called()
+
+    def test_runtime_create_rechecks_members_after_settling_open(self):
+        self._creating_ledger_with_journal()
+        conn = mock.Mock(spec=sqlite3.Connection)
+
+        def open_and_replace(*args, **kwargs):
+            self._replace_ledger(K)
+            return conn
+
+        row = store_layout._row
+
+        def read(current, *args, **kwargs):
+            if current is conn:
+                self.fail('settle read from a changed member')
+            return row(current, *args, **kwargs)
+
+        handoff = mock.Mock()
+        with (mock.patch.object(store_layout.sqlite3, 'connect', side_effect=open_and_replace) as connect,
+              mock.patch.object(store_layout, '_row', side_effect=read)):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        connect.assert_called_once()
+        conn.close.assert_called_once_with()
+        handoff.assert_not_called()
+
+    def test_runtime_create_refuses_busy_settling_checkpoint(self):
+        journal = self._creating_ledger_with_journal()
+        conn = mock.Mock(spec=sqlite3.Connection)
+        row = store_layout._row
+        statements = []
+
+        def read(current, sql, *args, **kwargs):
+            if current is not conn:
+                return row(current, sql, *args, **kwargs)
+            statements.append(sql)
+            if sql == 'PRAGMA wal_checkpoint(TRUNCATE)':
+                # Leave a sidecar-free fixture so the later admission checks
+                # cannot mask a missed busy refusal.
+                journal.unlink()
+                return (1, 0, 0)
+            return None
+
+        handoff = mock.Mock()
+        with (mock.patch.object(store_layout.sqlite3, 'connect', return_value=conn) as connect,
+              mock.patch.object(store_layout, '_row', side_effect=read)):
+            self._fault('member-changed', self.guard.runtime_create,
+                        self.armed, K, self.catalogue, on_failed_close=handoff)
+        self.assertEqual(statements, ['SELECT name FROM sqlite_master LIMIT 1',
+                                      'PRAGMA wal_checkpoint(TRUNCATE)'])
+        self.assertFalse(journal.exists())
+        connect.assert_called_once()
+        conn.close.assert_called_once_with()
+        handoff.assert_not_called()
+
     def test_runtime_members_initial_allows_catalogue_sidecars(self):
         path = store_layout.catalogue_path(self.root)
         for suffix in ('-wal', '-shm'):

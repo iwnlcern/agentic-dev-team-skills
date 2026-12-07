@@ -27,7 +27,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol, TypeVar
 
-from relay_engine import approvals, restore_cancel, store_layout, store_steps, strings
+from relay_engine import approvals, restore_cancel, store_create, store_layout, store_steps, strings
 
 
 def _commit_sender(conn, transaction=None) -> None:
@@ -184,6 +184,54 @@ class DeclaredJob:
 T = TypeVar('T')
 ProjectStopResult = Literal['stopped', 'already_stopped', 'not_recorded', 'not_known']
 ProjectStartResult = Literal['started', 'started_not_served', 'not_stopped', 'still_stopped', 'not_known']
+
+CREATE_WAIT_S = 30
+
+
+@dataclass(frozen=True)
+class CreateAnswer:
+    project_id: str | None
+    outcome: Literal['created', 'resumed', 'active'] | None
+    answer: Literal['held', 'stopped', 'refused', 'served', 'not_served',
+                    'project_held', 'indeterminate', 'timeout']
+
+
+class _CreateReply:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.condition = threading.Condition()
+        self.creation = None
+        self.answer = None
+        self.error = None
+
+    def publish(self, *, creation=None, answer=None, error=None):
+        with self.condition:
+            if time.monotonic() >= self.deadline:
+                return
+            if creation is not None:
+                self.creation = creation
+            self.answer = answer
+            self.error = error
+            self.condition.notify()
+
+    def wait(self):
+        with self.condition:
+            self.condition.wait_for(lambda: self.answer is not None or self.error is not None,
+                                    max(0, self.deadline - time.monotonic()))
+            if self.error is not None:
+                raise self.error
+            if self.answer is not None:
+                return self.answer
+            creation = self.creation
+            return CreateAnswer(creation.project_id if creation else None,
+                                creation.outcome if creation else None, 'timeout')
+
+
+@dataclass(frozen=True)
+class _CreateProject:
+    name: str
+    now_ms: int
+    reply: _CreateReply
 
 
 @dataclass(frozen=True)
@@ -450,6 +498,7 @@ class StorePort(Protocol):
     def served_projects(self) -> frozenset[str]: ...
     def request_project_stop(self, project_id: str, principal: str) -> ProjectStopResult: ...
     def request_project_start(self, project_id: str, principal: str) -> ProjectStartResult: ...
+    def request_project_create(self, name: str, now_ms: int) -> CreateAnswer: ...
 
 
 @dataclass(frozen=True)
@@ -484,7 +533,7 @@ class _HeldPort:
 
     submit = submit_callee = submit_transfer = read = ledger_file = served_projects = _refuse
     submit_hold_release = hold_release_file = _refuse
-    request_project_stop = request_project_start = _refuse
+    request_project_stop = request_project_start = request_project_create = _refuse
 
 
 class _FaultedPort:
@@ -498,7 +547,7 @@ class _FaultedPort:
     submit = submit_callee = submit_declared = submit_transfer = _refuse
     read_declared = read = read_catalogue = ledger_file = store_id = served_projects = _refuse
     submit_hold_release = hold_release_file = _refuse
-    request_project_stop = request_project_start = _refuse
+    request_project_stop = request_project_start = request_project_create = _refuse
 
 
 class CalleeLeftTransaction(Exception):
@@ -582,11 +631,13 @@ class JoinTicket:
         self._done = threading.Event()
         self._result = None
         self._startup_waiter = None
+        self._refused_open = False
         if result is not None:
             self._resolve(result)
 
-    def _resolve(self, result):
+    def _resolve(self, result, *, refused_open=False):
         self._result = result
+        self._refused_open = refused_open
         self._done.set()
         if self._startup_waiter is not None:
             self._startup_waiter.set()
@@ -602,6 +653,10 @@ class JoinTicket:
         if self._done.wait(max(0, deadline - time.monotonic())):
             return self._result
         return JoinOutcome('pending')
+
+    def _await_creation_join(self):
+        self._done.wait()
+        return self._result, self._refused_open
 
 
 class JoinPort:
@@ -668,6 +723,7 @@ class _Request:
     join_serve: bool = False
     stop_id: str | None = None
     receiver_project: str | None = None
+    created_turn: bool = False
 
 
 def _unavailable(reason, cause):
@@ -749,6 +805,7 @@ class StoreWriter:
         self._next_join_id = 0
         self._ledger_hook_handles = set()
         self._join_lanes = {}
+        self._creation_lane = None
 
     @property
     def _join_thread(self):
@@ -1008,8 +1065,19 @@ class StoreWriter:
             finally:
                 self._local.active = False
 
-    def _admit_declared(self, job):
+    def _admit_declared(self, job, *, created_turn=False):
         ledgers = dict(job.declared.ledgers)
+        if created_turn:
+            if job.declared.catalogue != 'read' or list(ledgers.values()) != ['created']:
+                raise UndeclaredFile()
+            try:
+                _, project = store_layout.declared_order(True, ledgers)
+            except (TypeError, ValueError) as error:
+                raise UndeclaredFile() from error
+            self._require_created_candidate(project)
+            binding = self._require_catalogue()
+            self._check_binding('catalogue', binding)
+            return {'catalogue': binding}
         if (job.declared.catalogue != 'written' or len(ledgers) > 1
                 or any(mode != 'read' for mode in ledgers.values())):
             raise UndeclaredFile()
@@ -1024,6 +1092,13 @@ class StoreWriter:
         for label, binding in bindings.items():
             self._check_binding(label, binding)
         return bindings
+
+    def _require_created_candidate(self, project):
+        if (project in self._served or project in self._connections or project in self._join_slot
+                or project in self._joining or project in self._held
+                or project in self._rollback_errors or project in self._pending_project_stop
+                or project in self._pending_project_start or not self._project_available(project)):
+            raise UndeclaredFile()
 
     def start(self, *, mode: Literal['service'] | None = None,
               before_joins: Callable[[StorePort], None] | None = None,
@@ -1155,7 +1230,10 @@ class StoreWriter:
                 elif request.kind == 'declared':
                     if request.job.declared.ledgers:
                         self._require_project_startup()
-                    request.bindings = self._admit_declared(request.job)
+                    request.bindings = self._admit_declared(
+                        request.job, created_turn=request.created_turn)
+                    if request.created_turn:
+                        request.project_id = next(iter(request.job.declared.ledgers))
                 elif request.kind == 'transfer':
                     project = request.project_id
                     self._require_served(project)
@@ -1458,7 +1536,7 @@ class StoreWriter:
                 self._hooks.ledger_opened(project)
             except BaseException:
                 self._report_hook('ledger_opened', project, 'raised')
-                self._finalize_join(slot)
+                self._finalize_join(slot, refused_open=True)
                 return
             slot.hook_opened = True
         with self._lock:
@@ -1477,6 +1555,7 @@ class StoreWriter:
 
     def _join_finish(self, slot, error, *, serve):
         project = slot.project_id
+        refused_open = False
         with self._lock:
             can_serve = serve and self._join_authorized(slot.token)
         if can_serve and self._hooks is not None:
@@ -1485,6 +1564,7 @@ class StoreWriter:
             except BaseException:
                 self._report_hook('ledger_serving', project, 'raised')
                 can_serve = False
+                refused_open = True
         with self._lock:
             if can_serve and self._join_authorized(slot.token):
                 self._joining.pop(project)
@@ -1493,9 +1573,9 @@ class StoreWriter:
                 del self._join_slot[project]
                 slot.ticket._resolve(JoinOutcome('served'))
                 return
-        self._finalize_join(slot, error)
+        self._finalize_join(slot, error, refused_open=refused_open)
 
-    def _finalize_join(self, slot, error=None, *, forced=None):
+    def _finalize_join(self, slot, error=None, *, forced=None, refused_open=False):
         project = slot.project_id
         binding = slot.binding
         with self._lock:
@@ -1522,7 +1602,8 @@ class StoreWriter:
             self._joining.pop(project, None)
             slot.state = 'ending'
             if outcome is not None:
-                slot.ticket._resolve(outcome)
+                slot.ticket._resolve(outcome, refused_open=(
+                    forced is not None or (authorized and (refused_open or error is not None))))
             self._withdraw_join_requests(project)
             close_private_hook = slot.hook_opened and not published
             if published:
@@ -1613,6 +1694,110 @@ class StoreWriter:
 
     def submit_declared(self, job: DeclaredJob) -> JobOutcome:
         return self._call(_Request('declared', job=job))
+
+    def _submit_created(self, job: DeclaredJob) -> JobOutcome:
+        return self._call(_Request('declared', job=job, created_turn=True))
+
+    def request_project_create(self, name: str, now_ms: int) -> CreateAnswer:
+        if (self._nested() or getattr(self._local, 'reader', False)
+                or getattr(self._local, 'join_lane', False)
+                or getattr(self._local, 'creation_lane', False)):
+            raise NestedWriterJob()
+        with self._lock:
+            self._require_running()
+            self._require_project_startup()
+            self._require_catalogue()
+            reply = _CreateReply(time.monotonic() + CREATE_WAIT_S)
+            if self._creation_lane is None:
+                jobs = queue.Queue()
+                worker = threading.Thread(target=self._run_creations, args=(jobs,),
+                                          name='store-creation', daemon=True)
+                worker.start()
+                self._creation_lane = jobs, worker
+            jobs, _ = self._creation_lane
+            jobs.put(_CreateProject(name, now_ms, reply))
+        return reply.wait()
+
+    def _run_creations(self, jobs):
+        self._local.creation_lane = True
+        while (request := jobs.get()) is not None:
+            self._run_creation(request)
+
+    def _run_creation(self, request):
+        creation = None
+
+        class CreatedLayoutRefusal(Exception):
+            pass
+
+        def answer(state):
+            request.reply.publish(answer=CreateAnswer(
+                creation.project_id if creation else None,
+                creation.outcome if creation else None, state))
+
+        class Turns:
+            def run(turns, declared, body, *, fence_project=None):
+                nonlocal creation
+                if fence_project is not None:
+                    raise UndeclaredFile()
+                if declared.catalogue == 'read' and not declared.ledgers:
+                    return self.read_declared(declared, body)
+                job = DeclaredJob(declared, lambda conns: JobOutcome(True, body(conns)))
+                submit = self._submit_created if declared.ledgers else self.submit_declared
+                try:
+                    outcome = submit(job)
+                except store_layout.LayoutFault as error:
+                    if not declared.ledgers:
+                        raise
+                    raise CreatedLayoutRefusal(error.cause) from error
+                if outcome.indeterminate:
+                    raise TurnIndeterminate()
+                if not outcome.commit:
+                    if outcome.fault == 'stop_unwritten':
+                        raise WriterUnavailable('stopped')
+                    raise RuntimeError('creation turn did not commit')
+                if outcome.fault is not None:
+                    raise WriterUnavailable(outcome.fault)
+                if isinstance(outcome.value, store_create.Creation):
+                    creation = outcome.value
+                return outcome.value
+
+        try:
+            with self._lock:
+                if self._join_stopped():
+                    answer('stopped')
+                    return
+            creation = store_create.create_project(Turns(), request.name, now_ms=request.now_ms)
+        except store_create.CreationHeld:
+            request.reply.publish(answer=CreateAnswer(None, None, 'project_held'))
+        except CreatedLayoutRefusal as error:
+            answer({'creation-held': 'held', 'creation-stopped': 'stopped'}.get(
+                error.args[0], 'refused'))
+        except WriterUnavailable as error:
+            if error.reason in ('closed', 'stopped'):
+                answer('stopped')
+            else:
+                request.reply.publish(error=error)
+        except TurnIndeterminate:
+            answer('indeterminate')
+        except BaseException as error:
+            request.reply.publish(error=error)
+        else:
+            request.reply.publish(creation=creation)
+            try:
+                project = creation.project_id
+                ticket = self.join_project(project)
+                joined, refused_open = ticket._await_creation_join()
+                with self._lock:
+                    served = (self._startup_state == 'serving' and not self._join_stopped()
+                              and project in self._served and self._project_available(project))
+                if joined.state in ('held', 'stopped'):
+                    answer(joined.state)
+                elif refused_open:
+                    answer('refused')
+                else:
+                    answer('served' if served else 'not_served')
+            except BaseException as error:
+                request.reply.publish(error=error)
 
     def submit_transfer(self, job: TransferJob) -> JobOutcome:
         return self._call(_Request('transfer', job.sender, job))
@@ -1814,6 +1999,8 @@ class StoreWriter:
                 self._release_queued_join(slot)
             for jobs, _ in self._join_lanes.values():
                 jobs.put(None)
+            if self._creation_lane is not None:
+                self._creation_lane[0].put(None)
             self._changed.notify_all()
             if self._worker is not None:
                 request = _Request('close')
@@ -1913,6 +2100,8 @@ class StoreWriter:
     def _join_lanes_settled(self, deadline):
         with self._lock:
             threads = tuple(thread for _, thread in self._join_lanes.values())
+            if self._creation_lane is not None:
+                threads += (self._creation_lane[1],)
         if threading.current_thread() in threads:
             return False
         for thread in threads:
@@ -2434,7 +2623,7 @@ class StoreWriter:
         except Exception as close_error:
             failure.add_note(f'{label}: connection close failed: {type(close_error).__name__}')
 
-    def _finish_declared(self, conns, original, read_label=None):
+    def _finish_declared(self, conns, original, read_label=None, temporary=None):
         failures = dict(store_layout.rollback_declared(conns))
         if read_label is not None and read_label not in failures:
             try:
@@ -2442,7 +2631,11 @@ class StoreWriter:
             except BaseException as error:
                 failures[read_label] = error
         for label, failure in failures.items():
-            self._retire_declared_file(label, conns[label], failure)
+            if label == temporary:
+                with self._lock:
+                    self._rollback_errors[label] = failure
+            else:
+                self._retire_declared_file(label, conns[label], failure)
             if original is not None:
                 original.add_note(
                     f'{label}: declared cleanup failed: {type(failure).__name__} '
@@ -2454,12 +2647,109 @@ class StoreWriter:
         self._phase('dequeued')
         bindings = request.bindings
         self._require_declared_bindings(bindings)
+        if request.created_turn:
+            return self._run_created_turn(request)
+        return self._run_declared_turn(request)
+
+    def _run_created_turn(self, request):
+        project = request.project_id
+        path = self._file_path(project)
+        with self._lock:
+            self._require_running()
+            self._require_created_candidate(project)
+        guard, arm = self._store_guard, self._store_arm
+        if guard is None:
+            reserved = store_layout._row(
+                self._catalogue, 'SELECT state,held_by_job FROM project_routes WHERE project_id=?',
+                (project,))
+            if reserved != ('creating', None):
+                raise UndeclaredFile()
+            conn = store_layout.open_ledger(self._root, project, create=True)
+            identity = None
+        else:
+            self._check_store_open()
+            catalogue = self._catalogue
+            failed_close = partial(self._guarded_failed_close, project)
+
+            def check():
+                self._check_store_open()
+                guard._runtime_create_admission(arm, project, catalogue)
+                if guard.runtime_members(arm, project, phase='initial') != members:
+                    raise store_layout.LayoutFault('member-changed')
+
+            try:
+                members = guard.runtime_create(arm, project, catalogue, on_failed_close=failed_close)
+                identity = members[-1]
+                conn = store_layout.open_ledger_runtime(
+                    self._root, project, check=check, _created=True, on_failed_close=failed_close)
+            except store_layout.LayoutFault as error:
+                if error.cause == 'catalogue-rollback-failed':
+                    self._retire_declared_file('catalogue', catalogue, error)
+                raise
+        with self._lock:
+            request.transient = conn
+        original = None
+        try:
+            conn.isolation_level = None
+            if identity is None:
+                identity = _identity(path)
+            with self._lock:
+                self._require_running()
+
+            def check_created():
+                with self._lock:
+                    self._require_created_candidate(project)
+                if guard is not None and guard.runtime_members(
+                        arm, project, phase='connected') != members:
+                    raise store_layout.LayoutFault('member-changed')
+                try:
+                    _require_identity(path, identity)
+                except UndeclaredFile as error:
+                    raise store_layout.LayoutFault('member-changed') from error
+
+            return self._run_declared_turn(request, created=conn, check_created=check_created)
+        except BaseException as error:
+            original = error
+            raise
+        finally:
+            try:
+                self._close_handle(conn)
+            except BaseException as failure:
+                with self._lock:
+                    self._rollback_errors[project] = failure
+                if original is None:
+                    raise
+                original.add_note('created ledger close failed: ' + type(failure).__name__)
+            finally:
+                with self._lock:
+                    request.transient = None
+
+    def _run_declared_turn(self, request, *, created=None, check_created=None):
+        bindings = request.bindings
         conns = {label: binding.conn for label, binding in bindings.items()}
-        read_label = next((label for label in conns if label != 'catalogue'), None)
+        temporary = request.project_id if created is not None else None
+        if created is None:
+            read_label = next((label for label in conns if label != 'catalogue'), None)
+            written = 'catalogue'
+        else:
+            conns[temporary] = created
+            read_label = 'catalogue'
+            written = temporary
+
+        def check():
+            self._require_declared_bindings(bindings)
+            if check_created is not None:
+                check_created()
+
+        def finish(error, read=None):
+            return self._finish_declared(conns, error, read, temporary=temporary)
+
+        if created is not None:
+            check()
         try:
             store_layout.begin_declared(conns, root=self._root)
         except BaseException as error:
-            self._finish_declared(conns, error)
+            finish(error)
             for label, binding in bindings.items():
                 _require_identity(self._file_path(label), binding.identity)
             if (isinstance(error, sqlite3.OperationalError)
@@ -2473,7 +2763,7 @@ class StoreWriter:
             if read_label is not None:
                 conns[read_label].execute('PRAGMA query_only=ON').close()
             self._phase('began')
-            self._require_declared_bindings(bindings)
+            check()
             outcome = request.job.run(MappingProxyType(conns))
             if not isinstance(outcome, JobOutcome):
                 raise TypeError('declared job must return JobOutcome')
@@ -2490,22 +2780,24 @@ class StoreWriter:
             ended_early = True
         if ended_early:
             value = original if original is not None else outcome.value
-            failure = self._finish_declared(conns, original, read_label)
+            failure = finish(original, read_label)
             fault = 'job_ended_transaction' if failure is None else 'rollback_failed'
             return JobOutcome(False, value, True, fault)
 
         committed = False
         if original is None and outcome.commit and not outcome.indeterminate:
             try:
+                if created is not None:
+                    check()
                 if self._permit_commit():
-                    conns['catalogue'].execute('COMMIT').close()
+                    conns[written].execute('COMMIT').close()
                     committed = True
                 else:
                     outcome = JobOutcome(False, None, False, 'stop_unwritten')
             except BaseException as error:
                 original = error
 
-        failure = self._finish_declared(conns, original, read_label)
+        failure = finish(original, read_label)
         if original is not None:
             if self._epoch is not None and request.committing:
                 return JobOutcome(False, original, True, 'commit_unknown')

@@ -349,7 +349,8 @@ def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
         return _catalogue_answer('head-moved', planner, slip)
     if source == 'orchestrator' and guardrail.protected(effect.target, (RELEASE_BRANCH,)):
         return _catalogue_answer('release-needs-operator', 'operator', slip)
-    if not guardrail.protected(effect.target, (target,)):
+    if ((effect.target if effect.target.startswith('refs/') else 'refs/heads/' + effect.target)
+            != (target if target.startswith('refs/') else 'refs/heads/' + target)):
         return _catalogue_answer('target-moved', planner, slip)
     claim = slip['issued_in']
     if not waive:
