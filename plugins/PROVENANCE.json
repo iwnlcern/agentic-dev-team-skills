@@ -32,7 +32,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/hooks/hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {
@@ -356,7 +356,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/README.md",
-    "sha256": "05595ecbfe738c306f05496b9ac2b68a82f6aee4572747202564fe151209bf7f",
+    "sha256": "a2f83b5771747045a62f3b94ba50e33cdafc658cea28866e03abf998aa668efc",
     "source": "tools/adapters/README.md"
   },
   {
@@ -464,7 +464,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/plugin-hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {
@@ -11708,7 +11708,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/hooks/hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {
@@ -11894,7 +11894,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/README.md",
-    "sha256": "05595ecbfe738c306f05496b9ac2b68a82f6aee4572747202564fe151209bf7f",
+    "sha256": "a2f83b5771747045a62f3b94ba50e33cdafc658cea28866e03abf998aa668efc",
     "source": "tools/adapters/README.md"
   },
   {
@@ -12002,7 +12002,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/plugin-hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {
@@ -23246,7 +23246,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/hooks/hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {
@@ -23336,7 +23336,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/README.md",
-    "sha256": "05595ecbfe738c306f05496b9ac2b68a82f6aee4572747202564fe151209bf7f",
+    "sha256": "a2f83b5771747045a62f3b94ba50e33cdafc658cea28866e03abf998aa668efc",
     "source": "tools/adapters/README.md"
   },
   {
@@ -23444,7 +23444,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/plugin-hooks.json",
-    "sha256": "7b47c4a305b298e3ba1a93386caf0535f06a6225ff2b017885965fbd2999cf55",
+    "sha256": "30ac090fb4565ee4e633e9461b91f91f049a41336d2db5dff767d8ae931c1630",
     "source": "tools/adapters/plugin-hooks.json"
   },
   {

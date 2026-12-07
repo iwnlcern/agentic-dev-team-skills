@@ -127,6 +127,64 @@ The test builds a temporary skills root from this candidate's `tools/`.
 It preserves coverage for clean relay, dirty relay, dirty tripwire relay, non-relay path, non-md relay-root file, `INDEX.md` targets left unlinted, missing-linter degradation (a legacy `relay-lint.py` is never used), and broken-linter attribution.
 It also covers literal Bash relay writes, patch-envelope extraction, non-relay writes, heredoc INDEX routing, unresolved move destinations, interpreter residuals, backgrounded writes, write-then-fail delivery, multiple relay targets, exact-basename file routing, additive handler behavior, and the shipped Bash registration under both host events.
 
+## Authority hooks and their limits
+
+The authority `PreToolUse` hook ships in every plugin tier, and the after-merge and prompt hooks do not yet ship.
+The tool-name matcher covers every tool for which the host delivers a `PreToolUse` event.
+It does not make a host deliver events for unsupported tool paths.
+
+A project that sets `core.hooksPath` to a folder other than the clone's own `hooks` is refused at setup with `hooks_dir_elsewhere`.
+To use the kit there, return the project to Git's default hooks folder first.
+Until then the kit cannot check an agent's commits in that project; it still refuses an agent's push to a protected branch and still requires the go-ahead for a pull-request merge, as it does everywhere.
+A fresh or unregistered checkout also has no kit Git hooks, so its commits are not checked.
+A non-Git client does not run Git hooks, and the kit detects nothing through those hooks on that path.
+The hook-bypass checks for a push with verification disabled and transient changes to `core.hooksPath` match visible command text for a seat, and a no-seat session passes those checks.
+Persistent writes to `core.hooksPath` are refused for marked sessions where the host sees the write.
+
+A project's existing saved hook runs first for every caller with its own duration, as it did before the kit was installed.
+A saved hook that never returns still holds the Git command.
+A session whose record is deleted passes as no seat.
+That is the same-user limit: deliberate deletion from the agent's own shell frees it, and no kit path does it.
+A caller with deliberately removed session markers is read as unmarked.
+A seat's helper with its own host session ID, such as nested `claude -p`, is read as no seat until it signs in.
+That Claude Code helper runs the plugin hooks unless started with `--bare`.
+A Codex subagent is not such a helper and uses the root session ID.
+A new host session ID from clearing, branching, or forking is read as no seat until the session connects.
+
+The tool classifier tracks `cd` but not `pushd`, so a source-only push after `pushd` can be checked against the session's original directory, while the installed Git pre-push hook sees the actual destination.
+Any `remote.<name>.push` entry makes a source-only push unparsed for every remote, including remotes that do not have a push entry of their own.
+With remapping configuration, a definite protected source-only push is refused or reaches the authorization lookup without a destination ref.
+In a host with a persistent shell, such as an existing interactive Codex shell, the hook does not see Git configuration variables exported by a previous tool call.
+
+Codex input sent to an existing interactive shell by `write_stdin` does not run `PreToolUse` again.
+Git hooks still run for commits and pushes there, but that input path does not guard a `gh` merge.
+After a kit update, Codex does not run the changed plugin hooks until they are re-approved in `/hooks`.
+The Git hooks still run during that gap.
+Codex lets the tool call through when a host hook fails to start, times out, or fails without returning the blocking exit and reason.
+The hook's in-script fault handling covers exceptions only once the script starts.
+
+A session started from inside the other assistant (a Claude Code session started in a Codex session's terminal, or the reverse), whether it is an agent's helper or a signed-in agent, cannot make a commit or `git push` to a protected branch while either session is an agent's; start agents from a plain terminal.
+Its other acts are judged as its own: a helper's as yours, an agent's against its go-ahead.
+A displaced or unseated session with a record is refused whether the engine is up or down.
+A seat's pull-request merge is refused with `authority.merge-target-unmeasured` if the target cannot be measured; a no-seat session passes unless the hook finds a seat.
+When the host cannot be identified, `PreToolUse` refuses a command that matches a rule it checks with `unanswerable`.
+A tool call the hook does not check passes.
+On a Claude Code version where host identification fails its equality rule, the operator's own Claude Code session is refused its protected push, merge, and API writes to a protected branch, as every seat is, until a kit release fixes the rule.
+
+The sign-in census counts a direct constant `"session.sign-in"` argument and calls to a function or method named `sign_in`.
+It does not find an operation name hidden in a payload or variable.
+It recognizes `seat_record.transaction(…)` and the unaliased bare `transaction(…)` imported from `tools.adapters.seat_record`, and it does not follow other aliases.
+An earlier write is a line-order check inside the transaction's `with` block, using the bound name's `.write(…)` or `seat_record.write(…)`; it is not a check of execution order.
+The census checks no sign-in call in a file listed in `SIGN_IN_STANDINS`, including any stand-in added by Task 3, so it would not see a real client added to one.
+The current stand-in files under `tools/relay_engine/tests/` are `relay_reads_fixtures.py`, `test_adt_cli.py`, `test_adt_reads_cli.py`, `test_api_client.py`, `test_api_protocol.py`, `test_api_relay_inbox.py`, `test_api_relay_read.py`, `test_api_sessions.py`, `test_api_service.py`, `test_api_settings.py`, `test_api_submit.py`, `test_operator_daemon_join.py`, and `test_xproject_reads.py`.
+In `tools/relay_engine/api_protocol.py` only the calls inside `_session_sign_in` itself are excused, so the census would not see that function sign in a host session itself.
+It also exempts the direct call inside `ApiClient.sign_in`, but counts callers of that method.
+The removal census checks `unlink`, `remove`, `rmtree`, `rename`, and `replace` calls on paths it classifies as session records.
+It considers a method's receiver or an argument to a bare function or an `os`, `shutil`, or `pathlib` function.
+It recognizes paths built by `record_path` or `sessions_dir`, strings containing `.adt/sessions`, expressions with the `.adt` folder as the right operand of `/`, and names bound to any of these.
+It follows only a plain or annotated name assignment in the same scope, not aliases.
+A path made by `TemporaryDirectory` is scratch unless its name was previously classified as a record, and a `.tmp-` constant marks the writer's temporary.
+
 ## Adapter family design
 
 ### Auto-lint at relay-write time — shipped
