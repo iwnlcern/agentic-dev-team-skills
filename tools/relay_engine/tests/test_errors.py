@@ -903,6 +903,63 @@ if __name__ == "__main__":
 
 
 class TestAuthorityCatalogueR22(unittest.TestCase):
+    def test_authority_remedy(self):
+        from unittest.mock import patch
+
+        from relay_engine import slips
+
+        rows = (
+            ("authority.api-merge-refused", "error-authority-api-merge-refused-remedy"),
+            ("authority.check-unavailable", "error-authority-check-unavailable-remedy"),
+            ("authority.checkout-unregistered", "error-authority-checkout-unregistered-remedy"),
+            ("authority.cross-project-commit", "error-authority-cross-project-commit-remedy"),
+            ("authority.design-changed", "error-authority-design-changed-remedy"),
+            ("authority.findings-open", "error-authority-findings-open-remedy"),
+            ("authority.head-moved", "error-authority-head-moved-remedy"),
+            ("authority.hook-bypass", "error-authority-hook-bypass-remedy"),
+            ("authority.hook-disable", "error-authority-hook-disable-remedy"),
+            ("authority.key-file-read", "error-authority-key-file-read-remedy"),
+            ("authority.lineage-incomplete", "error-authority-lineage-incomplete-remedy"),
+            ("authority.merge-flag-refused", "error-authority-merge-flag-refused-remedy"),
+            ("authority.merge-head-unpinned", "error-authority-merge-head-unpinned-remedy"),
+            ("authority.merge-target-unmeasured", "error-authority-merge-target-unmeasured-remedy"),
+            ("authority.not-issuer", "error-authority-not-issuer-remedy"),
+            ("authority.operator-endpoint", "error-authority-operator-endpoint-remedy"),
+            ("authority.operator-only", "error-authority-operator-only-remedy"),
+            ("authority.operator-pending", "error-authority-operator-pending-remedy"),
+            ("authority.plan-changed", "error-authority-plan-changed-remedy"),
+            ("authority.project-stopped", "error-authority-project-stopped-remedy"),
+            ("authority.protected-ref-push", "error-authority-protected-ref-push-remedy"),
+            ("authority.release-needs-operator", "error-authority-release-needs-operator-remedy"),
+            ("authority.reservation-unresolved", "error-authority-reservation-unresolved-remedy"),
+            ("authority.restore-held", "error-authority-restore-held-remedy"),
+            ("authority.session-not-current", "error-authority-session-not-current-remedy"),
+            ("authority.slip-invalid", "error-authority-slip-invalid-remedy"),
+            ("authority.slip-missing", "error-authority-slip-missing-remedy"),
+            ("authority.store-reverted", "error-authority-store-reverted-remedy"),
+            ("authority.target-moved", "error-authority-target-moved-remedy"),
+            ("authority.verification-objected", "error-authority-verification-objected-remedy"),
+            ("authority.verification-pending", "error-authority-verification-pending-remedy"),
+        )
+        self.assertEqual(len(rows), len(slips.ANSWER_CODES))
+        self.assertEqual({code for code, _key in rows}, set(slips.ANSWER_CODES))
+        for code, literal_key in rows:
+            with self.subTest(code=code):
+                self.assertEqual(errors.authority_remedy(code), strings.render(literal_key))
+        self.assertNotIn("authority.no-bundle", slips.ANSWER_CODES)
+        self.assertEqual(errors.authority_remedy("authority.no-bundle"),
+                         strings.render("error-authority-no-bundle-remedy"))
+        for code in ("plan-changed", "admission.body-size"):
+            with self.subTest(code=code), patch.object(strings, "render") as render:
+                with self.assertRaises(KeyError) as raised:
+                    errors.authority_remedy(code)
+                self.assertEqual(raised.exception.args, (code,))
+                render.assert_not_called()
+        for code in ("authority.no-such-code", "authority.plan.changed"):
+            with self.subTest(code=code), self.assertRaises(KeyError) as raised:
+                errors.authority_remedy(code)
+            self.assertEqual(raised.exception.args, (code,))
+
     def test_authority_catalogue_r22(self):
         rows = [['E-AUTHORITY-PROJECT-STOPPED', 'this project is stopped', 'start the project, then commit again', 'while a project is stopped no agent of it commits, whatever its role'], ['E-AUTHORITY-CROSS-PROJECT-COMMIT', 'this session is a seat of another project', 'commit from a seat of this project', "a seat commits only in its own project's checkouts"], ['E-AUTHORITY-SESSION-NOT-CURRENT', 'this session no longer holds its seat', "sign this session in as its seat, or commit from the seat's current session", "the reason names why: a newer sign-in, the operator's unseat, a sign-in that never committed, a replaced occupant, a stood-down seat, a closed team, or a project that could not be read"], ['E-AUTHORITY-PROTECTED-REF-PUSH', 'a seat may not push to a protected branch', 'merge through the pinned PR merge', 'protected branches change only by a pinned merge'], ['E-AUTHORITY-API-MERGE-REFUSED', 'a seat may not write a protected branch through the API', 'use the pinned PR merge', 'protected branches change only by a pinned merge'], ['E-AUTHORITY-MERGE-HEAD-UNPINNED', "this merge does not pin the pull request's head", 'merge with the head your merge slip names', 'a merge slip allows one head'], ['E-AUTHORITY-MERGE-FLAG-REFUSED', '--auto and --admin merges are refused', 'merge without the flag, under your merge slip', 'a flagged merge lands at a time or head no slip checked'], ['E-AUTHORITY-HOOK-BYPASS', "a seat may not skip the kit's hooks for a command", 'run the command without the bypass', "the hooks check every seat's commit and push"], ['E-AUTHORITY-HOOK-DISABLE', "this would switch the kit's hooks off for every session that works here later", 'if you mean to, do it from your own terminal, which the hooks never check', "the hooks check every agent's commits, pushes and merges, so only the operator's terminal changes them"], ['E-AUTHORITY-KEY-FILE-READ', 'an agent session may not read this key file', "give the key's path to the command that signs, which reads the key itself; never open the file", "a key's contents never enter an agent's conversation, and no agent reads the operator's or another seat's key"], ['E-AUTHORITY-OPERATOR-ENDPOINT', "only the operator answers the kit's questions and records prompts", 'ask the operator; they answer from their own page or terminal', 'an agent cannot answer for the operator'], ['E-AUTHORITY-OPERATOR-ONLY', "this command is the operator's alone", 'ask the operator to run it from their own terminal', 'stopping, starting, updating or installing the engine, registering or unregistering a checkout, unseating a session, claiming a seat from a session that is already one, and opening the next team decide what every agent may do'], ['E-AUTHORITY-CHECKOUT-UNREGISTERED', 'this checkout is not registered with the engine', 'register the checkout, or remove its hooks', 'only the operator registers a checkout, with adt checkout register --project NAME --repository NAME from their own terminal, or removes its hooks with adt checkout unregister']]
         for code, cause, remedy, explain in rows:
