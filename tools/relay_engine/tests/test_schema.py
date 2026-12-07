@@ -21,7 +21,7 @@ from relay_engine import claims
 
 
 TABLES = {"approvals", "approval_chains", "authority_events", "verification_answers", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
-          "finding_events", "bundles", "refusals", "seat_activity",
+          "finding_events", "bundles", "refusals", "seat_activity", "liveness_notices",
           "seat_sessions", "token_counts", "snapshots", "schema_version", "projects", "repositories",
           "repository_checkouts", "team_instances", "seats", "seat_occupants", "project_settings", "settings_history", "mutation_receipts",
           "lifecycle_outbox", "lifecycle_outbox_events",
@@ -33,6 +33,7 @@ TABLES = {"approvals", "approval_chains", "authority_events", "verification_answ
           "merge_claims", "merge_requests", "merge_intents", "waiver_findings", "apply_outcomes", "merge_alarms"}
 
 INDEXES = {
+    "liveness_notices": {("project_id", "condition_key")},
     "verification_requests": {("artifact", "content_sha256")},
     "snapshots": {("relay_id",), ("artifact", "handle"), ("content_sha256",)},
     "relays": {("parent_id",), ("bundle_id",), ("project_id", "handle"),
@@ -555,7 +556,7 @@ class TestShape(Store):
         stored = {name for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")}
         self.assertEqual(stored, named)
-        self.assertEqual(len(named), 35)
+        self.assertEqual(len(named), 36)
 
 
 class TestChecks(Store):
@@ -1275,7 +1276,7 @@ class TestTableOwners(Store):
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 62)
+        self.assertEqual(len(actual), 63)
         authority = {"reviewer_assignments", "verification_requests", "verification_answers", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
                      "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",

@@ -178,6 +178,7 @@ TABLE_OWNERS: dict[str, str] = {
     "finding_events": "engine",
     "refusals": "engine",
     "seat_activity": "engine",
+    "liveness_notices": "engine",
     "token_counts": "engine",
     "schema_version": "engine",
     "snapshots": "engine",
@@ -495,6 +496,17 @@ TABLE_OWNERS.update({name: 'store' for name in (
 
 
 _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
+    """CREATE TABLE IF NOT EXISTS liveness_notices (
+    project_id TEXT NOT NULL REFERENCES projects (id),
+    rule TEXT NOT NULL CHECK (rule IN ('unopened', 'idle')),
+    condition_key TEXT NOT NULL CHECK (substr(condition_key, 1, length(rule) + 1) = rule || ':'),
+    seat_id TEXT REFERENCES seats (id),
+    foreign_address TEXT,
+    notice_relay_id TEXT NOT NULL UNIQUE REFERENCES relays (id),
+    filed_at INTEGER NOT NULL,
+    cleared_at INTEGER CHECK (cleared_at IS NULL OR cleared_at >= filed_at),
+    CHECK ((seat_id IS NULL) != (foreign_address IS NULL))
+) STRICT""",
     """CREATE TABLE IF NOT EXISTS imported_relays (
     relay_id TEXT NOT NULL REFERENCES relays(id),
     root_uuid TEXT NOT NULL,
@@ -894,6 +906,8 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
 )
 
 _INDEXES = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS liveness_notices_open ON liveness_notices"
+    " (project_id, condition_key) WHERE cleared_at IS NULL",
     "CREATE INDEX IF NOT EXISTS xproject_transfers_receiver_state ON xproject_transfers (receiver_project_id, state)",
     "CREATE INDEX IF NOT EXISTS xproject_transfers_pending ON xproject_transfers "
     "(receiver_project_id, admit_seq) WHERE state IN ('held', 'allowed')",
