@@ -196,7 +196,8 @@ class ReplacementTests(unittest.TestCase):
         self.assertFalse(key.key_secret in stdout.getvalue() or key.key_secret in stderr.getvalue())
         self.assertEqual(status, 0)
         new_key_id = next(row[1] for row in self.rows() if row[2] is None)
-        boot = self.boot_path().with_name(new_key_id + '.boot')
+        root = store_layout.resolve_root(self.root)
+        boot = store_layout.boot_path(root, read_fixture.PROJECT, issue_fixture.TARGET, new_key_id)
         new_secret = api_client.read_key_file(boot.with_suffix('.key')).key_secret
         self.assertFalse(new_secret in stdout.getvalue() or new_secret in stderr.getvalue(),
                          'replace leaked the new key secret')
@@ -237,7 +238,8 @@ class ReplacementTests(unittest.TestCase):
         request = self.terminal_request()
         response = self.success(self.signed_replace_top(request))
         answer = json.loads(base64.b64decode(response['result_base64']))
-        path = store_layout.key_path(self.root, read_fixture.PROJECT, claim_fixture.TOP, request['key_id'])
+        root = store_layout.resolve_root(self.root)
+        path = store_layout.key_path(root, read_fixture.PROJECT, claim_fixture.TOP, request['key_id'])
         self.assertEqual(answer, {'seat_address': request['seat_address'], 'key_path': str(path)})
         self.assertTrue(path.is_file())
         self.assertEqual(list(path.parent.glob('*.boot')), [])
