@@ -66,6 +66,7 @@ assert ENGINE_SET == (
     "relay_engine/authority_cli.py",
     "relay_engine/authority_bench.py",
     "relay_engine/catalogue.py",
+    "relay_engine/checkout_lock.py",
     "relay_engine/checkout_store.py",
     "relay_engine/claims.py",
     "relay_engine/merges.py",
