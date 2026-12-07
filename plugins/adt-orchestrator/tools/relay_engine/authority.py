@@ -622,6 +622,7 @@ def _external_evidence(root, lineage, reasons, *, pair_lineage=True, ancestors=(
     finally:
         rules._XROOT_BUDGET.reset(token)
 
+@rules.parse_scope()
 def check(ledger, root, relay_path: str, seat: str, action: str) -> dict:
     token = _PARSE_CACHE.set({})
     try:

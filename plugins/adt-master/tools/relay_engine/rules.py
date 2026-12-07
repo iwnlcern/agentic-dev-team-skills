@@ -15,7 +15,6 @@ from collections import OrderedDict
 import threading
 from contextvars import ContextVar
 import errno
-import functools
 import hashlib
 import os
 import re
@@ -24,6 +23,7 @@ import subprocess
 import signal
 import time
 import stat
+import sys
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
@@ -260,8 +260,79 @@ def read(path: Path) -> str:
         return path.read_text(errors="replace")
 
 
-@functools.lru_cache(maxsize=16384)
+_PARSE_CACHE_BUDGET = 32 * 1024 * 1024
+# Covers the ordered mapping bookkeeping and the stored result/size pair.
+_PARSE_ENTRY_OVERHEAD = 192
+_PARSE_SCOPE = threading.local()
+
+
+def _parse_product_bytes(value):
+    size = sys.getsizeof(value)
+    if isinstance(value, tuple):
+        return size + sum(_parse_product_bytes(item) for item in value)
+    if isinstance(value, dict):
+        return size + sum(_parse_product_bytes(key) + _parse_product_bytes(item)
+                          for key, item in value.items())
+    return size
+
+
+class _ParseCache:
+    def __init__(self):
+        self.entries = OrderedDict()
+        self.bytes_used = 0
+        self.peak_bytes = 0
+
+    def get_or_compute(self, key, compute, args):
+        hit = self.entries.get(key)
+        if hit is not None:
+            self.entries.move_to_end(key)
+            return hit[0]
+        value = compute(*args)
+        size = (_PARSE_ENTRY_OVERHEAD + _parse_product_bytes(key)
+                + _parse_product_bytes(value))
+        if size > _PARSE_CACHE_BUDGET:
+            return value
+        while self.bytes_used + size > _PARSE_CACHE_BUDGET:
+            _, (_, evicted_size) = self.entries.popitem(last=False)
+            self.bytes_used -= evicted_size
+        self.entries[key] = value, size
+        self.bytes_used += size
+        self.peak_bytes = max(self.peak_bytes, self.bytes_used)
+        return value
+
+    def clear(self):
+        self.entries.clear()
+        self.bytes_used = 0
+
+
+@contextmanager
+def parse_scope():
+    """Share parse products only within the current synchronous operation."""
+    active = getattr(_PARSE_SCOPE, "active", None)
+    if active is not None:
+        yield active
+        return
+    active = _ParseCache()
+    _PARSE_SCOPE.active = active
+    try:
+        yield active
+    finally:
+        active.clear()
+        del _PARSE_SCOPE.active
+
+
+def _parse_product(kind, compute, *args):
+    active = getattr(_PARSE_SCOPE, "active", None)
+    if active is None:
+        return compute(*args)
+    return active.get_or_compute((kind, args), compute, args)
+
+
 def strip_fenced_blocks(text: str) -> str:
+    return _parse_product("fenced", _strip_fenced_blocks_uncached, text)
+
+
+def _strip_fenced_blocks_uncached(text: str) -> str:
     out: List[str] = []
     in_fence = False
     for line in text.splitlines():
@@ -461,8 +532,11 @@ def h27_occurrences(text: str, key: str) -> List[str]:
     return list(_h27_occurrences_cached(text, key))
 
 
-@functools.lru_cache(maxsize=131072)
 def _h27_occurrences_cached(text: str, key: str):
+    return _parse_product("occurrences", _h27_occurrences_uncached, text, key)
+
+
+def _h27_occurrences_uncached(text: str, key: str):
     out: List[str] = []
     pat = re.compile(r"^" + re.escape(key) + r":\s*(.*)$")
     for line in sanitized_text(text).splitlines():
@@ -563,14 +637,35 @@ def header_fields(text: str) -> Dict[str, str]:
     return dict(_header_fields_cached(text))
 
 
-@functools.lru_cache(maxsize=16384)
 def _header_fields_cached(text: str):
+    return _parse_product("headers", _header_fields_uncached, text)
+
+
+def _header_fields_uncached(text: str):
+    return _scan_header_fields(sanitized_text(text))
+
+
+_HEADER_FIELD_RE = re.compile(r"^([A-Z][A-Z0-9_-]*):(.*)$")
+
+
+def _scan_header_fields(text: str, dispatch_ids: list[str] | None = None) -> Dict[str, str]:
     fields: Dict[str, str] = {}
-    for line in sanitized_text(text).splitlines():
-        m = re.match(r"^([A-Z][A-Z0-9_-]*):\s*(.*)$", line.rstrip())
+    for line in text.splitlines():
+        m = _HEADER_FIELD_RE.match(line)
         if m:
-            fields.setdefault(m.group(1), m.group(2).strip())
+            key, value = m.group(1), m.group(2).strip()
+            fields.setdefault(key, value)
+            if dispatch_ids is not None and key == "DISPATCH_ID":
+                dispatch_ids.append(value)
     return fields
+
+
+def history_headers(text: str) -> tuple[Dict[str, str], set[str]]:
+    """Scan one predecessor for first fields and all operational dispatch IDs."""
+    dispatch_ids: list[str] = []
+    clean = _strip_fenced_blocks_uncached(text) if "```" in text else text
+    fields = _scan_header_fields(clean, dispatch_ids)
+    return fields, set(dispatch_ids)
 
 
 def find_line(text: str, token: str) -> int | None:
@@ -1192,6 +1287,7 @@ def draft_shape_errors(text: str, *, separators_only: bool = False) -> list[str]
     return [] if shape is None else [envelope.shape_message(shape)]
 
 
+@parse_scope()
 def lint_file(
     path: Path,
     *,
@@ -1624,10 +1720,11 @@ def _gate_latest(items):
     return (latest[0], False) if len(latest) == 1 else (None, True)
 
 
-def gate_checkpoint_findings(path: Path, phases: list, candidates: list) -> List[Finding]:
+def gate_checkpoint_findings(path: Path, phases: list, candidates: list, *, by_id=None) -> List[Finding]:
     """Judge each grant against preceding evidence, without granting authority."""
     findings = []
-    by_id = dispatch_id_map(phases)
+    if by_id is None:
+        by_id = dispatch_id_map(phases)
     for grant in candidates:
         fields, text = grant[3], grant[4]
         senders = _gate_addresses(fields, 'FROM')
@@ -2037,6 +2134,7 @@ def a5_resolve_and_compare(path: Path, dkey: str, stem: str, sub: str, declared:
     return errors
 
 
+@parse_scope()
 def lint_relay_index(path: Path, *, audit: bool = False,
                      daemon_projection: bool = False,
                      daemon_projection_digest: Optional[str] = None,
@@ -5295,6 +5393,7 @@ def _record_scoped_population(path: Path, context: dict,
 
 
 @xroot_operation()
+@parse_scope()
 def lint_relay_root(path: Path, *, template_mode: bool = False,
                     engine_root: bool = False,
                     projection_digests: Optional[Dict[Path, str]] = None,
