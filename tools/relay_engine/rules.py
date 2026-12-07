@@ -1,4 +1,4 @@
-"""relay-lint: truth-agnostic structure checker for agentic-dev-team relay files.
+"""Engine relay structure rules for agentic-dev-team relay files.
 
 This linter checks relay shape, enums, addressing, phase/authority consistency,
 downgrade field ordering, read-only status proof substance, delegated dispatch
@@ -1196,6 +1196,15 @@ def relay_order_key(path: Path, root: Optional[Path] = None) -> Tuple[int, objec
     else:
         rel = path.as_posix()
     return (2, rel, path.name)
+
+
+def _relay_selection_key(path: Path, root: Optional[Path] = None) -> Tuple[int, object, str, str]:
+    """Order traversal or already-eligible rows, never test precedence."""
+    try:
+        tail = path.relative_to(root).as_posix() if root is not None else path.as_posix()
+    except ValueError:
+        tail = path.as_posix()
+    return (*relay_order_key(path, root), tail)
 
 
 def clock_now(is_utc: bool) -> datetime.datetime:
@@ -5445,7 +5454,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
         all_md = files + index_files
     else:
         all_md = sorted((p for p in path.rglob("*.md") if p.is_file() and (engine_root or ".engine" not in p.relative_to(path).parts)),
-                        key=lambda p: relay_order_key(p, path))
+                        key=lambda p: _relay_selection_key(p, path))
         index_files = [p for p in all_md if p.name == "INDEX.md"]
         files = [p for p in all_md if p.name != "INDEX.md"]
     if engine_root and record_context is None:
@@ -5458,7 +5467,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
     if not all_md and record_context is None:
         result.error(f"no .md relay files found under {path}")
         return result
-    files = sorted(files, key=lambda item: relay_order_key(item, path))
+    files = sorted(files, key=lambda item: _relay_selection_key(item, path))
     per_file: List[Tuple[Path, LintResult]] = [
         (f, LintResult() if f in suppressed else lint_file(f, template_mode=template_mode,
                       _text=texts.get(f), _raw=raws.get(f), artifact_root=path)) for f in files]
@@ -5511,7 +5520,8 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
             return None, [], []
         if len(items) == 1:
             return items[0], items, []
-        qualifying = sorted((it for it in items if it[1] < before_order and predicate(it)), key=lambda it: it[1])
+        qualifying = sorted((it for it in items if it[1] < before_order and predicate(it)),
+                            key=lambda it: _relay_selection_key(it[0], path))
         if not qualifying:
             return None, items, []
         return qualifying[-1], items, qualifying[:-1]
@@ -5531,7 +5541,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
             addrs = split_addresses(item_fields.get("FROM"))
             if len(addrs) == 1 and addr_is(addrs[0], owner, "implementer"):
                 owned.append(item)
-        return sorted(owned, key=lambda item: item[1])[-1] if owned else None
+        return sorted(owned, key=lambda item: _relay_selection_key(item[0], path))[-1] if owned else None
 
     def owner_design_by_id(did: str | None, owner: str | None, want_lock: str, before_order):
         # Latest same-owner pair-Planner DESIGN of the locked doc,
@@ -5547,7 +5557,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
             addrs = split_addresses(item_fields.get("FROM"))
             if len(addrs) == 1 and addr_is(addrs[0], owner, "planner"):
                 owned.append(item)
-        return sorted(owned, key=lambda item: item[1])[-1] if owned else None
+        return sorted(owned, key=lambda item: _relay_selection_key(item[0], path))[-1] if owned else None
 
     lock_routes, lock_lifecycle_errors = h27_lock_lifecycle_precompute(path, phases)
     for lock_lifecycle_error in lock_lifecycle_errors:
@@ -5620,7 +5630,7 @@ def lint_relay_root(path: Path, *, template_mode: bool = False,
         if not earlier_designs:
             result.error(f"{f.relative_to(path)}: DESIGN_LOCK_ID {lock_id!r} has no earlier same-owner DESIGN relay carrying matching DESIGN_DOC_ID", check_id='lineage.design-review', subject=str(f.relative_to(path)), operands=())
             continue
-        design_item = sorted(earlier_designs, key=lambda item: item[1])[-1]
+        design_item = sorted(earlier_designs, key=lambda item: _relay_selection_key(item[0], path))[-1]
         dp, do, dph, dfields, dtext = design_item
 
         if not fields.get("PARENT_DISPATCH_ID"):

@@ -11,7 +11,7 @@ import unittest
 from relay_engine import client, daemon, rules, strings
 from relay_engine.ledger import open_ledger, record_judgment
 from relay_engine.rules import Finding
-from relay_engine.tests.test_finding_tags import collect, snapshot
+from relay_engine.tests.test_finding_tags import collect, collect_path_ordered_baseline, snapshot
 from relay_engine.tests.test_judging import body
 from relay_engine.tests.test_lint_context import ContextDaemonCase, DID, _entry
 
@@ -95,7 +95,7 @@ class TestHistoryAudit(unittest.TestCase):
             root=Path(directory);snapshot(root)
             from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
             self.assertEqual(collect(rules,root,baseline['roots']),expected_shape_sweep(
-                collect(base_module('rules'),root,baseline['roots'])))
+                collect_path_ordered_baseline(base_module('rules'),root,baseline['roots'])))
 
 
 class TestJudgmentContext(ContextDaemonCase):

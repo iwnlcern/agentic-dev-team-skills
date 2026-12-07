@@ -534,7 +534,7 @@ INVENTORY.update({
                               'continue it with adt store migrate continue {job}.'),
     'store-started': 'Job {job} started moving {project}.',
     'store-start-notice': ('{path}: the governing seat must file the final 2.9.7 notice. '
-                           'Tell affected seats to stop and restart on 3.0.0. Do not restart the 2.9.7 daemon.'),
+                           'Tell affected seats to stop and restart on the v3 engine. Do not restart the 2.9.7 daemon.'),
     'store-migration-phase': 'Last checkpoint: {phase}',
     'store-migration-report-path': 'Report: {path}',
     'store-migration-report-line': '{line}',

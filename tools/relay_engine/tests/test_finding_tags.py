@@ -54,6 +54,19 @@ def collect(module, root, paths):
         results[name] = {key: [msg.replace(str(root), '<fixture-root>') for msg in getattr(result, key)]
                          for key in ('errors', 'warnings')}
     return results
+
+
+def collect_path_ordered_baseline(module, root, paths):
+    """Feed the historical linter the stable order required of current rules."""
+    rglob = Path.rglob
+
+    def path_ordered(directory, pattern):
+        return iter(sorted(rglob(directory, pattern), key=lambda path: path.as_posix()))
+
+    with patch.object(Path, 'rglob', path_ordered):
+        return collect(module, root, paths)
+
+
 FAMILIES = frozenset(('file.lint', 'lineage.lock-lifecycle', 'lineage.receiving-seat',
                      'lineage.commission', 'lineage.cross-root-design', 'lineage.design-review',
                      'lineage.dispatch', 'lineage.impl-report-parent', 'lineage.merge-claim',
@@ -172,7 +185,7 @@ class TestFindingTags(unittest.TestCase):
     def test_messages_and_order_unchanged(self):
         actual = collect(rules, self.root, self.baseline['roots'])
         self.assertEqual(actual, expected_shape_sweep(
-            collect(base_module('rules'), self.root, self.baseline['roots'])))
+            collect_path_ordered_baseline(base_module('rules'), self.root, self.baseline['roots'])))
         values = next(v['errors'] for v in actual.values() if len(v['errors']) > 1 and v['errors'][0] != v['errors'][1])
         swapped = values.copy()
         swapped[0], swapped[1] = swapped[1], swapped[0]

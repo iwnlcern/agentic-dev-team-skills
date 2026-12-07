@@ -392,7 +392,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "e7881c62ec25750e338435d811a483955ed2c59c8e9d34a78190aa378017a28c",
+    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -10802,7 +10802,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -11300,7 +11300,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "00b47a2e62d70b38d0394807b6daddae2dd5c49eac301bdfb35b1228dc93dfbf",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {
@@ -11408,7 +11408,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -11546,7 +11546,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/strings.py",
-    "sha256": "51b1b2ede007721d66aeebfee4db25468710eaac120db7540a886f06f079589f",
+    "sha256": "92d39c36b4f89033b712f48bc50ad25bd341d82857aa1816fb144398615a2da6",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -11852,7 +11852,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "e7881c62ec25750e338435d811a483955ed2c59c8e9d34a78190aa378017a28c",
+    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -22262,7 +22262,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -22760,7 +22760,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "00b47a2e62d70b38d0394807b6daddae2dd5c49eac301bdfb35b1228dc93dfbf",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {
@@ -22868,7 +22868,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -23006,7 +23006,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/strings.py",
-    "sha256": "51b1b2ede007721d66aeebfee4db25468710eaac120db7540a886f06f079589f",
+    "sha256": "92d39c36b4f89033b712f48bc50ad25bd341d82857aa1816fb144398615a2da6",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -23216,7 +23216,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "e7881c62ec25750e338435d811a483955ed2c59c8e9d34a78190aa378017a28c",
+    "sha256": "5066fae2858078fda73f8e0202f6bad4ff453ecf7ba0ea559923f7e3826a8b1e",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -33626,7 +33626,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay-lint.py",
-    "sha256": "819868e6b547e893cd657201b3a31288694ea73d07eb90e08c87e1d3b28e585a",
+    "sha256": "07aad3478e8c2a89f989c60c4ba66cbca326a3ef0087fc0c5c04cbd512173d03",
     "source": "tools/relay-lint.py"
   },
   {
@@ -34124,7 +34124,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/operator_queue/liveness.py",
-    "sha256": "00b47a2e62d70b38d0394807b6daddae2dd5c49eac301bdfb35b1228dc93dfbf",
+    "sha256": "92463644fc5822547ea528b8d1a6e1f9c02846d6c3ae969a269361fea9300628",
     "source": "tools/relay_engine/operator_queue/liveness.py"
   },
   {
@@ -34232,7 +34232,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/rules.py",
-    "sha256": "105cad2abb622ec28ff97782436d14926f220507a2fd1b3de44526413c11fd9b",
+    "sha256": "e65e82c0ba13bb184d6143600786fd814c147413315dac89b0ac55592efa67d2",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -34370,7 +34370,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/strings.py",
-    "sha256": "51b1b2ede007721d66aeebfee4db25468710eaac120db7540a886f06f079589f",
+    "sha256": "92d39c36b4f89033b712f48bc50ad25bd341d82857aa1816fb144398615a2da6",
     "source": "tools/relay_engine/strings.py"
   },
   {

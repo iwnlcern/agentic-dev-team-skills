@@ -498,8 +498,50 @@ class TestOneShotGit(unittest.TestCase):
 
     def git_descriptors(self, child):
         proc = Path(f"/proc/{child.pid}")
-        if sys.platform.startswith("linux"):
-            self.assertEqual("git", (proc / "comm").read_text().strip())
+        linux = sys.platform.startswith("linux")
+        # Loaded debianHome probe: 7.44 ms worst of 7,000 launches.
+        # Retain the existing macOS lsof allowance as the total budget.
+        deadline = time.monotonic() + (1.0 if linux else CHILD_WAIT_S)
+        last_name = None
+        while True:
+            if child.poll() is not None:
+                self.fail(f"child {child.pid} exited before becoming git; last name {last_name!r}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"git exec deadline for child {child.pid}; last name {last_name!r}")
+            try:
+                if linux:
+                    name = (proc / "comm").read_text().strip()
+                else:
+                    listing = subprocess.run(
+                        ["lsof", "-nP", "-p", str(child.pid), "-Fpcftn"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=remaining,
+                    )
+                    fields = listing.stdout.splitlines()
+                    same_pid = f"p{child.pid}" in fields
+                    name = next((field[1:] for field in fields if field.startswith("c")), None) if same_pid else None
+                    if name is not None:
+                        last_name = name
+                    if child.poll() is not None:
+                        self.fail(f"child {child.pid} exited before becoming git; last name {last_name!r}")
+                    listing.check_returncode()
+                    self.assertTrue(same_pid, f"lsof did not report child {child.pid}")
+            except FileNotFoundError:
+                if not linux:
+                    raise
+                self.fail(f"child {child.pid} disappeared before becoming git; last name {last_name!r}")
+            except subprocess.TimeoutExpired:
+                self.fail(f"git exec deadline for child {child.pid}; last name {last_name!r}")
+            if name is not None:
+                last_name = name
+            if name == "git":
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"git exec deadline for child {child.pid}; last name {last_name!r}")
+            time.sleep(min(0.001, remaining))
+
+        if linux:
             rows = {}
             for descriptor in (proc / "fd").iterdir():
                 try:
@@ -508,13 +550,6 @@ class TestOneShotGit(unittest.TestCase):
                     continue
                 rows[int(descriptor.name)] = ("PIPE" if name.startswith("pipe:[") else "FILE", name)
         else:
-            listing = subprocess.run(
-                ["lsof", "-nP", "-p", str(child.pid), "-Fpcftn"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CHILD_WAIT_S, check=True,
-            )
-            fields = listing.stdout.splitlines()
-            self.assertIn(f"p{child.pid}", fields)
-            self.assertIn("cgit", fields)
             rows = {}
             descriptor = None
             for field in fields:
@@ -530,6 +565,97 @@ class TestOneShotGit(unittest.TestCase):
         self.assertEqual(rows.get(1, ("", ""))[0], "PIPE")
         self.assertEqual(rows.get(2, ("", ""))[0], "PIPE")
         return rows
+
+    def descriptor_observer_case(self, platform, names, *, exits_after_read=False):
+        child = mock.Mock(pid=123)
+        child.poll.return_value = None
+        if exits_after_read:
+            child.poll.side_effect = (None, 0)
+        elapsed = 0.0
+
+        def read_name():
+            nonlocal elapsed
+            # Bound the control even if the observer forgets its deadline.
+            elapsed += 0.2
+            limit = 1.0 if platform == "linux" else CHILD_WAIT_S
+            self.assertLess(elapsed, 2 * limit, "observer did not enforce its deadline")
+            return next(names)
+
+        def lsof(*args, **kwargs):
+            name = read_name()
+            return subprocess.CompletedProcess(
+                args[0], 0, stdout=f"p123\nc{name}\nf1\ntPIPE\nnstdout\nf2\ntPIPE\nnstderr\n",
+                stderr="",
+            )
+
+        with mock.patch.object(sys, "platform", platform), \
+             mock.patch.object(time, "monotonic", side_effect=lambda: elapsed), \
+             mock.patch.object(time, "sleep"), \
+             mock.patch.object(Path, "read_text", side_effect=read_name), \
+             mock.patch.object(Path, "iterdir", return_value=iter((Path("1"), Path("2")))), \
+             mock.patch.object(os, "readlink", side_effect=("pipe:[1]", "pipe:[2]")), \
+             mock.patch.object(subprocess, "run", side_effect=lsof):
+            return self.git_descriptors(child)
+
+    def test_descriptor_helper_waits_for_exec(self):
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                rows = self.descriptor_observer_case(platform, iter(("python3", "python3", "git")))
+                self.assertEqual(rows[1][0], "PIPE")
+                self.assertEqual(rows[2][0], "PIPE")
+
+    def test_descriptor_helper_fails_on_wrong_child(self):
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                with self.assertRaisesRegex(AssertionError, "deadline.*last name.*python3"):
+                    self.descriptor_observer_case(platform, iter(lambda: "python3", None))
+
+        with self.assertRaisesRegex(AssertionError, "exited.*last name.*python3"):
+            self.descriptor_observer_case("darwin", iter(("python3",)), exits_after_read=True)
+
+    def test_descriptor_helper_bounds_lsof_by_remaining_time(self):
+        child = mock.Mock(pid=123)
+        child.poll.return_value = None
+        clock = 0.0
+        samples = iter((("python3", 16.0), ("git", CHILD_WAIT_S + 0.01)))
+
+        def lsof(argv, *, timeout, **kwargs):
+            nonlocal clock
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, CHILD_WAIT_S - clock)
+            name, clock = next(samples)
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=f"p123\nc{name}\nf1\ntPIPE\nf2\ntPIPE\n", stderr="",
+            )
+
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.object(time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(time, "sleep"), \
+             mock.patch.object(subprocess, "run", side_effect=lsof) as listing:
+            rows = self.git_descriptors(child)
+        self.assertEqual(listing.call_count, 2)
+        self.assertEqual((rows[1][0], rows[2][0]), ("PIPE", "PIPE"))
+
+    def test_descriptor_helper_reports_lsof_sample_when_child_exits(self):
+        child = mock.Mock(pid=123)
+        child.poll.side_effect = (None, 0)
+        # A failing lsof status must not mask the just-observed name.
+        listing = subprocess.CompletedProcess(["lsof"], 1, stdout="p123\ncpython3\n", stderr="")
+        with mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch.object(subprocess, "run", return_value=listing):
+            with self.assertRaisesRegex(AssertionError, "exited.*last name.*python3"):
+                self.git_descriptors(child)
+
+    def test_descriptor_helper_reports_last_name_if_proc_comm_disappears(self):
+        child = mock.Mock(pid=123)
+        child.poll.return_value = None
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(time, "monotonic", return_value=0.0), \
+             mock.patch.object(time, "sleep"), \
+             mock.patch.object(Path, "read_text", side_effect=("python3\n", FileNotFoundError)) as read:
+            with self.assertRaisesRegex(AssertionError, "disappeared.*last name.*python3"):
+                self.git_descriptors(child)
+        self.assertEqual(read.call_count, 2)
 
     def test_git_child_excludes_inheritable_descriptor(self):
         oid = self.blocked_object()
