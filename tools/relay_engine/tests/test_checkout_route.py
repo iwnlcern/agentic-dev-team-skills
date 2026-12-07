@@ -150,6 +150,48 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
             with self.assertRaises(api_writer.NestedWriterJob):
                 self.call(project='example', repository='fresh-repo')
 
+    def test_route_catalogue_refusal_is_not_ready(self):
+        before = self.snapshot()
+        with patch.object(self.writer, 'read_catalogue',
+                          side_effect=api_writer.WriterUnavailable('catalogue_unavailable')) as catalogue:
+            with patch.object(self.writer, 'read_declared', side_effect=AssertionError('ledger read')) as ledger:
+                try:
+                    answer = self.call(project='example', repository='fresh-repo')
+                except api_writer.WriterUnavailable as error:
+                    self.fail(f'catalogue refusal escaped the route handler: {error}')
+                self.assertEqual(answer, ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready'))
+                ledger.assert_not_called()
+            catalogue.assert_called_once()
+        with patch.object(self.writer, 'read_catalogue', side_effect=api_writer.NestedWriterJob()):
+            with self.assertRaises(api_writer.NestedWriterJob):
+                self.call()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_route_served_projects_refusal_is_not_ready(self):
+        before = self.snapshot()
+        with patch.object(self.writer, 'served_projects',
+                          side_effect=api_writer.WriterUnavailable('store_held')) as served:
+            with patch.object(self.writer, 'read_declared', side_effect=AssertionError('ledger read')) as ledger:
+                self.assertEqual(self.call(project='example'), NO_ROUTE)
+                try:
+                    answer = self.call(project='example', repository='fresh-repo')
+                except api_writer.WriterUnavailable as error:
+                    self.fail(f'served-projects refusal escaped the route handler: {error}')
+                self.assertEqual(answer, ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready'))
+                ledger.assert_not_called()
+            served.assert_called_once_with()
+        with patch.object(self.writer, 'served_projects', side_effect=api_writer.NestedWriterJob()):
+            with self.assertRaises(api_writer.NestedWriterJob):
+                self.call(project='example', repository='fresh-repo')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_route_unknown_requested_project(self):
+        with patch.object(self.writer, 'served_projects', side_effect=AssertionError('served read')), \
+                patch.object(self.writer, 'read_declared', side_effect=AssertionError('ledger read')):
+            self.assertEqual(self.call(project='unknown-project'), NO_ROUTE)
+            self.assertEqual(self.call(project='unknown-project', repository='fresh-repo'),
+                             ComponentRefusal('E_API_NOT_FOUND', 'project_unknown'))
+
     def test_route_no_open_route_keeps_state(self):
         self.seed_repo()
         for name, state in [('known-repo', 'known'), ('fresh-repo', 'new')]:
@@ -213,6 +255,29 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
             store_steps.Declared('written', {}), run))
         self.assertTrue(outcome.value)
         self.assertEqual(self.call()['pending'], 'false')
+
+    def test_route_ended_unsynced_stays_pending(self):
+        info = self.seed_route()
+
+        def end(connections):
+            changed = checkout_store.unregister_route_step(
+                connections['catalogue'], dev=info.st_dev, ino=info.st_ino,
+                checkout_id=CHECKOUT_ID, now_ms=102)
+            return api_writer.JobOutcome(True, changed)
+
+        declaration = store_steps.Declared('written', {})
+        outcome = self.writer.submit_declared(api_writer.DeclaredJob(declaration, end))
+        self.assertEqual(outcome.value, checkout_store.Ended(CHECKOUT_ID, 'matched'))
+        self.assertEqual(self.call(), NO_ROUTE | {'pending': 'true'})
+
+        def acknowledge(connections):
+            changed = checkout_store.acknowledge_step(
+                connections['catalogue'], CHECKOUT_ID, 'end', now_ms=103)
+            return api_writer.JobOutcome(True, changed)
+
+        outcome = self.writer.submit_declared(api_writer.DeclaredJob(declaration, acknowledge))
+        self.assertTrue(outcome.value)
+        self.assertEqual(self.call(), NO_ROUTE)
 
     def test_route_writes_nothing(self):
         self.seed_route()

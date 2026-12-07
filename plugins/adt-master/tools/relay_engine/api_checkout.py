@@ -72,8 +72,13 @@ def _route(args, _principal, port):
     requested_project = args.get('project')
     requested_repository = args.get('repository')
     both_present = requested_project is not None and requested_repository is not None
-    catalogue = port.read_catalogue(
-        lambda conn: _snapshot(conn, dev, ino, checkout_id, requested_project if both_present else None))
+    try:
+        catalogue = port.read_catalogue(
+            lambda conn: _snapshot(conn, dev, ino, checkout_id, requested_project if both_present else None))
+    except refusals as error:
+        if not _refused_read(error):
+            raise
+        return _NOT_READY
 
     # Leave the catalogue callback before either guarded ledger read.
     def read_ledger(project, fn):
@@ -102,8 +107,8 @@ def _route(args, _principal, port):
         asked = catalogue.requested_project_id
         if asked is None:
             return ComponentRefusal('E_API_NOT_FOUND', 'project_unknown')
-        served = asked in port.served_projects()
         try:
+            served = asked in port.served_projects()
             state = checkout_route.repository_state(
                 asked, requested_repository, read_ledger=read_ledger, served=served)
         except refusals as error:
