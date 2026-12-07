@@ -24,6 +24,9 @@ from relay_engine.tests import test_api_client as client_fixture
 from relay_engine.tests.test_submit import draft
 
 CHILD_START_S = 30
+# Refusal waits cover child startup and the product hard cutoff (stop origin + 4.0 s).
+# Revisit this budget if the cutoff changes.
+CHILD_REFUSAL_S = 30
 
 
 def forbidden_sign_in(source):
@@ -431,7 +434,7 @@ class AdtTests(unittest.TestCase):
                 os.close(writer)
                 writer = None
                 try:
-                    out, err = child.communicate(timeout=8)
+                    out, err = child.communicate(timeout=CHILD_REFUSAL_S)
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -533,7 +536,7 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                     child = subprocess.run(
                         [sys.executable, '-c', script.format(cause=repr(cause)), str(root)],
                         stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                        env=env, pass_fds=(idle,), timeout=8,
+                        env=env, pass_fds=(idle,), timeout=CHILD_REFUSAL_S,
                     )
                 expected = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
                 self.assertEqual((child.returncode, child.stdout, child.stderr), (75, '', expected))
@@ -635,7 +638,8 @@ raise SystemExit(adt_cli.main(argv))
                         with fixture.private_idle(admission, environment) as (idle_fd, env):
                             child = subprocess.run(
                                 [sys.executable, '-c', command, str(root)], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,), timeout=8,
+                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,),
+                                timeout=CHILD_REFUSAL_S,
                             )
                         status, out, err = child.returncode, child.stdout, child.stderr
                         with store_layout.IncumbentGuard.acquire(
@@ -694,7 +698,8 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
                         with fixture.private_idle(admission, environment) as (idle_fd, env):
                             child = subprocess.run(
                                 [sys.executable, '-c', command, str(root)], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,), timeout=8,
+                                capture_output=True, text=True, env=env, pass_fds=(idle_fd,),
+                                timeout=CHILD_REFUSAL_S,
                             )
                         status, out, err = child.returncode, child.stdout, child.stderr
                         with store_layout.IncumbentGuard.acquire(
