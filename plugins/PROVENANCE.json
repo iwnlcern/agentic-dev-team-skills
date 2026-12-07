@@ -11006,7 +11006,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_writer.py",
-    "sha256": "18b5a4e6ad3205415847873fef5e683f53cac2d5db96926ee682779cf85e3a10",
+    "sha256": "8d218bb14745067608c30094ca689c3f3823607c0b25a83bb961d07e9ec5e21d",
     "source": "tools/relay_engine/api_writer.py"
   },
   {
@@ -22484,7 +22484,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_writer.py",
-    "sha256": "18b5a4e6ad3205415847873fef5e683f53cac2d5db96926ee682779cf85e3a10",
+    "sha256": "8d218bb14745067608c30094ca689c3f3823607c0b25a83bb961d07e9ec5e21d",
     "source": "tools/relay_engine/api_writer.py"
   },
   {
@@ -33866,7 +33866,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_writer.py",
-    "sha256": "18b5a4e6ad3205415847873fef5e683f53cac2d5db96926ee682779cf85e3a10",
+    "sha256": "8d218bb14745067608c30094ca689c3f3823607c0b25a83bb961d07e9ec5e21d",
     "source": "tools/relay_engine/api_writer.py"
   },
   {

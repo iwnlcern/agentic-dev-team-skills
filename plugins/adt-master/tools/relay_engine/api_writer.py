@@ -563,6 +563,10 @@ class FileIdentityUnproved(UndeclaredFile):
     """A named file is missing or has a different identity."""
 
 
+class _StoppedReceiverRestoreHeld(store_layout.LayoutFault):
+    """A stopped ledger itself has an unreleased restore hold."""
+
+
 class WriterUnavailable(Exception):
     """A stable reason for a writer refusal, without request material."""
 
@@ -2314,6 +2318,8 @@ class StoreWriter:
             if restore_held and not restore_release:
                 if cleanup is not None:
                     cleanup._restore_hold = True
+                if purpose == 'stopped_read':
+                    raise _StoppedReceiverRestoreHeld('incumbent-hold')
                 raise store_layout.LayoutFault('incumbent-hold')
             conn.isolation_level = None
             self._check_store_open()
@@ -3057,6 +3063,8 @@ class StoreWriter:
                         self._check_binding(project, binding)
                         conn = request.receiver = binding.conn
                     request.receiver_project = project
+            except _StoppedReceiverRestoreHeld:
+                return ReceiverUnavailable(project, 'held')
             except (store_layout.ReceiverLedgerUnproved, FileIdentityUnproved):
                 return ReceiverUnavailable(project, 'ledger_unproved')
             except store_layout.StoppedReadChanged:

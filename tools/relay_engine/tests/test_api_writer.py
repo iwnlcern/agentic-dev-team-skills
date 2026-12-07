@@ -4219,7 +4219,7 @@ class GuardedWriterFixture(unittest.TestCase):
         return error.exception
 
     @contextmanager
-    def ledger_connects(self, project, *, swap_on_first=False, fail_close_once=False):
+    def ledger_connects(self, project, *, swap_on_first=False, fail_close_once=False, after_first=None):
         path = store_layout.ledger_path(self.root, project)
         handles, closed = [], []
         real_connect = sqlite3.connect
@@ -4242,6 +4242,8 @@ class GuardedWriterFixture(unittest.TestCase):
                 replacement.write_bytes(path.read_bytes())
                 replacement.chmod(0o600)
                 replacement.replace(path)
+            if after_first is not None and len(handles) == 1:
+                after_first()
             return conn
 
         def retire_test_handles():
@@ -5826,6 +5828,88 @@ class GuardedTransferModeTests(GuardedWriterFixture):
             finally:
                 saved.rename(path)
         self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_changed_ledger_during_connect_is_unproved(self):
+        self.stopped_receiver_refusal(
+            lambda: self.ledger_connects(Q, swap_on_first=True), 'ledger_unproved')
+
+    def test_stopped_receiver_project_row_proof(self):
+        for case in ('missing_table', 'empty_table', 'wrong_project'):
+            with self.subTest(case=case):
+                if case != 'missing_table':
+                    self.doCleanups()
+                    self.setUp()
+
+                @contextmanager
+                def interleave():
+                    path = store_layout.ledger_path(self.root, Q)
+                    with closing(sqlite3.connect(path)) as ledger, ledger:
+                        if case == 'missing_table':
+                            ledger.execute('DROP TABLE projects').close()
+                        elif case == 'empty_table':
+                            ledger.execute('DELETE FROM projects').close()
+                        else:
+                            ledger.execute('UPDATE projects SET id=?', (P,)).close()
+                    yield
+
+                self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_rejects_ledger_mode_or_link_count(self):
+        for case in ('mode', 'link_count'):
+            with self.subTest(case=case):
+                if case != 'mode':
+                    self.doCleanups()
+                    self.setUp()
+
+                @contextmanager
+                def interleave():
+                    path = store_layout.ledger_path(self.root, Q)
+                    if case == 'mode':
+                        path.chmod(0o640)
+                    else:
+                        os.link(path, path.with_suffix('.link'))
+                    yield
+
+                self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_rechecks_open_ledger_identity(self):
+        def interleave():
+            original = self.writer._open_guarded
+
+            def open_guarded(project, **options):
+                result = original(project, **options)
+                self.assertEqual((project, options['purpose']), (Q, 'stopped_read'))
+                ledger = store_layout.ledger_path(self.root, project)
+                replacement = ledger.with_suffix('.replacement')
+                replacement.write_bytes(ledger.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(ledger)
+                return result
+
+            return mock.patch.object(self.writer, '_open_guarded', side_effect=open_guarded)
+
+        self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_replaced_stopped_receiver_folder_keeps_retry_reason(self):
+        def replace_folder():
+            path = store_layout.ledger_path(self.root, Q)
+            original = path.parent.with_name('previous-project')
+            path.parent.rename(original)
+            path.parent.mkdir(mode=0o700)
+            path.write_bytes((original / path.name).read_bytes())
+            path.chmod(0o600)
+
+        self.stopped_receiver_refusal(
+            lambda: self.ledger_connects(Q, after_first=replace_folder), 'layout_fault')
+
+    def test_stopped_receiver_journal_keeps_retry_reason(self):
+        @contextmanager
+        def interleave():
+            path = store_layout.ledger_path(self.root, Q)
+            path.with_name(path.name + '-journal').touch(mode=0o600)
+            yield
+
+        self.stopped_receiver_refusal(interleave, 'layout_fault')
 
     def test_stopped_route_guard_sees_a_hold_after_the_turn_snapshot(self):
         self.stopped_guard_snapshot_case('late_hold')
