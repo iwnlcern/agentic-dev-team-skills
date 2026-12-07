@@ -68,7 +68,7 @@ E-ANSWERS-UNKNOWN [integrity]
   explanation: ANSWERS names relays of the sender's own project
 E-ANSWERS-UNKNOWN, variant foreign [integrity]
   cause: line {line}: ANSWERS {value} names no relay you received from that project
-  remedy: name a handle or UUID of a relay in this project that was sent to you
+  remedy: name a relay you received from that project, or a relay of this project that was sent to you
 E-ANSWERS-UNOPENED [integrity]
   cause: line {line}: ANSWERS {value} has not been opened by you
   remedy: read the relay, then send the reply again
@@ -323,7 +323,7 @@ E-FINDING-NO-CHECK, variant advisory [integrity]
   remedy: cite an existing REF line by its number (1 for the first), or start the summary with a word
 E-FINDING-NO-CHECK, variant foreign [integrity]
   cause: line {line}: the finding's check, REF line {cited}, names relay {value} from another project; a finding's check is a local path, a Git-pinned file, or a relay of this project
-  remedy: cite an existing REF line by its number (1 for the first), or start the summary with a word
+  remedy: cite a REF line naming a local path or a Git-pinned file; an advisory finding may instead cite a relay of this project
 E-FINDING-NO-CHECK, variant relay [integrity]
   cause: line {line}: the finding's check, REF line {cited}, names relay {value}; a blocking finding's check is a local path or a Git-pinned file
   remedy: add a REF line naming the executed check's output and cite its number (1 for the first REF line), or mark the finding advisory
@@ -414,11 +414,11 @@ E-PARENT-NOT-MEMBER [integrity]
   explanation: a reply joins only a lineage its seat took part in
 E-PARENT-UNKNOWN [integrity]
   cause: line {line}: PARENT {value} names no relay in this project
-  remedy: name a handle or UUID of a relay in this project; the parent-candidates query lists the relays you may name
+  remedy: name a handle or UUID of a relay in this project; adt inbox lists the relays sent to you
   explanation: PARENT names a relay of the sender's own project
 E-PARENT-UNKNOWN, variant foreign [integrity]
   cause: line {line}: PARENT {value} names no relay you received from that project
-  remedy: name a handle or UUID of a relay in this project; the parent-candidates query lists the relays you may name
+  remedy: name a relay you received from that project, or a relay of this project
 E-PARENT-WRONG-KIND [integrity]
   cause: line {line}: PARENT {value} is not an IMPL with NEEDS act
   remedy: name the implementation dispatch as PARENT
@@ -463,7 +463,10 @@ E-REF-UNRESOLVED [integrity]
   explanation: every reference target is checked when the relay is submitted
 E-REF-UNRESOLVED, variant foreign [integrity]
   cause: REF {value} names no relay this seat has received from that project
-  remedy: commit the file, or correct the repository, revision or path
+  remedy: cite a relay of that project that this seat has received, or remove the REF
+E-REF-UNRESOLVED, variant relay [integrity]
+  cause: REF {value} does not resolve: {reason}
+  remedy: correct the relay handle or project name, or cite a relay that has been filed
 E-REPLAY-MISMATCH [integrity]
   cause: submission id was replayed with changed content
   remedy: retry the original bytes or allocate a new submission id

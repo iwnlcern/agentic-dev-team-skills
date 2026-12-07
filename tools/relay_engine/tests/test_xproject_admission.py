@@ -1025,6 +1025,38 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
             'SELECT kind,ordinal,source_project_id,target_relay_id,target_handle,spelling'
             ' FROM foreign_edges WHERE relay_id=? ORDER BY ordinal', (relay,))
 
+    def test_report_on_foreign_parent_is_not_a_grant(self):
+        _, spelling, _ = self.reply_source(to='platform.implementer@project')
+        data = draft(kind='IMPL', needs='review', to='platform.planner', parent=spelling)
+        tables = [name for name, in self.durable(
+            "SELECT name FROM sqlite_schema WHERE type='table'"
+            " AND name NOT IN ('refusals', 'sqlite_sequence') ORDER BY name")]
+        before = {table: self.durable(f'SELECT * FROM "{table}"') for table in tables}
+        source = self.source_bytes()
+        prior = self.durable('SELECT project_id,seat_id,code,line FROM refusals ORDER BY id')
+        ledger = store_layout.ledger_path(self.root, P)
+        with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro', uri=True)) as conn:
+            counts = queries.refusal_counts(conn, P)
+            with self.intercept() as outcomes:
+                result = self.call(data, key='foreign-report', role='implementer').response
+            after = queries.refusal_counts(conn, P)
+
+        self.assertEqual(len(outcomes), 1)
+        self.assertTrue(outcomes[0].commit)
+        self.assertEqual({table: self.durable(f'SELECT * FROM "{table}"') for table in tables},
+                         before)
+        self.assertEqual(self.source_bytes(), source)
+        expected = 'E-PARENT-NOT-GRANT'
+        with self.subTest(witness='served reply'):
+            self.refused(result, 'integrity', engine=expected)
+        with self.subTest(witness='durable row'):
+            self.assertEqual(self.durable(
+                'SELECT project_id,seat_id,code,line FROM refusals ORDER BY id'),
+                prior + [(P, 'implementer', expected, 3)])
+        with self.subTest(witness='per-code counts'):
+            counts[expected] = counts.get(expected, 0) + 1
+            self.assertEqual(after, counts)
+
     def test_foreign_parent_admitted(self):
         target, spelling, handle = self.reply_source()
         before = self.source_bytes()
@@ -1080,6 +1112,49 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         self.assertEqual(self.durable(
             'SELECT e.ordinal,e.target_relay_id FROM findings f JOIN edges e ON e.id=f.check_edge_id'
             ' WHERE f.raised_in=?', (admitted,)), [(1, parent)])
+
+    def test_foreign_misses_give_their_own_remedies(self):
+        cases = (
+            ('E-REF-UNRESOLVED', {'refs': ('#1@receiver',)},
+             'cite a relay of that project that this seat has received, or remove the REF'),
+            ('E-PARENT-UNKNOWN', {'parent': '#1@receiver'},
+             'name a relay you received from that project, or a relay of this project'),
+            ('E-ANSWERS-UNKNOWN', {'answers': ('#1@receiver',)},
+             'name a relay you received from that project, or a relay of this project that was sent to you'),
+            ('E-FINDING-NO-CHECK', {},
+             'cite a REF line naming a local path or a Git-pinned file; '
+             'an advisory finding may instead cite a relay of this project'),
+        )
+        for i, (code, fields, remedy) in enumerate(cases):
+            with self.subTest(code=code):
+                if i:
+                    self.doCleanups()
+                    self.setUp()
+                spelling = '#1@receiver'
+                if code == 'E-FINDING-NO-CHECK':
+                    _, spelling, _ = self.reply_source()
+                    parent = self.admitted(self.send(to='platform.implementer', key='remedy-parent'))
+                    fields = dict(parent=parent, kind='PLAN-REVIEW', verdict='must-revise',
+                                  refs=(spelling,), findings=('advisory 1 check this',))
+                else:
+                    self._reply_miss('held')
+                with self.intercept() as outcomes:
+                    response = self.send(to='platform.implementer', key='remedy', **fields)
+                self.refused(response, 'integrity', engine=code)
+                self.assertEqual(len(outcomes), 1)
+                error = outcomes[0].value.error
+                if code == 'E-REF-UNRESOLVED':
+                    cause = f'REF {spelling} names no relay this seat has received from that project'
+                elif code == 'E-FINDING-NO-CHECK':
+                    cause = (f"line {error.params['line']}: the finding's check, REF line 1, names relay "
+                             f"{spelling} from another project; a finding's check is a local path, "
+                             "a Git-pinned file, or a relay of this project")
+                else:
+                    field = 'PARENT' if code == 'E-PARENT-UNKNOWN' else 'ANSWERS'
+                    cause = (f"line {error.params['line']}: {field} {spelling} "
+                             "names no relay you received from that project")
+                self.assertEqual((error.code, error.cls, error.cause, error.remedy),
+                                 (code, 'integrity', cause, remedy))
 
     def test_foreign_ref_order_and_digest(self):
         target, spelling, _ = self.reply_source()

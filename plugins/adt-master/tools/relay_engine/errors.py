@@ -317,6 +317,7 @@ _HEADER_TEXT = {
     "error-finding-no-check-relay-cause": "line {line}: the finding's check, REF line {cited}, names relay {value}; a blocking finding's check is a local path or a Git-pinned file",
     "error-finding-no-check-foreign-cause": "line {line}: the finding's check, REF line {cited}, names relay {value} from another project; a finding's check is a local path, a Git-pinned file, or a relay of this project",
     "error-finding-no-check-advisory-remedy": "cite an existing REF line by its number (1 for the first), or start the summary with a word",
+    "error-finding-no-check-foreign-remedy": "cite a REF line naming a local path or a Git-pinned file; an advisory finding may instead cite a relay of this project",
     "error-finding-no-check-explain": "a blocking finding cites the REF line that records its executed check",
 }
 
@@ -410,9 +411,10 @@ _SUBMIT_TEXT = {
     "error-submission-key-reused-remedy": "retry the original bytes with this key, or use a new key for a new submission",
     "error-submission-key-reused-explain": "a sender party and submission key identify one exact full input and its original admission receipt",
     "error-parent-unknown-foreign-cause": "line {line}: PARENT {value} names no relay you received from that project",
+    "error-parent-unknown-foreign-remedy": "name a relay you received from that project, or a relay of this project",
     "error-parent-unknown-foreign-explain": "PARENT may name a relay you received from the named project",
     "error-parent-unknown-cause": "line {line}: PARENT {value} names no relay in this project",
-    "error-parent-unknown-remedy": "name a handle or UUID of a relay in this project; the parent-candidates query lists the relays you may name",
+    "error-parent-unknown-remedy": "name a handle or UUID of a relay in this project; adt inbox lists the relays sent to you",
     "error-parent-unknown-explain": "PARENT names a relay of the sender's own project",
     "error-bundle-parent-has-bundle-cause": "line {line}: parent {value} already has a bundle",
     "error-bundle-parent-has-bundle-remedy": "remove BUNDLE to inherit the parent's bundle",
@@ -436,6 +438,7 @@ _SUBMIT_TEXT = {
     "error-parent-not-grant-remedy": "name a native implementation dispatch with a registered repository and only your seat in TO",
     "error-parent-not-grant-explain": "an authenticated implementation report requires a native dispatch addressed only to its implementer",
     "error-answers-unknown-foreign-cause": "line {line}: ANSWERS {value} names no relay you received from that project",
+    "error-answers-unknown-foreign-remedy": "name a relay you received from that project, or a relay of this project that was sent to you",
     "error-answers-unknown-foreign-explain": "ANSWERS may name a relay you received from the named project",
     "error-answers-unknown-cause": "line {line}: ANSWERS {value} names no relay in this project",
     "error-answers-unknown-remedy": "name a handle or UUID of a relay in this project that was sent to you",
@@ -637,8 +640,10 @@ _REF_TEXT = {
     "error-ref-spelling-explain": "a reference is accepted only when its parsed parts re-render to the same text",
     "error-ref-unresolved-cause": "REF {value} does not resolve: {reason}",
     "error-ref-unresolved-foreign-cause": "REF {value} names no relay this seat has received from that project",
+    "error-ref-unresolved-foreign-remedy": "cite a relay of that project that this seat has received, or remove the REF",
     "error-ref-unresolved-foreign-explain": "a seat can cite another project's relay only after it has received it; the engine does not say whether any other relay exists there",
     "error-ref-unresolved-remedy": "commit the file, or correct the repository, revision or path",
+    "error-ref-unresolved-relay-remedy": "correct the relay handle or project name, or cite a relay that has been filed",
     "error-ref-unresolved-explain": "every reference target is checked when the relay is submitted",
     "error-ref-ambiguous-cause": "REF {value} is ambiguous: an entry named {literal} also exists at commit {commit}",
     "error-ref-ambiguous-remedy": "rename the entry whose name ends in a line suffix, or cite another file",
@@ -978,14 +983,17 @@ ERRORS = {
 }
 
 ERROR_VARIANTS = {
+    ("E-REF-UNRESOLVED", "relay"): ErrorSpec(
+        "error-ref-unresolved-cause", "error-ref-unresolved-relay-remedy",
+        "error-ref-unresolved-explain", "integrity"),
     ("E-REF-UNRESOLVED", "foreign"): ErrorSpec(
-        "error-ref-unresolved-foreign-cause", "error-ref-unresolved-remedy",
+        "error-ref-unresolved-foreign-cause", "error-ref-unresolved-foreign-remedy",
         "error-ref-unresolved-foreign-explain", "integrity"),
     ("E-PARENT-UNKNOWN", "foreign"): ErrorSpec(
-        "error-parent-unknown-foreign-cause", "error-parent-unknown-remedy",
+        "error-parent-unknown-foreign-cause", "error-parent-unknown-foreign-remedy",
         "error-parent-unknown-foreign-explain", "integrity"),
     ("E-ANSWERS-UNKNOWN", "foreign"): ErrorSpec(
-        "error-answers-unknown-foreign-cause", "error-answers-unknown-remedy",
+        "error-answers-unknown-foreign-cause", "error-answers-unknown-foreign-remedy",
         "error-answers-unknown-foreign-explain", "integrity"),
     ("E-STAMP-HOOK", "ended-transaction"): ErrorSpec(
         "error-stamp-hook-ended-transaction-cause", "error-stamp-hook-remedy",
@@ -1034,7 +1042,7 @@ ERROR_VARIANTS = {
         "error-finding-no-check-relay-cause", "error-finding-no-check-remedy",
         "error-finding-no-check-explain", "integrity"),
     ("E-FINDING-NO-CHECK", "foreign"): ErrorSpec(
-        "error-finding-no-check-foreign-cause", "error-finding-no-check-advisory-remedy",
+        "error-finding-no-check-foreign-cause", "error-finding-no-check-foreign-remedy",
         "error-finding-no-check-explain", "integrity"),
     ("E-FIELD-FORBIDDEN", "bundle"): ErrorSpec(
         "error-field-forbidden-cause", "error-field-forbidden-bundle-remedy",

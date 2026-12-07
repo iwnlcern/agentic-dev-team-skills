@@ -1063,7 +1063,7 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
             return replay
         if _authenticated_implementation_report(conn, checked, sender, draft):
             if foreign_parent is not None:
-                raise errors.error_for("E-PARENT-UNKNOWN", variant="foreign",
+                raise errors.error_for("E-PARENT-NOT-GRANT",
                                        line=lines.of("PARENT"), value=header._display(draft.parent))
             _require_report_grant(conn, sender, draft, lines, local_parent)
         if opens_import_bundle:
@@ -1466,13 +1466,13 @@ def _resolve(conn, ctx, spec, *, keep=0, before_lock: bool):
                                            value=header._display(spec.text))
             elif named is None:
                 # Preserve the legacy shared-ledger lookup outside served admission.
-                raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
+                raise errors.error_for("E-REF-UNRESOLVED", variant="relay", value=header._display(spec.text),
                                        reason="no project %s" % header._display(project, 40))
             else:
                 project_id = named[0]
         row = _find_relay(conn, project_id, handle, before_lock=before_lock)
         if row is None:
-            raise errors.error_for("E-REF-UNRESOLVED", value=header._display(spec.text),
+            raise errors.error_for("E-REF-UNRESOLVED", variant="relay", value=header._display(spec.text),
                                    reason="no relay %s in project %s" % (
                                        header._display(handle, 40),
                                        header._display(project or ctx.sender.project_id, 40)))

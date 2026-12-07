@@ -74,7 +74,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/domain-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -104,7 +104,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/domain-reviewer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -140,7 +140,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/master-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -170,7 +170,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/master-reviewer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -224,7 +224,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/orchestrator-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -266,7 +266,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/orchestrator-reviewer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -302,7 +302,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/pair-implementer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -332,7 +332,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/skills/pair-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -11102,7 +11102,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/errors.py",
-    "sha256": "d402f06275ca76a27a40aa5f4a4c19721ffffc0e1caff0435a5aabeef43cfd47",
+    "sha256": "537933abd1323dff6443a7e3a59f04d220ecb4ed52a975088712e4db04a4fa44",
     "source": "tools/relay_engine/errors.py"
   },
   {
@@ -11498,7 +11498,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-master/tools/relay_engine/submit.py",
-    "sha256": "22de79e12dbd12a76cb7698f55b2e4caefaf249b491b203ee04b19573fd9a6cc",
+    "sha256": "cb16f65f3a89319c17a43715689fbb611f748ff949f6f362f1bd4cb7f27bcc25",
     "source": "tools/relay_engine/submit.py"
   },
   {
@@ -11630,7 +11630,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/skills/orchestrator-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -11672,7 +11672,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/skills/orchestrator-reviewer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -11708,7 +11708,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/skills/pair-implementer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -11738,7 +11738,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/skills/pair-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -22508,7 +22508,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/errors.py",
-    "sha256": "d402f06275ca76a27a40aa5f4a4c19721ffffc0e1caff0435a5aabeef43cfd47",
+    "sha256": "537933abd1323dff6443a7e3a59f04d220ecb4ed52a975088712e4db04a4fa44",
     "source": "tools/relay_engine/errors.py"
   },
   {
@@ -22904,7 +22904,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-orchestrator/tools/relay_engine/submit.py",
-    "sha256": "22de79e12dbd12a76cb7698f55b2e4caefaf249b491b203ee04b19573fd9a6cc",
+    "sha256": "cb16f65f3a89319c17a43715689fbb611f748ff949f6f362f1bd4cb7f27bcc25",
     "source": "tools/relay_engine/submit.py"
   },
   {
@@ -23018,7 +23018,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/skills/pair-implementer/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -23048,7 +23048,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/skills/pair-planner/reference.md",
-    "sha256": "e8b1105cb74391c4f1d6953f6a8a9ff06e1d7923661c1818c4a6fa1e1c24d3c1",
+    "sha256": "1ddc2a710d6a06764abb6d0892c6489d33f561fcf17eb28e1c4ff77d2ae5aeb9",
     "source": "shared/reference.md"
   },
   {
@@ -33818,7 +33818,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/errors.py",
-    "sha256": "d402f06275ca76a27a40aa5f4a4c19721ffffc0e1caff0435a5aabeef43cfd47",
+    "sha256": "537933abd1323dff6443a7e3a59f04d220ecb4ed52a975088712e4db04a4fa44",
     "source": "tools/relay_engine/errors.py"
   },
   {
@@ -34214,7 +34214,7 @@
   {
     "kit_version": "2.9.7",
     "path": "adt-pair/tools/relay_engine/submit.py",
-    "sha256": "22de79e12dbd12a76cb7698f55b2e4caefaf249b491b203ee04b19573fd9a6cc",
+    "sha256": "cb16f65f3a89319c17a43715689fbb611f748ff949f6f362f1bd4cb7f27bcc25",
     "source": "tools/relay_engine/submit.py"
   },
   {
