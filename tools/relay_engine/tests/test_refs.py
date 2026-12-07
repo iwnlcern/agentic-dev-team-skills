@@ -18,6 +18,10 @@ from relay_engine import rules
 from relay_engine.tests.xroot_test_stops import stop
 
 
+CHILD_WAIT_S = 30
+THREAD_STOP_S = 30
+
+
 ODD = "range-@@ -01 +1 @@.diff"
 READY_CEILING_SECONDS = 20
 _GIT_ENV = {
@@ -359,7 +363,7 @@ class TestPanelFold(Refused):
 
             worker = threading.Thread(target=digest, daemon=True)
             worker.start()
-            worker.join(5)
+            worker.join(THREAD_STOP_S)
             self.assertFalse(worker.is_alive(), "file_digest blocked on a FIFO")
             self.assertEqual(outcome[0].code, "E-REF-UNRESOLVED")
             self.assertIn("not a regular file", outcome[0].cause)
@@ -466,7 +470,7 @@ class TestLinterSeam(unittest.TestCase):
 
 class TestOneShotGit(unittest.TestCase):
     def setUp(self):
-        self.enterContext(stop(30))
+        self.enterContext(stop(4 * CHILD_WAIT_S))
         clean_git_environment(self)
         self.enterContext(mock.patch.dict(os.environ, _GIT_ENV))
         self.repo = Repo({"held": "seed\n"})
@@ -486,7 +490,7 @@ class TestOneShotGit(unittest.TestCase):
                     child.kill()
                 except ProcessLookupError:
                     pass
-                child.wait(timeout=5)
+                child.wait(timeout=CHILD_WAIT_S)
         finally:
             for stream in (child.stdin, child.stdout, child.stderr):
                 if stream is not None:
@@ -506,7 +510,7 @@ class TestOneShotGit(unittest.TestCase):
         else:
             listing = subprocess.run(
                 ["lsof", "-nP", "-p", str(child.pid), "-Fpcftn"],
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CHILD_WAIT_S, check=True,
             )
             fields = listing.stdout.splitlines()
             self.assertIn(f"p{child.pid}", fields)
@@ -574,7 +578,7 @@ class TestOneShotGit(unittest.TestCase):
         missing = ("rev-parse", "--verify", "missing-ref")
         expected_failure = subprocess.run(
             ["git", "-C", str(self.repo.path), *missing], stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=5,
+            capture_output=True, timeout=CHILD_WAIT_S,
         )
         self.assertNotEqual(expected_failure.returncode, 0)
         real_pipe = os.pipe

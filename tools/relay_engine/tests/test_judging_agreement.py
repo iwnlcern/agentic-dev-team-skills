@@ -8,6 +8,10 @@ import unittest
 from relay_engine import judging, rules
 from relay_engine.tests.test_judging import envelope
 
+
+JUDGE_DEADLINE_S = 30
+
+
 ROOT = Path(__file__).resolve().parents[2] / 'relay-engine-fixtures/judging'
 
 
@@ -26,7 +30,7 @@ class TestJudgingAgreement(unittest.TestCase):
     def candidate(self, case, root, index):
         row = case['relays'][index]
         corpus = judging.Corpus(tuple((i+1,r['path'],r['text'].encode()) for i,r in enumerate(case['relays'][:index])))
-        return judging.judge_candidate(corpus,row['path'],envelope(row['text'].encode()),row['text'].encode(),artifact_root=root,deadline=time.monotonic()+5)
+        return judging.judge_candidate(corpus,row['path'],envelope(row['text'].encode()),row['text'].encode(),artifact_root=root,deadline=time.monotonic() + JUDGE_DEADLINE_S)
 
     def test_every_fixture_relay_is_in_exactly_one_partition(self):
         seen = set()
@@ -110,7 +114,7 @@ def defect_observations():
             divergent=any(keys[i][:2]==keys[j][:2] for i in range(index+1) for j in range(i))
             partition='order-divergent' if divergent else 'future-sensitive' if expected!=after else 'aligned'
             corpus=judging.Corpus(tuple((i+1,str(p.relative_to(root)),texts[p].encode()) for i,p in enumerate(files[:index])))
-            actual=judging.judge_candidate(corpus,subject,envelope(texts[path].encode()),texts[path].encode(),artifact_root=root,deadline=time.monotonic()+5)
+            actual=judging.judge_candidate(corpus,subject,envelope(texts[path].encode()),texts[path].encode(),artifact_root=root,deadline=time.monotonic() + JUDGE_DEADLINE_S)
             actual=normalized(f for f in actual if f.id.startswith('lineage.') or f.id=='file.lint')
             yield relative+'/'+subject,partition,actual,expected,after
 

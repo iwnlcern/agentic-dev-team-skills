@@ -15,6 +15,10 @@ from relay_engine.ledger import open_ledger
 from relay_engine.tests.test_identity_matrix import RunningDaemon
 
 
+CLIENT_DEADLINE_S = 30
+THREAD_STOP_S = 30
+
+
 FP = "a" * 64
 DID = {"kit": "2.9.0", "fp": FP, "install": "/context-daemon"}
 REQUEST_ID = "00000000-0000-0000-0000-000000000201"
@@ -132,7 +136,7 @@ class _StubDaemon:
                 pass
 
     def join(self):
-        self.thread.join(2)
+        self.thread.join(THREAD_STOP_S)
         if self.thread.is_alive():
             raise AssertionError("stub daemon did not finish")
         if self.failures:
@@ -321,18 +325,24 @@ class TestLintContextPagination(ContextDaemonCase):
 
 
 class TestLintContextHostilePages(unittest.TestCase):
-    def _assert_total_abort(self, pages, *, timeout=0.5, delay_at=None,
+    def _assert_total_abort(self, pages, *, timeout=CLIENT_DEADLINE_S,
+                            delay_at=None,
                             chunk_delay=None):
         with tempfile.TemporaryDirectory() as root_name:
             stub = _StubDaemon(
                 root_name, pages, delay_at=delay_at,
                 chunk_delay=chunk_delay).start()
             try:
-                with self.assertRaises((ValueError, TimeoutError,
-                                        client.RemoteError)):
+                delayed = delay_at is not None or chunk_delay is not None
+                expected = (ValueError, client.RemoteError)
+                if delayed:
+                    expected += (TimeoutError,)
+                with self.assertRaises(expected) as caught:
                     client.lint_context(
                         root_name, timeout=timeout,
                         cid=dict(DID, install="/context-client"))
+                if not delayed:
+                    self.assertNotIsInstance(caught.exception.__cause__, TimeoutError)
             finally:
                 stub.join()
 

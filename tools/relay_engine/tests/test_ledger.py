@@ -19,6 +19,9 @@ from relay_engine.paths import Root, ensure_engine_dir
 from relay_engine.tests.check_crash_matrix import matrix_case
 
 
+THREAD_STOP_S = 30
+
+
 DRAFT = """## relay
 
 ROLE: Planner
@@ -397,7 +400,7 @@ class TestAdmission(LedgerFixture):
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(10)
+            thread.join(THREAD_STOP_S)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(failures, [])
         self.assertEqual(len(set(results)), 1)

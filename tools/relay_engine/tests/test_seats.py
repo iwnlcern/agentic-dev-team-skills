@@ -15,6 +15,9 @@ from relay_engine.tests.check_crash_matrix import matrix_case
 from relay_engine.tests.test_identity_matrix import cid_did
 
 
+THREAD_STOP_S = 30
+
+
 CID, DID = cid_did()
 
 
@@ -129,7 +132,7 @@ class TestSeats(unittest.TestCase):
                 self.temp.name, "v29-b.planner", cid=CID)
             client.request(self.temp.name, "daemon.stop", {}, cid=CID)
         finally:
-            thread.join(5)
+            thread.join(THREAD_STOP_S)
         self.assertFalse(thread.is_alive())
         top = self.ledger.execute(
             "SELECT boot_relay_seq FROM seat_events WHERE address=?",

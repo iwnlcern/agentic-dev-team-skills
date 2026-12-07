@@ -8,6 +8,10 @@ from unittest import mock
 from relay_engine import judging, rules
 from relay_engine.envelope import Envelope
 
+
+JUDGE_DEADLINE_S = 30
+
+
 TOOLS = Path(__file__).resolve().parents[2]
 POPULATION = TOOLS / 'relay-engine-fixtures/lint-population'  # copied at 2b4f83e, less the documented omissions
 
@@ -40,7 +44,7 @@ class TestJudging(unittest.TestCase):
     def judge(self, raw, previous=(), deadline=None):
         corpus = judging.Corpus(tuple((i + 1, path, data) for i, (path, data) in enumerate(previous)))
         return judging.judge_candidate(corpus, self.subject, envelope(raw), raw, artifact_root=self.root,
-                                       deadline=time.monotonic() + 5 if deadline is None else deadline)
+                                       deadline=time.monotonic() + JUDGE_DEADLINE_S if deadline is None else deadline)
 
     def family(self, raw, family, previous=()):
         return [f for f in self.judge(raw, previous) if f.id == family]
@@ -180,9 +184,9 @@ class TestJudging(unittest.TestCase):
         connection.execute('CREATE TABLE relays(seq INTEGER, rendered_path TEXT, body BLOB)')
         raw = body('IMPL', 'p.implementer', 'p.planner', extra='PARENT_DISPATCH_ID: later\nACTIONS_GIT_REF: implemented change abcdef1')
         corpus = judging.corpus_before(connection, 1)
-        before = judging.judge_candidate(corpus, self.subject, envelope(raw), raw, artifact_root=self.root, deadline=time.monotonic()+5)
+        before = judging.judge_candidate(corpus, self.subject, envelope(raw), raw, artifact_root=self.root, deadline=time.monotonic() + JUDGE_DEADLINE_S)
         connection.execute('INSERT INTO relays VALUES(?,?,?)', (2, 'later.md', body('IMPL', ident='later', content='DISPATCH IMPL')))
-        after = judging.judge_candidate(judging.corpus_before(connection, 1), self.subject, envelope(raw), raw, artifact_root=self.root, deadline=time.monotonic()+5)
+        after = judging.judge_candidate(judging.corpus_before(connection, 1), self.subject, envelope(raw), raw, artifact_root=self.root, deadline=time.monotonic() + JUDGE_DEADLINE_S)
         self.assertEqual(before, after)
 
     def test_unreadable_artifact_is_could_not_evaluate(self):

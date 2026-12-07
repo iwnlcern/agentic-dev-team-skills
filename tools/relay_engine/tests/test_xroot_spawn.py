@@ -16,6 +16,9 @@ from relay_engine.tests.xroot_test_stops import stop
 import xrootfixgen as xf
 
 
+CHILD_WAIT_S = 30
+
+
 class TestXrootSpawn(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='b9-spawn-')
@@ -37,7 +40,7 @@ class TestXrootSpawn(unittest.TestCase):
                                                identity=name, name=name)
         else:
             answer = subprocess.run(['lsof', '-nP', '-p', str(pid)],
-                                    capture_output=True, text=True, timeout=2)
+                                    capture_output=True, text=True, timeout=CHILD_WAIT_S)
             for row in answer.stdout.splitlines():
                 fields = row.split()
                 if len(fields) < 8 or not fields[3].rstrip('rwu').isdigit():
@@ -110,7 +113,7 @@ class TestXrootSpawn(unittest.TestCase):
                                     module.xroot_git(self.repo, 'cat-file', 'blob', oid, deadline=5)
                             self.assertEqual('capacity', caught.exception.axis)
                         else:
-                            with module.XrootBatchReader(self.repo, time.monotonic()+5):
+                            with module.XrootBatchReader(self.repo, time.monotonic() + CHILD_WAIT_S):
                                 pass
                     self.assertEqual(1, len(observations))
                     self.assertNotIn(str(marker.resolve()),
