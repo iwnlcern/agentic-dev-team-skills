@@ -543,10 +543,10 @@ class ProvisioningService:
                              (args['project'],))
             now = self.context.clock()
             if route is None or route[1] == 'creating':
-                if 'parent' in args:
-                    return _lookup('seat_unknown')
                 if route is not None and route[2] is not None:
                     return _conflict('project_held')
+                if 'parent' in args:
+                    return _lookup('seat_unknown')
                 creation = port.request_project_create(args['project'], now)
                 if creation.answer == 'project_held':
                     return _conflict('project_held')

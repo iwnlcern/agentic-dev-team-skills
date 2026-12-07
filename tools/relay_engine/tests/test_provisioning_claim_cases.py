@@ -46,11 +46,11 @@ class ProvisioningClaimCases(unittest.TestCase):
         with closing(store_layout.open_ledger_readonly(self.root, project)) as conn:
             return conn.execute(sql, args).fetchall()
 
-    def seed_pending(self, name, *, ledger=False):
+    def seed_pending(self, name, *, ledger=False, held_by_job=None):
         now = next(self.clock)
         project = new_uuid7(now)
         with closing(store_layout.open_catalogue(self.root)) as conn, conn:
-            store_layout.reserve_project(conn, project, name, now)
+            store_layout.reserve_project(conn, project, name, now, held_by_job=held_by_job)
         if ledger:
             self.prepare_ledger(project)
             with closing(store_layout.open_ledger(self.root, project, create=True)) as conn, conn:
@@ -279,6 +279,27 @@ class ProvisioningClaimCases(unittest.TestCase):
                 with closing(store_layout.open_catalogue_readonly(self.root)) as catalogue:
                     self.assertIsNone(store_layout.route_key(catalogue, request['key_id']))
 
+    def test_held_creating_project_precedes_missing_parent(self):
+        self.start()
+        holder = new_uuid7(next(self.clock))
+        project = self.seed_pending('held-pending', held_by_job=holder)
+        request = self.request('held-pending', parent='not-open')
+        port = Mock(spec=api_writer.StorePort)
+        service = api_provisioning_service.ProvisioningService(
+            SimpleNamespace(port=port, clock=lambda: next(self.clock), store_root=self.root))
+        with patch.object(service, '_reserve', wraps=service._reserve) as reserve:
+            result = service.claim(request)
+        port.request_project_create.assert_not_called()
+        reserve.assert_not_called()
+        port.submit_declared.assert_not_called()
+        port.submit.assert_not_called()
+        self.assertEqual((result.code, result.cause_kind), ('E_API_CONFLICT', 'project_held'))
+        with closing(store_layout.open_catalogue_readonly(self.root)) as catalogue:
+            self.assertEqual(catalogue.execute(
+                'SELECT project_id,state,held_by_job FROM project_routes WHERE name=?',
+                ('held-pending',)).fetchall(), [(project, 'creating', holder)])
+            self.assertIsNone(store_layout.route_key(catalogue, request['key_id']))
+
     def test_rolled_back_new_team_removes_published_key_folder(self):
         self.start()
         request = self.request()
@@ -335,6 +356,87 @@ class ProvisioningClaimCases(unittest.TestCase):
         reply = self.claim(request)
         self.opened(request, reply, project)
         self.assertEqual(Path(self.success(reply)['key_path']), committed[0])
+
+    def test_stop_commit_unknown_preserves_published_key_folder(self):
+        self.start()
+        request = self.request()
+        project = existing.fixture.PROJECT
+        writer = self.service.writer
+        submit = writer.submit
+        committed = []
+
+        def stop_reply(project_id, job):
+            outcome = submit(project_id, job)
+            self.assertTrue(outcome.commit and not outcome.indeterminate)
+            committed.append(Path(outcome.value.key_path))
+            # Model the stop reply seen by the handler when the writer may
+            # already have committed, hiding the actual committed result.
+            return api_writer.JobOutcome(False, None, True, 'stop_commit_unknown')
+
+        with patch.object(writer, 'submit', side_effect=stop_reply):
+            self.refuse(self.claim(request), 'E_API_INTERNAL', 'handler_fault')
+        self.assertEqual(len(committed), 1)
+        self.assertTrue(committed[0].is_file(), 'indeterminate stop destroyed a committed key')
+        reply = self.claim(request)
+        self.opened(request, reply, project)
+        self.assertEqual(Path(self.success(reply)['key_path']), committed[0])
+
+    def test_claim_body_raise_removes_published_key_folder(self):
+        self.start()
+        request = self.request()
+        project = existing.fixture.PROJECT
+        published = []
+
+        def fail_outbox(conn, *, project_id, seat_id, **_):
+            path = store_layout.key_path(self.root, project_id, seat_id, request['key_id'])
+            self.assertTrue(path.is_file())
+            published.append(path)
+            raise ValueError('fixture: claim body raised after key publication')
+
+        with patch.object(api_provisioning_service.lifecycle_outbox, 'append_seat_row',
+                          side_effect=fail_outbox):
+            self.refuse(self.claim(request), 'E_API_INTERNAL', 'handler_fault')
+        self.assertEqual(len(published), 1)
+        self.assertEqual(self.query(project, 'SELECT id FROM team_instances WHERE name=?',
+                                    (request['team'],)), [])
+        self.assertEqual(self.query(project, 'SELECT id FROM seat_occupants WHERE key_id=?',
+                                    (request['key_id'],)), [])
+        self.assertFalse(published[0].parent.exists(), 'claim body raise orphaned a key folder')
+
+    def test_discard_during_publication_removes_late_key_folder(self):
+        self.start()
+        request = self.request()
+        project = existing.fixture.PROJECT
+        writer = self.service.writer
+        permit = writer._permit_commit
+        publish = provisioning_files.publish_file
+        published = []
+
+        def discard_before_handoff(path, contents):
+            created = publish(path, contents)
+            path = Path(path)
+            self.assertTrue(created and path.is_file())
+            published.append(path)
+            # Put the caller's discard between file publication and the
+            # folder handoff without relying on a scheduling or sleep race.
+            writer._active_request.job.publication.discard()
+            self.assertTrue(path.is_file(), 'discard ran after the handoff')
+            return created
+
+        def refuse_claim_commit():
+            if isinstance(writer._active_request.job, api_provisioning_service.ProvisionJob):
+                return False
+            return permit()
+
+        with (patch.object(provisioning_files, 'publish_file', side_effect=discard_before_handoff),
+              patch.object(writer, '_permit_commit', side_effect=refuse_claim_commit)):
+            self.refuse(self.claim(request), 'E_API_INTERNAL', 'handler_fault')
+        self.assertEqual(len(published), 1)
+        self.assertEqual(self.query(project, 'SELECT id FROM team_instances WHERE name=?',
+                                    (request['team'],)), [])
+        self.assertEqual(self.query(project, 'SELECT id FROM seat_occupants WHERE key_id=?',
+                                    (request['key_id'],)), [])
+        self.assertFalse(published[0].parent.exists(), 'late publication orphaned a key folder')
 
     def test_create_timeout_then_retry(self):
         self.start()
