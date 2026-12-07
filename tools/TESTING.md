@@ -10,6 +10,7 @@ A plan's verification lines name test modules, never the whole suite.
 No test session runs over 30 minutes (R265).
 Every check names the decision its result can change, or it does not run (R250.5).
 No test asserts a wall-clock duration as pass or fail.
+Run batch and helper scripts under Bash, or avoid naming any variable `path`, `status`, `argv` or `pipestatus`, which zsh uses for its own state.
 A test that starts a long-lived child (a daemon, a server, a watcher) passes it the inherited environment, because the release check finds a step's leftover descendants by an environment marker (`ADT_RELEASE_STEP`) or by the step's process group; a child started in a new session with an environment built from scratch escapes that sweep.
 On macOS the sweep cannot see the environment of platform binaries (`/bin`, `/usr/bin` and the other system directories), so a detached shell or system tool cannot be attributed to its step.
 The mac leg lists such processes that started during the leg with a working directory in the repository or the leg's output directory as `unattributed` in `results.json`, and never kills them; the linux leg stops them like any other leftover.
@@ -44,6 +45,10 @@ Use the same manifest and evidence path for every stage, and keep `OUT` under th
 Run `assembly`, `admission`, `mac`, `entry` and `full` in that order.
 Admission finds Claude Code using the caller's `CLAUDE_BIN` or `PATH` and records the resolved executable for subsequent stages.
 The macOS discovery and single-module entry runs require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
+At Docker entry, run every changed test module, every test module that imports a changed module, and every trap-list target for a changed path, leaving out the modules the release check excludes.
+If changed paths cannot be mapped with certainty, run the whole Linux engine roster once at entry and record why in the batch note.
+Keep the macOS witnesses named in the batch note and the full macOS and Linux legs at every batch tip.
+Reuse a debianHome result in place of repeating the whole engine roster on debianHome before the Mac claim only when its tree is exactly the batch tip's tree and its environment, image, selector and outcome all match.
 If an interrupt or low disk space stops `full`, the driver gives the full runner time to stop its own steps and labelled container before escalating.
 The separate `native` stage needs the sealed assembly and a grant for the configured host.
 Run `report` after all six stage receipts pass.
