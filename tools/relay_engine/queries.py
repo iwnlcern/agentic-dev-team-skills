@@ -168,6 +168,8 @@ class Flag:
     handle: int
     seat_id: str
     created_at: int
+    since_ms: int
+    origin_project_id: str
 
 
 @dataclass(frozen=True)
@@ -648,6 +650,25 @@ def _note_activity(conn, seat_id, at_ms):
                  " max(last_request_at, excluded.last_request_at)", (seat_id, at_ms))
 
 
+def serving_orchestrators(conn, project_id) -> tuple[str, ...]:
+    """Seat ids of orchestrator-planners serving this project."""
+    with closing(conn.execute(
+        "SELECT s.id FROM seats s JOIN team_instances t ON t.id = s.team_instance_id"
+        " WHERE t.project_id = ? AND t.closed_at IS NULL AND s.state != 'stood-down'"
+        " AND s.role = 'orchestrator-planner' ORDER BY s.id", (project_id,),
+    )) as cursor:
+        return tuple(seat for seat, in cursor)
+
+
+def open_liveness_notices(conn, project_id) -> tuple[tuple[str, str | None, str | None], ...]:
+    """Return (condition key, local seat id, foreign address) for open rows of P."""
+    with closing(conn.execute(
+        "SELECT condition_key, seat_id, foreign_address FROM liveness_notices"
+        " WHERE project_id = ? AND cleared_at IS NULL ORDER BY condition_key", (project_id,),
+    )) as cursor:
+        return tuple(tuple(row) for row in cursor)
+
+
 def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=IDLE_MS,
                    *, operator_waiting: frozenset[str] | None = None):
     """P9 liveness flags for the orchestrator (amendment 4 A4.4): a TO addressee
@@ -670,7 +691,8 @@ def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=ID
     if operator_waiting is not None:
         exempt = "c.special IS NULL"
     flags = [Flag("unopened", *row) for row in conn.execute(
-        "SELECT r.id, r.handle, " + party_sql("c.") + ", r.created_at FROM recipients c"
+        "SELECT r.id, r.handle, " + party_sql("c.") + ", r.created_at, r.created_at, r.project_id"
+        " FROM recipients c"
         " CROSS JOIN relays r ON r.id = c.relay_id"
         " WHERE r.project_id = ? AND c.role = 'to' AND r.needs != 'none'"
         " AND c.opened_at IS NULL AND c.answered_by IS NULL AND r.created_at <= ? AND "
@@ -685,7 +707,7 @@ def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=ID
             " AND c.answered_by IS NULL AND " + exempt, (project_id,)):
         newest[seat_id] = max(newest.get(seat_id, (created, handle, relay_id, active)),
                               (created, handle, relay_id, active))
-    flags += [Flag("idle", relay_id, handle, seat_id, created)
+    flags += [Flag("idle", relay_id, handle, seat_id, created, max(created, active or 0), project_id)
               for seat_id, (created, handle, relay_id, active) in newest.items()
               if max(created, active or 0) <= now_ms - idle_ms]
     if operator_waiting is not None:

@@ -56,10 +56,8 @@ def _one(conn, sql, args):
 
 
 def _orchestrator_serves(conn, project_id, seat_id=None):
-    return _one(conn, 'SELECT 1 FROM seats s JOIN team_instances t ON t.id = s.team_instance_id'
-                      " WHERE t.project_id = ? AND t.closed_at IS NULL AND s.state != 'stood-down'"
-                      " AND s.role = 'orchestrator-planner' AND (? IS NULL OR s.id = ?)",
-                (project_id, seat_id, seat_id)) is not None
+    serving = queries.serving_orchestrators(conn, project_id)
+    return bool(serving) if seat_id is None else seat_id in serving
 
 
 def _claim_bundle(conn, sender, repository_id, branch):

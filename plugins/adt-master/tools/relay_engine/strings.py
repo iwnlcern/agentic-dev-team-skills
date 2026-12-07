@@ -39,6 +39,13 @@ class ExistingTargets:
 INVENTORY = {
     "show-root-hint": "hint: {path} is inside the relay root {root}; pass {rel}, with --root {root} or from a directory inside the root",
     "engine-root-admission-summary": "engine-root admission: {judged} judged at admission, {with_findings} with findings, {failed} judging failed, {unevaluated} never judged, {exempt} engine-authored",
+    "p9-notice-unopened-subject": "Liveness: {addressee} has not opened {relay} for {minutes} minutes.",
+    "p9-notice-idle-subject": ("Liveness: {seat} has open must-act work and no activity for {minutes} minutes; "
+                              "its newest is {relay}."),
+    "p9-notice-body": ("This is the P9 liveness flag to the orchestrator; "
+                       "it asks nothing of the seat it names and grants nothing."),
+    "p9-notice-local-relay": "relay {handle}",
+    "p9-notice-foreign-relay": "relay {handle} of project {project}",
     "notice-name-caution": "caution: this name is also an engine notice label; registration or declaration grants no authority",
     "judging.failed": "admission judging failed; the relay is admitted with judgment status failed",
     "authority.check-not-cited": "report of implementation or merge carries no AUTHORITY_CHECK line",
@@ -237,6 +244,7 @@ _CODE_VALUES = {
     "E-PARENT-UNKNOWN", "E-REPO-UNKNOWN",
     "E-SYSTEM-REVIEW-REFUSED",
     "E-BUNDLE-PARENT-HAS-BUNDLE", "E-BUNDLE-PARENT-NOT-IMPORTED", "E-BUNDLE-NAME-TAKEN",
+    "E-BUNDLE-LIVENESS-RESERVED",
     "E-PARENT-NOT-MEMBER",
     "E-PARENT-WRONG-KIND", "E-PARENT-NOT-GRANT",
     "E-ANSWERS-UNKNOWN",
@@ -578,6 +586,13 @@ for _key in ('store-stop-record-item-not-committed',
         lambda value: isinstance(value, str) and value in {'job', 'stop_void', 'read'})
     _VALIDATORS[(_key, 'form')] = (
         lambda value: isinstance(value, str) and value in {'worker', 'declared', 'callee', 'read'})
+
+
+for _key in ('p9-notice-unopened-subject', 'p9-notice-idle-subject',
+             'p9-notice-local-relay', 'p9-notice-foreign-relay'):
+    for _field in _placeholders(INVENTORY[_key]):
+        _VALIDATORS[(_key, _field)] = (
+            _is_count if _field == 'minutes' else _is_show_text)
 
 
 def render(key, /, **params):

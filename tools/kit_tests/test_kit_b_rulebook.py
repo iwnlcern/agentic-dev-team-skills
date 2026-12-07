@@ -19,6 +19,7 @@ from test_kit_stage_a import KitTreeCase, ROOT
 
 BASE = "76777cfc08bcdf271d1daacc3bb8b4f49523ccbb"
 CENSUS = ROOT / "tools/kit_tests/data/protocol-census-76777cf.tsv"
+CHILD_START_S = 30
 
 
 def split_sentences(text: str) -> list[tuple[int, str]]:
@@ -322,10 +323,10 @@ Inert legacy offline syntax fixture; never submitted or used as a grant.
                     tokens = shlex.split(commands[0])
                     self.assertIn(tokens[0], ('relay', 'tools/relay', '<skills-root>/tools/relay'))
                     argv = [sys.executable, str(ROOT / 'tools/relay'), *[substitutions.get(token, token) for token in tokens[1:]]]
-                    result = subprocess.run(argv, cwd=temporary, capture_output=True, text=True, timeout=30)
+                    result = subprocess.run(argv, cwd=temporary, capture_output=True, text=True, timeout=CHILD_START_S)
                     self.assertEqual(result.returncode, 0, (commands[0], result.stdout, result.stderr))
                     self.assertEqual(json.loads(result.stdout), {str(draft): {'errors': [], 'warnings': []}})
-                    control = subprocess.run([*argv, '--root', temporary], cwd=temporary, capture_output=True, text=True, timeout=30)
+                    control = subprocess.run([*argv, '--root', temporary], cwd=temporary, capture_output=True, text=True, timeout=CHILD_START_S)
                     self.assertEqual(control.returncode, 2, control.stdout + control.stderr)
                     self.assertIn('unrecognized arguments: --root', control.stderr)
 

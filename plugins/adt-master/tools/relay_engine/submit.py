@@ -845,6 +845,123 @@ def file_xproject_notice(conn_p, project_id: str, event_id: int, kind: str, subj
         conn_p.set_authorizer(restore_authorizer)
 
 
+# The internal name is outside header._BUNDLE's grammar. The ordinary spelling
+# below passes header validation but is never looked up by the system route.
+_LIVENESS_BUNDLE = "@liveness"
+_LIVENESS_HEADER_BUNDLE = "liveness"
+
+
+@dataclass(frozen=True)
+class LivenessCondition:
+    """One flag in P, with a qualified relay origin and one addressee reference."""
+    rule: str
+    relay_id: str
+    origin_project_id: str
+    seat_id: str | None = None
+    foreign_address: str | None = None
+
+    @property
+    def key(self) -> str:
+        if (self.seat_id is None) == (self.foreign_address is None):
+            raise ValueError("liveness condition needs exactly one addressee reference")
+        addressee = self.seat_id if self.seat_id is not None else self.foreign_address
+        if self.rule == "unopened":
+            return f"unopened:{self.relay_id}:{addressee}"
+        if self.rule == "idle":
+            return f"idle:{addressee}"
+        raise ValueError("unknown liveness rule")
+
+
+def file_liveness_notice(conn_p, project_id, condition: LivenessCondition,
+                         recipients: tuple[str, ...], subject: str, body: str, now_ms: int,
+                         *, restore_authorizer: Callable | None) -> str:
+    """File one P9 relay and open its condition atomically in P's writer turn."""
+    from relay_engine import queries
+
+    if (not isinstance(conn_p, sqlite3.Connection) or conn_p in _READ_GUARDS
+            or conn_p in _HOOK_FRAMES or conn_p in _CHECK_FRAMES):
+        raise RuntimeError("liveness notice requires the raw P writer connection")
+    try:
+        if not conn_p.in_transaction:
+            raise RuntimeError("liveness notice requires an open transaction")
+        if not recipients:
+            raise ValueError("liveness notice needs at least one recipient")
+        key = condition.key
+        with closing(conn_p.execute(
+            "SELECT 1 FROM liveness_notices WHERE project_id = ? AND condition_key = ?"
+            " AND cleared_at IS NULL", (project_id, key),
+        )) as cursor:
+            if cursor.fetchone() is not None:
+                raise ValueError("liveness notice condition is already open")
+        if not all(isinstance(line, str) and "\n" not in line and "\r" not in line
+                   for line in (subject, body)):
+            raise ValueError("liveness notice subject and body each need one line")
+
+        serving = frozenset(queries.serving_orchestrators(conn_p, project_id))
+        if any(seat_id not in serving for seat_id in recipients):
+            raise ValueError("liveness notice recipient is not serving this project")
+        destination = []
+        for seat_id in recipients:
+            with closing(conn_p.execute(
+                "SELECT t.name, s.role FROM seats s JOIN team_instances t ON t.id = s.team_instance_id"
+                " WHERE s.id = ?", (seat_id,),
+            )) as cursor:
+                team_name, role = cursor.fetchone()
+            destination.append(addresses.render(addresses.Address(team=team_name, role=role)))
+        parent = None
+        team_id = None
+        foreign = condition.origin_project_id != project_id
+        if foreign:
+            route = f"BUNDLE: {_LIVENESS_HEADER_BUNDLE}"
+        else:
+            with closing(conn_p.execute(
+                "SELECT id, bundle_id, team_instance_id FROM relays WHERE id = ? AND project_id = ?",
+                (condition.relay_id, project_id),
+            )) as cursor:
+                row = cursor.fetchone()
+            if row is None:
+                raise ValueError("unknown local relay for liveness notice")
+            parent = row[:2]
+            team_id = row[2]
+            route = f"PARENT: {parent[0]}"
+
+        sender = SeatRef(SYSTEM, SYSTEM, SYSTEM, team_id, project_id)
+        ctx = SubmitContext(sender, None, lambda: now_ms, TableDirectory(conn_p, project_id),
+                            "liveness-notice")
+        data = (f"KIND: SITREP\nTO: {', '.join(destination)}\n{route}\n"
+                f"NEEDS: none\nSUBJECT: {subject}\n\n{body}\n").encode("utf-8")
+        conn_p.set_authorizer(None)
+        conn_p.execute("SAVEPOINT engine_liveness_notice").close()
+        try:
+            admitted = _admit(conn_p, ctx, data, now_ms, _system=True,
+                              _notice_parent=parent, _liveness_root=foreign)
+            conn_p.execute(
+                "INSERT INTO liveness_notices (project_id, rule, condition_key, seat_id,"
+                " foreign_address, notice_relay_id, filed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (project_id, condition.rule, key, condition.seat_id, condition.foreign_address,
+                 admitted.relay_id, now_ms),
+            ).close()
+            conn_p.execute("RELEASE engine_liveness_notice").close()
+            return admitted.relay_id
+        except BaseException as error:
+            try:
+                conn_p.execute("ROLLBACK TO engine_liveness_notice").close()
+                conn_p.execute("RELEASE engine_liveness_notice").close()
+            except sqlite3.Error as rollback_error:
+                error.add_note(f"liveness notice savepoint cleanup failed: {rollback_error}")
+            raise
+    finally:
+        conn_p.set_authorizer(restore_authorizer)
+
+
+def clear_liveness_notice(conn_p, project_id, condition_key, now_ms):
+    """Close only P's open occurrence without filing a relay."""
+    conn_p.execute(
+        "UPDATE liveness_notices SET cleared_at = ? WHERE project_id = ?"
+        " AND condition_key = ? AND cleared_at IS NULL", (now_ms, project_id, condition_key),
+    ).close()
+
+
 def _refusal_row(conn, ctx, data, now, error):
     line = error.params.get("line", getattr(error, "refusal_line", None))
     conn.execute(
@@ -1005,9 +1122,9 @@ def admit_in_turn(sender: GuardedConnection, ctx, data,
 
 
 def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
-           _notice_parent: tuple[str, str | None] | None = None):
-    if _notice_parent is not None and (not _system or _turn):
-        raise RuntimeError("notice parent requires system filing in the P writer job")
+           _notice_parent: tuple[str, str | None] | None = None, _liveness_root=False):
+    if (_notice_parent is not None or _liveness_root) and (not _system or _turn):
+        raise RuntimeError("notice routing requires system filing in the P writer job")
     # With a sender check, submit has already run the checked replay lookup (D6 step 1).
     checked = not _system and ctx.sender_check is not None
     replay = None if _system or checked else _replay(conn, ctx, data, before_lock=not _system)
@@ -1021,6 +1138,11 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
         raise
     if _notice_parent is not None and (draft.parent != _notice_parent[0] or draft.bundle is not None):
         raise RuntimeError("notice header must name its event's PARENT and omit BUNDLE")
+    if _liveness_root:
+        if (_notice_parent is not None or draft.parent is not None
+                or draft.bundle != _LIVENESS_HEADER_BUNDLE or (draft.kind, draft.needs) != ("SITREP", "none")):
+            raise RuntimeError("liveness root requires an unparented system notice")
+        draft = replace(draft, bundle=_LIVENESS_BUNDLE)
     lines = _Lines(data, draft.header_bytes)
     opens_import_bundle = draft.parent is not None and draft.bundle is not None
     if _system and opens_import_bundle:
@@ -1040,6 +1162,15 @@ def _admit(conn, ctx, data, now, *, _system=False, _turn=False, _attempt=None,
               else _parent(conn, sender, draft, lines, before_lock=not _system, **reply_checks))
     foreign_parent = parent if isinstance(parent, ForeignTarget) else None
     local_parent = parent if foreign_parent is None else None
+    if not _system and local_parent is not None and local_parent[1] is not None:
+        with _busy_answer() if not _turn else nullcontext():
+            with closing(conn.execute(
+                "SELECT 1 FROM bundles WHERE id = ? AND project_id = ? AND name = ?",
+                (local_parent[1], sender.project_id, _LIVENESS_BUNDLE),
+            )) as cursor:
+                reserved = cursor.fetchone() is not None
+        if reserved:
+            raise errors.error_for("E-BUNDLE-LIVENESS-RESERVED", line=lines.of("PARENT"))
     opens_import_bundle = opens_import_bundle and foreign_parent is None
     answers = _answers(conn, sender, draft, lines, parent, before_lock=not _system, **reply_checks)
     targets = _references(conn, ctx, draft, lines, before_lock=not _system)

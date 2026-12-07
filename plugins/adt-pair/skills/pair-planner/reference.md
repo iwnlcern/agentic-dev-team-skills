@@ -209,6 +209,10 @@ E-BODY-SIZE [integrity]
   cause: the body is {size} bytes; the limit is {limit}
   remedy: put long material in an evidence file and point to it with REF
   explanation: sizes are checked before any parse; the body is at most 64 KiB
+E-BUNDLE-LIVENESS-RESERVED [integrity]
+  cause: line {line}: the parent is in the bundle reserved for liveness notices
+  remedy: reply without that PARENT or open your own bundle
+  explanation: only the engine may file a relay in the reserved liveness bundle
 E-BUNDLE-NAME-TAKEN [integrity]
   cause: line {line}: bundle {value} already exists in this project
   remedy: choose a fresh BUNDLE name and submit using the normal submission-key rules
