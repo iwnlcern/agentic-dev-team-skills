@@ -198,7 +198,7 @@ def confirm(catalogue_conn, item_id, result: ApplyResult, now_ms) -> None:
     event = 'applied' if result.status == 'applied' else state
     records.append_event(conn, item_id, revision, state, event, principal, now_ms, detail=detail)
     condition = records._one(conn, 'SELECT clear_requested,closed_at_ms FROM queue_conditions WHERE item_id=?', (item_id,))
-    if condition is not None and condition[0] and condition[1] is None:
+    if condition is not None and condition[1] is None and (result.status == 'stale' or condition[0]):
         records._close_condition(conn, item_id, revision, state, principal, now_ms)
     if result.status == 'faulted':
         request = records.RaiseRequest('notice', 'answer_faulted', item['project_id'],

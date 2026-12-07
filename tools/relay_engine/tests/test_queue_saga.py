@@ -283,6 +283,110 @@ class ApplyPort:
             conn.close()
 
 
+class TestSupersededCondition(unittest.TestCase):
+    setUp = TestQueueRecordAnswer.setUp
+    view = TestQueueRecordAnswer.view
+    answer = TestQueueRecordAnswer.answer
+
+    raiser = ServicePrincipal('authority_service')
+
+    def raise_merge(self, key, *, proposal='proposal', verification='old'):
+        result = records.raise_item(self.c, self.raiser,
+            records.RaiseRequest('merge_go_ahead', None, P, {'sentence': 'Allow merge'},
+                {'proposal_id': proposal, 'verification': verification}, {'proposal_id': proposal}, key),
+            20, enabled=frozenset({'pr1', 'pr2'}))
+        return result
+
+    def applying_merge(self, *, proposal='proposal'):
+        raised = self.raise_merge('raise-' + proposal, proposal=proposal)
+        answered = self.answer(self.view(raised.item_id), key='answer-' + proposal,
+                               value={'choice': 'go_ahead_without_review'})
+        self.assertEqual(answered['state'], 'applying')
+        self.c.commit()
+        return raised
+
+    def clear_merge(self, item_id, *, proposal='proposal'):
+        return records.clear_condition(self.c, self.raiser, item_id, 'merge_go_ahead',
+                                       None, P, {'proposal_id': proposal}, now_ms=40)
+
+    def close_events(self, item_id):
+        return records._rows(self.c, "SELECT revision,state,at_ms FROM queue_events "
+                             "WHERE item_id=? AND event_kind='condition_closed'", (item_id,))
+
+    def confirm_stale(self, item_id):
+        saga.confirm(self.c, item_id, saga.ApplyResult('stale', None, 'verification', None, None), 30)
+
+    def test_superseded_closes_condition(self):
+        original = self.applying_merge()
+        with self.c:
+            self.confirm_stale(original.item_id)
+            self.assertEqual(self.view(original.item_id).state, 'superseded')
+            renewed = self.raise_merge('fresh-raise', verification='new')
+            self.assertNotEqual(renewed.item_id, original.item_id,
+                                'fresh raise must not return the superseded item')
+            self.assertEqual(renewed.state, 'pending')
+            self.assertEqual(self.close_events(original.item_id), [(3, 'superseded', 30)])
+            self.assertEqual(records._one(self.c,
+                'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (original.item_id,)), (30,))
+            self.assertEqual(json.loads(self.view(renewed.item_id).pins),
+                             {'proposal_id': 'proposal', 'verification': 'new'})
+            self.assertEqual(records._rows(self.c,
+                'SELECT revision,state FROM queue_notifications WHERE item_id=? ORDER BY revision',
+                (original.item_id,)), [(1, 'pending'), (3, 'pending')])
+            self.assertEqual(records._rows(self.c,
+                'SELECT revision,state FROM queue_notifications WHERE item_id=?',
+                (renewed.item_id,)), [(1, 'pending')])
+        self.assert_late_clear_is_inert(original.item_id, renewed.item_id)
+
+    def test_original_raise_replay_unchanged(self):
+        original = self.applying_merge()
+        self.confirm_stale(original.item_id)
+        before, changes = self.f.snapshot(), self.c.total_changes
+        self.assertEqual(self.raise_merge('raise-proposal'), replace(original, replayed=True))
+        self.assertEqual(self.view(original.item_id).state, 'superseded')
+        refused = self.raise_merge('raise-proposal', verification='new')
+        self.assertEqual((refused.code, refused.cause_kind), ('E_API_CONFLICT', 'operation_key_reused'))
+        self.assertEqual(self.c.total_changes, changes)
+        self.assertEqual(self.f.snapshot(), before)
+
+    def assert_late_clear_is_inert(self, original, renewed):
+        before, changes = self.f.snapshot(), self.c.total_changes
+        self.assertEqual(self.clear_merge(original), records.ClearResult('already_closed'))
+        self.assertEqual(self.c.total_changes, changes)
+        self.assertEqual(self.f.snapshot(), before)
+        self.assertEqual(self.view(renewed).state, 'pending')
+        self.assertEqual(records._one(self.c,
+            'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (renewed,)), (None,))
+
+    def test_late_clear_of_already_closed_item_is_inert(self):
+        original = self.applying_merge()
+        self.assertEqual(self.clear_merge(original.item_id), records.ClearResult('clear_pending'))
+        self.confirm_stale(original.item_id)
+        renewed = self.raise_merge('fresh-raise', verification='new')
+        self.assertNotEqual(renewed.item_id, original.item_id)
+        self.assert_late_clear_is_inert(original.item_id, renewed.item_id)
+
+    def test_other_outcomes_keep_unflagged_condition_open(self):
+        for outcome, expected in (('applied', 'resolved'), ('refused', 'refused')):
+            with self.subTest(outcome=outcome):
+                original = self.applying_merge(proposal=outcome)
+                result = (saga.ApplyResult('applied', 'receipt', None, None, None) if outcome == 'applied'
+                          else saga.ApplyResult('refused', None, None, 'subject-unknown', None))
+                saga.confirm(self.c, original.item_id, result, 30)
+                self.assertEqual(self.view(original.item_id).state, expected)
+                self.assertEqual(self.close_events(original.item_id), [])
+                repeated = self.raise_merge('repeat-' + outcome, proposal=outcome)
+                self.assertEqual((repeated.item_id, repeated.state), (original.item_id, expected))
+                self.assertEqual(self.clear_merge(original.item_id, proposal=outcome), records.ClearResult('closed'))
+
+    def test_flagged_stale_condition_closes_only_once(self):
+        original = self.applying_merge()
+        self.assertEqual(self.clear_merge(original.item_id), records.ClearResult('clear_pending'))
+        self.confirm_stale(original.item_id)
+        self.confirm_stale(original.item_id)
+        self.assertEqual(self.close_events(original.item_id), [(3, 'superseded', 30)])
+
+
 class TestQueueApply(unittest.TestCase):
     view = TestQueueRecordAnswer.view
 
