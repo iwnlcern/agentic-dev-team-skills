@@ -6,13 +6,16 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import logging
+import os
 from pathlib import Path
+import select
 import shlex
 import sqlite3
 import stat
 import subprocess
 import sys
 from threading import Barrier
+import time
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +29,7 @@ OTHER = 'c1b4db12-6a9e-419c-8002-7c3a918d2c41'
 ALTERNATE = 'b7c4858f-a89e-4a2b-bfd9-3577a6acac8f'
 ADDRESS = 'platform.reviewer@project'
 SKILL = 'adt-pair:pair-implementer'
+BOOT_LIVE_STARTUP_TIMEOUT_S = 30
 
 
 class ProvisioningTests(unittest.TestCase):
@@ -40,7 +44,7 @@ class ProvisioningTests(unittest.TestCase):
     write = read_fixture.RelayReadTests.write
     observe = read_fixture.RelayReadTests.observe
     add_team = read_fixture.RelayReadTests.add_team
-    def setup_issue(self, *, alternate=False):
+    def setup_issue(self, *, alternate=False, older=0):
         def seed(conn):
             self.add_team(conn, 'elsewhere')
             conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
@@ -55,11 +59,14 @@ class ProvisioningTests(unittest.TestCase):
                              " VALUES (?,'team','implementer','vacant')", (ALTERNATE,)).close()
         self.start(seed=seed)
         self.planner = self.open_signed('planner')
+        older_ids = [self.submit(self.planner, draft(to='platform.reviewer',
+            subject=f'Older relay {i}'), f'older-{i}')['relay_id'] for i in range(older)]
         self.boot = self.submit(self.planner, draft(to='platform.reviewer',
             subject='Boot', body='Read me by id\n'), 'boot')['relay_id']
         self.key_id = submit.new_uuid7(next(self.clock))
         self.request = {'seat_address': ADDRESS, 'skill': SKILL, 'boot_relay_id': self.boot,
                         'key_id': self.key_id}
+        return older_ids
 
     def issue(self, client=None, **overrides):
         return (client or self.planner).call('seat.issue', self.request | overrides)
@@ -437,6 +444,98 @@ class ProvisioningTests(unittest.TestCase):
         repeated = self.success(self.read(reader, rid))
         self.assertEqual(repeated['relay_id'], rid)
         self.assertEqual(repeated['body_base64'], first['body_base64'])
+
+    def test_boot_relay_live_cases(self):
+        older = self.setup_issue(older=25)
+        self.success(self.issue())
+        boot_lines = self.boot_path().read_text().splitlines()
+        connect, read = (shlex.split(boot_lines[index]) for index in (2, 3))
+        self.assertEqual(connect[:3], ['adt', 'connect', '--key'])
+        self.assertEqual(read, ['adt', 'read', self.boot])
+        tools = Path(__file__).resolve().parents[2]
+        home = self.base / 'home'
+        home.mkdir(mode=0o700)
+        temp = self.base / 'tmp'
+        temp.mkdir(mode=0o700)
+
+        def invoke(command, env):
+            result = subprocess.run([sys.executable, '-B', str(tools / command[0]), *command[1:]],
+                                    env=env, capture_output=True, timeout=BOOT_LIVE_STARTUP_TIMEOUT_S)
+            self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+            return result.stdout
+
+        def markers(relay):
+            def state(conn):
+                with closing(conn.execute('SELECT delivered_at,opened_at FROM recipients'
+                                          ' WHERE relay_id=? AND seat_id=?', (relay, TARGET))) as rows:
+                    return rows.fetchone()
+            return self.observe(state)
+
+        def ring(session, expected, *, overflow=None, after=None):
+            env = {'HOME': str(home), 'TMPDIR': str(temp), 'PATH': os.defpath, 'ADT_HOST': 'codex',
+                   'ADT_READY_FILE': str(self.ready.path),
+                   'CODEX_THREAD_ID': session, 'CODEX_SESSION_ID': session}
+            self.assertIn(f'connected as platform.reviewer in {read_fixture.PROJECT}:'.encode(),
+                          invoke(connect, env))
+            argv = [sys.executable, '-B', str(tools / 'adapters/relay-monitor.py'),
+                    'follow', '--host', 'codex', '--session', session]
+            with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                pending = bytearray()
+                def line():
+                    deadline = time.monotonic() + BOOT_LIVE_STARTUP_TIMEOUT_S
+                    while b'\n' not in pending:
+                        delay = deadline - time.monotonic()
+                        self.assertTrue(delay > 0 and select.select([proc.stdout], [], [], delay)[0],
+                                        f'{session}: no next ring')
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        self.assertTrue(chunk, f'{session}: monitor exited before its next ring')
+                        pending.extend(chunk)
+                    end = pending.index(b'\n')
+                    result = bytes(pending[:end]).decode('utf-8')
+                    del pending[:end + 1]
+                    return result
+
+                try:
+                    for relay in expected:
+                        actual = line()
+                        self.assertTrue(actual.startswith(f'relay: {relay} from '), (relay, actual))
+                    if overflow is not None:
+                        self.assertEqual(line(), f'and {overflow} more — run adt connect --list')
+                    if after is not None:
+                        relay = after()
+                        actual = line()
+                        self.assertTrue(actual.startswith(f'relay: {relay} from '), (relay, actual))
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    try:
+                        _, err = proc.communicate(timeout=BOOT_LIVE_STARTUP_TIMEOUT_S)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                        raise
+                self.assertEqual(proc.returncode, 0, err.decode(errors='replace'))
+            return env
+
+        first = ring('provisioning-boot-first', older[:20], overflow=6)
+        self.assertEqual(markers(self.boot), (None, None))
+        first_read = invoke(read, first)
+        self.assertTrue(first_read.endswith(b'Read me by id\n'), first_read)
+        delivered, opened = markers(self.boot)
+        self.assertIsNone(delivered)
+        self.assertIsNotNone(opened)
+
+        def following_relay():
+            return self.submit(self.planner, draft(to='platform.reviewer',
+                subject='After relaunch'), 'after-relaunch')['relay_id']
+
+        # A new generation offers prior, still-unopened relays again.
+        # The overflow shrinks from six to five because line 4 opened B.
+        second = ring('provisioning-boot-relaunch', older[:20], overflow=5,
+                      after=following_relay)
+        self.assertEqual(markers(self.boot), (None, opened))
+        self.assertEqual(invoke(read, second), first_read)
+        self.assertEqual(markers(self.boot), (None, opened))
 
     def test_boot_relay_check_metadata_only(self):
         self.setup_issue()
