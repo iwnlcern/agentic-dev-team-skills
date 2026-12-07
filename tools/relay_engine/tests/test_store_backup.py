@@ -855,6 +855,40 @@ class TestRestore(unittest.TestCase):
                 self.assertEqual(store_backup.backup(store_steps.DirectTurns(root), root, 'daily',
                                                      stamp + 3).reason, 'daily')
 
+    def test_before_move_restore_under_darwin_26_2_rename_rule(self):
+        from relay_engine.tests.test_store_steps import reject_read_only_directory_rename
+
+        with reject_read_only_directory_rename():
+            self.test_before_move_restore_end_state()
+
+    def test_moved_job_requires_lock(self):
+        from contextlib import closing
+
+        fixture, stamp = self.fixture_migration()
+        migrate, root, turns, legacy, job = fixture._cutover_fixture('lock-witness')
+        path = root / 'migrations' / job
+        old_id = store_layout.read_store_id(root)
+        effect = store_steps._marker_effect
+
+        def stop_before_lock(root, fd, intent):
+            if intent.step == 'marker-lock':
+                raise self.Crash()
+            return effect(root, fd, intent)
+
+        with mock.patch.object(store_steps, '_marker_effect', stop_before_lock):
+            with self.assertRaises(self.Crash):
+                migrate.cutover(root, turns, job, stamp + 1)
+        with closing(store_steps.open_journal(path)) as journal:
+            self.assertEqual(store_layout._row(journal._conn,
+                "SELECT i.step FROM intents i JOIN receipts r ON i.id=r.intent_id"
+                " WHERE i.step IN ('marker-place', 'marker-lock')"), ('marker-place',))
+        self.assertIsNone(store_backup._moved_job(path, old_id, {}))
+
+        migrate.cutover(root, turns, job, stamp + 1)
+        move = store_backup._moved_job(path, old_id, {})
+        self.assertEqual(move.job_id, job)
+        self.assertEqual(tuple(map(Path, move.marked_roots)), (legacy,))
+
     def empty_file(self, target, project):
         from contextlib import closing
 

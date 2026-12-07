@@ -1,5 +1,7 @@
 """Turns and durable moves: discriminate partial commits, stale files and replay."""
+import errno
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -16,6 +18,27 @@ from relay_engine import store_layout, store_steps
 P = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 Q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 JOB = '019a7850-0000-7000-8000-000000000001'
+
+
+def reject_read_only_directory_rename():
+    """Emulate macOS 26.2 for a generated directory on any host."""
+    rename = os.rename
+
+    def reject(src, dst, *args, **kwargs):
+        mode = os.stat(src, dir_fd=kwargs.get('src_dir_fd'), follow_symlinks=False).st_mode
+        if stat.S_ISDIR(mode) and not mode & stat.S_IWUSR:
+            raise PermissionError(errno.EACCES, 'emulated Darwin 26.2 directory rename', src)
+        return rename(src, dst, *args, **kwargs)
+
+    return mock.patch.object(store_steps.os, 'rename', reject)
+
+
+def move_marker_fixture(source, destination):
+    """Relocate an unrelated marker test fixture without platform mode assumptions."""
+    mode = stat.S_IMODE(source.stat().st_mode)
+    source.chmod(mode | stat.S_IWUSR)
+    source.rename(destination)
+    destination.chmod(mode)
 
 
 class RollbackFault:
@@ -606,16 +629,16 @@ c.executemany('INSERT INTO sessions VALUES (?,?)', [(i,'session-'+str(i)) for i 
             parked = root / '.engine.migrated-to-v3'
             original_inode = inode(engine)
             moves = []
-            rename = Path.rename
+            rename = os.rename
 
-            def observe_rename(source, destination):
+            def observe_rename(source, destination, **kwargs):
                 identity = inode(source)
-                result = rename(source, destination)
-                moves.append((source, Path(destination), identity, inode(destination),
+                result = rename(source, destination, **kwargs)
+                moves.append((Path(source), Path(destination), identity, inode(destination),
                               engine.exists(), parked.exists()))
                 return result
 
-            with mock.patch.object(Path, 'rename', observe_rename):
+            with mock.patch.object(store_steps.os, 'rename', observe_rename):
                 store_steps.place_marker(root)
             self.assertEqual(len(moves), 2)
             first, second = moves
@@ -831,13 +854,13 @@ os._exit(0)
         self.assertEqual(self._journal_files(unmark / 'source-inputs'), published)
         self.assertEqual(journal.pending(), [])
         count = store_layout._row(journal._conn, 'SELECT count(*) FROM receipts')[0]
-        self.assertEqual(count, len(roots) * 4)
+        self.assertEqual(count, len(roots) * 5)
         store_steps.close_source(source)
         self.assertFalse(list(unmark.glob('source-work-*')))
 
     def test_adopted_inverse_crash_points(self):
         from contextlib import closing
-        order = ('inverse-unplace', 'inverse-restore', 'dispose-tomb', 'dispose-clear')
+        order = ('inverse-unlock', 'inverse-unplace', 'inverse-restore', 'dispose-tomb', 'dispose-clear')
         effect, receipt = store_steps._marker_effect, store_steps.Journal.receipt
         for step in order:
             for moment in ('intent', 'effect', 'receipt'):
@@ -897,11 +920,11 @@ os._exit(0)
         self.assertEqual(progress.phase, 'marked')
         engine = roots['A'] / '.engine'
         old = roots['A'] / 'old-marker'
-        engine.rename(old)
+        move_marker_fixture(engine, old)
         shutil.copytree(old, engine)
         self.assertEqual(store_steps.adopted_root_check(source, journal, a), 'other')
-        engine.rename(roots['A'] / 'copied-marker')
-        old.rename(engine)
+        move_marker_fixture(engine, roots['A'] / 'copied-marker')
+        move_marker_fixture(old, engine)
         history = store_steps._read_marker_history(self.journal, a)
         sibling = roots['A'] / store_steps._marker_slots(
             store_steps._marker_binding(a), history.progress.attempt, history.nonce)['sibling']
@@ -974,6 +997,8 @@ os._exit(0)
             old_inode = (root / '.engine.migrated-to-v3').stat().st_ino
             self.assertEqual(store_steps.resume_marker(journal, pending, targets['B']), 'marker')
             self.assertEqual(journal.pending(), [])
+            self.assertEqual(store_steps.marker_progress(journal, targets['B']).next_step, 'marker-lock')
+            self.assertEqual(store_steps.advance_marker(journal, targets['B'], None), 'marker')
             self.assertEqual(store_steps.marker_progress(journal, targets['B']).phase, 'marked')
             self.assertEqual((root / '.engine.migrated-to-v3').stat().st_ino, old_inode)
             self.assertEqual((root / '.engine/daemon.json').read_bytes(), store_steps.MARKER_DAEMON_JSON)
@@ -1044,6 +1069,7 @@ os._exit(0)
                 ('seal', filled, sealed),
                 ('aside', sealed, aside),
                 ('place', aside, placed),
+                ('lock', placed, {**placed, 'engine': {**marker, 'kind': 'marker-locked'}}),
         ), 2):
             step = store_steps.write_marker_intent(journal, targets['B'], None)
             target = {**encoded, 'build_identity': open_identity}
@@ -1212,7 +1238,7 @@ os._exit(0)
         with closing(store_steps.open_journal(self.job_path)) as journal:
             self.assertEqual(journal.pending(), [])
             intent = store_steps.write_inverse_intent(journal, targets['B'], manifests['B'])
-            self.assertEqual(intent.step, 'inverse-unplace')
+            self.assertEqual(intent.step, 'inverse-unlock')
             store_steps.resume_inverse(journal, intent, targets['B'])
             self.assertEqual(store_steps.advance_inverse(journal, targets['B']), 'marker')
             self.assertEqual(journal.pending(), [])
@@ -1234,7 +1260,8 @@ os._exit(0)
         self.assertEqual(receipts[:len(forward_receipts)], forward_receipts)
         suffix = intents[len(forward_intents):]
         placement = forward_intents[-1]
-        target, placed = json.loads(placement[2]), json.loads(placement[4])
+        target = json.loads(placement[2])
+        placed, locked = json.loads(placement[3]), json.loads(placement[4])
         marker, original = placed['engine'], placed['parked']
         unplaced = {**placed, 'engine': None, 'sibling': marker}
         restored = {**unplaced, 'engine': original, 'parked': None}
@@ -1246,6 +1273,7 @@ os._exit(0)
         expected = [
             (placement[0] + i, label, canonical(encoded), canonical(before), canonical(after))
             for i, (label, encoded, before, after) in enumerate((
+                ('inverse-unlock', target, locked, placed),
                 ('inverse-unplace', target, placed, unplaced),
                 ('inverse-restore', target, unplaced, restored),
                 ('dispose-tomb', disposing, restored, tomb),
@@ -1462,8 +1490,12 @@ def native_cut(operation, step, point, *, attempt=None, dispose_slot=None):
                     active = None
                 return result
 
+            real_fchmod = os.fchmod
+
             def monitor(name, call):
                 def wrapped(*args, **kwargs):
+                    if call is real_fchmod:
+                        hit('before-fchmod')
                     result = call(*args, **kwargs)
                     hit(name)
                     if (name == 'rmdir' and selected() and active.target.get('slots') and
@@ -1578,6 +1610,224 @@ class TestNativeMarkerCuts(unittest.TestCase):
         self.assertFalse(any(p.name.startswith(('.marker-build-', '.marker-stage-', '.marker-inverse-',
                                                 '.marker-discard-')) for p in root.iterdir()
                              if p.name not in getattr(self, 'foreign', ())))
+
+    def test_marker_never_renames_read_only_directory(self):
+        case = self.fixture('darwin-26-2')
+        _, target, preimage, *_ = case
+        with reject_read_only_directory_rename():
+            self.forward(target, preimage)
+            self._verify(case)
+            self.inverse(target)
+            self._verify(case, inverse=True)
+
+    def test_marker_lock_states(self):
+        case = self.fixture('lock-states')
+        (root, _), target, preimage, *_ = case
+        engine = root / '.engine'
+        for step, mode, phase in (('marker-place', 0o700, 'forward'),
+                                  ('marker-lock', 0o500, 'marked'),
+                                  ('inverse-unlock', 0o700, 'inverse')):
+            run = (lambda: self.inverse(target)) if step.startswith('inverse') else (
+                lambda: self.forward(target, preimage))
+            native_cut(run, step, 'receipt')
+            self.assertEqual(stat.S_IMODE(engine.stat().st_mode), mode)
+            with self._journal(target) as journal:
+                progress = store_steps.marker_progress(journal, target)
+                self.assertEqual(progress.phase, phase)
+                self.assertIsNone(progress.pending)
+
+    def _mode_step_cut_resumes(self, step):
+        inverse = step == 'inverse-unlock'
+        for point in ('intent', 'chmod'):
+            with self.subTest(point=point):
+                case = self.fixture(step + '-' + point)
+                _, target, preimage, *_ = case
+                if inverse:
+                    self.forward(target, preimage)
+                run = (lambda: self.inverse(target)) if inverse else (
+                    lambda: self.forward(target, preimage))
+                native_cut(run, step, point)
+                run()
+                self._verify(case, inverse=inverse)
+                with self._journal(target) as journal:
+                    self.assertEqual(store_layout._row(journal._conn,
+                        'SELECT count(*) FROM intents i JOIN receipts r ON i.id=r.intent_id'
+                        ' WHERE i.step=?', (step,)), (1,))
+
+    def test_marker_lock_cut_resumes(self):
+        self._mode_step_cut_resumes('marker-lock')
+
+    def test_inverse_unlock_cut_resumes(self):
+        self._mode_step_cut_resumes('inverse-unlock')
+
+    def _mode_step_sync_cut(self, step):
+        inverse = step == 'inverse-unlock'
+        (root, _), target, preimage, *_ = self.fixture(step + '-sync-cut')
+        if inverse:
+            self.forward(target, preimage)
+        run = (lambda: self.inverse(target)) if inverse else (
+            lambda: self.forward(target, preimage))
+        native_cut(run, step, 'chmod')  # Dies after fchmod but before the marker fsync.
+        with self._journal(target) as journal:
+            intent, = journal.pending()
+            events = []
+            fsync, sync_root, receipt = os.fsync, store_steps._sync_dir, journal.receipt
+
+            def watch_marker(fd):
+                if store_steps._marker_identity(os.fstat(fd)) == intent.target['build_identity']:
+                    events.append('marker')
+                fsync(fd)
+
+            def watch_root(path):
+                self.assertEqual(path, root)
+                sync_root(path)
+                events.append('root')
+
+            def watch_receipt(ident, observed):
+                self.assertEqual(ident, intent.id)
+                self.assertEqual(events, ['marker', 'root'])
+                receipt(ident, observed)
+                events.append('receipt')
+
+            resume = store_steps.resume_inverse if inverse else store_steps.resume_marker
+            with (mock.patch.object(os, 'fsync', watch_marker),
+                  mock.patch.object(os, 'fchmod', side_effect=AssertionError('repeated mode change')),
+                  mock.patch.object(store_steps, '_sync_dir', watch_root),
+                  mock.patch.object(journal, 'receipt', watch_receipt)):
+                self.assertEqual(resume(journal, intent, target), 'receipt')
+            self.assertEqual(events, ['marker', 'root', 'receipt'])
+            self.assertEqual(journal.pending(), [])
+
+    def test_marker_lock_sync_cut(self):
+        self._mode_step_sync_cut('marker-lock')
+
+    def test_inverse_unlock_sync_cut(self):
+        self._mode_step_sync_cut('inverse-unlock')
+
+    def test_marker_lock_sync_failure_unreceipted(self):
+        case = self.fixture('failed-lock-sync')
+        (root, _), target, preimage, *_ = case
+        native_cut(lambda: self.forward(target, preimage), 'marker-lock', 'intent')
+        with self._journal(target) as journal:
+            intent, = journal.pending()
+            fsync = os.fsync
+
+            def fail_marker(fd):
+                if store_steps._marker_identity(os.fstat(fd)) == intent.target['build_identity']:
+                    raise OSError('marker directory fsync failed')
+                return fsync(fd)
+
+            with mock.patch.object(os, 'fsync', fail_marker):
+                with self.assertRaisesRegex(OSError, 'marker directory fsync failed'):
+                    store_steps.resume_marker(journal, intent, target)
+            self.assertEqual(stat.S_IMODE((root / '.engine').stat().st_mode), 0o500)
+            self.assertEqual(journal.pending(), [intent])
+            self.assertEqual(store_steps.marker_progress(journal, target).phase, 'forward')
+            self.assertEqual(store_steps.resume_marker(journal, intent, target), 'receipt')
+        self._verify(case)
+
+    def test_marker_rename_guard_refuses_locked_source(self):
+        (root, _), target, preimage, inventory, _ = self.fixture('guard')
+        native_cut(lambda: self.forward(target, preimage), 'marker-seal', 'intent')
+        with self._journal(target) as journal:
+            intent, = journal.pending()
+            build = intent.target['slots']['build']
+            (root / build).chmod(0o500)
+            before = inventory(root)
+            with (store_steps._open_marker_directory(root) as root_fd,
+                  mock.patch.object(os, 'rename') as rename):
+                with self.assertRaisesRegex(store_steps.StepStateUnknown, build):
+                    store_steps._marker_effect(root, root_fd, intent)
+                rename.assert_not_called()
+            self.assertEqual(journal.pending(), [intent])
+        self.assertEqual(inventory(root), before)
+
+    def test_original_rename_unguarded(self):
+        (root, _), target, preimage, inventory, _ = self.fixture('unguarded')
+        engine = root / '.engine'
+        engine.chmod(0o500)
+        # Recapture the operator's accepted owner-read/execute mode.
+        original = Path(target.job_dir) / 'originals' / '0'
+        original.rename(original.with_name('initial-0'))
+        preimage = store_steps.capture_preimage(root, original)
+        native_cut(lambda: self.forward(target, preimage), 'marker-aside', 'intent')
+        before = inventory(root)
+        with self._journal(target) as journal:
+            intent, = journal.pending()
+            with reject_read_only_directory_rename():
+                with self.assertRaises(PermissionError) as failure:
+                    store_steps.resume_marker(journal, intent, target)
+            self.assertEqual(failure.exception.errno, errno.EACCES)
+            self.assertEqual(journal.pending(), [intent])
+            self.assertEqual(inventory(root), before)
+
+        # Where the OS accepts the original rename, the guard must not take it.
+        rename = os.rename
+
+        def original_only(src, dst, **kwargs):
+            if src in ('.engine', '.engine.migrated-to-v3'):
+                source = root / src
+                if stat.S_IMODE(source.stat().st_mode) == 0o500:
+                    source.chmod(0o700)
+                    try:
+                        return rename(src, dst, **kwargs)
+                    finally:
+                        (root / dst).chmod(0o500)
+            return rename(src, dst, **kwargs)
+
+        with mock.patch.object(os, 'rename', original_only):
+            self.forward(target, preimage)
+            self.inverse(target)
+        self.assertEqual(inventory(engine), inventory(original / 'payload'))
+
+    def _legacy_lock_rollback(self, aspect, *, refuse_undo=False):
+        (root, _), _, _, inventory, originals = self.fixture('legacy-' + aspect)
+        engine, parked = root / '.engine', root / '.engine.migrated-to-v3'
+        chmod, fsync = os.fchmod, os.fsync
+        initial = OSError('first lock failure')
+
+        def is_placed_marker(fd):
+            return (parked.exists() and engine.exists() and
+                    store_steps._marker_identity(engine.stat()) == store_steps._marker_identity(os.fstat(fd)))
+
+        def change(fd, mode):
+            if is_placed_marker(fd):
+                if aspect == 'chmod' and mode == 0o500:
+                    raise initial
+                if refuse_undo and mode == 0o700:
+                    raise OSError('rollback unlock failure')
+            chmod(fd, mode)
+
+        def sync(fd):
+            if aspect == 'sync' and is_placed_marker(fd) and stat.S_IMODE(os.fstat(fd).st_mode) == 0o500:
+                raise initial
+            fsync(fd)
+
+        with (reject_read_only_directory_rename(), mock.patch.object(os, 'fchmod', change),
+              mock.patch.object(os, 'fsync', sync)):
+            with self.assertRaises(OSError) as failure:
+                store_steps.place_marker(root)
+        self.assertIs(failure.exception, initial)
+        if refuse_undo:
+            self.assertEqual(inventory(parked), originals['A'])
+            self.assertEqual((engine / 'daemon.json').read_bytes(), store_steps.MARKER_DAEMON_JSON)
+            self.assertEqual(stat.S_IMODE(engine.stat().st_mode), 0o500)
+            note, = initial.__notes__
+            for fragment in (str(engine), str(parked), 'rollback unlock failure'):
+                self.assertIn(fragment, note)
+        else:
+            self.assertEqual(inventory(engine), originals['A'])
+            self.assertFalse(parked.exists())
+        self.assertFalse(list(root.glob('.marker-*')))
+
+    def test_place_marker_chmod_failure_rolls_back(self):
+        self._legacy_lock_rollback('chmod')
+
+    def test_place_marker_sync_failure_after_lock_rolls_back(self):
+        self._legacy_lock_rollback('sync')
+
+    def test_place_marker_rollback_failure_keeps_state(self):
+        self._legacy_lock_rollback('sync', refuse_undo=True)
 
     def test_marker_source_not_a_directory_refuses(self):
         from contextlib import closing
@@ -1746,7 +1996,7 @@ class TestNativeMarkerCuts(unittest.TestCase):
         forward = lambda: self.forward(target, preimage)
         for step, next_step in (('marker-open', 'marker-fill'), ('marker-fill', 'marker-seal'),
                                 ('marker-seal', 'marker-aside'), ('marker-aside', 'marker-place'),
-                                ('marker-place', None)):
+                                ('marker-place', 'marker-lock'), ('marker-lock', None)):
             native_cut(forward, step, 'receipt')
             with self._journal(target) as journal:
                 state = store_steps.marker_progress(journal, target)
@@ -1754,7 +2004,8 @@ class TestNativeMarkerCuts(unittest.TestCase):
                 self.assertEqual(state.next_step, next_step)
                 self.assertEqual(state.phase, 'forward' if next_step else 'marked')
         self._verify(case)
-        for step, next_step in (('inverse-unplace', 'inverse-restore'), ('inverse-restore', 'dispose-tomb'),
+        for step, next_step in (('inverse-unlock', 'inverse-unplace'),
+                                ('inverse-unplace', 'inverse-restore'), ('inverse-restore', 'dispose-tomb'),
                                 ('dispose-tomb', 'dispose-clear'), ('dispose-clear', None)):
             native_cut(lambda: self.inverse(target), step, 'receipt')
             with self._journal(target) as journal:

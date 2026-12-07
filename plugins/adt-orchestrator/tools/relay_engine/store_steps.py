@@ -607,6 +607,28 @@ def _copy_marker_folders(engine: Path, marker: Path) -> None:
         _copy_marker_tree(engine / name, marker / name, writable_levels=levels, allow_absent=True)
 
 
+def _rename_owned_marker(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+    mode = os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False).st_mode
+    if not stat.S_ISDIR(mode) or not mode & stat.S_IWUSR:
+        raise StepStateUnknown('owner-writable marker directory', 'renamed marker directory',
+                               {'slot': str(src), 'mode': stat.S_IMODE(mode)})
+    os.rename(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+
+def _marker_mode_sync(parent, name, identity, mode=None, *, expected_mode=None):
+    with _open_preimage_entry(name, parent=parent, directory=True) as fd:
+        seen = os.fstat(fd)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (_marker_identity(seen) != identity or _marker_identity(current) != identity
+                or not stat.S_ISDIR(current.st_mode)):
+            raise StepStateUnknown(identity, identity, {'slot': name, 'identity': _marker_identity(current)})
+        if expected_mode is not None and stat.S_IMODE(seen.st_mode) != expected_mode:
+            raise StepStateUnknown(expected_mode, mode, {'slot': name, 'mode': stat.S_IMODE(seen.st_mode)})
+        if mode is not None:
+            os.fchmod(fd, mode)
+        os.fsync(fd)
+
+
 def place_marker(root_path: str | Path) -> MarkerManifest:
     """Place the moved-layout marker for a caller-held legacy root."""
     root = Path(root_path)
@@ -618,25 +640,31 @@ def place_marker(root_path: str | Path) -> MarkerManifest:
         raise ValueError(f'expected a legacy engine directory: {engine}')
 
     with tempfile.TemporaryDirectory(prefix='.marker-', dir=root) as staging:
-        # A finalized Darwin directory can move to its sibling at mode 0500.
         marker = Path(staging)
-        _copy_marker_folders(engine, marker)
-        daemon = marker / 'daemon.json'
-        daemon.write_bytes(MARKER_DAEMON_JSON)
-        daemon.chmod(0o400)
-        with daemon.open('rb') as written:
-            _sync_file(written)
-        marker.chmod(0o500)
-        _sync_dir(marker)
+        _fill_marker(engine, marker)
+        identity = _marker_identity(marker.lstat())
 
-        engine.rename(original)
-        try:
-            marker.rename(engine)
-        except OSError:
-            original.rename(engine)
-            _sync_dir(root)
-            raise
-        _sync_dir(root)
+        with _open_preimage_entry(root.resolve(), directory=True) as root_fd:
+            engine.rename(original)
+            placed = False
+            try:
+                _rename_owned_marker(marker, engine)
+                placed = True
+                _marker_mode_sync(root_fd, engine.name, identity, 0o500)
+                _sync_dir(root)
+            except (OSError, StepStateUnknown) as error:
+                try:
+                    if placed:
+                        _marker_mode_sync(root_fd, engine.name, identity, 0o700)
+                        _rename_owned_marker(engine, marker)
+                    # The rollback must not rename the preimage over an occupant.
+                    if engine.exists() or engine.is_symlink():
+                        raise FileExistsError(engine)
+                    original.rename(engine)
+                    _sync_dir(root)
+                except (OSError, StepStateUnknown) as rollback_error:
+                    error.add_note(f'rollback {original} to {engine} failed: {rollback_error}')
+                raise
 
     return MarkerManifest(original, engine, hashlib.sha256(MARKER_DAEMON_JSON).hexdigest())
 
@@ -830,8 +858,8 @@ def _present_marker_folders(inventory):
     return present
 
 
-def _expected_marker(inventory):
-    marker = [{'path': '.', 'kind': 'directory', 'mode': 0o500}]
+def _expected_marker(inventory, *, locked):
+    marker = [{'path': '.', 'kind': 'directory', 'mode': 0o500 if locked else 0o700}]
     present = _present_marker_folders(inventory)
     # Missing folders belong to the new marker only, never to the preimage.
     for name, levels in _MARKER_FOLDERS.items():
@@ -850,7 +878,8 @@ def _expected_marker(inventory):
 
 
 _MARKER_SEQUENCE = ('marker-open', 'marker-fill', 'marker-seal', 'marker-aside', 'marker-place',
-                    'inverse-unplace', 'inverse-restore', 'dispose-tomb', 'dispose-clear')
+                    'marker-lock', 'inverse-unlock', 'inverse-unplace', 'inverse-restore',
+                    'dispose-tomb', 'dispose-clear')
 _MARKER_WIRE_VERSION = 2
 _MISSING_RECEIPT = object()
 
@@ -908,6 +937,7 @@ def _marker_states_for(step, authority, identity, disposing):
     staged = {**initial, 'stage': marker}
     aside = {**staged, 'engine': None, 'parked': original}
     placed = {**aside, 'engine': marker, 'stage': None}
+    locked = {**placed, 'engine': slot('marker-locked', identity)}
     unplaced = {**placed, 'engine': None, 'sibling': marker}
     restored = {**unplaced, 'engine': original, 'parked': None}
     if step == 'marker-open':
@@ -920,6 +950,10 @@ def _marker_states_for(step, authority, identity, disposing):
         return staged, aside
     if step == 'marker-place':
         return aside, placed
+    if step == 'marker-lock':
+        return placed, locked
+    if step == 'inverse-unlock':
+        return locked, placed
     if step == 'inverse-unplace':
         return placed, unplaced
     if step == 'inverse-restore':
@@ -971,8 +1005,8 @@ def _read_marker_history(journal, target, *, source=None):
         preimage, root = _marker_job_paths(journal, binding, source)
         rows = list(_marker_rows(journal, binding))
         if source is not None and source is not journal:
-            if any(intent.step not in ('inverse-unplace', 'inverse-restore', 'dispose-tomb',
-                                       'dispose-clear') for intent, _ in rows):
+            if any(intent.step not in ('inverse-unlock', 'inverse-unplace', 'inverse-restore',
+                                       'dispose-tomb', 'dispose-clear') for intent, _ in rows):
                 raise ValueError('unmark journal contains a forward marker step')
             rows = list(_marker_rows(source, binding)) + rows
         if not rows:
@@ -1008,7 +1042,7 @@ def _read_marker_history(journal, target, *, source=None):
             before, after = _marker_states_for(step, authority, identity, disposing)
             if (intent.before, intent.after) != (before, after):
                 raise ValueError('marker step states differ from its exact journal encoding')
-            if step == 'inverse-unplace':
+            if step == 'inverse-unlock':
                 phase = 'inverse'
             if receipt is _MISSING_RECEIPT:
                 pending = intent
@@ -1026,8 +1060,8 @@ def _read_marker_history(journal, target, *, source=None):
             else:
                 if receipt != after:
                     raise ValueError('marker receipt is not its after state')
-                if step == 'marker-place':
-                    phase, step = 'marked', 'inverse-unplace'
+                if step == 'marker-lock':
+                    phase, step = 'marked', 'inverse-unlock'
                 elif step == 'inverse-restore':
                     disposing, step = 'sibling', 'dispose-tomb'
                 elif step == 'dispose-clear':
@@ -1054,8 +1088,8 @@ def marker_progress(journal, target) -> MarkerProgress:
 def _marker_match_inventory(kind, actual, inventory):
     if kind == 'preimage':
         return actual == inventory
-    expected = _expected_marker(inventory)
-    if kind == 'marker':
+    expected = _expected_marker(inventory, locked=kind == 'marker-locked')
+    if kind in ('marker', 'marker-locked'):
         return actual == expected
     if kind in ('empty', 'new-empty'):
         return actual == [{'path': '.', 'kind': 'directory', 'mode': 0o700}]
@@ -1118,7 +1152,7 @@ def _write_marker_step(journal, target, history, inverse, preimage, *, source=No
     if progress.pending is not None:
         raise ValueError('marker step already pending for this root')
     if inverse:
-        step = 'inverse-unplace' if progress.phase == 'marked' else progress.next_step
+        step = 'inverse-unlock' if progress.phase == 'marked' else progress.next_step
         if progress.phase not in ('marked', 'inverse') or not step:
             raise ValueError('inverse step is out of order')
     else:
@@ -1170,7 +1204,6 @@ def _fill_marker(engine, build):
         file.write(MARKER_DAEMON_JSON)
         os.fchmod(file.fileno(), 0o400)
         _sync_file(file)
-    build.chmod(0o500)
     _sync_dir(build)
 
 
@@ -1196,6 +1229,9 @@ def _clear_owned_marker(parent, name):
     os.rmdir(name, dir_fd=parent)
 
 
+_MARKER_MODE_CHANGES = {'marker-lock': (0o700, 0o500), 'inverse-unlock': (0o500, 0o700)}
+
+
 def _marker_effect(root, root_fd, intent):
     slots = intent.target['slots']
     step = intent.step
@@ -1208,11 +1244,16 @@ def _marker_effect(root, root_fd, intent):
         os.mkdir(slots['build'], 0o700, dir_fd=root_fd)
     elif step == 'marker-fill':
         _fill_marker(root / slots['engine'], root / slots['build'])
+    elif step in _MARKER_MODE_CHANGES:
+        before, after = _MARKER_MODE_CHANGES[step]
+        _marker_mode_sync(root_fd, slots['engine'], intent.target['build_identity'], after,
+                          expected_mode=before)
     elif step == 'dispose-clear':
         _clear_owned_marker(root_fd, slots[discard])
     else:
         src, dst = moves[step]
-        os.rename(slots[src], slots[dst], src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        rename = os.rename if step in ('marker-aside', 'inverse-restore') else _rename_owned_marker
+        rename(slots[src], slots[dst], src_dir_fd=root_fd, dst_dir_fd=root_fd)
 
 
 def _resume_marker_step(journal, intent, target, inverse, *, source=None):
@@ -1240,6 +1281,10 @@ def _resume_marker_step(journal, intent, target, inverse, *, source=None):
                 _marker_effect(root, root_fd, intent)
             elif intent.step == 'marker-fill':
                 _sync_marker_tree(root / intent.target['slots']['build'])
+            elif intent.step in _MARKER_MODE_CHANGES:
+                _, mode = _MARKER_MODE_CHANGES[intent.step]
+                _marker_mode_sync(root_fd, intent.target['slots']['engine'],
+                                  intent.target['build_identity'], expected_mode=mode)
             _sync_dir(root)
             correct, observed = _marker_check(root_fd, intent.target, intent.after, history.inventory)
             if not correct:

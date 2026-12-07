@@ -1613,7 +1613,7 @@ def unmark_after_restore(root, turns: store_steps.TurnRunner, confirmation: Unma
             stale = turns.run(store_steps.Declared('read', {}), validate)
         except store_steps.StepStateUnknown as error:
             inverse = store_layout._row(journal._conn,
-                                       "SELECT 1 FROM intents WHERE step='inverse-unplace' LIMIT 1")
+                                       "SELECT 1 FROM intents WHERE step='inverse-unlock' LIMIT 1")
             if inverse is None:
                 journal.checkpoint('unmark-validation-refused', str(error))
                 release(str(error))
