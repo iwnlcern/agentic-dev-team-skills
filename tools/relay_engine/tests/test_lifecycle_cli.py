@@ -11,12 +11,12 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-from relay_engine import adt_cli, api_client, api_wire, api_writer, jcs, lifecycle_paths
+from relay_engine import adt_cli, api_client, api_service, api_wire, api_writer, jcs, lifecycle_paths
 from relay_engine import lifecycle_cli, lifecycle_state as state
-from relay_engine import store_backup, store_cli, store_layout
+from relay_engine import store_backup, store_cli, store_layout, supervision
 from relay_engine.tests import test_api_lifecycle_page as page, test_api_service as service
 
 KEYS = ('state', 'pid', 'held_causes', 'stopped_at', 'stopped_by', 'holder', 'projects')
@@ -413,6 +413,36 @@ class LifecycleActTests(unittest.TestCase):
         for operation in (read, catalogue, write, confirm):
             operation.assert_not_called()
 
+    def check_offline_snapshot_unsettled(self, outcome):
+        child = """
+import sys
+from relay_engine import adt_cli, api_writer
+
+original = api_writer.StoreWriter.settle_private_io
+def settle(writer, deadline):
+    if not original(writer, deadline):
+        raise AssertionError('fixture writer did not close')
+    if sys.argv[2] == 'raise':
+        raise OSError('injected settle failure')
+    return False
+
+api_writer.StoreWriter.settle_private_io = settle
+raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '--project', 'alpha']))
+"""
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        result = subprocess.run([sys.executable, '-B', '-c', child, str(self.root), outcome],
+                                capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(result.returncode, 75, result)
+        self.assertIn("could not confirm the store's files are closed", result.stdout)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(self.stops(), [])
+
+    def test_offline_snapshot_false_settle_prints_line_and_exits_75(self):
+        self.check_offline_snapshot_unsettled('false')
+
+    def test_offline_snapshot_raised_settle_prints_line_and_exits_75(self):
+        self.check_offline_snapshot_unsettled('raise')
+
     def test_engine_act_exit_75_prints_own_line(self):
         child = """
 import sys
@@ -457,16 +487,13 @@ raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '-
             starts.append(store_id)
             return True
 
-        # Refuse any accidental use of the old direct launcher during the control.
-        with (self.confirm() as confirm,
-              patch.object(lifecycle_cli, '_start_manager', return_value=False, create=True) as direct):
+        with self.confirm() as confirm:
             self.assertEqual(self.run_act('stop'), (0, 'The engine is stopped.\n', ''))
             self.assertEqual(self.stops(), [('store', None, 'engine_stop|terminal')])
             self.assertEqual(self.run_act('start', manager_start=start_manager), (0, 'The engine is started.\n', ''))
             self.assertEqual(self.run_act('start', manager_start=start_manager), (0, '', ''))
             self.assertEqual([call.args[0] for call in confirm.call_args_list],
                              ['engine_stop', 'engine_start'])
-            direct.assert_not_called()
         self.assertEqual(starts, [expected_store_id, expected_store_id])
         lock = self.root / store_layout._INCUMBENT_LOCK
         self.assertIsNone(lifecycle_lock.read_record(lock))
@@ -476,6 +503,112 @@ class LifecycleLiveActTests(unittest.TestCase):
     setUp = page.LifecyclePageTests.setUp
     stops = LifecycleActTests.stops
     start = page.LifecyclePageTests.start
+
+    def run_live_act(self, act, confirm, prove):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = adt_cli.main(['engine', act, '--store-root', str(self.root), '--project', 'alpha'],
+                                lifecycle_hooks={'prove': prove, 'confirm_live': confirm})
+        return code, out.getvalue(), err.getvalue()
+
+    def test_unknown_project_refuses_without_waiting_for_silent_holder(self):
+        self.start()
+        # Keep the real Store writer and catalogue open, but make discovery
+        # appear silent. The name must be refused without trying discovery.
+        with patch.object(lifecycle_cli, '_live_act',
+                          side_effect=AssertionError('polled before resolving the project')) as poll:
+            code, out, err = self.run_unknown_project()
+        self.assertEqual((code, err), (1, ''))
+        self.assertIn(f'No project named absent in store {self.root}. Nothing changed.', out)
+        self.assertNotIn('Waiting for the engine', out)
+        poll.assert_not_called()
+
+    def run_unknown_project(self):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            code = adt_cli.main(['engine', 'stop', '--store-root', str(self.root), '--project', 'absent'])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_live_project_start_when_served_never_asks_for_password(self):
+        self.start()
+        confirm = Mock(return_value={'result': 'not_stopped'})
+        prove = Mock()
+        with patch.object(lifecycle_cli, '_tty_prove', return_value=prove) as tty:
+            result = self.run_live_act('start', confirm, prove)
+        self.assertEqual(result, (1, 'Project alpha is not stopped. Nothing changed.\n', ''))
+        tty.assert_not_called()
+        confirm.assert_not_called()
+        prove.assert_not_called()
+        self.assertEqual(self.stops(), [])
+
+    def test_live_pre_record_terminal_refusals_are_not_uncertain(self):
+        self.start()
+        for code, cls, kind, remedy in (
+            ('E_TERMINAL_CHALLENGE', 'conflict', 'challenge_expired', 'request_new_challenge'),
+            ('E_TERMINAL_CHECK', 'auth', 'bad_signature', 'confirm_again'),
+            ('E_TERMINAL_INVALID', 'wire', 'purpose_unhandled', 'update_kit'),
+        ):
+            with self.subTest(code=code):
+                def confirm(*args, **kwargs):
+                    return api_client.ApiErrorValue(code, cls, {'kind': kind}, remedy)
+
+                status, out, err = self.run_live_act('stop', confirm, None)
+                self.assertEqual((status, err), (1, ''), out)
+                self.assertIn('Nothing changed.', out)
+                self.assertNotIn('was sent', out)
+        self.assertEqual(self.stops(), [])
+
+    def test_live_internal_terminal_failure_still_reports_uncertain(self):
+        self.start()
+
+        def confirm(*args, **kwargs):
+            return api_client.ApiErrorValue('E_API_INTERNAL', 'internal', {'kind': 'internal'}, '')
+
+        status, out, err = self.run_live_act('stop', confirm, None)
+        self.assertEqual((status, err), (75, ''))
+        self.assertIn('The stop was sent, but the engine could not yet confirm that it was recorded.', out)
+
+    def test_stop_failure_removes_supervisor_before_replacement(self):
+        self.start()
+        store_id = store_layout.read_store_id(self.root)
+        view = supervision.view_for(store_id)
+        self.assertIsNotNone(view)
+        with (patch.object(self.service._bridge, 'stop', return_value=False),
+              self.assertRaisesRegex(OSError, 'operator transport retirement incomplete')):
+            self.service.stop()
+        self.assertIsNone(supervision.view_for(store_id))
+        self.assertFalse(view._watchdog_thread.is_alive())
+
+        # Retire the old Store owner normally before a replacement takes its receipt.
+        self.service.stop()
+        receipt = self.service._retired_admission
+        replacement = api_service.ApiService(str(self.root), clock=lambda: next(self.tick),
+                                             bridge_port=0, notifier_mode='off', admission=receipt)
+        self.addCleanup(replacement.stop)
+        self.assertIsNotNone(replacement.start())
+        self.assertIsNotNone(supervision.view_for(store_id))
+
+    def test_engine_status_includes_worker_before_first_pass(self):
+        from relay_engine import lifecycle_state
+
+        def build(_context):
+            return supervision.RowOutput((supervision.WorkerSpec(
+                'engine_liveness', 'platform', 60, False,
+                lambda _now: self.fail('worker unexpectedly ran before its first tick')),))
+
+        with patch.object(supervision, 'ROW_BUILDERS', {'engine_liveness': build}):
+            self.start()
+        observed = []
+        serialize = lifecycle_state.state_json
+
+        def capture(state):
+            observed.extend(state.workers)
+            return serialize(state)
+
+        with (patch.object(lifecycle_state, 'state_json', capture),
+              closing(service.Connection(self.ready.socket)) as conn):
+            answer = conn.call('engine.status', {})
+        self.assertEqual(set(answer['result']), set(KEYS))
+        self.assertEqual([(worker['name'], worker['started']) for worker in observed],
+                         [('engine_liveness', False)])
 
     def test_live_project_stop_uses_confirmed_terminal_act(self):
         import runpy

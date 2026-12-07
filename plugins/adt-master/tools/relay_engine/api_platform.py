@@ -87,7 +87,7 @@ def _engine_status(_args, _principal, port: PlatformPort):
     observation = lifecycle_state.EngineState(
         state='running', build_id=None, pid=os.getpid(), store_state='serving',
         held_causes=(), stopped_since=None, holder=None, projects=(), lines=(),
-        workers=() if view is None else tuple(asdict(worker) for worker in view.status().workers if worker.started),
+        workers=() if view is None else tuple(asdict(worker) for worker in view.status().workers),
         stopped_by=None, mode='normal', normal_ready_path=None, down_reason=None,
         restore_observation=lifecycle_state.RestoreNotChecked())
     answer = lifecycle_state.state_json(observation)

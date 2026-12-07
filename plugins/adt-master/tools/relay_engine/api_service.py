@@ -1478,14 +1478,7 @@ class ApiService:
             api_writer.emit_stop_record_lines(report.record)
         return report
 
-    def _stop_owned(self, attempt=None):
-        self._stopping.set()
-        supervisor_attempt = attempt
-        if self._supervisor is not None:
-            if supervisor_attempt is None:
-                supervisor_attempt = _StopAttempt(time.monotonic())
-            self._supervisor.begin_stop()
-        deadline = None if attempt is None else attempt.work
+    def _retire_before_writer(self, attempt, deadline):
         acquired = (self._notify_lock.acquire() if deadline is None else
                     self._notify_lock.acquire(timeout=max(0, deadline - time.monotonic())))
         if not acquired:
@@ -1547,8 +1540,27 @@ class ApiService:
                 raise OSError('notifier writer retirement incomplete')
             if not epoch.join_fencer(attempt):
                 raise OSError('store fence incomplete')
+
+    def _stop_owned(self, attempt=None):
+        self._stopping.set()
+        supervisor_attempt = attempt
+        if self._supervisor is not None:
+            if supervisor_attempt is None:
+                supervisor_attempt = _StopAttempt(time.monotonic())
+            self._supervisor.begin_stop()
+        deadline = None if attempt is None else attempt.work
+        try:
+            self._retire_before_writer(attempt, deadline)
+        except Exception:
+            try:
+                self._stop_supervisor(supervisor_attempt)
+            except Exception:
+                # Keep the original failure for the landed retirement diagnostic.
+                pass
+            raise
         self._stop_supervisor(supervisor_attempt)
         if attempt is not None:
+            epoch = self._foreground
             if self.writer is not None:
                 settled = self.writer.settle_service_stop(attempt)
                 foreground_retiring = isinstance(epoch, _ForegroundEpoch) and epoch.retiring

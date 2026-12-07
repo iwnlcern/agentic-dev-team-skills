@@ -192,8 +192,13 @@ def _offline_snapshot(root, argument, kind, run_id):
             return writer.read_declared(store_steps.Declared('read', {}),
                                         lambda conns: _read_snapshot(conns['catalogue'], argument))
         finally:
-            if not writer.settle_private_io(time.monotonic() + 2.0):
-                os._exit(75)
+            try:
+                settled = writer.settle_private_io(time.monotonic() + 2.0)
+            except BaseException:
+                settled = False
+            if not settled:
+                api_writer._command_exit_unsettled(
+                    "The engine could not confirm the store's files are closed.", _act_lines)
 
 
 def _past(act):
@@ -415,6 +420,8 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
         name = None if route is None else route.name
         if act == 'stop' and row is not None:
             return _outcome(act, name, 'already_stopped', row)
+        if act == 'start' and route is not None and row is None:
+            return _outcome(act, name, 'not_stopped')
         proof = _tty_prove(prove)
         if confirm_live is None:
             return _password_refusal(act, operator_terminal.OperatorCheckRefused('no_prove'))
@@ -442,6 +449,10 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
         if isinstance(result, api_client.ApiErrorValue):
             if result.cause.get('kind') == 'project_unknown':
                 return _unknown_project(act, root, argument, routes)
+            if result.code in ('E_TERMINAL_CHALLENGE', 'E_TERMINAL_CHECK', 'E_TERMINAL_INVALID'):
+                _act_lines(f'Not {_past(act)}: the engine refused this terminal confirmation. Nothing changed.',
+                           'Run this command again.')
+                return 1
             return _outcome(act, name, 'not_known')
         answer = result.get('result')
         if route is None:
@@ -515,6 +526,18 @@ def run_act(act, store_root, project, *, io: CommandIO):
         if first:
             initial = last
             first = False
+            if project is not None:
+                # Resolve before polling a busy holder. The no-service path above
+                # instead applies the restore guard under the acquired lock.
+                try:
+                    route, routes, _ = _snapshot(root, project)
+                except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
+                    # A command can own the lock without an open catalogue. Keep
+                    # waiting rather than interpreting an unavailable read as absence.
+                    pass
+                else:
+                    if route is None:
+                        return _unknown_project(act, root, project, routes)
         now = time.monotonic()
         if now >= deadline:
             return _wait_exhausted(act, initial, last)
