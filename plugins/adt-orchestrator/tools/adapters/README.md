@@ -175,7 +175,8 @@ If a host cannot start a monitor, use the operator's hand-off pointer to read th
 
 The note under `${TMPDIR:-/tmp}/adt-relay-monitor/<session>.json` records follower readiness and diagnostics.
 The follower uses a separate lifetime window lock and the service's delivery state, rather than an INDEX cursor in the note.
-The legacy Codex Stop path still reads the local INDEX with a stored note or its `ADT_SEAT` and `ADT_RELAY_ROOT` overrides (optional `ADT_RELAY_ANCHOR`).
+Until Task 8, the legacy Codex Stop path reads the local INDEX only when both `ADT_SEAT` and `ADT_RELAY_ROOT` are set (optional `ADT_RELAY_ANCHOR`).
+Without both variables, a Codex session gets no Stop drain.
 Operator scan independently reads the requested local INDEX for operator notifications.
 Neither INDEX path can connect a window.
 
@@ -188,6 +189,7 @@ relay-monitor: <word>[: <reason>] seat=<s|-> root=- cursor=<legacy-cursor|-> bin
 
 The readiness words are `not-started` (no live owner or recorded exit), `starting` (the lock holder and leader record do not yet agree), `waiting-for-binding` (a live leader has not armed delivery), `armed` (the live leader has armed delivery), and `unavailable` (a recorded delivery fault or exit).
 Status displays the connected window's seat and does not infer a relay root from a stale note.
+Status fields escape terminal controls and non-ASCII characters.
 Use `python3 <plugin-root>/tools/adapters/relay-monitor.py status --session <session-id>` to inspect the status.
 Set `--host` or `ADT_HOST` when you need to choose the host explicitly.
 A dash in the pending-end or credential-failed counts means status could not finish counting within its deadline.

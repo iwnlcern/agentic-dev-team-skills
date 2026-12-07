@@ -89,10 +89,6 @@ TEST_STARTUP_DELAY = float(os.environ.get("ADT_TEST_STARTUP_DELAY") or 0)  # tes
 # test-only: hold after this process's first written row until a stop arrives or this many seconds pass, so a
 # test's stop lands mid-backlog on any machine load (G-A1 linux leg)
 TEST_PAUSE_AFTER_FIRST_ROW = float(os.environ.get("ADT_TEST_PAUSE_AFTER_FIRST_ROW") or 0)
-try:
-    TEST_ROOT_BUDGET: float | None = max(0.0, min(5.0, float(os.environ.get("ADT_TEST_ROOT_BUDGET") or "")))
-except ValueError:
-    TEST_ROOT_BUDGET = None
 _PAUSED: list[bool] = []
 CLAUDE_PAYLOAD_FIELDS = (
     "prompt_id",
@@ -967,16 +963,8 @@ def legacy_drain_binding(note: dict, environ, args) -> Binding | None:
             int(note.get("binding_gen", 0)),
             "env",
         )
-    if (seat or root) and not (seat and root):
+    if seat or root:
         set_reason(note, "override-incomplete")
-    if note.get("seat") and note.get("root"):
-        return Binding(
-            note["seat"],
-            note["root"],
-            note.get("anchor"),
-            int(note.get("binding_gen", 0)),
-            note.get("binding_source") or "hook",
-        )
     return None
 
 
@@ -1932,8 +1920,9 @@ def _follow(args, session: str) -> int:
             def connected_record():
                 if not isinstance(win, window.Window):
                     return None
-                return resolve_binding(
-                    window_key, host, home=home, session=session if host == "codex" else None)
+                # Follow identifies the window by thread, not the host session
+                # identifier that adt connect recorded for that window.
+                return resolve_binding(window_key, host, home=home)
 
             def delivery_retry(retry):
                 def update(note):

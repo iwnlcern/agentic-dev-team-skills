@@ -289,6 +289,21 @@ def lock_home_census(source: str) -> tuple[list[str], dict[str, list[str]]]:
     return sorted(findings), {k: sorted(v) for k, v in sorted(users.items())}
 
 
+def seeded_index_binding(monitor, note):
+    """Build an explicit binding for direct deliver_once fixtures, not for Stop."""
+    if not note.get("seat") or not note.get("root"):
+        return None
+    return monitor.Binding(note["seat"], note["root"], note.get("anchor"),
+                           note.get("binding_gen", 0), note.get("binding_source") or "hook")
+
+
+def stop_environment(root, seat="b.implementer", anchor=None):
+    env = {"ADT_SEAT": seat, "ADT_RELAY_ROOT": str(root)}
+    if anchor:
+        env["ADT_RELAY_ANCHOR"] = anchor
+    return env
+
+
 class TmpEnv(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -1202,9 +1217,7 @@ class DeliveryTests(TmpEnv):
 
     def deliver(self, sink=None, deadline=ROOMY_DEADLINE_S, snap=None, **kw):
         sink = sink if sink is not None else self.rm.ByteSink()
-        binding = kw.pop("binding", None) or self.rm.legacy_drain_binding(
-            self.store.load(), {}, None
-        )
+        binding = kw.pop("binding", None) or seeded_index_binding(self.rm, self.store.load())
         snap = snap or self.rm.read_index(self.index)
         return self.rm.deliver_once(
             self.store,
@@ -1221,17 +1234,18 @@ class DeliveryTests(TmpEnv):
             json.loads(line)["file"] for line in bytes(sink.buf).decode().splitlines()
         ]
 
-    def test_env_override_wins_and_partial_is_ignored(self):
+    def test_stop_binding_requires_a_complete_environment_pair(self):
         self.bind()
         with mock.patch.dict(
-            os.environ, {"ADT_SEAT": "z.planner", "ADT_RELAY_ROOT": "/other"}
+            os.environ, stop_environment("/other", seat="z.planner", anchor="lane/r1.md")
         ):
             b = self.rm.legacy_drain_binding(self.store.load(), os.environ, None)
-            self.assertEqual((b.seat, b.root, b.source), ("z.planner", "/other", "env"))
+            self.assertEqual((b.seat, b.root, b.source, b.anchor),
+                             ("z.planner", "/other", "env", "lane/r1.md"))
         with mock.patch.dict(os.environ, {"ADT_SEAT": "z.planner"}):
             note = self.store.load()
             b = self.rm.legacy_drain_binding(note, os.environ, None)
-            self.assertEqual(b.source, "hook")
+            self.assertIsNone(b)
             self.assertEqual(note["reason"], "override-incomplete")
 
     def test_cc_only_counts_hold_with_slow_saves(self):
@@ -1311,7 +1325,7 @@ class DeliveryTests(TmpEnv):
         self.bind()
         write_index(self.index, row(1, to="b.implementer"))
         snap = self.rm.read_index(self.index)
-        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        binding = seeded_index_binding(self.rm, self.store.load())
         first_sink, second_sink, results = GateSink(), self.rm.ByteSink(), {}
         second_store = self.rm.NoteStore("sess")
         attempt = threading.Event()
@@ -1364,7 +1378,7 @@ class DeliveryTests(TmpEnv):
         self.bind()
         write_index(self.index, row(1, to="b.implementer"))
         snap = self.rm.read_index(self.index)
-        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        binding = seeded_index_binding(self.rm, self.store.load())
         self.store.update(
             lambda n: n.update({"seat": "z.planner"})
         )  # same root, seat switched, gen unchanged
@@ -1395,7 +1409,7 @@ class DeliveryTests(TmpEnv):
                 ),
             )
         )
-        return self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        return seeded_index_binding(self.rm, self.store.load())
 
     def interleave_before_lock(self, nth, action):
         """
@@ -1438,7 +1452,7 @@ class DeliveryTests(TmpEnv):
         )
         self.assertNotEqual(n.get("reason"), "rebased")
         patcher.stop()
-        r2, sink = self.deliver(binding=self.rm.legacy_drain_binding(n, {}, None))
+        r2, sink = self.deliver(binding=seeded_index_binding(self.rm, n))
         self.assertEqual((r2.emitted, r2.aborted), (0, None))
         self.assertEqual(
             self.files(sink), []
@@ -1914,7 +1928,7 @@ class FollowProcessMixin:
                            skip_armed=False, accept_bytes=None, wait_fault=None,
                            session="psess", first_wait_completed=None, resume_fault=None,
                            unavailable_socket=None, full_pipe=False, fallback_marker=None,
-                           extra_env=None):
+                           extra_env=None, resume_trace=None):
         window_start = utc_lstart(pid)
         env = {**os.environ, **(extra_env or {})}
         if connected:
@@ -1935,6 +1949,7 @@ shared = {str(claims_path) if claims_path else ""!r}
 fault = {wait_fault!r}
 attempted_fault = False
 resume_fault = {resume_fault!r}
+resume_trace = {str(resume_trace) if resume_trace else ""!r}
 fallback = {str(fallback_marker) if fallback_marker else ""!r}
 if fallback:
     import window
@@ -1981,6 +1996,9 @@ class Client:
                                       or claim[2] == instance}}
                 return {{}}
             return change_state(arm)
+        if operation == "session.resume" and resume_trace:
+            seats = {{"fixture-id": "b.implementer"}}
+            Path(resume_trace).write_text(json.dumps([seats.get(args["key_id"]), args["session_id"]]))
         if operation == "session.resume" and resume_fault and not attempted_fault:
             attempted_fault = True
             Path({str(marker)!r}).touch()
@@ -2070,7 +2088,11 @@ class Client:
     def close(self):
         pass
 
-api_client.read_key_file = lambda path: api_client.SeatKey("fixture-id", "fixture-secret")
+def key_for_path(path):
+    key_id = "fixture-id" if not resume_trace or path == "fixture-key" else "other-key-id"
+    return api_client.SeatKey(key_id, "fixture-secret")
+
+api_client.read_key_file = key_for_path
 missing_socket = {str(unavailable_socket) if unavailable_socket else ""!r}
 if missing_socket:
     api_client.read_ready_file = lambda path: api_client.ReadyFile(
@@ -3263,10 +3285,12 @@ class ApiFollowerProcessTests(FollowProcessMixin, TmpEnv):
 
     def test_follow_binds_from_window_record(self):
         self.store.update(lambda note: note.update(seat="legacy.planner", root=str(self.root)))
-        proc = self.spawn_api_follower(os.getpid(), extra_env={
+        resume_trace = self.base / "follower-resume.json"
+        proc = self.spawn_api_follower(os.getpid(), resume_trace=resume_trace, extra_env={
             "ADT_SEAT": "env.planner", "ADT_RELAY_ROOT": str(self.root),
         })
         self.assertIsNone(proc.poll())
+        self.assertEqual(json.loads(resume_trace.read_text()), ["b.implementer", "api-session"])
         status = self.rm.status_line(self.store, None, host="claude-code")
         self.assertIn("relay-monitor: armed ", status)
         self.assertIn("seat=b.implementer", status)
@@ -3553,16 +3577,6 @@ class HookCompatibilityTests(TmpEnv):
         super().setUp()
         self.store = self.rm.NoteStore("sess")
 
-    def test_root_budget_knob_parsing(self):
-        for value, expected in ((None, None), ("", None), ("abc", None),
-                                ("-1", 0.0), ("9", 5.0), ("0.25", 0.25)):
-            with self.subTest(value=value), mock.patch.dict(os.environ):
-                os.environ.pop("ADT_TEST_ROOT_BUDGET", None)
-                if value is not None:
-                    os.environ["ADT_TEST_ROOT_BUDGET"] = value
-                self.assertEqual(load_script().TEST_ROOT_BUDGET, expected)
-
-
     def test_hook_deep_json_exits_zero(self):
         # Inject the decoder failure: actual depth thresholds vary by interpreter.
         for mode in ("drain", "session-start", "session-end"):
@@ -3607,7 +3621,8 @@ def read(path):
     return old_read(path)
 m.read_index=read
 with mock.patch.object(m.time,'monotonic',tick),mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',stalled_read):
-    start=clock();rc=m.drain(args(deadline=-1.0 if expired else 1.0));elapsed=clock()-start
+    with mock.patch.dict(os.environ, dict(ADT_SEAT='b.implementer', ADT_RELAY_ROOT=str(root))):
+        start=clock();rc=m.drain(args(deadline=-1.0 if expired else 1.0));elapsed=clock()-start
 t.assertEqual(rc,0);t.assertEqual(documents,[{{}}])
 if expired:
     t.assertEqual(reads,[]);t.assertFalse(entered.is_set());t.assertEqual(ends,[])
@@ -3634,7 +3649,7 @@ else:
                 try:
                     if path == "shared-follower":
                         sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
+                        result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
                         self.assertEqual(result.emitted, 0)
                         self.assertEqual(bytes(sink.buf), b"")
                     else:
@@ -3692,13 +3707,15 @@ else:
                     if case == "foreign":
                         owner = self.rm.stream_owner(self.store, time.monotonic() + 2)
                         self.assertIsNotNone(owner)
-                        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+                        binding = seeded_index_binding(self.rm, self.store.load())
                         frame = {"identity": self.rm.frame_identity(binding, owner["instance"], "lane/r2.md", owner), "data": "00", "accepted": 0}
                         self.store.update(lambda n: n.update(frame=frame))
                     expected = case not in ("unbound", "missing-index", "malformed-index", "lost", "foreign") and (has_leader or path == "codex-drain")
                     wanted_file = "lane/r1.md" if case == "sentinel" else "lane/r2.md"
                     if path == "codex-drain":
-                        rc, output = self.run_drain(self.codex_stop())
+                        fixture = self.store.load()
+                        env = {} if case == "unbound" else stop_environment(self.root, anchor=fixture["anchor"])
+                        rc, output = self.run_drain(self.codex_stop(), env=env)
                         self.assertEqual(rc, 0)
                         document = json.loads(output)
                         if expected:
@@ -3709,7 +3726,7 @@ else:
                     else:
                         sink = self.rm.ByteSink()
                         if has_leader:
-                            result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"], limit=1 if case == "sentinel" else None)
+                            result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"], limit=1 if case == "sentinel" else None)
                             self.assertEqual(result.emitted, int(expected))
                         lines = bytes(sink.buf).decode().splitlines()
                         self.assertEqual([json.loads(line)["file"] for line in lines], [wanted_file] if expected else [])
@@ -3784,7 +3801,7 @@ else:
                     for number in range(1, 4):
                         write_index(self.index, "".join(row(i, to="b.implementer") for i in range(1, number + 1)))
                         sink = self.rm.ByteSink()
-                        result = self.rm.deliver_once(self.store, sink, self.rm.legacy_drain_binding(self.store.load(), {}, None), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
+                        result = self.rm.deliver_once(self.store, sink, seeded_index_binding(self.rm, self.store.load()), self.rm.read_index(self.index), end=time.monotonic() + ROOMY_DEADLINE_S, leader_instance=leader["instance"])
                         self.assertEqual(result.emitted, 1)
                         self.assertEqual(json.loads(bytes(sink.buf))["file"], f"lane/r{number}.md")
                         self.assertEqual(self.rm.readiness(self.store)[0], "armed")
@@ -3830,7 +3847,7 @@ else:
         try:
             with (
                 mock.patch("sys.stdin", io.StringIO(json.dumps(payload))),
-                mock.patch.dict(os.environ, env or {}),
+                mock.patch.dict(os.environ, stop_environment(self.root) if env is None else env),
                 mock.patch.object(sys, "stdout", writer),
             ):
                 rc = self.rm.drain(ns(deadline=deadline))
@@ -3870,7 +3887,7 @@ else:
         )
 
     def test_unbound_degraded_and_no_arrival_return_empty(self):
-        self.assertEqual(json.loads(self.run_drain(self.codex_stop())[1]), {})
+        self.assertEqual(json.loads(self.run_drain(self.codex_stop(), env={})[1]), {})
         self.bind_and_rows(0)
         self.assertEqual(json.loads(self.run_drain(self.codex_stop())[1]), {})
         self.bind_and_rows(1)
@@ -3882,6 +3899,22 @@ else:
         doc = json.loads(self.run_drain(self.codex_stop())[1])
         self.assertEqual(doc["decision"], "block")
         self.assertIn('"file":"lane/r1.md"', doc["reason"])
+
+    def test_codex_stop_never_uses_a_stale_note_binding(self):
+        for env in ({}, {"ADT_SEAT": "b.implementer"}, {"ADT_RELAY_ROOT": str(self.root)}):
+            with self.subTest(env=env):
+                self.bind_and_rows(1)
+                initial = self.store.load()
+                rc, output = self.run_drain(self.codex_stop(), env=env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(output), {})
+                self.assertIsNone(self.rm.legacy_drain_binding(self.store.load(), env, None))
+                self.assertEqual(self.store.load(), initial)
+        self.bind_and_rows(1)
+        rc, output = self.run_drain(self.codex_stop(), env=stop_environment(self.root))
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(output)["decision"], "block")
+        self.assertEqual(self.store.load()["progress"][str(self.root)]["file"], "lane/r1.md")
 
     def test_one_row_per_stop_then_next_then_empty(self):
         self.bind_and_rows(2)
@@ -3925,7 +3958,7 @@ else:
                 input=json.dumps(self.codex_stop()),
                 capture_output=True,
                 text=True,
-                env=dict(os.environ),
+                env={**os.environ, **stop_environment(self.root)},
                 timeout=deadline + 5,
             )
             return time.monotonic() - t0, p
@@ -3945,7 +3978,7 @@ else:
 
     def test_frame_created_between_load_and_lock_is_frame_busy(self):
         self.bind_and_rows(1)
-        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        binding = seeded_index_binding(self.rm, self.store.load())
         snap = self.rm.read_index(self.index)
         pre_read = dict(
             self.store.load()["progress"][str(self.root)]
@@ -3996,7 +4029,7 @@ else:
 
     def test_two_stops_two_sinks_never_resume_each_others_prefix(self):
         self.bind_and_rows(1)
-        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        binding = seeded_index_binding(self.rm, self.store.load())
         snap = self.rm.read_index(self.index)
         far = time.monotonic() + 5.0
         a_owner, b_owner = (
@@ -4161,6 +4194,7 @@ else:
         flag = self.base / "release-cleanup"
         env = dict(
             os.environ,
+            **stop_environment(self.root),
             ADT_TEST_SINK_ACCEPT="5",
             ADT_TEST_PAUSE_BEFORE_CLEANUP=str(flag),
         )
@@ -4243,7 +4277,7 @@ else:
             input=json.dumps(self.codex_stop()),
             capture_output=True,
             text=True,
-            env=dict(os.environ),
+            env={**os.environ, **stop_environment(self.root)},
             timeout=10,
         )
         self.assertEqual(json.loads(q.stdout)["decision"], "block")
@@ -4254,7 +4288,7 @@ else:
 
     def test_crash_before_output_and_between_output_and_persist(self):
         self.bind_and_rows(1)
-        env = dict(os.environ)
+        env = {**os.environ, **stop_environment(self.root)}
         p = subprocess.run(
             [sys.executable, str(SCRIPT), "drain", "--host", "codex"],
             input=json.dumps(self.codex_stop()),
@@ -4297,6 +4331,7 @@ else:
         with (
             mock.patch("sys.stdin", io.StringIO(json.dumps(self.codex_stop()))),
             mock.patch.object(sys, "stdout", writer),
+            mock.patch.dict(os.environ, stop_environment(self.root)),
         ):
             self.assertEqual(self.rm.drain(ns()), 1)
         self.assertEqual(
@@ -4306,7 +4341,7 @@ else:
     def test_concurrent_legacy_delivery_and_note_refresh_around_stop(self):
         self.bind_and_rows(1)
         (self.root / "lane" / "r1.md").write_text("x\n")
-        binding = self.rm.legacy_drain_binding(self.store.load(), {}, None)
+        binding = seeded_index_binding(self.rm, self.store.load())
         snap = self.rm.read_index(self.index)
         held = GateSink()
         res = {}
@@ -5515,7 +5550,11 @@ finally:
         self.assertIsNone(self.store.load().get("reason"))
 
     def _drain(self):
-        result = subprocess.run([sys.executable, str(SCRIPT), "drain", "--host", "codex", "--session", "psess"], input="{}", text=True, capture_output=True, timeout=10)
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "drain", "--host", "codex", "--session", "psess"],
+            input="{}", text=True, capture_output=True, timeout=10,
+            env={**os.environ, **stop_environment(self.root)},
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
@@ -5735,7 +5774,7 @@ with mock.patch.object(m.os,'open',track_open),mock.patch.object(m.os,'read',sta
 store=m.NoteStore('fifo')
 for token in ('index-missing','index-malformed','index-unreadable','root-stalled'):
     store.update(lambda n:n.update(seat='b.implementer',root=str(root),binding_source='hook',anchor='lane/r1.md',progress={str(root):dict(file='lane/r1.md',position=1)},printed={str(root):['lane/r1.md']},frame={'identity':{'leader':'old'},'sent':2}))
-    before=store.load();binding=m.legacy_drain_binding(before,{},None)
+    before=store.load();binding=m.Binding('b.implementer',str(root),'lane/r1.md',before['binding_gen'],'hook')
     snap=m.IndexSnapshot(error=token);snap.detail='diagnostic'
     result=m.deliver_once(store,m.ByteSink(),binding,snap,end=time.monotonic()+2,leader_instance='new')
     after=store.load()
@@ -5760,7 +5799,10 @@ elif mode=='session-start':
     m.read_payload=lambda:{{}};m.session_start(args())
 elif mode=='session-end':
     m.read_payload=lambda:{{'session_id':'fifo'}};m.session_end(args(host='codex'))
-else: m.read_payload=lambda:{{}};m.drain(args())
+else:
+    m.read_payload=lambda:{{}}
+    with mock.patch.dict(os.environ, dict(ADT_SEAT='b.implementer', ADT_RELAY_ROOT=str(root))):
+        m.drain(args())
 t.assertLess(time.monotonic()-start,1.25)
 ''')
                 self.index.unlink()
@@ -5871,6 +5913,7 @@ store=m.NoteStore('fifo')
 record=dict(reason='follower-error',detail='ValueError',at='20261015-000000',instance='old')
 store.update(lambda n:n.update(seat='b.implementer',root=str(root),binding_source='hook',phase='following',leader=None,exit=record if recorded_exit else None,reason='follower-error' if recorded_exit else None,progress={{str(root):dict(file=None,position=0)}}))
 index.write_bytes(b'\\xff')
+os.environ.update(ADT_SEAT='b.implementer', ADT_RELAY_ROOT=str(root))
 with mock.patch('sys.stdin',io.StringIO(json.dumps(dict(session_id='fifo',hook_event_name='Stop')))), (root/'fault-output').open('w+') as out, __import__('contextlib').redirect_stdout(out): m.drain(args())
 t.assertEqual(store.load()['reason'],'index-unreadable')
 # Two pending rows exercise the drain's one-row early return.
@@ -5948,6 +5991,8 @@ class NewlineCompatibilityTests(TmpEnv):
                             mock.patch('sys.stdin', io.StringIO(json.dumps(
                                 dict(session_id=session, hook_event_name='Stop')))),
                             contextlib.redirect_stdout(output),
+                            mock.patch.dict(os.environ, stop_environment(
+                                self.root, seat="a.planner", anchor="lane/r1.md")),
                         ):
                             self.assertEqual(self.rm.drain(ns(session=session, host='codex')), 0)
                         output.seek(0)
@@ -6470,6 +6515,28 @@ class WindowRecordBindingTests(TmpEnv):
         ready.assert_called_once_with(record.ready_path)
 
 
+    def test_status_escapes_non_ascii_and_control_arguments(self):
+        import window_record
+
+        m = self.rm
+        store = m.NoteStore("task6-printable-status")
+        key = "cx-" + store.session
+        window_record.write(window_record.WindowRecord(
+            key, "codex", store.session, "seat-id", "correct.implementer", "project-id",
+            "/unused/key", "service-session", 2, "/pinned/endpoint.ready", True, 1,
+        ), home=pathlib.Path.home())
+        store.update(lambda note: note.update(host="codex", window=key))
+        note = store.load()
+        note["updated"] = "café\x1b\nend"
+        api = m._session_api()
+        with (mock.patch.object(store, "load", return_value=note),
+              mock.patch.object(api, "read_ready_file", return_value=mock.sentinel.ready),
+              mock.patch.object(api.ApiClient, "open", return_value=mock.Mock(spec=["close"]))):
+            text = m.status_line(store, None, host="codex")
+        self.assertIn("binding=window", text)
+        self.assertIn(r"updated=caf\xe9\x1b\nend ", text)
+        self.assertTrue(all(char.isascii() and char.isprintable() for char in text), repr(text))
+
     def test_connected_status_uses_bounded_discovery_and_closes_client(self):
         m = self.rm
         import window_record
@@ -6509,13 +6576,14 @@ class LandedWindowBindingTests(TmpEnv):
         ready, _ = scratch.start()
         adt = SCRIPT.parents[1] / "adt"
 
-        def connect_as(role, session):
+        def connect_as(role, thread_id, *, host_session_id=None):
             key = scratch.keys[role]
             key_path = scratch.home / f"{role}.key"
             with os.fdopen(os.open(key_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
                 file.write(f"adt-seat-key-v1 {key['key_id']} {key['key_secret']}\n")
             env = dict(os.environ, HOME=str(scratch.home), TMPDIR=str(scratch.home),
-                       ADT_HOST="codex", CODEX_SESSION_ID=session, CODEX_THREAD_ID=session,
+                       ADT_HOST="codex", CODEX_SESSION_ID=host_session_id or thread_id,
+                       CODEX_THREAD_ID=thread_id,
                        ADT_READY_FILE=str(ready))
             result = subprocess.run([sys.executable, str(adt), "connect", "--key", str(key_path)],
                                     env=env, capture_output=True, text=True, timeout=20)
@@ -6524,7 +6592,12 @@ class LandedWindowBindingTests(TmpEnv):
 
         import window_record
         session = "task6-cc-control"
-        env = connect_as("implementer", session)
+        host_session_id = "task6-cc-host-session"
+        env = connect_as("implementer", session, host_session_id=host_session_id)
+        recipient = window_record.read("cx-" + session, home=scratch.home)
+        self.assertIsNotNone(recipient)
+        self.assertEqual(recipient.host_session_id, host_session_id)
+        self.assertNotEqual(recipient.host_session_id, session)
         sender_session = "task6-cc-sender"
         connect_as("planner", sender_session)
         record = window_record.read("cx-" + sender_session, home=scratch.home)
