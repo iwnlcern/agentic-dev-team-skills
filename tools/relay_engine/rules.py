@@ -1139,7 +1139,7 @@ def merge_claimed(text: str, fields: Dict[str, str]) -> bool:
         r"\bmerge\s*=\s*[A-Za-z0-9_.:-]+",
         r"\bmerge\s+commit\b",
         r"\bmerged\b",
-        r"\bgit\s+merge\b",
+        r"\bgit\s+merge\b(?!-)",
     ]
     no_action_ref = re.match(
         r"^ACTIONS_GIT_REF:[ \t]*none[ \t]+—[ \t]+\S", action_ref_block, flags=re.IGNORECASE
