@@ -347,6 +347,144 @@ const walks = new Map(Object.entries({
     assert.equal(await notice.count(), 0);
     assert.equal(await send(page).isEnabled(), true, 'the answer button stayed disabled after refresh');
   },
+  async project_names(page, requests) {
+    await fixOperationKeys(page);
+    await page.clock.install({ time: new Date('2026-11-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-11-01T00:00:01Z'));
+    const statusPath = '**/api/read/engine.status';
+    const isStatus = x => new URL(x.url()).pathname === '/api/read/engine.status';
+    const project = page.getByRole('combobox', { name: 'Project', exact: true });
+    const option = id => project.locator('option[value="' + id + '"]');
+    const meta = id => page.locator('.meta').getByText(id, { exact: true });
+    const statusReads = () => readOperations(requests, 'engine.status').length;
+    const heldInitial = Promise.withResolvers();
+    const heldStale = Promise.withResolvers();
+    let mode = 'initial';
+    const staleRouted = Promise.withResolvers();
+
+    await page.route(statusPath, async route => {
+      if (mode === 'initial') {
+        await heldInitial.promise;
+      } else if (mode === 'refused') {
+        return route.fulfill({ status: 403, json: { error: 'refused' } });
+      } else if (mode === 'transport') {
+        return route.abort('connectionfailed');
+      } else if (mode === 'stale') {
+        staleRouted.resolve(route.request());
+        await heldStale.promise;
+        const response = await route.fetch();
+        const json = await response.json();
+        for (const project of json.result.projects) project.name = 'Stale ' + project.name;
+        return route.fulfill({ response, json });
+      }
+      return route.continue();
+    });
+
+    const firstStatus = page.waitForRequest(isStatus, { timeout: 2000 }).catch(error => {
+      if (error.name !== 'TimeoutError') throw error;
+      assert.fail('project_names: missing required engine.status request');
+    });
+    try {
+      await Promise.all([page.goto(launchUrl()), firstStatus]);
+      await queueReady(page, 4);
+      const rows = queueRows(page);
+      const order = () => rows.locator('h2').allTextContents();
+      const initial = ['payments is ready.', 'Unknown project', 'Ledger project', 'Global notice.'];
+      assert.deepEqual(await order(), initial);
+      for (const id of ['payments', 'ledger', 'unknown-project']) {
+        assert.equal(await option(id).textContent(), id);
+        assert.equal(await meta(id).count(), 1);
+      }
+      assert.equal(await meta('all projects').count(), 1);
+      assert.equal(await option('unused-project').count(), 0);
+      assert.equal(statusReads(), 1); // The same refresh already painted while status was held.
+
+      mode = 'good';
+      heldInitial.resolve();
+      const names = ['Payments Platform', 'Ledger Operations'];
+      await heading(page, 'Waiting for you · 4').waitFor();
+      await rows.getByRole('heading', { level: 2, name: names[0] + ' is ready.', exact: true }).waitFor();
+      assert.deepEqual(await order(), [names[0] + ' is ready.', ...initial.slice(1)]);
+      assert.equal(await meta(names[0]).count(), 1);
+      assert.equal(await meta(names[1]).count(), 1);
+      assert.equal(await meta('unknown-project').count(), 1);
+      assert.equal(await meta('all projects').count(), 1);
+      assert.equal(await option('payments').textContent(), names[0]);
+      assert.equal(await option('ledger').textContent(), names[1]);
+      assert.equal(await option('unknown-project').textContent(), 'unknown-project');
+      assert.equal(await option('unused-project').count(), 0);
+      assert.equal(await option('ledger').getAttribute('value'), 'ledger');
+      assert.equal(statusReads(), 1);
+
+      await rows.first().getByRole('button', { name: 'Open', exact: true }).click();
+      await heading(page, names[0] + ' is ready.').waitFor();
+      assert.equal(await meta(names[0]).count(), 1);
+      await page.getByRole('button', { name: 'Back to the list', exact: true }).click();
+      await queueReady(page, 4);
+      await meta(names[0]).waitFor();
+      assert.equal(statusReads(), 3);
+
+      mode = 'refused';
+      const refused = page.waitForResponse(response => isStatus(response) && response.status() === 403);
+      await project.selectOption('ledger');
+      await refused;
+      await queueReady(page, 1);
+      assert.equal(await project.inputValue(), 'ledger');
+      assert.equal(await meta('ledger').count(), 1);
+      assert.equal(await option('payments').textContent(), 'payments');
+      assert.equal(await option('ledger').textContent(), 'ledger');
+      assert.ok(readOperations(requests, 'queue.list').some(args => args.get('scope') === 'ledger'));
+      assert.equal(statusReads(), 4);
+      assert.equal(await status(page, lost).count(), 0);
+      assert.equal(await status(page, signedOut).count(), 0);
+
+      mode = 'good';
+      await project.selectOption('machine');
+      await queueReady(page, 4);
+      await meta(names[0]).waitFor();
+      assert.equal(statusReads(), 5);
+
+      mode = 'transport';
+      const dropped = page.waitForEvent('requestfailed', { predicate: isStatus });
+      await page.clock.runFor(5000);
+      await dropped;
+      await rows.getByRole('heading', { level: 2, name: initial[0], exact: true }).waitFor();
+      assert.deepEqual(await order(), initial);
+      assert.equal(await option('payments').textContent(), 'payments');
+      assert.equal(await option('ledger').textContent(), 'ledger');
+      assert.equal(statusReads(), 6);
+      assert.equal(await status(page, lost).count(), 0);
+      assert.equal(await status(page, signedOut).count(), 0);
+
+      mode = 'stale';
+      const old = page.waitForRequest(isStatus);
+      await page.clock.runFor(5000);
+      const [, staleRequest] = await Promise.all([old, staleRouted.promise]);
+      await queueReady(page, 4);
+      assert.equal(await option('ledger').textContent(), 'ledger');
+      mode = 'good';
+      await project.selectOption('ledger');
+      await queueReady(page, 1);
+      await meta(names[1]).waitFor();
+      assert.equal(statusReads(), 8);
+
+      assert.ok(staleRequest, 'old status must be held before the scope change');
+      const oldFinished = page.waitForEvent('requestfinished', {
+        predicate: request => request === staleRequest,
+      });
+      heldStale.resolve();
+      await oldFinished;
+      await page.clock.runFor(50);
+      assert.equal(await project.inputValue(), 'ledger');
+      assert.equal(await option('ledger').textContent(), names[1]);
+      assert.equal(await meta(names[1]).count(), 1);
+      assert.deepEqual(await order(), ['Ledger project']);
+      assert.equal(statusReads(), 8);
+    } finally {
+      heldInitial.resolve();
+      heldStale.resolve();
+    }
+  },
   async dark_scheme(page) {
     await page.emulateMedia({ colorScheme: 'light' });
     await page.goto(launchUrl());
