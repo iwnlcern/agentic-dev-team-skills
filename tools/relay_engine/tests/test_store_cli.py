@@ -268,7 +268,7 @@ class TestMigrationCommands(unittest.TestCase):
              store_layout.read_store_id(root),
              render_act_line(f'Start moving project fixture into store {root} from {legacy}')),
         ])
-        for words in (job.name, str(legacy), 'governing seat', 'stop and restart on 3.0.0',
+        for words in (job.name, str(legacy), 'governing seat', 'stop and restart on the v3 engine',
                       'Do not restart the 2.9.7 daemon'):
             self.assertIn(words, out)
 
