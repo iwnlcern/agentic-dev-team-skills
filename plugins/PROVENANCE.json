@@ -10922,7 +10922,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_platform.py",
-    "sha256": "623fa796de04663176561719b6e52305dab631040dbea2891ef8e72542b6ddad",
+    "sha256": "d4929cd05c1bebc390e3b92327a4316b05eb4a44f347c85cf6736897ee491a80",
     "source": "tools/relay_engine/api_platform.py"
   },
   {
@@ -10976,7 +10976,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_service.py",
-    "sha256": "bd27ac4e29906c83e677aad9a289b51461550ff4f8d62e09670b62ffcf6649b9",
+    "sha256": "f264446e76524afa4adee328effc9c4db064beab887ed50f006944a735cc241e",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -11600,7 +11600,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/supervision.py",
-    "sha256": "9425eb1901b5f4ddce94b28a3ed0fdab27b260057b9b0fce538f32967abb67c7",
+    "sha256": "3a02fe4a3f4609e1dd336ec8777bece064279f0e1b373c0fc68a62aa7002e95e",
     "source": "tools/relay_engine/supervision.py"
   },
   {
@@ -22418,7 +22418,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_platform.py",
-    "sha256": "623fa796de04663176561719b6e52305dab631040dbea2891ef8e72542b6ddad",
+    "sha256": "d4929cd05c1bebc390e3b92327a4316b05eb4a44f347c85cf6736897ee491a80",
     "source": "tools/relay_engine/api_platform.py"
   },
   {
@@ -22472,7 +22472,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_service.py",
-    "sha256": "bd27ac4e29906c83e677aad9a289b51461550ff4f8d62e09670b62ffcf6649b9",
+    "sha256": "f264446e76524afa4adee328effc9c4db064beab887ed50f006944a735cc241e",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -23096,7 +23096,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/supervision.py",
-    "sha256": "9425eb1901b5f4ddce94b28a3ed0fdab27b260057b9b0fce538f32967abb67c7",
+    "sha256": "3a02fe4a3f4609e1dd336ec8777bece064279f0e1b373c0fc68a62aa7002e95e",
     "source": "tools/relay_engine/supervision.py"
   },
   {
@@ -33818,7 +33818,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_platform.py",
-    "sha256": "623fa796de04663176561719b6e52305dab631040dbea2891ef8e72542b6ddad",
+    "sha256": "d4929cd05c1bebc390e3b92327a4316b05eb4a44f347c85cf6736897ee491a80",
     "source": "tools/relay_engine/api_platform.py"
   },
   {
@@ -33872,7 +33872,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_service.py",
-    "sha256": "bd27ac4e29906c83e677aad9a289b51461550ff4f8d62e09670b62ffcf6649b9",
+    "sha256": "f264446e76524afa4adee328effc9c4db064beab887ed50f006944a735cc241e",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -34496,7 +34496,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/supervision.py",
-    "sha256": "9425eb1901b5f4ddce94b28a3ed0fdab27b260057b9b0fce538f32967abb67c7",
+    "sha256": "3a02fe4a3f4609e1dd336ec8777bece064279f0e1b373c0fc68a62aa7002e95e",
     "source": "tools/relay_engine/supervision.py"
   },
   {

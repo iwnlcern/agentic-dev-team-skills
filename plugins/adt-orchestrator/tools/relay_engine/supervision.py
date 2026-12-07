@@ -453,21 +453,25 @@ class Supervisor:
                 if getattr(result, "outcome", None) in ("already_closed", "clear_pending", "cleared", "closed"):
                     del self._stalls[name]
 
-    def stop(self, attempt: _StopWindow) -> StopReport:
+    def begin_stop(self) -> None:
         with self._queue_ready:
             self._stopped = True
             for worker in self._workers.values():
                 worker.stop.set()
-            threads = tuple(worker.thread for worker in self._workers.values())
-            if self._watchdog_thread is not None:
-                threads += (self._watchdog_thread,)
-            if self._queue_thread is not None:
-                threads += (self._queue_thread,)
             self._watchdog_stop.set()
             for entry in self._inbox:
                 self._outstanding.pop((entry.principal, entry.dedupe_key), None)
             self._inbox.clear()
             self._queue_ready.notify_all()
+
+    def stop(self, attempt: _StopWindow) -> StopReport:
+        self.begin_stop()
+        with self._lock:
+            threads = tuple(worker.thread for worker in self._workers.values())
+            if self._watchdog_thread is not None:
+                threads += (self._watchdog_thread,)
+            if self._queue_thread is not None:
+                threads += (self._queue_thread,)
         # The service's hard observer remains independent of this shared join.
         work_ms = int(attempt.work * 1000)
         for thread in threads:

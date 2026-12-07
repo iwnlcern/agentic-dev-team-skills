@@ -21,7 +21,7 @@ import uuid
 
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
 from relay_engine import api_wire, api_writer, catalogue, delivery_state, errors, lifecycle_paths, owner_start
-from relay_engine import store_layout, store_steps, strings, version
+from relay_engine import store_layout, store_steps, strings, supervision, version
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
@@ -34,6 +34,7 @@ REQUEST_BUDGET_UNBOUND = 16384
 REQUEST_BUDGET_BOUND = 262144
 MAX_CONNECTIONS = 128
 QUEUE_INTERVAL = 1.0
+_ALPHA_SUPERVISION_ROWS = ('engine_liveness',)
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
 
@@ -606,6 +607,8 @@ class ApiService:
         self.writer = None
         self._bridge = None
         self._queue = None
+        self._supervisor: supervision.Supervisor | None = None
+        self._supervision_store_id: str | None = None
         self._notify_lock = threading.Lock()
         self._notify_thread = None
         self._notify_error = None
@@ -1017,6 +1020,8 @@ class ApiService:
                 self.operation_ports[operation] = port
             if set(self.operation_ports) != operations:
                 raise ServiceStartRefused('port_unrouted')
+            if not self._start_supervisor(delivery_store_id, owner_ports):
+                return None
             artifact = api_schema.export_schema(self.registry, '3.0')
             self.runtime = api_protocol.RuntimeContext(store_id, kind, instance_id, version.KIT_VERSION,
                                                        build_id, serving, {'3.0': artifact})
@@ -1112,6 +1117,40 @@ class ApiService:
         finally:
             if startup_channel is not None:
                 startup_channel.close()
+
+    def _start_supervisor(self, store_id, owner_ports):
+        with self._stop_lock:
+            if self.is_stopping():
+                return False
+            try:
+                context = supervision.RowContext(self.operation_ports, None, self._notifier_mode)
+                outputs = tuple(supervision.ROW_BUILDERS[name](context)
+                                for name in _ALPHA_SUPERVISION_ROWS if name in supervision.ROW_BUILDERS)
+                if any(row.queue is not None or row.alarm_argv is not None for row in outputs):
+                    raise ValueError('alpha_supervision_has_queue_or_alarm')
+                supervisor = supervision.Supervisor(
+                    clock_ms=supervision.default_clock_ms, wall_ms=self.clock,
+                    tick=threading.Event.wait, deliver=None, notifier=context.notifier,
+                )
+                self._supervisor = supervisor
+                supervisor.start(outputs, owner_ports.keys())
+                if not self.is_stopping():
+                    supervision.install_view(store_id, supervisor)
+                    self._supervision_store_id = store_id
+            except Exception as error:
+                raise ServiceStartRefused('start_fault') from error
+            return not self.is_stopping()
+
+    def _stop_supervisor(self, attempt):
+        supervisor, self._supervisor = self._supervisor, None
+        if supervisor is None:
+            return
+        try:
+            supervisor.stop(attempt)
+        finally:
+            store_id, self._supervision_store_id = self._supervision_store_id, None
+            if store_id is not None:
+                supervision.remove_view(store_id)
 
     @staticmethod
     def _inode(path):
@@ -1441,6 +1480,11 @@ class ApiService:
 
     def _stop_owned(self, attempt=None):
         self._stopping.set()
+        supervisor_attempt = attempt
+        if self._supervisor is not None:
+            if supervisor_attempt is None:
+                supervisor_attempt = _StopAttempt(time.monotonic())
+            self._supervisor.begin_stop()
         deadline = None if attempt is None else attempt.work
         acquired = (self._notify_lock.acquire() if deadline is None else
                     self._notify_lock.acquire(timeout=max(0, deadline - time.monotonic())))
@@ -1503,6 +1547,8 @@ class ApiService:
                 raise OSError('notifier writer retirement incomplete')
             if not epoch.join_fencer(attempt):
                 raise OSError('store fence incomplete')
+        self._stop_supervisor(supervisor_attempt)
+        if attempt is not None:
             if self.writer is not None:
                 settled = self.writer.settle_service_stop(attempt)
                 foreground_retiring = isinstance(epoch, _ForegroundEpoch) and epoch.retiring

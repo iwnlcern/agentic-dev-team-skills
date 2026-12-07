@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 import os
 import re
@@ -70,7 +70,7 @@ def service_projects(routes, stops, served) -> list:
 
 
 def _engine_status(_args, _principal, port: PlatformPort):
-    from relay_engine import lifecycle_state, store_layout, store_steps
+    from relay_engine import lifecycle_state, store_layout, store_steps, supervision
     from relay_engine.api_writer import WriterUnavailable
 
     def snapshot(conns):
@@ -81,11 +81,13 @@ def _engine_status(_args, _principal, port: PlatformPort):
     try:
         routes, stops = store.read_declared(store_steps.Declared('read', {}), snapshot)
         projects = service_projects(routes, stops, store.served_projects())
+        view = supervision.view_for(store.store_id())
     except WriterUnavailable:
         return api_protocol.ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
     observation = lifecycle_state.EngineState(
         state='running', build_id=None, pid=os.getpid(), store_state='serving',
-        held_causes=(), stopped_since=None, holder=None, projects=(), workers=(), lines=(),
+        held_causes=(), stopped_since=None, holder=None, projects=(), lines=(),
+        workers=() if view is None else tuple(asdict(worker) for worker in view.status().workers if worker.started),
         stopped_by=None, mode='normal', normal_ready_path=None, down_reason=None,
         restore_observation=lifecycle_state.RestoreNotChecked())
     answer = lifecycle_state.state_json(observation)
