@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from relay_engine import api_compose, api_definitions, api_delivery, api_protocol
-from relay_engine import api_registry, api_relay_reads, api_settings, errors
+from relay_engine import api_provisioning, api_registry, api_relay_reads, api_settings, errors
 
 if TYPE_CHECKING:
     from relay_engine.api_settings_service import SettingsPort
@@ -19,7 +19,14 @@ class PlatformPort:
     reads: api_relay_reads.RelayReadsPort
     settings: SettingsPort
     delivery: api_delivery.DeliveryService
+    provisioning: api_provisioning.ProvisioningPort
     open_at: Callable[[str], str] | None = None
+
+    def terminal_registrations(self):
+        def replace_top(principal, args):
+            return self.provisioning.replace_top(args, principal)
+
+        return (('seat_replace_top', replace_top, 65536),)
 
 
 @dataclass(frozen=True)
@@ -41,7 +48,8 @@ def platform_handlers(*, include_open_at: bool = False) -> Mapping[str, Callable
     handlers = {'console.open-at': _console_open_at} if include_open_at else {}
     for additions in (api_protocol.discovery_handlers(), api_protocol.session_handlers(),
                       api_protocol.submit_handlers(), api_relay_reads.reads_handlers(),
-                      api_settings.settings_handlers(), api_delivery.delivery_handlers()):
+                      api_settings.settings_handlers(), api_delivery.delivery_handlers(),
+                      api_provisioning.provisioning_handlers()):
         if handlers.keys() & additions.keys():
             raise ValueError('overlapping_handler')
         handlers.update(additions)
@@ -49,21 +57,25 @@ def platform_handlers(*, include_open_at: bool = False) -> Mapping[str, Callable
 
 
 def _platform_port(context):
-    from relay_engine import api_relay_reads_service, api_sessions, api_settings_service, api_submit
+    from relay_engine import api_provisioning_service, api_relay_reads_service
+    from relay_engine import api_sessions, api_settings_service, api_submit
     return PlatformPort(api_sessions.SessionService(context.port, context.clock,
                         delivery_store_id=context.delivery_store_id),
         api_submit.SubmitService(context),
         api_relay_reads_service.RelayReadsService(context),
         api_settings_service.SettingsService(context),
-        api_delivery.DeliveryService(context.port, context.clock, context.delivery_store_id))
+        api_delivery.DeliveryService(context.port, context.clock, context.delivery_store_id),
+        api_provisioning_service.ProvisioningService(context))
 
 
 def platform_component(*, include_open_at: bool = False) -> api_compose.ApiComponent:
     base = api_definitions.platform_definitions(include_open_at=include_open_at)
     reads = api_relay_reads.reads_definitions()
     settings = api_settings.settings_definitions()
-    definitions = replace(base, types=base.types + reads.types + settings.types,
-                          operations=base.operations + reads.operations + settings.operations)
+    provisioning = api_provisioning.provisioning_definitions()
+    definitions = replace(base, types=base.types + reads.types + settings.types + provisioning.types,
+                          operations=base.operations + reads.operations + settings.operations
+                          + provisioning.operations)
     return api_compose.ApiComponent('platform', definitions,
                                     platform_handlers(include_open_at=include_open_at), _platform_port)
 

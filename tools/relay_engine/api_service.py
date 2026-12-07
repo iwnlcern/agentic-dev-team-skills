@@ -999,7 +999,7 @@ class ApiService:
             if set(self.operation_ports) != operations:
                 raise ServiceStartRefused('port_unrouted')
             artifact = api_schema.export_schema(self.registry, '3.0')
-            self.runtime = api_protocol.RuntimeContext(store_id, kind, instance_id, '3.0.0',
+            self.runtime = api_protocol.RuntimeContext(store_id, kind, instance_id, version.KIT_VERSION,
                                                        build_id, serving, {'3.0': artifact})
             self._schema_digest = artifact.digest
             self.socket_path = str(self.runtime_dir / 'api.sock')

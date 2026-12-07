@@ -59,6 +59,16 @@ class TestMergeClaim(unittest.TestCase):
         self.assert_claim("ACTIONS_GIT_REF: merge=abc123\n", True)
         self.assert_claim("ACTIONS_GIT_REF: commit abc123 — merged to main\n", True)
 
+    def test_ancestry_command_is_not_a_landing_claim(self):
+        self.assert_claim(
+            "ACTIONS_GIT_REF: git merge-base --is-ancestor abc123 def456\n",
+            False,
+        )
+
+    def test_plain_landing_command_still_claims(self):
+        for action in ("git merge", "git merge --no-ff topic"):
+            self.assert_claim(f"ACTIONS_GIT_REF: {action}\n", True)
+
     def test_negated_phrases_unchanged(self):
         self.assert_claim(
             "ACTIONS_GIT_REF: NOT merged to main; awaiting MERGE-GATE authorization\n",

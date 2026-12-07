@@ -154,34 +154,84 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
         client = Client()
         self.drain(client, ready="missing")
         self.assertTrue(self.stored(rec).credential_failed)
-        self.assertEqual(client.calls, [])
+        self.assertEqual(client.calls, [
+            ("session.is-open", {"project_id": "project", "session_id": "session-missing",
+                                 "generation": "1"}, 102),
+        ])
 
-    def test_credential_failed_asks_nothing_before_g_b3(self):
-        rec = self.record()
-        pe.write(rec, home=self.home)
-        c = Client(refusal("key_rejected"))
-        self.drain(c)
-        def witness():
-            self.assertEqual([a[0] for a in c.calls], ["session.resume"])
-            self.assertTrue(self.stored(rec).credential_failed)
-        witness()
-        c.calls.append(("session.is-open", {}, 102))
-        with self.assertRaises(AssertionError):
-            witness()
+    def test_pending_end_answers_session_is_open(self):
+        for i, (prefix, state) in enumerate((
+            ((refusal("key_rejected"),), "closed"),
+            (({}, refusal("key_replaced")), "unknown-session"),
+            ((), "open"),
+        )):
+            with self.subTest(state=state):
+                rec = self.record(str(i), ready=str(i), generation=17,
+                                  key_path=str(self.key if prefix else self.home / "missing.key"))
+                pe.write(rec, home=self.home)
+                client = Client(*prefix, {"state": state})
+                self.drain(client, ready=rec.ready_path)
+                self.assertEqual([op for op, _, _ in client.calls],
+                                 ["session.resume", "session.end"][:len(prefix)] + ["session.is-open"])
+                self.assertEqual(client.calls[-1], (
+                    "session.is-open", {"project_id": "project", "session_id": rec.session_id,
+                                        "generation": "17"}, 102,
+                ))
+                if state == "open":
+                    self.assertEqual(self.stored(rec), dataclasses.replace(
+                        rec, last_attempt_ms=self.now, credential_failed=True,
+                        next_eligible_ms=self.now + 3600000))
+                else:
+                    self.assertIsNone(self.stored(rec))
+
+    def test_unavailable_answer_never_deletes(self):
+        for i, answer in enumerate((
+            EndpointUnavailable("unknown"), EndpointUnavailable("not_performed"),
+            LocalRefusal("ready_file_mismatch"), refusal("unknown_operation"),
+            {}, {"state": "CLOSED"}, {"state": ["closed"]},
+            {"state": "unknown-session", "extra": True}, None,
+        )):
+            with self.subTest(answer=answer):
+                rec = self.record(str(i), ready=str(i), credential_failed=True,
+                                  next_eligible_ms=self.now, last_attempt_ms=self.now - 1)
+                pe.write(rec, home=self.home)
+                client = Client(refusal("key_rejected"), answer)
+                self.drain(client, ready=rec.ready_path)
+                self.assertEqual([op for op, _, _ in client.calls], ["session.resume", "session.is-open"])
+                self.assertEqual(self.stored(rec), dataclasses.replace(
+                    rec, last_attempt_ms=self.now, next_eligible_ms=self.now + 3600000))
 
     def test_credential_failed_not_retried_within_the_hour(self):
         rec = self.record()
         pe.write(rec, home=self.home)
-        c = Client(refusal("key_rejected"), {}, {})
+        c = Client(refusal("key_rejected"), {"state": "open"}, {}, {})
         self.drain(c)
         self.clock.tick += 3599
         self.drain(c)
-        self.assertEqual(len(c.calls), 1)
+        self.assertEqual([op for op, _, _ in c.calls], ["session.resume", "session.is-open"])
         self.assertEqual(self.stored(rec).next_eligible_ms, self.now + 3600000)
         self.clock.tick += 1
         self.drain(c)
-        self.assertEqual(len(c.calls), 3)
+        self.assertEqual([op for op, _, _ in c.calls],
+                         ["session.resume", "session.is-open", "session.resume", "session.end"])
         self.assertIsNone(self.stored(rec))
+
+    def test_session_is_open_does_not_call_after_share_ends(self):
+        rec = self.record(credential_failed=True, next_eligible_ms=self.now)
+        pe.write(rec, home=self.home)
+        clock = self.clock
+
+        class LastCall(Client):
+            def call(self, op, args, *, deadline):
+                reply = super().call(op, args, deadline=deadline)
+                clock.tick = deadline
+                return reply
+
+        client = LastCall(refusal("key_rejected"))
+        report = self.drain(client)
+        self.assertEqual([op for op, _, _ in client.calls], ["session.resume"])
+        self.assertEqual((report.kept, report.deleted), (1, 0))
+        self.assertEqual(self.stored(rec), dataclasses.replace(rec, last_attempt_ms=self.now))
 
     def test_ineligible_record_skipped_not_waited_behind(self):
         for i in range(12):
@@ -244,6 +294,32 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
         )
         self.assertEqual(clients[0].bound, first.session_id)
         self.assertTrue(all(client.closed.is_set() for client in clients))
+
+    def test_session_is_open_uses_the_records_connection_and_deadline(self):
+        first, second = self.record("first"), self.record("second", ready="b", created_ms=2)
+        for record in (first, second):
+            pe.write(record, home=self.home)
+        clients = {path: Client(refusal("key_rejected"), {"state": state})
+                   for path, state in (("a", "open"), ("b", "closed"))}
+
+        def factory(ready, *, deadline):
+            self.assertEqual(deadline, 105)
+            return clients[ready.path]
+
+        with mock.patch("relay_engine.api_client.read_ready_file", side_effect=self.ready):
+            report = self.worker(factory)._pass()
+
+        for record in (first, second):
+            client = clients[record.ready_path]
+            self.assertEqual([op for op, _, _ in client.calls], ["session.resume", "session.is-open"])
+            self.assertEqual(client.calls[1], (
+                "session.is-open", {"project_id": record.project_id, "session_id": record.session_id,
+                                    "generation": str(record.generation)}, 105,
+            ))
+            self.assertTrue(client.closed.is_set())
+        self.assertTrue(self.stored(first).credential_failed)
+        self.assertIsNone(self.stored(second))
+        self.assertEqual((report.credential_failed, report.deleted), (1, 1))
 
     def test_replay_open_carries_the_share_deadline(self):
         for order, (name, path) in enumerate((("a1", "a"), ("a2", "a"), ("b1", "b")), 1):

@@ -550,6 +550,8 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         strings.emit('stdout', 'store-migration-refusal', line=field(str(error) or type(error).__name__), output=stdout)
     except client.RemoteError:
         strings.emit('stdout', 'store-legacy-status-unknown', output=stdout)
-    except (OSError, sqlite3.Error, store_layout.LayoutFault):
-        strings.emit('stdout', 'store-command-error', command=command, root=field(root), output=stdout)
+    except (OSError, sqlite3.Error, store_layout.LayoutFault) as error:
+        cause = error.cause if isinstance(error, store_layout.LayoutFault) else str(error)
+        strings.emit('stdout', 'store-command-error', command=command, root=field(root),
+                     error=field(f'{type(error).__name__}: {cause}'), output=stdout)
     return 1

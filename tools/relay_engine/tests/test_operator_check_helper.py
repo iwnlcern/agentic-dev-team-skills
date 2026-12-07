@@ -18,7 +18,7 @@ PURPOSES = (
     'authority.release_restore',
     'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss_all',
     'checkout_register', 'checkout_unregister', 'queue.go_ahead_without_review',
-    'queue.waive_verification', 'slip.revoke', 'slip.reissue', 'seat_unseat',
+    'queue.waive_verification', 'slip.revoke', 'slip.reissue', 'seat_unseat', 'seat_replace_top',
 )
 FIELDS = (b'adt-terminal-check-v1', b'engine_start', b'a' * 64, b'store', b'0' * 64)
 

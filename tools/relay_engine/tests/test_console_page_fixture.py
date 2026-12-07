@@ -1,11 +1,16 @@
 """Loopback contract tests for the browser walk's independent fixture."""
 
+from contextlib import ExitStack
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import json
 from pathlib import Path
+import socket
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import urlsplit, parse_qs
 
 
@@ -61,6 +66,44 @@ class ConsolePageFixtureTests(unittest.TestCase):
         return self.request(origin, 'POST', '/api/op/' + operation,
             encoded(args or {}), {'Cookie': cookie, 'X-ADT-CSRF': token,
                 'Origin': origin, 'Content-Type': 'application/json'})
+
+    @staticmethod
+    def reject_name_lookups():
+        stack = ExitStack()
+        for name in ('getfqdn', 'gethostbyaddr', 'gethostbyname'):
+            stack.enter_context(patch.object(socket, name, side_effect=AssertionError(name)))
+        return stack
+
+    @staticmethod
+    def slow_getfqdn(host):
+        time.sleep(5)
+        return host
+
+    def test_fixture_bind_makes_no_name_lookup(self):
+        with self.reject_name_lookups():
+            _, origin = self.fixture(self.module())
+            self.assertEqual(urlsplit(origin).hostname, '127.0.0.1')
+            status, _, body = self.request(origin, 'GET', '/')
+            self.assertEqual((status, body), (200, b'<main>fixture</main>'))
+
+    def test_plain_server_bind_performs_name_lookup(self):
+        with self.reject_name_lookups(), self.assertRaisesRegex(AssertionError, '^getfqdn$'):
+            with ThreadingHTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler):
+                pass
+
+    def test_fixture_start_with_slow_resolver(self):
+        service = self.module().FixtureService({}, '.')
+        self.addCleanup(service.stop)
+        with patch.object(socket, 'getfqdn', side_effect=self.slow_getfqdn):
+            start = time.monotonic()
+            service.start()
+            self.assertLess(time.monotonic() - start, 1)
+
+    def test_plain_server_start_waits_for_slow_resolver(self):
+        with patch.object(socket, 'getfqdn', side_effect=self.slow_getfqdn):
+            start = time.monotonic()
+            with ThreadingHTTPServer(('127.0.0.1', 0), BaseHTTPRequestHandler):
+                self.assertGreaterEqual(time.monotonic() - start, 5)
 
     def test_routes_and_headers(self):
         module = self.module()

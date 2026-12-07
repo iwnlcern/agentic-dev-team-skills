@@ -206,10 +206,28 @@ class SendReport:
 def _send(pe: PendingEnd, *, client, deadline_for) -> _SendOutcome:
     from relay_engine.api_client import ApiErrorValue, EndpointUnavailable, LocalRefusal, read_key_file
 
+    def credential_failure() -> _SendOutcome:
+        deadline = deadline_for()
+        if deadline is None:
+            return "credential-failed"
+        # The unsigned lookup uses only this pending record's identity.
+        try:
+            answer = client.call("session.is-open", {
+                "project_id": pe.project_id,
+                "session_id": pe.session_id,
+                "generation": str(pe.generation),
+            }, deadline=deadline)
+        except (EndpointUnavailable, LocalRefusal):
+            return "credential-failed"
+        if (type(answer) is dict and answer.keys() == {"state"}
+                and answer["state"] in ("closed", "unknown-session")):
+            return "deleted"
+        return "credential-failed"
+
     try:
         key = read_key_file(pe.key_path)
     except LocalRefusal:
-        return "credential-failed"
+        return credential_failure()
 
     args = {"key_id": key.key_id, "key_secret": key.key_secret, "session_id": pe.session_id}
     for op, payload in (("session.resume", args),
@@ -226,7 +244,7 @@ def _send(pe: PendingEnd, *, client, deadline_for) -> _SendOutcome:
             if kind in ("session_not_current", "seat_stood_down"):
                 return "deleted"
             if kind in ("key_rejected", "key_replaced"):
-                return "credential-failed"
+                return credential_failure()
             return "kept"
     # ApiClient validates the operation's result before returning it.
     return "deleted"

@@ -1326,7 +1326,7 @@ def _moved_job(path, old_id, restored):
         if data.get('store_id') != old_id or restored.get(data.get('project_id')) == 'active':
             return None
         markers = _rows(conn, "SELECT i.target FROM intents i JOIN receipts r ON r.intent_id=i.id"
-                        " WHERE i.step='marker-place' ORDER BY i.id")
+                        " WHERE i.step='marker-lock' ORDER BY i.id")
         if not markers:
             return None
         undone = _rows(conn, "SELECT i.target FROM intents i JOIN receipts r ON r.intent_id=i.id"

@@ -1702,11 +1702,11 @@ class StoreMigrationCopyTests(unittest.TestCase):
             def stop_second(journal, target, preimage):
                 if target.root_index == 0:
                     return advance(journal, target, preimage)
-                if shape == 'unfinished':
+                if shape in ('unfinished', 'placed'):
                     while True:
                         step = store_steps.write_marker_intent(journal, target, preimage)
                         store_steps.resume_marker(journal, step, target)
-                        if step.step == 'marker-aside':
+                        if step.step == ('marker-place' if shape == 'placed' else 'marker-aside'):
                             break
                 raise InterruptedCopy()
             with mock.patch.object(store_steps, 'advance_marker', side_effect=stop_second):
@@ -1863,7 +1863,8 @@ class StoreMigrationCopyTests(unittest.TestCase):
         take = store_layout.take_holds
         expected = []
         def interleave(cat, job_id, kind, scopes, since):
-            marker.rename(other)
+            from relay_engine.tests.test_store_steps import move_marker_fixture
+            move_marker_fixture(marker, other)
             shutil.copytree(other, marker)
             expected.extend(self._unmark_inventory(path) for path in paths)
             return take(cat, job_id, kind, scopes, since)
@@ -1942,6 +1943,47 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertFalse(self._cutover_holds(turns, job))
         self.assertEqual([self._unmark_inventory(path) for path in paths], before)
 
+    def test_unmark_validation_refusal_after_unlock_keeps_hold(self):
+        for after_intent in (False, True):
+            with self.subTest(after_intent=after_intent):
+                f = self._unmark_fixture(f'validation-hold-{after_intent}')
+                _, root, turns, _, job, _, paths, _ = f
+                if after_intent:
+                    effect = store_steps._marker_effect
+
+                    def interrupt(root, fd, intent):
+                        if intent.step == 'inverse-unlock':
+                            raise InterruptedCopy()
+                        return effect(root, fd, intent)
+
+                    with mock.patch.object(store_steps, '_marker_effect', interrupt):
+                        with self.assertRaises(InterruptedCopy):
+                            self._unmark_run(f)
+                    self.assertTrue(self._cutover_holds(turns, job))
+                    with closing(store_steps.open_journal(root / 'migrations' / job)) as journal:
+                        intent, = journal.pending()
+                        self.assertEqual(intent.step, 'inverse-unlock')
+                engine = paths[1] / '.engine'
+                engine.chmod(0o700)
+                before = [self._unmark_inventory(path) for path in paths]
+                with self.assertRaises(store_steps.StepStateUnknown):
+                    self._unmark_run(f)
+                self.assertEqual(bool(self._cutover_holds(turns, job)), after_intent)
+                self.assertEqual([self._unmark_inventory(path) for path in paths], before)
+
+    def test_unmark_refuses_placed_but_unlocked_forward(self):
+        f = self._unmark_fixture('placed-not-locked', 'placed')
+        _, _, turns, _, job, _, paths, _ = f
+        self.assertEqual((paths[1] / '.engine').stat().st_mode & 0o777, 0o700)
+        before = [self._unmark_inventory(path) for path in paths]
+        with mock.patch.object(store_layout, 'take_holds', wraps=store_layout.take_holds) as take:
+            result = self._unmark_run(f)
+        self.assertTrue(result.lapsed)
+        self.assertIn(str(paths[1]), result.detail)
+        take.assert_not_called()
+        self.assertFalse(self._cutover_holds(turns, job))
+        self.assertEqual([self._unmark_inventory(path) for path in paths], before)
+
     def test_unmark_validates_every_root_before_any_effect(self):
         for change in ('inode', 'sibling'):
             with self.subTest(change=change):
@@ -1950,7 +1992,8 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 if change == 'inode':
                     marker = paths[1] / '.engine'
                     other = paths[1] / 'superseded-marker'
-                    marker.rename(other)
+                    from relay_engine.tests.test_store_steps import move_marker_fixture
+                    move_marker_fixture(marker, other)
                     shutil.copytree(other, marker)
                 else:
                     import json
@@ -2629,7 +2672,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         cases = [('cutover-backup', 'catalogue'), ('cutover-reserve', 'catalogue'),
                  ('move', 'rename'), ('cutover-activate', 'catalogue'), ('cutover-release', 'catalogue')]
         for step, effect in (('open', 'mkdir'), ('fill', 'file-sync'), ('seal', 'rename'),
-                             ('aside', 'rename'), ('place', 'rename')):
+                             ('aside', 'rename'), ('place', 'rename'), ('lock', 'chmod')):
             cases.extend(('marker-' + step, point) for point in ('intent', effect, 'receipt'))
         cases.extend((step, point) for step, effect in (('dispose-tomb', 'rename'),
                      ('dispose-clear', 'unlink')) for point in ('intent', effect, 'receipt'))
@@ -2640,7 +2683,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 run = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
                 disposal = step.startswith('dispose-')
                 if disposal:
-                    native_cut(run, 'marker-fill', 'file-sync', attempt=1)
+                    # Keep daemon.json present for the unlink cut, but stop
+                    # before its mode is finalized so fill is still partial.
+                    native_cut(run, 'marker-fill', 'before-fchmod', attempt=1)
                 native_cut(run, step, point, dispose_slot='build' if disposal else None)
                 if step.startswith('marker-') or disposal:
                     with mock.patch.object(migrate, '_fingerprint',

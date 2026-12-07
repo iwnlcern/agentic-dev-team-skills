@@ -4,7 +4,7 @@ from pathlib import Path
 import stat
 
 
-KIT_VERSION = "2.9.7"
+KIT_VERSION = "3.0.0-alpha.1"
 ROSTER = (
     "adt",
     "adt-operator-check",
@@ -26,6 +26,8 @@ ROSTER = (
     "relay_engine/api_platform.py",
     "relay_engine/api_principals.py",
     "relay_engine/api_protocol.py",
+    "relay_engine/api_provisioning.py",
+    "relay_engine/api_provisioning_service.py",
     "relay_engine/api_registry.py",
     "relay_engine/api_relay_reads.py",
     "relay_engine/api_relay_reads_service.py",
@@ -95,6 +97,8 @@ ROSTER = (
     "relay_engine/operator_terminal.py",
     "relay_engine/owner_start.py",
     "relay_engine/paths.py",
+    "relay_engine/provisioning_cli.py",
+    "relay_engine/provisioning_files.py",
     "relay_engine/queries.py",
     "relay_engine/reconcile.py",
     "relay_engine/refs.py",
@@ -113,6 +117,7 @@ ROSTER = (
     "relay_engine/slips.py",
     "relay_engine/stamps.py",
     "relay_engine/store_backup.py",
+    "relay_engine/seat_cli.py",
     "relay_engine/store_cli.py",
     "relay_engine/store_create.py",
     "relay_engine/store_evidence.py",

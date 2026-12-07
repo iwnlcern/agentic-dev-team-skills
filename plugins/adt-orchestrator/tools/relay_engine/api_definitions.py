@@ -2,8 +2,17 @@
 from dataclasses import dataclass
 from typing import ClassVar
 
+KIT_VERSION_MAX_BYTES = 32
+# ASCII only, so the same length bound applies to bytes and characters.
+_KIT_CORE_PART = (r"(?:0|[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|"
+                  r"65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])")
+_KIT_PRERELEASE_ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+KIT_VERSION_PATTERN = (
+    rf"{_KIT_CORE_PART}\.{_KIT_CORE_PART}\.{_KIT_CORE_PART}"
+    rf"(?:-{_KIT_PRERELEASE_ID}(?:\.{_KIT_PRERELEASE_ID})*)?"
+)
+
 PROTOCOL = "3.0"
-ENGINE_VERSION = "3.0.0"
 SCHEMA_ID = "urn:adt:api:3.0"
 SCHEMA_FORMAT = "adt-api-v1"
 MAX_SCHEMA_BYTES = 8388608
@@ -189,7 +198,7 @@ def discovery_definitions() -> DefinitionGraph:
                 (Utf8MaxBytes(TypeRef("OpaqueId"), MAX_OPAQUE_ID_BYTES),)),
         TypeDef("Digest", String(r"[0-9a-f]{64}", 64, 64)),
         TypeDef("ProtocolVersion", String(component + r"\." + component, 3, 11)),
-        TypeDef("EngineVersion", String(component + r"\." + component + r"\." + component, 5, 17)),
+        TypeDef("EngineVersion", String(KIT_VERSION_PATTERN, 5, KIT_VERSION_MAX_BYTES)),
         TypeDef("OperationName", String(r"[a-z][a-z0-9.\-]{0,95}", 1, 96)),
         TypeDef("CanonicalSchemaBase64", String(
             r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?",

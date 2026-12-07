@@ -838,13 +838,18 @@ check_e3_missing_launcher || fail=1
 # real bundled engine.  The break this catches is a hook that falls back to
 # standalone lint or a relay executable that reports the wrong install bytes.
 e3_shared_root="$tmp/e3-shared-root"
+if ! e3_expected_kit="$(PYTHONPATH="$TOOLS_DIR" python3 -c \
+  'from relay_engine.version import KIT_VERSION; print(KIT_VERSION)')"; then
+  echo "FAIL e3-kit-version: could not read the canonical kit version" >&2
+  exit 1
+fi
 if ! stage_engine_root "$e3_shared_root" A; then
   echo "FAIL e3-shared-vA-staging: could not stage the engine roster" >&2
   exit 1
 fi
 e3_shared_a_fingerprint="$(expected_engine_fingerprint "$e3_shared_root/tools")"
 assert_case_engine_json_origin "e3-shared-vA-hook-engine-json" "$engine_dirty" "$e3_shared_root" "$tmp/home" "$PATH_NORMAL" 2 A || fail=1
-assert_relay_version "e3-shared-vA-version-triad" "$e3_shared_root/tools/relay" "$e3_shared_root/tools" "2.9.7" "$e3_shared_a_fingerprint" || fail=1
+assert_relay_version "e3-shared-vA-version-triad" "$e3_shared_root/tools/relay" "$e3_shared_root/tools" "$e3_expected_kit" "$e3_shared_a_fingerprint" || fail=1
 e3_shared_candidate="$tmp/e3-shared-candidate"
 if ! stage_engine_root "$e3_shared_candidate" B; then
   echo "FAIL e3-shared-vB-staging: could not stage the engine roster" >&2
@@ -871,7 +876,7 @@ else
   else
     echo "PASS e3-shared-refresh-backup-retains-previous-bytes"
   fi
-  assert_relay_version "e3-shared-backup-version-triad" "$e3_shared_backup/relay" "$e3_shared_backup" "2.9.7" "$e3_shared_a_fingerprint" || fail=1
+  assert_relay_version "e3-shared-backup-version-triad" "$e3_shared_backup/relay" "$e3_shared_backup" "$e3_expected_kit" "$e3_shared_a_fingerprint" || fail=1
 fi
 if [ -e "$e3_shared_root/tools/tools" ]; then
   echo "FAIL e3-shared-refresh-no-nested-tools: active tree contains tools/tools" >&2
@@ -886,7 +891,7 @@ else
   echo "PASS e3-shared-refresh-no-stale-sentinel"
 fi
 assert_case_engine_json_origin "e3-shared-vB-hook-engine-json" "$engine_dirty" "$e3_shared_root" "$tmp/home" "$PATH_NORMAL" 2 B || fail=1
-assert_relay_version "e3-shared-vB-version-triad" "$e3_shared_root/tools/relay" "$e3_shared_root/tools" "2.9.7" "$e3_shared_b_fingerprint" || fail=1
+assert_relay_version "e3-shared-vB-version-triad" "$e3_shared_root/tools/relay" "$e3_shared_root/tools" "$e3_expected_kit" "$e3_shared_b_fingerprint" || fail=1
 
 # E3 activation also proves that a version-qualified plugin cache remains at
 # the configured root after an update and changes only after an explicit
@@ -914,9 +919,9 @@ else
 fi
 stage_unsearched_prefix_decoys "$e3_plugin_home"
 assert_case_engine_json_origin "e3-plugin-update-keeps-old-hook-engine-json" "$engine_dirty" "$e3_plugin_old" "$e3_plugin_home" "$PATH_WITH_DECOY" 2 A || fail=1
-assert_relay_version "e3-plugin-update-keeps-old-version-triad" "$e3_plugin_old/tools/relay" "$e3_plugin_old/tools" "2.9.7" "$e3_plugin_old_fingerprint" || fail=1
+assert_relay_version "e3-plugin-update-keeps-old-version-triad" "$e3_plugin_old/tools/relay" "$e3_plugin_old/tools" "$e3_expected_kit" "$e3_plugin_old_fingerprint" || fail=1
 assert_case_engine_json_origin "e3-plugin-repoint-new-hook-engine-json" "$engine_dirty" "$e3_plugin_new" "$e3_plugin_home" "$PATH_WITH_DECOY" 2 B || fail=1
-assert_relay_version "e3-plugin-repoint-new-version-triad" "$e3_plugin_new/tools/relay" "$e3_plugin_new/tools" "2.9.7" "$e3_plugin_new_fingerprint" || fail=1
+assert_relay_version "e3-plugin-repoint-new-version-triad" "$e3_plugin_new/tools/relay" "$e3_plugin_new/tools" "$e3_expected_kit" "$e3_plugin_new_fingerprint" || fail=1
 
 adapter_client_log="$tmp/adapter-client-unittest.log"
 if (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_resolver tools.adapters.tests.test_pending_end_senders tools.adapters.tests.test_sign_in tools.adapters.tests.test_store_locks tools.adapters.tests.test_connect tools.adapters.tests.test_window_key_upgrade tools.adapters.tests.test_delivery_lines >"$adapter_client_log" 2>&1) &&

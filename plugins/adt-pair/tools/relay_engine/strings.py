@@ -7,6 +7,8 @@ import string as _string
 import sys
 import unicodedata
 
+from relay_engine.api_definitions import KIT_VERSION_MAX_BYTES, KIT_VERSION_PATTERN
+
 
 @dataclass(frozen=True)
 class RejectedValue:
@@ -363,15 +365,8 @@ def valid_install(value):
 
 
 def valid_kit(value):
-    if not isinstance(value, str):
-        return False
-    try:
-        received = value.encode("utf-8")
-    except UnicodeEncodeError:
-        return False
-    return (len(received) <= 32 and re.fullmatch(
-        r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\."
-        r"(0|[1-9][0-9]{0,5})", value) is not None)
+    return (isinstance(value, str) and len(value) <= KIT_VERSION_MAX_BYTES
+            and re.fullmatch(KIT_VERSION_PATTERN, value) is not None)
 
 
 def valid_fp(value):
@@ -536,7 +531,7 @@ INVENTORY.update({
     'store-restore-open': ('Job {job}: this job is not finished: restart the engine to finish it, '
                            'or abandon it if it has stopped for you.'),
     'store-legacy-status-unknown': 'Cannot confirm that the 2.9.7 daemon is down.',
-    'store-command-error': 'Cannot {command} migration in store {root}.',
+    'store-command-error': 'Cannot {command} migration in store {root} ({error}).',
     'store-undo-blocker': 'Item {item} ({kind}, {state}) names this project as {names_as}.',
     'store-undo-first-write': 'This project has its first v3 write ({kind}); the move cannot be undone.',
     'store-undo-root-back': 'The 2.9.7 folder is back: {path}',
