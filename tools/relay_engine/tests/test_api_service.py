@@ -71,6 +71,20 @@ def wait_for_served(service, project):
 
 
 @contextmanager
+def low_open_file_limit():
+    import resource
+
+    limit = resource.RLIMIT_NOFILE
+    original = resource.getrlimit(limit)
+    constrained = (256, original[1])
+    resource.setrlimit(limit, constrained)
+    try:
+        yield constrained
+    finally:
+        resource.setrlimit(limit, original)
+
+
+@contextmanager
 def private_idle(admission, environment=None):
     reader, writer = os.pipe()
     try:
@@ -839,7 +853,7 @@ class ApiServiceTests(QuietStderrTestCase):
             custody._epoch = 'ack-fixture'
             custody._read_identity = [123, 456]
             custody._channel = module['_Control'](parent)
-            custody._gate = SimpleNamespace(released=True)
+            custody._gate = SimpleNamespace(wait_released=lambda deadline: True)
             custody._process = SimpleNamespace(wait=lambda timeout: 0)
             custody.program = 'fixture'
             custody.spawned_at = time.monotonic()
@@ -902,18 +916,18 @@ class ApiServiceTests(QuietStderrTestCase):
                     service._notify_thread = None
 
     def test_partial_frame_makes_progress_and_honours_stop(self):
-        from types import SimpleNamespace
-
         with self._custodian_socket() as (custody, peer, ready):
             calls = []
             observed = threading.Event()
             stopping = threading.Event()
             result = []
 
+            poll_ready = custody.acknowledge.__globals__['_poll_ready']
+
             def wait(*args):
                 calls.append(time.monotonic())
                 observed.set()
-                return select.select(*args)
+                return poll_ready(*args)
 
             acknowledge_deadline = 0.0
 
@@ -923,7 +937,7 @@ class ApiServiceTests(QuietStderrTestCase):
                 result.append(custody.acknowledge(acknowledge_deadline, stopping.is_set))
 
             peer.sendall(ready[:len(ready) // 2])
-            with patch.dict(custody.acknowledge.__globals__, select=SimpleNamespace(select=wait)):
+            with patch.dict(custody.acknowledge.__globals__, _poll_ready=wait):
                 worker = threading.Thread(target=acknowledge, daemon=True)
                 worker.start()
                 try:
@@ -999,14 +1013,16 @@ class ApiServiceTests(QuietStderrTestCase):
             result = []
             custody._stopping = stopping.is_set
 
+            poll_ready = custody.acknowledge.__globals__['_poll_ready']
+
             def wait(*args):
                 entered.set()
                 if not release.wait(2):
-                    raise TimeoutError('test did not release select')
-                return select.select(*args)
+                    raise TimeoutError('test did not release poll')
+                return poll_ready(*args)
 
             diagnostics = io.StringIO()
-            with (patch.dict(custody.acknowledge.__globals__, select=SimpleNamespace(select=wait),
+            with (patch.dict(custody.acknowledge.__globals__, _poll_ready=wait,
                              time=SimpleNamespace(monotonic=lambda: elapsed[0])),
                   redirect_stderr(diagnostics)):
                 worker = threading.Thread(target=lambda: result.append(custody.acknowledge(2, stopping.is_set)),
@@ -1926,6 +1942,67 @@ service.start()
             observed = lifecycle_paths.console_target(str(self.root))
         opens.assert_not_called()
         self.assertIsInstance(observed, lifecycle_paths.ConsoleTargetUnavailable)
+
+    def test_in_process_start_leaves_limit_and_stderr(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import resource
+
+        with low_open_file_limit() as constrained:
+            with redirect_stderr(StringIO()) as stderr, patch.object(resource, 'setrlimit') as adjust:
+                self.start()
+            adjust.assert_not_called()
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), constrained)
+            self.assertEqual(stderr.getvalue(), '')
+
+    def test_connection_wait_past_fd_setsize(self):
+        code = """
+import fcntl, os, resource, select, sys, time
+from types import SimpleNamespace
+from unittest.mock import patch
+from relay_engine import api_service, store_layout
+
+limit = resource.RLIMIT_NOFILE
+soft, hard = resource.getrlimit(limit)
+if soft < 2048:
+    resource.setrlimit(limit, (2048, hard))
+r, w = os.pipe()
+new = fcntl.fcntl(w if sys.argv[1] == 'private-write' else r, fcntl.F_DUPFD, 1025)
+try:
+    select.select([new], [], [], 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError('select control accepted descriptor above FD_SETSIZE')
+
+if sys.argv[1] == 'idle-read':
+    os.write(w, b'idle')
+    os.close(w)
+    with patch.object(store_layout, '_decode_idle_receipt', return_value='receipt') as decode:
+        assert api_service._read_idle_receipt(new, deadline=time.monotonic() + 1) == 'receipt'
+        decode.assert_called_once_with(b'idle')
+elif sys.argv[1] == 'private-write':
+    api_service._write_private_frame(new, b'private', time.monotonic() + 1)
+    assert os.read(r, 7) == b'private'
+else:
+    os.write(w, b'wake')
+    epoch = SimpleNamespace(_finished=False, attempt=None, read_fd=new)
+    real_read = os.read
+
+    def finish(fd, size):
+        assert fd == new
+        assert real_read(fd, size) == b'wake'
+        epoch._finished = True
+
+    with patch.object(os, 'read', side_effect=finish) as read:
+        api_service._ForegroundEpoch._observe(epoch)
+        read.assert_called_once_with(new, 4096)
+"""
+        for wait in ('idle-read', 'private-write', 'stop-wake'):
+            with self.subTest(wait=wait):
+                result = subprocess.run([sys.executable, '-B', '-c', code, wait],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def start(self, service=None):
         service = service or self.service
@@ -3394,6 +3471,293 @@ threading.Thread(target=deliver_signal, daemon=True).start()
                 if child.poll() is None:
                     child.kill()
                 child.wait(timeout=5)
+
+    def _stop_diagnostic_child(self, case, *, full_pipe=False, timed_write=False):
+        tools = Path(__file__).resolve().parents[2]
+        script = r'''
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+import threading
+from relay_engine import api_service as m
+
+case = sys.argv[1]
+report = runpy.run_path(str(Path(m.__file__).resolve().parents[1] / 'adt'))['_report_incomplete_stop']
+svc = m.ApiService('/unused', clock=lambda: 1, stop_report=report)
+svc.arm_foreground()
+epoch = svc._foreground
+hard_seal = epoch.seal_at_hard_cutoff
+
+def record_hard_seal(attempt):
+    os.write(1, f'hard {time.monotonic() - attempt.origin:.6f}\n'.encode())
+    hard_seal(attempt)
+
+epoch.seal_at_hard_cutoff = record_hard_seal
+
+class Custody:
+    def begin_stop(self, attempt):
+        pass
+    def retire(self, deadline):
+        return False
+
+class Gate:
+    def retire(self):
+        pass
+    def wait_released(self, deadline):
+        return False
+
+class Writer:
+    def fence_for_stop(self, attempt):
+        return True
+    def cancel_startup_join_wait(self):
+        pass
+    def settle_service_stop(self, attempt):
+        return False
+
+if case == 'custody':
+    svc._notifier_custodian = Custody()
+elif case == 'gate':
+    epoch.notifier_gate = Gate()
+elif case == 'fence':
+    epoch.join_fencer = lambda attempt: False
+elif case == 'writer':
+    svc.writer = Writer()
+elif case == 'lost':
+    epoch.try_seal_clean = lambda receipt: False
+elif case == 'control':
+    svc._stop_owned = lambda attempt: threading.Event().wait()
+elif case == 'late':
+    def late(attempt):
+        threading.Event().wait(max(0, attempt.diagnostic + 0.04 - time.monotonic()))
+        os.write(1, b'late cause\n')
+        raise OSError('too late for the diagnostic gate')
+    svc._stop_owned = late
+elif case == 'bounded':
+    def long_message(attempt):
+        raise OSError('first\r\nsecond' + 'x' * 1000)
+    svc._stop_owned = long_message
+
+mode = sys.argv[2]
+if mode in ('pipe', 'timed'):
+    class WitnessedStderr:
+        def write(self, data):
+            payload = data.encode()
+            if mode == 'timed':
+                offset = time.monotonic() - epoch.attempt.origin
+                os.write(1, f'emitting {offset!r}\n'.encode())
+            else:
+                os.write(1, b'emitting\n')
+            os.write(2, payload)
+            return len(data)
+        def flush(self):
+            pass
+    sys.stderr = WitnessedStderr()
+
+raise SystemExit(svc.stop())
+'''
+        env = dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1')
+        mode = 'pipe' if full_pipe else 'timed' if timed_write else 'capture'
+        args = [sys.executable, '-c', script, case, mode]
+        if full_pipe:
+            read_fd, write_fd = os.pipe()
+            try:
+                os.set_blocking(write_fd, False)
+                for chunk in (b'x' * 4096, b'x'):
+                    try:
+                        while True:
+                            os.write(write_fd, chunk)
+                    except BlockingIOError:
+                        pass
+                os.set_blocking(write_fd, True)
+                result = subprocess.run(args, env=env, stdout=subprocess.PIPE,
+                                        stderr=write_fd, text=True, timeout=8)
+            finally:
+                os.close(write_fd)
+                os.close(read_fd)
+        else:
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        milestones = result.stdout.splitlines()
+        self.assertEqual(len([line for line in milestones if line.startswith('hard ')]), 1, milestones)
+        elapsed = float(milestones[-1].removeprefix('hard '))
+        self.assertGreaterEqual(elapsed, 4, result.stderr)
+        self.assertLess(elapsed, 5, result.stderr)
+        return result, elapsed, milestones[:-1]
+
+    def test_hard_cutoff_stop_names_its_cause(self):
+        control, control_elapsed, control_milestones = self._stop_diagnostic_child('control')
+        self.assertEqual((control.stderr, control_milestones), ('', []))
+        for case, kind, outstanding in (
+            ('lost', 'clean-seal-lost', None),
+            ('custody', 'OSError', 'notifier custody unresolved'),
+            ('gate', 'OSError', 'notifier writer retirement incomplete'),
+            ('fence', 'OSError', 'store fence incomplete'),
+            ('writer', 'OSError', 'store retirement incomplete'),
+        ):
+            with self.subTest(case=case):
+                run, elapsed, milestones = self._stop_diagnostic_child(case, timed_write=True)
+                self.assertEqual(run.returncode, control.returncode, run.stderr)
+                self.assertAlmostEqual(elapsed, control_elapsed, delta=0.25, msg=run.stderr)
+                self.assertEqual(len(milestones), 1, (milestones, run.stderr))
+                label, write_offset = milestones[0].split()
+                self.assertEqual(label, 'emitting', milestones)
+                self.assertGreaterEqual(float(write_offset), 0, run.stderr)
+                self.assertLess(float(write_offset), 3.5, f'stderr write began after diagnostic cutoff: {run.stderr!r}')
+                self.assertTrue(run.stderr.endswith('\n'), f'incomplete diagnostic line: {run.stderr!r}')
+                lines = run.stderr.splitlines()
+                self.assertEqual(len(lines), 1, run.stderr)
+                self.assertIn(f' cause={kind} ', lines[0])
+                if outstanding is not None:
+                    self.assertIn(f' outstanding={outstanding}', lines[0])
+                offset = float(lines[0].split(' offset=', 1)[1].split(' ', 1)[0])
+                self.assertGreaterEqual(offset, 0)
+                self.assertLess(offset, 3.5)
+
+    def test_stop_line_not_attempted_after_diagnostic_cutoff(self):
+        run, _, milestones = self._stop_diagnostic_child('late')
+        self.assertEqual(milestones, ['late cause'])
+        self.assertEqual(run.stderr, '')
+
+    def test_stop_line_cannot_move_the_cutoff(self):
+        _, _, milestones = self._stop_diagnostic_child('custody', full_pipe=True)
+        self.assertEqual(milestones, ['emitting'])
+
+    def test_stop_line_is_bounded(self):
+        run, _, _ = self._stop_diagnostic_child('bounded')
+        lines = run.stderr.splitlines()
+        self.assertEqual(len(lines), 1, run.stderr)
+        self.assertEqual(lines[0].split(' outstanding=', 1)[1], 'first second' + 'x' * 188)
+
+    def _check_stop_after_gate_eof(self, case):
+        self.check_watchdog_child("""
+import runpy
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from relay_engine import api_service
+case = sys.argv[1]
+svc = service()
+svc.arm_foreground()
+gate_read, gate_write = os.pipe()
+gate = m._NotifierGate(gate_write)
+assert svc._foreground.install_notifier_gate(gate)
+closed, observed = threading.Event(), threading.Event()
+park_seconds = 0.3
+close = os.close
+
+def close_then_park(fd):
+    close(fd)
+    if fd == gate_write:
+        closed.set()
+        assert observed.wait(5)
+        time.sleep(park_seconds)
+
+os.close = close_then_park
+owner = threading.Thread(target=gate.retire, daemon=True)
+owner.start()
+assert closed.wait(2)
+assert os.read(gate_read, 1) == b'' and not gate.released
+close(gate_read)
+
+# Release the owner only after the success decision has actually entered
+# the settled-outcome path, not merely after the stop thread starts.
+if (wait_released := getattr(gate, 'wait_released', None)) is not None:
+    def witness(deadline):
+        if not observed.is_set():
+            assert not gate.released
+            if case == 'custody':
+                assert child.returncode == 0 and custody._ticket is None
+            started = time.monotonic()
+            observed.set()
+            result = wait_released(deadline)
+            if result:
+                assert gate.released, 'wait returned true before release publication'
+                assert time.monotonic() - started >= park_seconds
+            return result
+        return wait_released(deadline)
+    gate.wait_released = witness
+
+svc._stop_report = lambda *fields: print(fields[-1], file=sys.stderr, flush=True)
+if case == 'custody':
+    adt = runpy.run_path(str(Path(api_service.__file__).resolve().parents[1] / 'adt'))
+    parent, peer = socket.socketpair()
+    with peer:
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        custody = adt['_NotifierCustodian'].__new__(adt['_NotifierCustodian'])
+        custody._gate = gate
+        custody._ticket = None
+        custody._epoch = 'gate-stop-witness'
+        custody._channel = adt['_Control'](parent)
+        custody._process = child
+        svc._notifier_custodian = custody
+        try:
+            assert svc.stop() == 0 and child.returncode == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+else:
+    assert svc.stop() == 0
+owner.join(2)
+assert not owner.is_alive() and observed.is_set() and gate.released
+""", case=case)
+
+    def test_gate_stop_waits_for_published_release(self):
+        self._check_stop_after_gate_eof('service')
+
+    def test_custody_waits_for_published_release(self):
+        self._check_stop_after_gate_eof('custody')
+
+    def test_gate_reentrant_handler_does_not_block(self):
+        self.check_watchdog_child("""
+svc = service()
+svc.arm_foreground()
+reader, writer = os.pipe()
+gate = m._NotifierGate(writer)
+assert svc._foreground.install_notifier_gate(gate)
+close = os.close
+closes = []
+def interrupt_close(fd):
+    if fd == writer:
+        closes.append(fd)
+        signal.raise_signal(signal.SIGTERM)
+        assert not gate.released
+    close(fd)
+os.close = interrupt_close
+gate.retire()
+assert gate.released and closes == [writer]
+assert os.read(reader, 1) == b''
+assert svc.stop() == 0 and closes == [writer]
+close(reader)
+""")
+
+    def test_gate_close_failure_leaves_failed(self):
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        try:
+            with patch.object(os, 'close', side_effect=OSError('fixture close failed')) as close:
+                gate.retire()
+                gate.retire()
+                close.assert_called_once_with(writer)
+                self.assertFalse(gate.released)
+                self.assertFalse(gate.wait_released(time.monotonic() + 2))
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    def test_release_after_work_cutoff_is_not_clean(self):
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        try:
+            with patch.object(self.m.time, 'monotonic', return_value=3.5):
+                gate.retire()
+                self.assertTrue(gate.released)
+                self.assertFalse(gate.wait_released(self.m._StopAttempt(0).work))
+        finally:
+            os.close(reader)
 
     def test_repeated_gate_retirement_does_not_close_reused_fd(self):
         reader, writer = os.pipe()

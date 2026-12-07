@@ -9,12 +9,12 @@ import tempfile
 import unittest
 from unittest import mock
 
-from relay_engine import approval_seal, approvals, claims, errors, schema, submit
+from relay_engine import approval_seal, approvals, claims, errors, merges, restore_cancel, schema, slips, strings, submit
 from relay_engine.tests import records_support
 from relay_engine.tests.test_claims import REVIEWER, SECOND
 from relay_engine.tests.test_records_slips import attach_renderer
 from relay_engine.tests.test_slips import SlipStore
-from relay_engine.tests.test_submit import ORCH, OTHER, PLANNER, PROJECT, draft
+from relay_engine.tests.test_submit import IMPL, ORCH, OTHER, PLANNER, PROJECT, draft
 
 
 class TestMergeSchema(unittest.TestCase):
@@ -141,15 +141,16 @@ class TestMergeClaims(SlipStore):
         self.assertEqual(self.act(branch=self.head_branch).outcome, 'allow')
         self.bundle_id = self.relay(grant.relay_id)['bundle_id']
 
-    def merge_claim(self, *, sender=PLANNER, repo=None, head=None, branch=None,
+    def merge_claim(self, *, sender=PLANNER, repo=None, head=None, branch=None, pr=None, target=None,
                     sender_check=_read_fixture_session, now_ms=None, restore_authorizer=None):
         from relay_engine import merges
         ctx = replace(self.ctx(sender), sender_check=sender_check)
         return merges.merge_claim(self.conn, ctx,
-                                  self.repository if repo is None else repo, self.pr,
+                                  self.repository if repo is None else repo, self.pr if pr is None else pr,
                                   self.head if head is None else head,
                                   self.head_branch if branch is None else branch,
-                                  self.target_branch, self.clock if now_ms is None else now_ms,
+                                  self.target_branch if target is None else target,
+                                  self.clock if now_ms is None else now_ms,
                                   restore_authorizer=restore_authorizer)
 
     def assert_refused(self, code, **kwargs):
@@ -290,6 +291,31 @@ class TestMergeClaims(SlipStore):
             self.conn.execute('SELECT * FROM findings')
         self.assertEqual(self.relay(claim_id)['sender_special'], 'system')
 
+        def assert_authorizer():
+            with self.assertRaises(sqlite3.DatabaseError) as rejected:
+                self.conn.execute('SELECT count(*) FROM findings').close()
+            self.assertEqual(rejected.exception.sqlite_errorcode, sqlite3.SQLITE_AUTH)
+
+        with self.subTest(path='same-head'):
+            self.assertEqual(self.merge_claim(restore_authorizer=authorizer), claim_id)
+            assert_authorizer()
+
+        self.restore()
+        self.conn.set_authorizer(authorizer)
+        record = approvals.record
+
+        def observe_close(conn, project, kind, payload, **kwargs):
+            if kind == 'merge-claim-closed':
+                self.assertEqual(payload['reason'], 'withdrawn')
+                assert_authorizer()
+            return record(conn, project, kind, payload, **kwargs)
+
+        with self.subTest(path='cut-successor'), \
+                mock.patch.object(approvals, 'record', side_effect=observe_close) as records:
+            self.assertNotEqual(self.merge_claim(restore_authorizer=authorizer), claim_id)
+            self.assertIn('merge-claim-closed', [call.args[2] for call in records.call_args_list])
+            assert_authorizer()
+
     def test_merge_claim_refuses_missing_session_check(self):
         before = self.conn.total_changes
         with self.assertRaises(errors.EngineError):
@@ -405,6 +431,152 @@ class TestMergeClaims(SlipStore):
         self.assertEqual(event.payload['claim_id'], claim_id)
         self.assertEqual(event.payload['reason'], 'pr-closed')
 
+    def request_merge(self, claim, seat=ORCH):
+        return merges.merge_request(self.conn, seat.seat_id, claim, self.clock)
+
+    def pending(self):
+        return merges.operator_pending(self.conn, PROJECT)
+
+    def request_count(self, claim):
+        return self.conn.execute(
+            'SELECT count(*) FROM merge_requests WHERE claim_id = ?', (claim,)).fetchone()[0]
+
+    def live_merge_slips(self):
+        return tuple(row.slip_id for row in slips.standing(self.conn, ORCH.seat_id, self.clock).slips
+                     if row.kind == 'merge')
+
+    def assert_operator_pending(self, answer):
+        self.assertEqual((answer.outcome, answer.code, answer.unblocker, answer.slip_id),
+                         ('held', 'authority.operator-pending', 'operator', None))
+
+    def restore(self):
+        restore_cancel.cancel_all(self.conn, PROJECT, 'task5-restore', self.clock)
+
+    def release_restore(self):
+        restore_cancel.release(self.conn, PROJECT, 'operator', self.clock, surface='page')
+
+    def test_orchestrator_request_issues_for_v3(self):
+        claim = self.merge_claim()
+        answer = self.request_merge(claim)
+        event, = self.events('merge-requested')
+        self.assertEqual(approvals.event_subject(event.kind, event.payload), claim)
+        sid, = self.live_merge_slips()
+        self.assertEqual(self.conn.execute(
+            'SELECT issued_in, seat_id, issuer_seat_id FROM slips WHERE id = ?', (sid,)).fetchone(),
+            (claim, ORCH.seat_id, ORCH.seat_id))
+        self.assertEqual(self.conn.execute(
+            'SELECT source, waive, slip_id FROM merge_intents WHERE claim_id = ?', (claim,)).fetchone(),
+            ('orchestrator', 0, sid))
+        effect = slips.Effect('pr-merge', self.repository, pr=self.pr, head=self.head)
+        self.assertEqual(answer, slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None))
+        before = self.conn.total_changes
+        self.assertEqual(self.request_merge(claim), answer)
+        self.assertEqual(self.conn.total_changes, before)
+        release = self.merge_claim(pr=self.pr + 1, target='main')
+        self.assert_operator_pending(self.request_merge(release))
+        self.assertEqual(self.request_count(release), 1)
+        self.assertEqual(self.live_merge_slips(), (sid,))
+
+    def test_merge_request_only_orchestrator(self):
+        claim = self.merge_claim()
+        before = self.conn.total_changes
+        for seat in (PLANNER, IMPL):
+            with self.subTest(seat=seat):
+                answer = self.request_merge(claim, seat)
+                self.assertEqual((answer.outcome, answer.code), ('deny', 'authority.not-issuer'))
+                self.assertEqual(answer.reason, strings.render('authority-not-issuer'))
+                self.assertEqual(self.conn.total_changes, before)
+
+    def test_merge_request_closed_without_request(self):
+        claim = self.merge_claim()
+        merges.pr_closed(self.conn, ORCH.seat_id, claim, self.clock)
+        before = self.conn.total_changes
+        answer = self.request_merge(claim)
+        self.assertEqual((answer.outcome, answer.code), ('deny', 'authority.slip-missing'))
+        self.assertEqual(answer.reason, strings.render('authority-state', state='closed'))
+        self.assertEqual(self.conn.total_changes, before)
+
+    def test_merge_request_during_restore_hold(self):
+        cut = self.merge_claim()
+        self.restore()
+        held = self.merge_claim(pr=self.pr + 1)
+        self.assert_operator_pending(self.request_merge(held))
+        self.assertEqual([row.claim_id for row in self.pending()], [held])
+        self.assertIsNone(self.conn.execute(
+            'SELECT id FROM slips WHERE issued_in = ?', (held,)).fetchone())
+        self.release_restore()
+        new = self.merge_claim(pr=self.pr + 2)
+        self.request_merge(new)
+        sid, = self.live_merge_slips()
+        self.assert_operator_pending(self.request_merge(cut))
+        self.assertEqual(self.request_count(cut), 1)
+        self.assertEqual(self.live_merge_slips(), (sid,))
+        self.assertEqual({row.claim_id for row in self.pending()}, {held, cut})
+
+    def test_operator_pending_lists_and_clears(self):
+        old = self.merge_claim(target='refs/heads/main')
+        answer = self.request_merge(old)
+        self.assert_operator_pending(answer)
+        before = self.conn.total_changes
+        self.assertEqual(self.request_merge(old), answer)
+        self.assertEqual(self.conn.total_changes, before)
+        self.assertEqual(self.pending(), [
+            merges.OperatorPendingItem(old, self.repository, self.pr, self.head,
+                                       'refs/heads/main', self.clock)])
+        moved = self.merge_claim(head='b' * 40, target='main')
+        self.assertEqual(self.pending(), [])
+        self.assert_operator_pending(self.request_merge(moved))
+        self.assertEqual([item.claim_id for item in self.pending()], [moved])
+        merges.pr_closed(self.conn, ORCH.seat_id, moved, self.clock)
+        self.assertEqual(self.pending(), [])
+
+    def test_merge_slip_not_superseded(self):
+        first = self.merge_claim()
+        self.request_merge(first)
+        first_id, = self.live_merge_slips()
+        old_impl, = self.conn.execute(
+            "SELECT id FROM slips WHERE kind = 'implement' AND state = 'live'").fetchone()
+        _, _, grant = self.build(bundle='merge-work')
+        new_impl = self.issued(grant)
+        self.assertNotEqual(new_impl, old_impl)
+        self.assertEqual(self.conn.execute(
+            "SELECT bundle_id, repository_id, state FROM slips WHERE id = ?", (new_impl,)).fetchone(),
+            (self.bundle_id, self.repository, 'live'))
+        # Only an implementer can receive an implement slip, but the merge holder is the orchestrator.
+        self.assertEqual(self.live_merge_slips(), (first_id,))
+        second = self.merge_claim(pr=self.pr + 1)
+        self.request_merge(second)
+        self.assertEqual(len(self.live_merge_slips()), 2)
+        self.assertIn(first_id, self.live_merge_slips())
+
+    def test_cut_claim_succeeded_at_same_head(self):
+        during = self.merge_claim()
+        released = self.merge_claim(pr=self.pr + 1, target='main')
+        self.restore()
+        self.assert_operator_pending(self.request_merge(during))
+        for old, pr, release in ((during, self.pr, False), (released, self.pr + 1, True)):
+            with self.subTest(after_release=release):
+                if release:
+                    self.release_restore()
+                target = 'main' if release else 'v3'
+                new = self.merge_claim(pr=pr, target=target)
+                self.assertNotEqual(new, old)
+                self.assertEqual(self.conn.execute(
+                    'SELECT state, close_reason FROM merge_claims WHERE id = ?', (old,)).fetchone(),
+                    ('closed', 'withdrawn'))
+                events = [event for event in self.events('merge-claim-closed')
+                          if event.payload['claim_id'] == old]
+                self.assertEqual([event.payload['reason'] for event in events], ['withdrawn'])
+                self.assertEqual(self.conn.execute(
+                    'SELECT count(*) FROM verification_requests WHERE kind = ? AND claim_relay_id = ?',
+                    ('merge', new)).fetchone()[0], 1)
+                before = self.conn.total_changes
+                self.assertEqual(self.merge_claim(pr=pr), new)
+                self.assertEqual(self.conn.total_changes, before)
+                self.assertTrue({old, new}.isdisjoint(row.claim_id for row in self.pending()))
+                self.assert_operator_pending(self.request_merge(new))
+                self.assertIn(new, [row.claim_id for row in self.pending()])
+
     def events(self, kind):
         chain = approval_seal.current_chain(PROJECT)
         return [event for event in approvals.events_after(self.conn, PROJECT, chain, -1)
@@ -458,9 +630,30 @@ class TestMergeClaims(SlipStore):
     def test_head_moved_close_commit_fault_voids_promptly(self):
         self.assert_close_fault_voids_promptly(lambda _claim: self.merge_claim(head='b' * 40))
 
+    def assert_merge_slip_ended(self, slip, reason):
+        self.assertEqual(self.conn.execute(
+            'SELECT state, end_reason, revision FROM slips WHERE id = ?', (slip,)).fetchone(),
+            ('ended', reason, 2))
+        self.assertEqual(self.conn.execute(
+            'SELECT event FROM slip_events WHERE slip_id = ? ORDER BY revision', (slip,)).fetchall(),
+            [('issue',), ('end',)])
+
+    def test_close_ends_live_slip(self):
+        claim = self.merge_claim()
+        self.request_merge(claim)
+        slip, = self.live_merge_slips()
+        moved = self.merge_claim(head='b' * 40)
+        self.assert_merge_slip_ended(slip, 'head-moved')
+        self.request_merge(moved)
+        moved_slip, = self.live_merge_slips()
+        merges.pr_closed(self.conn, ORCH.seat_id, moved, self.clock)
+        self.assert_merge_slip_ended(moved_slip, 'pr-closed')
+
     def test_stopped_close_rolls_forward(self):
         from relay_engine import merges
         claim_id = self.merge_claim()
+        self.request_merge(claim_id)
+        slip, = self.live_merge_slips()
         write = approvals._write_event
         reserved = []
 
@@ -494,6 +687,7 @@ class TestMergeClaims(SlipStore):
         self.assertEqual(self.conn.execute(
             'SELECT state, close_reason FROM merge_claims WHERE id = ?', (claim_id,)).fetchone(),
             ('closed', 'pr-closed'))
+        self.assert_merge_slip_ended(slip, 'pr-closed')
 
     def test_stopped_close_with_no_claim_row_asks(self):
         missing = '00000000-0000-4000-8000-000000000001'

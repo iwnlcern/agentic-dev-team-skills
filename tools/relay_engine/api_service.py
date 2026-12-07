@@ -2,6 +2,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
+import errno
 import hashlib
 import io
 import json
@@ -89,16 +90,38 @@ class _NotifierGate:
     def __init__(self, writer_fd):
         self._writer_fd = writer_fd
         self._closing = {}
-        self.released = False
+        self._outcome = None
+
+    @property
+    def released(self):
+        return self._outcome is True
 
     def retire(self):
+        # A Python signal handler can interrupt the close owner on its own
+        # thread. A second caller must never wait here, even to publish a wake.
         owner = object()
-        if self._closing.setdefault('owner', owner) is owner:
-            try:
-                os.close(self._writer_fd)
-            except OSError:
-                return
-            self.released = True
+        if self._closing.setdefault('owner', owner) is not owner:
+            return
+        try:
+            os.close(self._writer_fd)
+        except OSError:
+            self._outcome = False
+        else:
+            self._outcome = True
+
+    def wait_released(self, deadline):
+        # Only ordinary retirement callers wait. Polling keeps the publisher
+        # free of locks and avoids adding a descriptor to the signal path.
+        while True:
+            outcome = self._outcome
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if outcome is not None:
+                return outcome
+            if not self._closing:
+                return False
+            time.sleep(min(0.001, remaining))
 
 
 class _ForegroundRegistry:
@@ -355,8 +378,7 @@ class _ForegroundEpoch:
             if attempt is not None and not self._stopped.is_set():
                 self._stopped.set()
             remaining = None if attempt is None else max(0, attempt.hard - time.monotonic())
-            readable, _, _ = select.select([self.read_fd], [], [], remaining)
-            if readable:
+            if _poll_ready(self.read_fd, select.POLLIN, remaining):
                 os.read(self.read_fd, 4096)
             if not self._finished and attempt is not None and time.monotonic() >= attempt.hard:
                 self.seal_at_hard_cutoff(attempt)
@@ -418,6 +440,19 @@ class _DiscoveryConnection:
         self._socket.close()
 
 
+def _poll_ready(fd, event, timeout):
+    poller = select.poll()
+    poller.register(fd, event)
+    ready = poller.poll(None if timeout is None else timeout * 1000)
+    for _fd, flags in ready:
+        if flags & select.POLLNVAL:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        # Let the I/O operation handle EOF or the descriptor's own error.
+        if flags & (event | select.POLLHUP | select.POLLERR):
+            return True
+    return False
+
+
 def _read_idle_receipt(fd, *, deadline, stopping=lambda: False):
     with os.fdopen(fd, 'rb', buffering=0) as pipe:
         if not stat.S_ISFIFO(os.fstat(pipe.fileno()).st_mode):
@@ -428,7 +463,7 @@ def _read_idle_receipt(fd, *, deadline, stopping=lambda: False):
             remaining = deadline - time.monotonic()
             if remaining <= 0 or stopping():
                 raise store_layout.LayoutFault('idle-receipt-expired')
-            if not select.select([fd], [], [], min(remaining, 0.05))[0]:
+            if not _poll_ready(fd, select.POLLIN, min(remaining, 0.05)):
                 continue
             part = os.read(fd, store_layout._IDLE_RECEIPT_LIMIT + 1 - len(data))
             if not part:
@@ -446,7 +481,7 @@ def _write_private_frame(fd, frame, deadline):
         pending = memoryview(frame)
         while pending:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [fd], [], max(0, remaining))[1]:
+            if remaining <= 0 or not _poll_ready(fd, select.POLLOUT, remaining):
                 raise store_layout.LayoutFault('private-output-expired')
             pending = pending[os.write(fd, pending):]
 
@@ -525,7 +560,7 @@ class ApiService:
                  notifier_mode=None, startup_socket=None,
                  writer_hooks: WriterHooks | None = None,
                  project_join: Callable[[JoinPort, str], None] | None = None,
-                 stop_report: Callable[[str | None, float, tuple[int, int] | None, str], None] | None = None):
+                 stop_report: Callable[[str | None, float, tuple[int, int] | None, str, float, str], None] | None = None):
         self._requested_store_root = Path(store_root)
         self.store_root = str(self._requested_store_root.resolve())
         self.clock = clock
@@ -1309,7 +1344,7 @@ class ApiService:
                 try:
                     receipt = self._stop_owned(attempt)
                 except Exception as error:
-                    report = error
+                    report = time.monotonic(), error
                     if writer is None:
                         writer = self.writer
                     if (not self._start_refused_after_writer and writer is not None
@@ -1332,9 +1367,16 @@ class ApiService:
                         if epoch._process_owner and exit_status:
                             raise SystemExit(exit_status)
                         return exit_status
+                    report = time.monotonic(), None
         if report is not None and self._stop_report is not None and time.monotonic() < attempt.diagnostic:
             try:
-                self._stop_report(self._instance_id, attempt.origin, epoch.holder, str(report))
+                observed, error = report
+                cause = type(error).__name__ if error is not None else 'clean-seal-lost'
+                outstanding = str(error) if error is not None else cause
+                # Preparing the diagnostic might consume its remaining budget.
+                if time.monotonic() < attempt.diagnostic:
+                    self._stop_report(self._instance_id, attempt.origin, epoch.holder,
+                                      cause, observed - attempt.origin, outstanding)
             except Exception:
                 pass
         # The original hard observer consumes an incomplete disposition.
@@ -1417,6 +1459,9 @@ class ApiService:
             self._notifier_custodian = None
         if attempt is not None:
             epoch = self._foreground
+            gate = epoch.notifier_gate
+            if gate is not None and not gate.wait_released(deadline):
+                raise OSError('notifier writer retirement incomplete')
             if not epoch.join_fencer(attempt):
                 raise OSError('store fence incomplete')
             if self.writer is not None:
@@ -1437,9 +1482,6 @@ class ApiService:
         elif self.writer is not None:
             if not self.writer.settle_private_io(None):
                 raise OSError('store retirement incomplete')
-        if (attempt is not None and self._foreground.notifier_gate is not None
-                and not self._foreground.notifier_gate.released):
-            raise OSError('notifier writer retirement incomplete')
         if deadline is not None and time.monotonic() >= deadline:
             raise OSError('retirement deadline reached')
         self.writer = None

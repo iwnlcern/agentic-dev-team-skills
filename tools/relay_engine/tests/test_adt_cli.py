@@ -373,8 +373,13 @@ class AdtTests(unittest.TestCase):
         launcher = ast.parse((tools / 'adt').read_text())
         calls = [n for n in ast.walk(launcher) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'main']
         self.assertEqual(len(calls), 1)
-        self.assertEqual({keyword.arg for keyword in calls[0].keywords},
-                         {'groups', 'queue_notifier', 'resolver', 'stop_report'})
+        keywords = {keyword.arg: keyword.value for keyword in calls[0].keywords}
+        self.assertEqual(set(keywords),
+                         {'groups', 'queue_notifier', 'resolver', 'stop_report',
+                          'installed_serve_process'})
+        mode = keywords['installed_serve_process']
+        self.assertIsInstance(mode, ast.Constant)
+        self.assertIs(mode.value, True)
 
     def test_seam_registers_a_group(self):
         def build(commands):
@@ -709,9 +714,228 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
                     refusal = f'adt engine serve: the store at {root} cannot be opened ({cause})\n'
                     diagnostic = (r'adt engine serve: provisional stop instance=[0-9a-f]{32} '
                                   r'origin=\d+\.\d{6} holder=\(\d+, \d+\) '
+                                  r'cause=OSError offset=[0-3]\.\d{6} '
                                   r'outstanding=Store admission unresolved; original arm remains fenced\n')
                     self.assertRegex(err, r'\A' + re.escape(refusal) + diagnostic + r'\Z')
                     self.assertEqual(api_writer.read_stop_records(root), ())
+
+    def _run_open_file_limit_child(self, mode):
+        tools = Path(__file__).resolve().parents[2]
+        code = """
+import resource, runpy, sys
+mode = sys.argv.pop(1)
+limit = resource.RLIMIT_NOFILE
+_, hard = resource.getrlimit(limit)
+resource.setrlimit(limit, (256, hard))
+if mode != 'raise':
+    real_setrlimit = resource.setrlimit
+
+    def setrlimit(which, limits):
+        if which != limit:
+            return real_setrlimit(which, limits)
+        if mode == 'failure':
+            raise OSError('injected open-file raise failure')
+        # Deliberately report success without raising the live limit.
+        return None
+
+    resource.setrlimit = setrlimit
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        with fixture.private_idle(self.admitted) as (idle_fd, environment):
+            proc = subprocess.Popen([sys.executable, '-c', code, mode, str(tools / 'adt'),
+                                     'engine', 'serve', '--store-root', str(self.root)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, env=environment,
+                                    pass_fds=(idle_fd,))
+        try:
+            self.assertTrue(select.select([proc.stdout], [], [], CHILD_START_S)[0], 'no ready line')
+            ready = proc.stdout.readline().strip()
+            if not ready:
+                self.fail(proc.communicate(timeout=5)[1])
+            self.assertTrue(Path(ready).is_file(), ready)
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=10)
+        self.assertEqual((proc.returncode, stdout), (75, ''), stderr)
+        return [line for line in stderr.splitlines() if line.startswith('adt engine serve: open-file ')]
+
+    def test_service_raises_open_file_limit(self):
+        lines = self._run_open_file_limit_child('raise')
+        self.assertEqual(len(lines), 1, lines)
+        expected_prefix = 'adt engine serve: open-file soft limit '
+        self.assertTrue(lines[0].startswith(expected_prefix), lines)
+        raised = int(lines[0][len(expected_prefix):])
+        if sys.platform == 'linux':
+            import resource
+
+            self.assertEqual(raised, resource.getrlimit(resource.RLIMIT_NOFILE)[1])
+        else:
+            self.assertGreater(raised, 256)
+
+    def test_open_file_limit_no_raise_control(self):
+        self.assertEqual(self._run_open_file_limit_child('no-raise'),
+                         ['adt engine serve: open-file soft limit 256'])
+
+    def test_raise_failure_keeps_limit(self):
+        self.assertCountEqual(self._run_open_file_limit_child('failure'), [
+            'adt engine serve: open-file soft limit 256',
+            'adt engine serve: open-file limit raise failed',
+        ])
+
+    def test_darwin_open_file_limit_is_capped_and_never_lowered(self):
+        import resource
+        from relay_engine import adt_cli
+
+        limit = resource.RLIMIT_NOFILE
+        for soft, hard, ceiling, target in (
+            (256, resource.RLIM_INFINITY, 10240, 10240),
+            (256, 4096, 10240, 4096),
+            (256, 20000, 10240, 10240),
+            (12000, 20000, 10240, 12000),
+        ):
+            with (self.subTest(soft=soft, hard=hard, ceiling=ceiling),
+                  patch.object(sys, 'platform', 'darwin'),
+                  patch.object(adt_cli, '_darwin_open_file_ceiling', return_value=ceiling),
+                  patch.object(resource, 'getrlimit', side_effect=[(soft, hard), (target, hard)]),
+                  patch.object(resource, 'setrlimit') as adjust):
+                self.assertEqual(adt_cli._raise_serve_open_file_limit(), (target, False))
+                if target > soft:
+                    adjust.assert_called_once_with(limit, (target, hard))
+                else:
+                    adjust.assert_not_called()
+
+    def test_installed_serve_refusal_has_no_open_file_line(self):
+        tool = Path(__file__).resolve().parents[2] / 'adt'
+        absent = self.base / 'absent-for-installed-serve'
+        child = subprocess.run([sys.executable, str(tool), 'engine', 'serve',
+                                '--store-root', str(absent)],
+                               capture_output=True, text=True, timeout=CHILD_START_S)
+        self.assertEqual(
+            (child.returncode, child.stdout, child.stderr),
+            (1, '', f'adt engine serve: no store at {absent}: there is no folder there\n'),
+        )
+
+    def test_in_process_cli_start_leaves_limit_and_stderr(self):
+        import resource
+        from relay_engine import api_service
+
+        with fixture.low_open_file_limit() as constrained:
+            with fixture.private_idle(self.admitted) as (fd, environment):
+                environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
+                with patch.dict(os.environ, environment), patch.object(
+                    api_service.ApiService, 'serve_forever'
+                ) as served, patch.object(resource, 'setrlimit') as adjust:
+                    status, out, err = self.run_command(['engine', 'serve', '--store-root', str(self.root)])
+            served.assert_called_once()
+            adjust.assert_not_called()
+            self.assertEqual(status, 0, err)
+            self.assertTrue(Path(out.strip()).is_absolute(), out)
+            self.assertNotIn('open-file', err)
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), constrained)
+
+    def test_notifier_ack_wait_past_fd_setsize(self):
+        tools = Path(__file__).resolve().parents[2]
+        code = """
+import fcntl, json, resource, runpy, select, socket, sys, time
+from types import SimpleNamespace
+
+limit = resource.RLIMIT_NOFILE
+soft, hard = resource.getrlimit(limit)
+if soft < 2048:
+    resource.setrlimit(limit, (2048, hard))
+custody_type = runpy.run_path(sys.argv[1])['_NotifierCustodian']
+left, right = socket.socketpair()
+with left, right, socket.socket(fileno=fcntl.fcntl(left, fcntl.F_DUPFD, 1025)) as high:
+    try:
+        select.select([high], [], [], 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('select control accepted high socket')
+    custody = object.__new__(custody_type)
+    custody._epoch = 'fixture'
+    custody._read_identity = [11, 22]
+    custody._channel = SimpleNamespace(socket=high)
+    custody._disabled = True
+    payload = {'epoch': 'fixture', 'kind': 'ready', 'gate': [11, 22]}
+    right.sendall(json.dumps(payload).encode() + bytes([10]))
+    assert custody.acknowledge(time.monotonic() + 1, lambda: False)
+    assert not custody._disabled
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', code, str(tools / 'adt')],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_custodian_watches_a_high_gate(self):
+        tools = Path(__file__).resolve().parents[2]
+        child = """
+import runpy, select, sys
+
+m = runpy.run_path(sys.argv[1])
+gate, channel = map(int, sys.argv[2:])
+try:
+    select.select([gate], [], [], 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError('select control accepted inherited high gate')
+g = m['_custody_loop'].__globals__
+g['_notifier_path'] = lambda *args: '/unused-fixture-path'
+g['_launch_notification'] = (
+    lambda fd, cancelled, *_: 'refused' if fd == gate and cancelled.wait(1) else 'unknown'
+)
+raise SystemExit(m['_custodian'](gate, channel, 'fixture', None))
+"""
+        parent = """
+import fcntl, os, resource, runpy, socket, subprocess, sys
+
+tool, child_code = sys.argv[1:]
+m = runpy.run_path(tool)
+limit = resource.RLIMIT_NOFILE
+soft, hard = resource.getrlimit(limit)
+if soft < 2048:
+    resource.setrlimit(limit, (2048, hard))
+r, w = os.pipe()
+os.set_blocking(r, False)
+high = fcntl.fcntl(r, fcntl.F_DUPFD, 1025)
+os.close(r)
+left, right = socket.socketpair()
+with left, right:
+    left.settimeout(5)
+    with subprocess.Popen([sys.executable, '-B', '-c', child_code, tool, str(high),
+                           str(right.fileno())], pass_fds=(high, right.fileno()),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            right.close()
+            os.close(high)
+            control = m['_Control'](left)
+            ready = control.receive()
+            assert ready['epoch'] == 'fixture' and ready['kind'] == 'ready', ready
+            ticket = [1, 'fixture-ticket', 0]
+            control.send({'kind': 'offer', 'epoch': 'fixture', 'ticket': ticket,
+                          'argv': [m['_builtin_notifier']()]})
+            os.close(w)
+            reply = control.receive()
+            if reply and reply.get('outcome') == 'refused':
+                control.send({'kind': 'settled', 'epoch': 'fixture', 'ticket': ticket})
+            left.shutdown(socket.SHUT_WR)
+            out, err = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=5)
+assert (reply, proc.returncode) == (
+    {'epoch': 'fixture', 'ticket': ticket, 'outcome': 'refused'}, 0
+), (reply, proc.returncode, out, err)
+assert err == '', err
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', parent, str(tools / 'adt'), child],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_serve_command_prints_ready_path(self):
         tools = Path(__file__).resolve().parents[2]
@@ -731,7 +955,8 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
         proc.send_signal(signal.SIGTERM)
         out, err = proc.communicate(timeout=10)
         self.assertEqual((proc.returncode, out), (75, ''), err)
-        self.assertRegex(err, r'\Aadt engine: run [0-9a-f]{32} stopped, exit 75, '
+        self.assertRegex(err, r'\Aadt engine serve: open-file soft limit -?\d+\n'
+                              r'adt engine: run [0-9a-f]{32} stopped, exit 75, '
                               r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 

@@ -187,6 +187,7 @@ def _declaration(kind, declared_kinds):
 _SUBJECT_FIELDS = {
     'claim-recorded': 'claim_relay_id',
     'merge-claim-closed': 'claim_id',
+    'merge-requested': 'claim_id',
     'verification-approved': 'claim_relay_id',
     'verification-objected': 'claim_relay_id',
     'verification-interrupted': 'claim_relay_id',
@@ -484,6 +485,23 @@ def _settlement_shape(entries, numbers):
     return kinds if classes in ({'removing'}, {'granting'}) else None
 
 
+def _close_merge_claim_rows(conn, project, claim, reason, closed_at, actor):
+    """Apply the same close transition in a writer turn and in settlement."""
+    _execute(conn, "UPDATE merge_claims SET state='closed', close_reason=?, closed_at=?"
+                   ' WHERE project_id=? AND id=?', (reason, closed_at, project, claim))
+    if reason not in ('head-moved', 'pr-closed'):
+        return
+    row = _fetchone(conn, "SELECT id, revision FROM slips WHERE issued_in=? AND project_id=?"
+                          " AND kind='merge' AND state='live'", (claim, project))
+    if row is None:
+        return
+    sid, revision = row
+    _execute(conn, "UPDATE slips SET state='ended', end_reason=?, ended_at=?, revision=? WHERE id=?",
+             (reason, closed_at, revision + 1, sid))
+    _execute(conn, "INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)"
+                   " VALUES (?, ?, 'end', ?, ?, NULL, ?)", (sid, revision + 1, closed_at, actor, reason))
+
+
 def _settlement_effect(conn, project_id, chain_id, entry):
     """Validate the named state and prepare a write without changing the ledger."""
     payload = entry.payload
@@ -517,13 +535,19 @@ def _settlement_effect(conn, project_id, chain_id, entry):
                 or reason not in ('head-moved', 'merged', 'pr-closed', 'withdrawn')
                 or type(closed_at) is not int or not 0 <= closed_at < 2**63):
             return None
-        if not _fetchone(conn, 'SELECT 1 FROM merge_claims WHERE project_id=? AND id=?',
-                         (project_id, claim)):
+        row = _fetchone(conn, 'SELECT claimer_seat_id FROM merge_claims WHERE project_id=? AND id=?',
+                        (project_id, claim))
+        if row is None:
+            return None
+        actor = payload.get('by_principal', row[0])
+        if not isinstance(actor, str) or not _fetchone(
+            conn, 'SELECT 1 FROM seats s JOIN team_instances t ON t.id=s.team_instance_id'
+                  ' WHERE s.id=? AND t.project_id=?', (actor, project_id),
+        ):
             return None
 
         def apply(_at):
-            _execute(conn, "UPDATE merge_claims SET state='closed', close_reason=?, closed_at=?"
-                           ' WHERE project_id=? AND id=?', (reason, closed_at, project_id, claim))
+            _close_merge_claim_rows(conn, project_id, claim, reason, closed_at, actor)
 
         return ('merge-claim', claim), entry.kind, payload, apply
 
