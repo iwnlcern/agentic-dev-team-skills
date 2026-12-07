@@ -558,6 +558,9 @@ INVENTORY.update({
     'store-migration-stop-file-unverified': 'could not be verified',
     'store-migration-stop-cancel': ('To put this project back as it was before the move, '
                                     'run: adt store migrate cancel {job}'),
+    'store-migration-stop-cancel-retry-alpha': (
+        'Run adt store migrate cancel {job} again; if it stops again the same way, '
+        'the store restore comes with the full release.'),
     'store-migration-stop-continue': 'Run adt store migrate continue {job} again.',
     'store-migration-stop-undo': 'Run adt store migrate undo {job} to put back the project.',
     'store-migration-stop-restore-alpha': ('This job cannot be put back with migration cancel. '
@@ -567,6 +570,11 @@ INVENTORY.update({
     'store-migration-stop-unmark-unknown': ('v3 could not verify the legacy folders, '
                                             'so it cannot safely put them back.'),
     'store-migration-refusal-other': 'Migration could not verify the inputs for this step.',
+    'store-migration-refusal-start-name': 'The project name {project} is already reserved.',
+    'store-migration-refusal-start-hold': 'Job {job} already holds this project.',
+    'store-migration-refusal-start-reservation': 'The reservation for project {project} changed before migration could start.',
+    'store-migration-refusal-cutover-started': 'Migration {job} has already started moving the project and cannot be rebuilt.',
+    'store-migration-refusal-copied-source': 'The committed copy for migration {job} could not be verified.',
     'store-unmark-refusal-confirmation': 'Putting back legacy folders needs operator confirmation.',
     'store-unmark-refusal-route': 'The confirmed Store or route has changed.',
     'store-unmark-refusal-journal': 'The unmark journal must be separate from its source.',
@@ -682,10 +690,17 @@ INVENTORY.update({
     'store-cancel-first-write': ('Project {project} has v3 work since the move, so cancel cannot put it '
                                  'back; the way back is restoring the backup taken just before the move.'),
     'store-cancel-root-drift': ('v3 cannot put back {path} safely, because it was changed after the '
-                                'move: {detail}. Nothing was changed.'),
+                                'move. {detail} Nothing was changed.'),
+    'store-cancel-root-unverified': 'The original folder could not be verified.',
     'store-cancel-queue': 'Settle or wait out these items, then run adt store migrate cancel {job} again.',
     'store-cancel-hold': 'Migration {job} cannot be cancelled while {other} holds {scope}.',
-    'store-cancel-unsafe-source': 'Cancel cannot set aside {path} safely, because {why}; nothing was changed.',
+    'store-cancel-unsafe-source': 'Cancel cannot set aside {path} safely. {why} Nothing was changed.',
+    'store-cancel-source-not-file': 'It is not an ordinary file.',
+    'store-cancel-source-other-owner': 'It is owned by another user.',
+    'store-cancel-source-destination-taken': 'A destination name is already taken.',
+    'store-cancel-source-filesystem': 'It is on a different file system.',
+    'store-cancel-source-permission': 'Permission to read or verify the file was denied.',
+    'store-cancel-source-unverified': 'It could not be verified.',
     'store-cancel-unsafe-state': 'Migration {job} cannot be put back safely from its current state.',
     'store-cancel-undo-release': ('Undo of {job} has nearly finished; '
                                   'run adt store migrate undo {job} again to finish it.'),
@@ -712,6 +727,12 @@ def named_refusal(error, key, /, **params):
     """Attach operator wording while preserving the original error and journal data."""
     error.store_refusal = key, params
     return error
+
+
+def refusal_text(error, default_key, /):
+    """Render a named cause for use inside another catalogue line."""
+    key, params = getattr(error, 'store_refusal', (default_key, {}))
+    return render(key, **{name: terminal_field(value) for name, value in params.items()})
 
 
 def emit_refusal(error, *, output):

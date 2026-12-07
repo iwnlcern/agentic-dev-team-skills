@@ -321,7 +321,20 @@ def _start(root, args, turns, check, stdout):
         check('migrate_start', {'store_root': str(root), 'mode': mode, 'project': name, 'roots': roots},
               f'Start moving project {name} into store {root} from {", ".join(roots)}',
               store_layout.read_store_id(root))
-        job = store_migrate.start(root, turns, manifest, time.time_ns() // 1_000_000)
+        try:
+            job = store_migrate.start(root, turns, manifest, time.time_ns() // 1_000_000)
+        except store_layout.NameTaken as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-name', project=name), output=stdout)
+            return 1
+        except store_layout.HoldConflict as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-hold', job=error.holder_job_id), output=stdout)
+            return 1
+        except store_layout.ReservationChanged as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-reservation', project=name), output=stdout)
+            return 1
         strings.emit('stdout', 'store-started', job=job, project=field(name), output=stdout)
     for path in roots:
         strings.emit('stdout', 'store-start-notice', path=field(path), output=stdout)
@@ -442,11 +455,20 @@ def _cancel(root, job, turns, check, stdout):
     return 0
 
 
+_CANCEL_SOURCE_REASONS = {
+    'not an ordinary file': 'store-cancel-source-not-file',
+    'owned by another user': 'store-cancel-source-other-owner',
+    'a destination name is already taken': 'store-cancel-source-destination-taken',
+    'different file system': 'store-cancel-source-filesystem',
+}
+
+
 def _cancel_refusal(error, stdout):
     for item in error.details.get('items', ()):
         strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
                      state=field(item.state), names_as=field(item.names_as), output=stdout)
-    details = {key: field(value) for key, value in error.details.items()}
+    details = {key: field(value) for key, value in error.details.items()
+               if key not in ('detail', 'why')}
     job = details.get('job')
     match error.reason:
         case 'no-job':
@@ -465,15 +487,20 @@ def _cancel_refusal(error, stdout):
             strings.emit('stdout', 'store-cancel-first-write', project=details['project'], output=stdout)
         case 'root-drift':
             strings.emit('stdout', 'store-cancel-root-drift', path=details['path'],
-                         detail=details['detail'], output=stdout)
+                         detail=strings.refusal_text(error.__cause__, 'store-cancel-root-unverified'),
+                         output=stdout)
         case 'queue-blocked':
             strings.emit('stdout', 'store-cancel-queue', job=job, output=stdout)
         case 'other-hold':
             strings.emit('stdout', 'store-cancel-hold', job=job, other=details['other'],
                          scope=details['scope'], output=stdout)
         case 'unsafe-source':
+            if isinstance(error.__cause__, PermissionError):
+                fallback = 'store-cancel-source-permission'
+            else:
+                fallback = _CANCEL_SOURCE_REASONS.get(error.details['why'], 'store-cancel-source-unverified')
             strings.emit('stdout', 'store-cancel-unsafe-source', path=details['path'],
-                         why=details['why'], output=stdout)
+                         why=strings.refusal_text(error.__cause__, fallback), output=stdout)
         case 'unsafe-state':
             strings.emit('stdout', 'store-cancel-unsafe-state', job=job, output=stdout)
         case 'undo-release':
@@ -605,8 +632,12 @@ def _unmark(root, job, turns, check, stdout):
                      'route_state': state, 'owner_job': owner},
           f'Put back the 2.9.7 folders of project {name} (job {job}) in store {root}', store_id)
     now = time.time_ns() // 1_000_000
-    result = store_migrate.unmark_after_restore(root, turns, confirmation,
-                                                existing or submit.new_uuid7(now), now)
+    try:
+        result = store_migrate.unmark_after_restore(root, turns, confirmation,
+                                                    existing or submit.new_uuid7(now), now)
+    except store_steps.StepStateUnknown as error:
+        _show_migration_stop(root, turns, job, 'unmark', error, stdout, unmark_roots=offer['marked_roots'])
+        return 1
     if result.lapsed:
         strings.emit('stdout', 'store-unmark-lapsed', output=stdout)
         _show_owner(result.store_id, result.route_state, result.owner_job, stdout)
@@ -692,7 +723,7 @@ def _stop_context(root, job, error, command):
     return aliases, past_release
 
 
-def _show_migration_stop(root, turns, job, command, error, stdout):
+def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roots=()):
     if job is None:
         strings.emit('stdout', 'store-migration-stop-no-job', output=stdout)
     else:
@@ -709,10 +740,17 @@ def _show_migration_stop(root, turns, job, command, error, stdout):
                  found=_stop_field({path: [value] for path, value in observed.items()}, expected=False))
 
     if command == 'unmark':
-        observed_path = error.observed if isinstance(error.observed, str) else None
-        path = next(iter(observed or before or after), observed_path)
-        if path and Path(path).is_absolute():
-            strings.emit('stdout', 'store-migration-stop-unmark', root=field(path), output=stdout)
+        candidates = []
+        for state, facts in ((error.observed, observed), (error.before, before), (error.after, after)):
+            candidates.extend(facts)
+            if isinstance(state, str) and Path(state).is_absolute():
+                candidates.append(state)
+        roots = {Path(path) for path in unmark_roots if Path(path).is_absolute()}
+        matched = {legacy for legacy in roots if any(Path(path).is_relative_to(legacy)
+                                                     for path in candidates)}
+        if len(matched) == 1:
+            legacy, = matched
+            strings.emit('stdout', 'store-migration-stop-unmark', root=field(legacy), output=stdout)
         else:
             strings.emit('stdout', 'store-migration-stop-unmark-unknown', output=stdout)
         return
@@ -721,8 +759,14 @@ def _show_migration_stop(root, turns, job, command, error, stdout):
     try:
         next_command = store_migrate.migration_next_command(root, turns, job, action=command,
                                                            refusal=error)
-    except (OSError, ValueError, sqlite3.Error, store_layout.LayoutFault):
+    except Exception:
+        # A broken read-only selection must not obscure a stop already shown.
         next_command = 'restore'
+    if next_command == 'no-job':
+        return
+    if command == 'cancel':
+        strings.emit('stdout', 'store-migration-stop-cancel-retry-alpha', job=job, output=stdout)
+        return
     match next_command:
         case 'cancel':
             strings.emit('stdout', 'store-migration-stop-cancel', job=job, output=stdout)
@@ -785,6 +829,12 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         _cancel_refusal(error, stdout)
     except store_migrate.RestoreOpen as error:
         strings.emit('stdout', 'store-restore-open', job=field(error.job_id), output=stdout)
+    except store_migrate.CutoverStarted as error:
+        strings.emit_refusal(strings.named_refusal(
+            error, 'store-migration-refusal-cutover-started', job=job), output=stdout)
+    except store_migrate.CopiedSourceError as error:
+        strings.emit_refusal(strings.named_refusal(
+            error, 'store-migration-refusal-copied-source', job=error.job_id), output=stdout)
     except ValueError as error:
         strings.emit_refusal(error, output=stdout)
     except client.RemoteError:

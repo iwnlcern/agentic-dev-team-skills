@@ -1,5 +1,5 @@
 """Offline report-confirmation command against real local locks and journals."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import errno
 import hashlib
 import io
@@ -537,6 +537,154 @@ class TestMigrationCommands(unittest.TestCase):
                 self.assertNotIn('{', out)
                 self.assertNotIn(typ.__name__, out)
 
+    def test_every_named_refusal_site_uses_its_exact_catalogue_line(self):
+        import ast
+        import string
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate, strings
+
+        # Frozen operator wording, independent of strings.INVENTORY at test time.
+        prefixes = {'m': 'store-migration-refusal-', 'u': 'store-unmark-refusal-'}
+        lines = {
+            'm:already-moved': 'The legacy folder {path} already has a moved-layout marker.',
+            'm:cancel-holds': 'Migration {job} no longer has the holds it needs for cancellation.',
+            'm:cli-continue-phase': 'Migration {job} cannot continue from {phase}.',
+            'm:cli-no-manifest': 'Migration {job} has no committed manifest.',
+            'm:cli-offer-stale': 'The restore offer for {job} no longer names an orphaned migration.',
+            'm:cli-offers': 'More than one completed restore offers to put back the folders for job {job}.',
+            'm:cli-other-job': 'The journal does not belong to migration {job}.',
+            'm:cli-report-changed': 'The report for job {job} changed since it was shown.',
+            'm:cli-report-mismatch': 'The report for job {job} does not match the validated report.',
+            'm:cli-roots': 'Migration needs unique legacy root paths without "..".',
+            'm:cli-unmark-jobs': 'More than one unmark job has the same confirmation for {job}.',
+            'm:copied-source': 'The committed copy for migration {job} could not be verified.',
+            'm:copy-bytes': 'Could not verify the copied file at {path}.',
+            'm:copy-directory-changed': 'The copied folder at {path} changed during verification.',
+            'm:copy-extra-render': 'The copy contains an unexpected rendered file at {path}.',
+            'm:copy-ledger-id': "The copied data file at {path} does not belong to the migration's recorded source.",
+            'm:copy-ledger-sequence': 'The copied data file has an invalid or duplicate sequence number.',
+            'm:copy-manifest': 'The copy manifest at {path} does not match the migration record.',
+            'm:copy-members': 'The committed copy has {count} missing or unexpected entries.',
+            'm:copy-missing-render': 'The copied rendered file at {path} is missing.',
+            'm:copy-receipt': 'The copy receipt at {path} does not match the recorded digest.',
+            'm:copy-receipt-evidence': (
+                'The receipt at {path} does not match the verified copy or the record that the source was '
+                'quiet.'
+            ),
+            'm:copy-render-bytes': 'Could not verify the copied rendered file at {path}.',
+            'm:copy-unexpected-directory': 'The copy contains an unexpected folder at {path}.',
+            'm:cutover-duplicate': 'The cutover journal has a duplicate step.',
+            'm:cutover-holds': 'Migration {job} no longer has the holds it needs for cutover.',
+            'm:cutover-phase': 'Cutover requires a validated check, not phase {phase}.',
+            'm:cutover-started': 'Migration {job} has already started moving the project and cannot be rebuilt.',
+            'm:directory-changed': 'The folder at {path} changed during verification.',
+            'm:import-digest': 'The prepared import data file does not match the import record.',
+            'm:import-extra-files': 'The prepared import contains unexpected files.',
+            'm:import-inputs-changed': 'The inputs to this import attempt do not match the migration record.',
+            'm:import-inputs-missing': 'The migration did not record the inputs to this import attempt.',
+            'm:import-ledger-changed': 'The prepared import data file changed during verification.',
+            'm:import-ledger-type': 'The prepared import data file is not a regular file.',
+            'm:legacy-check': 'Could not verify the legacy folder.',
+            'm:legacy-running': 'Could not confirm that the legacy daemon for {path} is down.',
+            'm:marker-copy-check': 'Could not verify the saved legacy folder.',
+            'm:marker-entry-bytes': 'The contents or permissions at {path} changed.',
+            'm:marker-entry-id': 'The entry at {path} was replaced.',
+            'm:marker-entry-presence': 'An entry at {path} appeared or disappeared.',
+            'm:marker-entry-type': 'The marker source entry at {path} is not a folder.',
+            'm:marker-observation': 'The moved-layout marker at {path} changed.',
+            'm:marker-source-check': 'Could not verify the source for the moved-layout marker.',
+            'm:mode': 'Choose a supported migration mode.',
+            'm:no-reservation': 'There is no inactive migration reservation to take over.',
+            'm:orphan': 'The Store changed for migration {job}.',
+            'm:prior-open': 'Previous migration {job} is still in progress or could not be verified.',
+            'm:prior-unreadable': 'Could not verify previous migration {job}.',
+            'm:project-name': 'Migration needs a project name.',
+            'm:quiet-missing': 'Migration {job} has no record that the source was quiet.',
+            'm:quiet-phase': 'Migration {job} cannot check that the source is quiet from phase {phase}.',
+            'm:quiet-record-invalid': 'The file or modification-time record for {path} is invalid.',
+            'm:quiet-records': 'The recorded file list and modification times do not match.',
+            'm:restore-directory': 'The restore path is not an ordinary directory.',
+            'm:restore-duplicate': 'The restore journal has a duplicate checkpoint for phase {phase}.',
+            'm:restore-file': 'The restore member is not an ordinary file.',
+            'm:root-alias': 'Two legacy paths refer to the same folder.',
+            'm:root-overlap': 'A legacy folder overlaps the migration job area.',
+            'm:root-unique': 'Migration needs unique legacy folder paths.',
+            'm:source-counts': 'The counts of original folders, fingerprints and receipts do not match.',
+            'm:source-directory-moved': 'The legacy folder {path} moved.',
+            'm:source-files-check': 'Could not verify the legacy files before importing.',
+            'm:source-link': 'The legacy source {path} is a link.',
+            'm:source-list': 'The recorded list of legacy folders does not match the copy.',
+            'm:source-moved': 'The legacy source {path} moved.',
+            'm:source-no-id': 'The legacy folder {path} has no migration identity.',
+            'm:source-time': 'The modification time changed for {path}.',
+            'm:source-unsupported': 'Migration cannot copy the legacy entry at {path}.',
+            'm:start-hold': 'Job {job} already holds this project.',
+            'm:start-name': 'The project name {project} is already reserved.',
+            'm:start-reservation': 'The reservation for project {project} changed before migration could start.',
+            'm:undo-holds': 'Migration {job} no longer has the holds it needs for undo.',
+            'm:undo-ledger': 'The recorded undo preparation does not match the data file.',
+            'm:undo-phase': 'Undo requires a completed cutover, not {phase}.',
+            'm:unmark-confirmation': 'The confirmation does not identify an orphaned migration for this project.',
+            'm:unmark-duplicate': 'The unmark journal has a duplicate checkpoint.',
+            'm:unmark-forward-work': 'The move at {path} has unfinished work.',
+            'm:unmark-hold-record': 'The recorded unmark holds do not match the folders to put back.',
+            'm:unmark-holds': 'Job {job} no longer has the holds it needs to put back the legacy folders.',
+            'm:unmark-holds-differ': (
+                'The holds for job {job} do not match the holds needed to put back the legacy folders.'
+            ),
+            'm:unmark-journal': 'The journal does not belong to an unmark job.',
+            'm:unmark-marker-check': 'Could not verify the moved-layout marker at {path}.',
+            'm:unmark-no-folders': 'There are no marked folders to put back.',
+            'm:unmark-release-record': 'The recorded unmark release does not match the folders to put back.',
+            'm:unmark-targets': 'The recorded list of folders to put back is invalid.',
+            'u:confirmation': 'Putting back legacy folders needs operator confirmation.',
+            'u:hold': 'Another job holds a scope needed to put back the folders.',
+            'u:journal': 'The unmark journal must be separate from its source.',
+            'u:reused': 'This unmark job already records a different confirmation.',
+            'u:route': 'The confirmed Store or route has changed.',
+            'u:saved': 'The previous attempt could not verify that the folders could be put back.',
+        }
+        expected = {prefixes[key[0]] + key[2:]: text for key, text in lines.items()}
+        sources = (store_cli, store_migrate, store_backup)
+        discovered = set()
+        root, _, _ = self.fixtures.fixture('s18-all-lines')
+        for module in sources:
+            source = ast.parse(Path(module.__file__).read_bytes())
+            for node in ast.walk(source):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == 'named_refusal' and isinstance(node.args[1], ast.Constant)):
+                    continue
+                key = node.args[1].value
+                discovered.add(key)
+                with self.subTest(module=module.__name__, line=node.lineno, key=key):
+                    self.assertIn(key, expected)
+                    template = expected[key]
+                    params = {name: f'sample-{name}' for _, name, _, _ in string.Formatter().parse(template)
+                              if name is not None}
+                    for value in node.keywords:
+                        if value.arg is not None:
+                            self.assertIn(value.arg, params)
+                    error = strings.named_refusal(ValueError("private 'payload'"), key, **params)
+                    with patch.object(store_cli, '_resume', side_effect=error):
+                        status, out = self.command(root, 'continue', JOB)
+                    self.assertEqual((status, out), (1, template.format(**params) + '\n'))
+                    for leak in ('{', '}', 'ValueError', "'payload'"):
+                        self.assertNotIn(leak, out)
+        _, unmark_root, _, bound, _, _, _, _ = self.fixtures._unmark_fixture('s18-all-unmark-lines')
+        for key, line in expected.items():
+            if not key.startswith(prefixes['u']):
+                continue
+            with self.subTest(unmark=key):
+                discovered.add(key)
+                error = strings.named_refusal(ValueError("private 'payload'"), key)
+                refusal = store_migrate.UnmarkResult(True, detail=str(error), refusal=error)
+                out = io.StringIO()
+                with patch.object(store_migrate, 'unmark_after_restore', return_value=refusal):
+                    status = self.unmark_command(unmark_root, bound.job_id, out)
+                self.assertEqual(status, 1, out.getvalue())
+                self.assertEqual(out.getvalue().splitlines()[-1], line)
+        self.assertEqual(discovered, expected.keys())
+
     def test_migration_stop_prints_three_lines(self):
         from unittest.mock import patch
 
@@ -562,13 +710,7 @@ class TestMigrationCommands(unittest.TestCase):
                 stop, match, step = out.splitlines()[-3:]
                 self.assertEqual(stop, f'Job {job} stopped for you: a step found its files in a '
                                  'state it did not expect, so nothing more was changed.')
-                self.assertTrue(match.startswith('Expected: '), match)
-                self.assertIn('. Found: ', match)
-                expected_text, found_text = match.split('. Found: ')
-                self.assertEqual(expected_text.count(str(path)), 1)
-                self.assertIn(digest, expected_text)
-                self.assertEqual(found_text.count(str(path)), 1)
-                self.assertIn('absent', found_text)
+                self.assertEqual(match, f'Expected: {path} with digest {digest}. Found: {path} absent.')
                 for marker in ('{', '}', 'FenceBreach', 'StepStateUnknown'):
                     self.assertNotIn(marker, '\n'.join((stop, match, step)))
                 if started:
@@ -630,6 +772,103 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[-1], f'v3 cannot put back {path} safely, '
                          'because it was changed after the move; it is left as it is, and '
                          'nothing else was changed.')
+
+    def test_start_refusals_have_project_words(self):
+        from unittest.mock import patch
+        from relay_engine import store_migrate
+
+        root, _, legacy = self.fixtures.fixture('s18-start-refusals')
+        cases = (
+            (store_layout.NameTaken('fixture', JOB), 'The project name fixture is already reserved.'),
+            (store_layout.HoldConflict(JOB, 'internal-scope'), f'Job {JOB} already holds this project.'),
+            (store_layout.ReservationChanged("internal 'fixture' state"),
+             'The reservation for project fixture changed before migration could start.'),
+        )
+        for error, line in cases:
+            with self.subTest(error=type(error).__name__):
+                stderr = io.StringIO()
+                with (patch.object(store_migrate, 'start', side_effect=error), redirect_stderr(stderr)):
+                    status, out = self.command(root, 'start', 'fixture', str(legacy), '--takeover')
+                self.assertEqual(status, 1, out)
+                self.assertEqual(stderr.getvalue(), '')
+                self.assertEqual(out.splitlines()[-1], line)
+                self.assertNotIn(type(error).__name__, out)
+                self.assertEqual((root / 'api-service.lock').read_bytes(), b'')
+
+    def test_unmark_stop_never_suggests_the_journal_as_a_folder(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate
+
+        _, root, _, bound, _, _, paths, _ = self.fixtures._unmark_fixture('s18-unmark-journal-stop')
+        roots = list(map(str, paths))
+        journal = str(root / 'migrations' / JOB / 'job.sqlite3')
+        stop = store_steps.StepStateUnknown('separate unmark journal', 'ordinary file', journal)
+        unknown = 'v3 could not verify the legacy folders, so it cannot safely put them back.'
+        for observed in (journal, {str(paths[0] / '.engine'): None, journal: None}):
+            with self.subTest(observed=observed):
+                stop = store_steps.StepStateUnknown(stop.before, stop.after, observed)
+                out = io.StringIO()
+                with (patch.object(store_migrate, 'unmark_after_restore', side_effect=stop),
+                      patch.object(store_cli, '_unmark_offer', wraps=store_cli._unmark_offer) as offer):
+                    status = self.unmark_command(root, bound.job_id, out)
+                self.assertEqual(status, 1, out.getvalue())
+                self.assertTrue(offer.called)
+                expected = (unknown if observed == journal else
+                            f'v3 cannot put back {roots[0]} safely, because it was changed after '
+                            'the move; it is left as it is, and nothing else was changed.')
+                self.assertEqual(out.getvalue().splitlines()[-1], expected)
+
+    def test_migration_stop_handles_malformed_selection_and_missing_job(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate
+
+        root, _, _ = self.fixtures.fixture('s18-selection-stop')
+        stop = store_steps.StepStateUnknown('internal-before', 'internal-after', 'internal-found')
+        before_lines = (
+            f'Job {JOB} stopped for you: a step found its files in a state it did not expect, '
+            'so nothing more was changed.',
+            'Expected: the files to match the recorded migration. Found: the files could not be verified.',
+        )
+        with (patch.object(store_cli, '_resume', side_effect=stop),
+              patch.object(store_migrate, 'migration_next_command',
+                           side_effect=KeyError('broken checkpoint'))):
+            status, out = self.command(root, 'continue', JOB)
+        self.assertEqual((status, out.splitlines()), (1, [*before_lines,
+                         'This job cannot be put back with migration cancel. '
+                         'The store restore comes with the full release.']))
+
+        with patch.object(store_cli, '_resume', side_effect=stop):
+            status, out = self.command(root, 'continue', JOB)
+        self.assertEqual((status, out.splitlines()), (1, list(before_lines)))
+
+    def test_cutover_started_and_copied_source_get_distinct_lines(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate
+
+        root, _, _ = self.fixtures.fixture('s18-copy-refusals')
+        for error, line in (
+            (store_migrate.CutoverStarted('internal cutover state'),
+             f'Migration {JOB} has already started moving the project and cannot be rebuilt.'),
+            (store_migrate.CopiedSourceError('raw-reason', JOB, 0, 'internal-path', 'raw-detail'),
+             f'The committed copy for migration {JOB} could not be verified.'),
+        ):
+            with self.subTest(error=type(error).__name__):
+                with patch.object(store_cli, '_resume', side_effect=error):
+                    status, out = self.command(root, 'continue', JOB)
+                self.assertEqual((status, out), (1, line + '\n'))
+
+    def test_cancel_stop_tells_operator_to_retry_before_full_release_restore(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate
+
+        root, _, _ = self.fixtures.fixture('s18-cancel-stop-retry')
+        stop = store_steps.FenceBreach('internal-before', 'internal-after', 'internal-found')
+        with (patch.object(store_cli, '_cancel', side_effect=stop),
+              patch.object(store_migrate, 'migration_next_command', return_value='restore')):
+            status, out = self.command(root, 'cancel', JOB)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-1], f'Run adt store migrate cancel {JOB} again; '
+                         'if it stops again the same way, the store restore comes with the full release.')
 
     def test_migration_stop_names_actual_move_files(self):
         f = self.fixtures._cancel_cutover('s18-live-move-fence', 'move', after=True)
@@ -757,16 +996,67 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(self.fixtures.checkpoint(root, job)[0], 'cutover')
 
     def test_cancel_drift_line_names_the_changed_file(self):
-        f = self.fixtures._cancel_cutover('cancel-drift-cli', 'cutover-activate')
-        _, root, _, legacy, job = f
-        path = legacy / '.engine.migrated-to-v3' / 'ledger.db'
-        path.write_bytes(b'changed legacy ledger')
-        status, out = self.command(root, 'cancel', job)
+        for change in ('bytes', 'mode'):
+            with self.subTest(change=change):
+                f = self.fixtures._cancel_cutover('cancel-drift-cli-' + change, 'cutover-activate')
+                _, root, _, legacy, job = f
+                path = legacy / '.engine.migrated-to-v3' / 'ledger.db'
+                if change == 'bytes':
+                    path.write_bytes(b'changed legacy bytes')
+                else:
+                    path.chmod(path.stat().st_mode ^ 0o100)
+                status, out = self.command(root, 'cancel', job)
+                self.assertEqual(status, 1, out)
+                self.assertEqual(out.splitlines()[-1], f'v3 cannot put back {legacy} safely, '
+                                 f'because it was changed after the move. The contents or permissions '
+                                 f'at {path} changed. Nothing was changed.')
+
+    def test_cancel_unsafe_source_permission_uses_named_line(self):
+        from unittest.mock import patch
+
+        f = self.fixtures._cancel_cutover('s18-cancel-denied', 'cutover-activate')
+        migrate, root, _, _, job = f
+        source, _, _ = self.fixtures._cancel_lanes(f)
+        denied = PermissionError(errno.EACCES, 'Permission denied', str(source))
+        with patch.object(migrate, '_cancel_member', side_effect=denied):
+            status, out = self.command(root, 'cancel', job)
         self.assertEqual(status, 1, out)
-        line = out.splitlines()[-1]
-        self.assertIn(f'v3 cannot put back {legacy} safely', line)
-        self.assertIn(f'contents or mode changed: {path}', line)
-        self.assertTrue(line.endswith('Nothing was changed.'))
+        self.assertEqual(out.splitlines()[-1], f'Cancel cannot set aside {source} safely. '
+                         'Permission to read or verify the file was denied. Nothing was changed.')
+
+    def test_cancel_refusal_reasons_have_exact_lines(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli, store_migrate
+
+        root, _, _ = self.fixtures.fixture('s18-cancel-lines')
+        source = str(root / 'sample.sqlite3')
+        cases = {
+            'no-job': ({}, f'There is no migration job {JOB}.'),
+            'not-started': ({}, f'Migration {JOB} has not begun moving the project, so there is nothing to cancel.'),
+            'finished-cutover': ({}, f'Migration {JOB} has finished moving the project; '
+                                 f'use adt store migrate undo {JOB} instead.'),
+            'already-cancelled': ({}, f'Migration {JOB} was already cancelled.'),
+            'already-undone': ({}, f'Migration {JOB} was already undone; there is nothing to cancel.'),
+            'cancel-in-progress': ({}, f'Cancellation of {JOB} has started; run adt store migrate cancel {JOB} again.'),
+            'first-v3-write': ({'project': 'fixture'}, 'Project fixture has v3 work since the move, '
+                               'so cancel cannot put it back; the way back is restoring the backup taken just before the move.'),
+            'root-drift': ({'path': source, 'detail': "'private info'"}, f'v3 cannot put back {source} safely, '
+                           'because it was changed after the move. The original folder could not be verified. Nothing was changed.'),
+            'queue-blocked': ({}, f'Settle or wait out these items, then run adt store migrate cancel {JOB} again.'),
+            'other-hold': ({'other': 'other-job', 'scope': 'fixture'}, f'Migration {JOB} cannot be cancelled '
+                           'while other-job holds fixture.'),
+            'unsafe-source': ({'path': source, 'why': 'not an ordinary file'},
+                              f'Cancel cannot set aside {source} safely. It is not an ordinary file. Nothing was changed.'),
+            'unsafe-state': ({}, f'Migration {JOB} cannot be put back safely from its current state.'),
+            'undo-release': ({}, f'Undo of {JOB} has nearly finished; run adt store migrate undo {JOB} again to finish it.'),
+            'cutover-release': ({}, f'Cutover of {JOB} has nearly finished; run adt store migrate continue {JOB} again to finish it.'),
+        }
+        for reason, (details, line) in cases.items():
+            with self.subTest(reason=reason):
+                error = store_migrate.CancelRefused(reason, job=JOB, **details)
+                with patch.object(store_cli, '_cancel', side_effect=error):
+                    status, out = self.command(root, 'cancel', JOB)
+                self.assertEqual((status, out), (1, line + '\n'))
 
     def test_cancel_already_undone_line(self):
         f = self.fixtures._undo_fixture('cancel-undone-cli')

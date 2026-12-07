@@ -1686,7 +1686,7 @@ def migration_next_command(root, turns, job_id, *, action=None, refusal=None):
             _cancel_preflight(root, _job_path(root, job_id), job_id, journal)
         return 'cancel'
     except CancelRefused as error:
-        return {'not-started': 'continue', 'cutover-release': 'continue',
+        return {'not-started': 'continue', 'cutover-release': 'continue', 'no-job': 'no-job',
                 'undo-release': 'undo', 'finished-cutover': 'undo'}.get(error.reason, 'restore')
     except (JobOrphaned, HoldMissing, store_steps.StepStateUnknown, OSError, sqlite3.Error,
             store_layout.LayoutFault):
