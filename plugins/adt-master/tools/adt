@@ -825,11 +825,12 @@ if __name__ == '__main__':
     from adapters.resolver import adapter_resolver
     from adapters.sign_in import SIGN_IN_GROUP
     from relay_engine.authority_cli import authority_group
+    from relay_engine.lint_cli import LINT_GROUP
     from relay_engine.seat_cli import seat_group
     from relay_engine.store_cli import store_group
 
     raise SystemExit(main(sys.argv[1:], groups=(console_group(), operator_group(), _engine_owner_group(),
-                                               SIGN_IN_GROUP, CONNECT_GROUP,
+                                               SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP,
                                                seat_group(resolver=adapter_resolver, confirm=confirm_with_service),
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service)),
