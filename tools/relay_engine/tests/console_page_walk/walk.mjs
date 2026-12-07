@@ -354,28 +354,41 @@ const walks = new Map(Object.entries({
     const statusPath = '**/api/read/engine.status';
     const isStatus = x => new URL(x.url()).pathname === '/api/read/engine.status';
     const listPath = '**/api/read/queue.list?**';
-    const isList = x => new URL(x.url()).pathname === '/api/read/queue.list';
     await page.addInitScript(() => {
+      const watch = new Set(['/api/read/queue.list', '/api/read/engine.status']);
+      const issued = new Map();
+      const pins = new WeakMap();
+      const read = window.fetch;
+      window.fetch = async (input, options) => {
+        const path = new URL(input, location.href).pathname;
+        if (!watch.has(path)) return read.call(window, input, options);
+        const ordinal = (issued.get(path) ?? 0) + 1;
+        issued.set(path, ordinal);
+        const response = await read.call(window, input, options);
+        pins.set(response, { path, ordinal });
+        return response;
+      };
       const readJson = Response.prototype.json;
       Response.prototype.json = async function () {
         const body = await readJson.call(this);
-        const path = new URL(this.url).pathname;
-        if (path === '/api/read/engine.status' || path === '/api/read/queue.list') {
+        const pin = pins.get(this);
+        if (pin) {
           // A real browser task runs after the caller's response microtasks, even with the walk clock paused.
           const { port1, port2 } = new MessageChannel();
           port1.onmessage = () => {
             port1.close();
             port2.close();
-            console.debug('project_names handled ' + path + ' ' + (body.request_id ?? this.status));
+            console.debug('project_names handled ' + pin.path + ' ' + pin.ordinal + ' ' + this.status);
           };
           port2.postMessage(null);
         }
         return body;
       };
     });
-    const handled = (path, id = '1') => page.waitForEvent('console', {
-      predicate: message => message.text() === 'project_names handled /api/read/' + path + ' ' + id,
+    const handled = (operation, ordinal, code = 200) => page.waitForEvent('console', {
+      predicate: message => message.text() === 'project_names handled /api/read/' + operation + ' ' + ordinal + ' ' + code,
     });
+    const nextHandled = (operation, code) => handled(operation, readOperations(requests, operation).length + 1, code);
     const project = page.getByRole('combobox', { name: 'Project', exact: true });
     const option = id => project.locator('option[value="' + id + '"]');
     const meta = id => page.locator('.meta').getByText(id, { exact: true });
@@ -397,7 +410,6 @@ const walks = new Map(Object.entries({
       } else if (mode === 'stale') {
         const response = await route.fetch();
         const json = await response.json();
-        json.request_id = 'stale';
         for (const project of json.result.projects) project.name = 'Stale ' + project.name;
         staleRouted.resolve(route.request());
         await heldStale.promise;
@@ -432,7 +444,7 @@ const walks = new Map(Object.entries({
 
       mode = 'good';
       const queueReads = () => readOperations(requests, 'queue.list').length;
-      const firstHandled = handled('engine.status');
+      const firstHandled = handled('engine.status', 1);
       heldInitial.resolve();
       await firstHandled;
       assert.equal(queueReads(), 1, 'the initial named refresh must send queue.list once');
@@ -457,8 +469,8 @@ const walks = new Map(Object.entries({
         window.__projectNamesFirstRow = document.querySelector('article');
       });
       releaseStatus = Promise.withResolvers();
-      const pollList = handled('queue.list');
-      const pollStatus = handled('engine.status');
+      const pollList = nextHandled('queue.list');
+      const pollStatus = nextHandled('engine.status');
       await page.clock.runFor(5000);
       await pollList;
       releaseStatus.resolve();
@@ -475,15 +487,17 @@ const walks = new Map(Object.entries({
       await rows.first().getByRole('button', { name: 'Open', exact: true }).click();
       await heading(page, names[0] + ' is ready.').waitFor();
       assert.equal(await meta(names[0]).count(), 1);
+      const backStatus = nextHandled('engine.status');
       await page.getByRole('button', { name: 'Back to the list', exact: true }).click();
       await queueReady(page, 4);
+      await backStatus;
       await meta(names[0]).waitFor();
       assert.equal(statusReads(), 4);
 
       // Load ledger with names, then prove that the fixture's refusal clears
       // the already-applied name for the same scope on its next poll.
       releaseList = Promise.withResolvers();
-      const ledgerStatus = handled('engine.status');
+      const ledgerStatus = nextHandled('engine.status');
       const firstLedgerSelection = project.selectOption('ledger');
       await ledgerStatus;
       releaseList.resolve();
@@ -492,8 +506,8 @@ const walks = new Map(Object.entries({
       await meta(names[1]).waitFor();
       releaseList = undefined;
 
-      const refusedList = handled('queue.list');
-      const refused = handled('engine.status', '403');
+      const refusedList = nextHandled('queue.list');
+      const refused = nextHandled('engine.status', 403);
       await page.clock.runFor(5000);
       await Promise.all([refusedList, refused]);
       await meta('ledger').waitFor();
@@ -507,7 +521,7 @@ const walks = new Map(Object.entries({
       assert.equal(await status(page, signedOut).count(), 0);
 
       releaseStatus = Promise.withResolvers();
-      const machineList = handled('queue.list');
+      const machineList = nextHandled('queue.list');
       await project.selectOption('machine');
       await machineList; // The fixture restores the successful status script.
       releaseStatus.resolve();
@@ -529,6 +543,7 @@ const walks = new Map(Object.entries({
       assert.equal(await status(page, signedOut).count(), 0);
 
       mode = 'stale';
+      const staleHandled = nextHandled('engine.status');
       const old = page.waitForRequest(isStatus);
       await page.clock.runFor(5000);
       const [, staleRequest] = await Promise.all([old, staleRouted.promise]);
@@ -536,7 +551,7 @@ const walks = new Map(Object.entries({
       assert.equal(await option('ledger').textContent(), 'ledger');
       mode = 'good';
       releaseList = Promise.withResolvers();
-      const freshHandled = handled('engine.status');
+      const freshHandled = nextHandled('engine.status');
       // Take the fixture's good status before the second ledger list switches it again.
       // Start the change without awaiting the action; wait for status with the list still held.
       const ledgerSelection = project.selectOption('ledger');
@@ -549,7 +564,6 @@ const walks = new Map(Object.entries({
       assert.equal(statusReads(), 10);
 
       assert.ok(staleRequest, 'old status must be held before the scope change');
-      const staleHandled = handled('engine.status', 'stale');
       heldStale.resolve();
       await staleHandled;
       assert.equal(await option('ledger').textContent(), names[1], 'consumed stale reply must not replace labels');
@@ -557,6 +571,25 @@ const walks = new Map(Object.entries({
       assert.equal(await meta(names[1]).count(), 1);
       assert.deepEqual(await order(), ['Ledger project']);
       assert.equal(statusReads(), 10);
+
+      // Ledger has a name now. Switching to all projects must paint ids
+      // while the new status is held and before that response can relabel.
+      releaseStatus = Promise.withResolvers();
+      const scopeList = nextHandled('queue.list');
+      const scopeStatus = nextHandled('engine.status');
+      await project.selectOption('machine');
+      await scopeList;
+      await queueReady(page, 4);
+      assert.equal(await option('ledger').textContent(), 'ledger');
+      assert.equal(await meta('ledger').count(), 1);
+      assert.equal(await meta(names[1]).count(), 0);
+      assert.deepEqual(await order(), initial);
+      releaseStatus.resolve();
+      await scopeStatus;
+      releaseStatus = undefined;
+      assert.equal(await option('ledger').textContent(), names[1]);
+      assert.equal(statusReads(), 11);
+      assert.equal(queueReads(), 11);
     } finally {
       heldInitial.resolve();
       heldStale.resolve();
