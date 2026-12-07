@@ -147,11 +147,12 @@ class ClaimTests(unittest.TestCase):
         with patch.object(api_provisioning_service.files, 'delete_occupant_files',
                           side_effect=OSError('fixture: post-commit deletion')) as delete:
             result = self.claim(request)
-        delete.assert_called_once_with(str(self.root), fixture.PROJECT, TOP, old_key_id)
+        root = store_layout.resolve_root(self.root)
+        delete.assert_called_once_with(str(root), fixture.PROJECT, TOP, old_key_id)
         old = next(row for row in self.occupants() if row[0] == old_id)
         self.assertIsNotNone(old[2])
         self.assertTrue(Path(first['key_path']).is_file())
-        key_path = store_layout.key_path(self.root, fixture.PROJECT, TOP, request['key_id'])
+        key_path = store_layout.key_path(root, fixture.PROJECT, TOP, request['key_id'])
         self.assertEqual(self.success(result), {
             'seat_address': 'claim-team.planner@project', 'key_path': str(key_path),
         })
@@ -221,7 +222,8 @@ class ClaimTests(unittest.TestCase):
         [(occupant, key_id, ended)] = self.occupants()
         self.assertIsNotNone(occupant)
         self.assertIsNone(ended)
-        path = store_layout.key_path(self.root, fixture.PROJECT, TOP, key_id)
+        root = store_layout.resolve_root(self.root)
+        path = store_layout.key_path(root, fixture.PROJECT, TOP, key_id)
         self.assertTrue(path.is_absolute())
         secret = api_client.read_key_file(path).key_secret
         self.assertFalse(secret in stdout or secret in stderr, 'claim CLI leaked a key secret')
