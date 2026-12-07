@@ -693,7 +693,35 @@ def null_id_consumer_scenarios():
     return cases
 
 
+ENGINE_VERSION_CORPUS = (
+    ('3.0.0-alpha.1', True), ('3.0.0', True), ('2.9.7', True),
+    ('3.0.0-0a', True), ('65535.0.0', True), ('0.65535.65535-0', True),
+    ('3.0.0-' + 'a' * 26, True),
+    ('3.0', False), ('3.0.0-', False), ('3.0.0+b1', False),
+    ('03.0.0', False), ('3.0.0-01', False), ('3.0.0-alpha..1', False),
+    ('65536.0.0', False), ('0.65536.0', False), ('0.0.65536', False),
+    ('999999.0.1', False), ('3.0.0-' + 'a' * 27, False),
+    ('3.0.0-é', False), ('3.0.0-alpha\n', False),
+)
+
+
 class TestGeneratedConsumers(unittest.TestCase):
+    def test_version_grammar_corpus(self):
+        compiled = registry()
+        for value, accepted in ENGINE_VERSION_CORPUS:
+            with self.subTest(validator='kit', value=value):
+                self.assertEqual(strings.valid_kit(value), accepted)
+            with self.subTest(validator='API', value=value):
+                found = r.validate_type(compiled, d.TypeRef('EngineVersion'), value)
+                self.assertEqual(not isinstance(found, r.ValidationFailure), accepted)
+
+    def test_version_grammar_corpus_in_generated_consumers(self):
+        cases = [({'action': 'validate', 'type': 'EngineVersion', 'value': value},
+                  {'valid': accepted}) for value, accepted in ENGINE_VERSION_CORPUS]
+        for language in ('rs', 'ts'):
+            with self.subTest(language=language):
+                self.run_consumer(language, cases=cases, controls=False)
+
     def test_submit_slip_reason_inventory_matches_schema(self):
         reason = next(t.shape for t in d.platform_definitions().types if t.name == 'SlipNoneReason')
         rendered = {strings.render(key) for key in strings.INVENTORY if key.startswith('submit-slip-')}

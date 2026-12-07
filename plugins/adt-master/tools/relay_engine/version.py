@@ -4,7 +4,7 @@ from pathlib import Path
 import stat
 
 
-KIT_VERSION = "2.9.7"
+KIT_VERSION = "3.0.0-alpha.1"
 ROSTER = (
     "adt",
     "adt-operator-check",

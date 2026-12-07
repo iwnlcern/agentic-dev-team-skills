@@ -489,7 +489,8 @@ class TestIdentityValidators(unittest.TestCase):
             ("empty", "", False),
             ("release", "2.9.1", True),
             ("zero", "0.0.0", True),
-            ("maximum component", "999999.0.1", True),
+            ("maximum component", "65535.0.1", True),
+            ("past maximum", "999999.0.1", False),
         )
         for name, value, expected in cases:
             with self.subTest(name=name):
@@ -524,6 +525,16 @@ class TestVersionMismatch(unittest.TestCase):
         }
         params.update(overrides)
         return errors.error_for("E-VERSION-MISMATCH", **params)
+
+    def test_kit_version_order(self):
+        chain = ("2.9.7", "3.0.0-alpha", "3.0.0-alpha.1", "3.0.0-alpha.2",
+                 "3.0.0-alpha.10", "3.0.0-alpha.beta", "3.0.0-beta", "3.0.0")
+        for older, newer in zip(chain, chain[1:]):
+            with self.subTest(older=older, newer=newer):
+                self.assertEqual(self.mismatch(older, newer).remedy,
+                                 f"update the client install at {self.CLIENT_INSTALL}, then retry")
+                self.assertEqual(self.mismatch(newer, older).remedy,
+                                 f"update the daemon install at {self.DAEMON_INSTALL}, then retry")
 
     def test_remedy_names_the_client_install_when_client_kit_is_lower(self):
         exc = self.mismatch("2.9.0", "2.9.1")

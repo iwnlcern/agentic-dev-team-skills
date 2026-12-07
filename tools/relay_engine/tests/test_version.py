@@ -261,7 +261,7 @@ class TestVersion(unittest.TestCase):
                 continue
             if path.is_file():
                 actual.add(relative.as_posix())
-        self.assertEqual(KIT_VERSION, "2.9.7")
+        self.assertEqual(KIT_VERSION, "3.0.0-alpha.1")
         self.assertEqual(ROSTER, EXPECTED_ROSTER)
         self.assertEqual(set(ROSTER), actual)
 
@@ -346,6 +346,34 @@ class TestVersion(unittest.TestCase):
             # and one an earlier version of this test left stays as it was.
             self.assertEqual(
                 _marker_state(checkout_marker), checkout_marker_state)
+
+    def test_banner_drift_control_follows_version(self):
+        path = TOOLS / "check-generate-plugins.py"
+        spec = importlib.util.spec_from_file_location("test_plugin_battery", path)
+        battery = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(battery)
+        generator = _load_generator()
+        self.assertEqual(generator.KIT_VERSION, KIT_VERSION)
+        self.assertEqual(battery.KIT_VERSION, KIT_VERSION)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            relative = "adt-pair/skills/pair-planner/SKILL.md"
+            banner = root / "plugins" / relative
+            banner.parent.mkdir(parents=True)
+            before = generator.banner(
+                "fixture", ".md", b"---\nname: pair-planner\n---\n")
+            self.assertIn(f"kit v{KIT_VERSION}.".encode(), before)
+            banner.write_bytes(before)
+
+            def check(fixture, *args):
+                self.assertEqual((fixture, args), (root, ("--check",)))
+                self.assertNotEqual(banner.read_bytes(), before)
+                self.assertIn(b"kit v0.0.0", banner.read_bytes())
+                return subprocess.CompletedProcess([], 1, stdout=f"different: {relative}", stderr="")
+
+            with mock.patch.object(battery, "copy_repository_fixture", return_value=root), \
+                    mock.patch.object(battery, "run_generator", side_effect=check):
+                battery.check_banner_mutation()
 
     def test_generated_bundles_report_the_canonical_version_and_fingerprint(self):
         generator = _load_generator()
@@ -509,7 +537,7 @@ class TestVersion(unittest.TestCase):
             {
                 "fingerprint": _independent_fingerprint(TOOLS),
                 "install": os.path.realpath(TOOLS),
-                "kit": "2.9.7",
+                "kit": KIT_VERSION,
             },
         )
 
@@ -551,7 +579,7 @@ class TestVersion(unittest.TestCase):
                         {
                             "fingerprint_error": reason,
                             "install": os.path.realpath(staged),
-                            "kit": "2.9.7",
+                            "kit": KIT_VERSION,
                         },
                     )
 

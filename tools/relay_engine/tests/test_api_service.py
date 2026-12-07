@@ -4139,6 +4139,15 @@ service.serve_forever()
         self.assertTrue(ready.is_absolute())
         self.assertEqual(Path(data['socket']).parent, ready.parent)
 
+    def test_discovery_advertises_kit_version(self):
+        from relay_engine import version
+        _, ready = self.start()
+        result = self.connect(ready).connected['result']
+        self.assertEqual(result['engine_version'], version.KIT_VERSION)
+        self.assertEqual(result['schema_digest'], ready['schema_digest'])
+        self.assertEqual(result['protocol'], '3.0')
+        self.assertEqual(result['supported'], {'min': '3.0', 'max': '3.0'})
+
     def test_existing_callers_unchanged(self):
         original = p.dispatch_api
         recorded = []

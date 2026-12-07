@@ -259,6 +259,26 @@ class TestIdentityMatrix(unittest.TestCase):
         draft, key = _submit_args(self.root_name, registration)
         return client.submit(self.root_name, draft, key, cid=cid)
 
+    def test_handshake_with_alpha_version(self):
+        alpha = {"kit": "3.0.0-alpha.1", "fp": FP_A, "install": "/alpha-daemon"}
+        running = self.start_daemon(alpha)
+        alpha_client = dict(alpha, install="/alpha-client")
+        older_client = dict(alpha_client, kit="2.9.7", install="/older-client")
+        try:
+            try:
+                result = client.request(self.root_name, "roster", {}, cid=alpha_client)
+            except client.RemoteError as error:
+                self.fail(f"identical alpha peers should handshake: {error.code}")
+            self.assertEqual(result["count"], 0)
+            mismatch = self.assert_mismatch(
+                lambda: client.request(self.root_name, "roster", {}, cid=older_client))
+            self.assertIn("2.9.7", mismatch.cause)
+            self.assertIn("3.0.0-alpha.1", mismatch.cause)
+            self.assertEqual(mismatch.remedy, "update the client install at /older-client, then retry")
+        finally:
+            # The old grammar still admits this admin request on the red base.
+            running.stop(cid=older_client)
+
     def test_cell_1_new_new_match_allows_record_and_admin(self):
         cid, did = cid_did()
         self.start_daemon(did)

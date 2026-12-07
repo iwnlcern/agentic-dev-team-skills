@@ -1096,7 +1096,13 @@ def _identity_value(value, validator):
 def _kit_tuple(value):
     if not strings.valid_kit(value):
         return None
-    return tuple(int(component) for component in value.split("."))
+    core, separator, prerelease = value.partition("-")
+    identifiers = tuple(
+        (0, int(identifier)) if identifier.isdecimal() else (1, identifier)
+        for identifier in prerelease.split(".")
+    ) if separator else ()
+    # The release sorts after any prerelease of the same core.
+    return tuple(int(component) for component in core.split(".")), not separator, identifiers
 
 
 def _version_mismatch_remedy(params):
