@@ -42,6 +42,7 @@ QueueNotifier = tuple[str, Callable[[list[str]], None]]
 class TerminalRegistrationContext(ServiceContext):
     """Supply the running service's dispatcher to its trusted port factories."""
     dispatch: Callable
+    arm_lifecycle_stop: Callable[[], None] | None = None
 
     def dispatch_terminal(self, operation: str, principal: OperatorPrincipal,
                           args: Mapping) -> Mapping | ComponentRefusal:
@@ -608,6 +609,9 @@ class ApiService:
         self._listener = None
         self._lock_fd = None
         self._stopping = threading.Event()
+        self._request_stop = threading.local()
+        self._lifecycle_stop_lock = threading.Lock()
+        self._lifecycle_stop_started = False
         self._signal_requested = False
         self._condition = threading.Condition()
         self._clients: dict[socket.socket, str] = {}
@@ -968,7 +972,8 @@ class ApiService:
             self.registry = build.registry
             delivery_store_id = result.port.store_id()
             context = TerminalRegistrationContext(result.port, self.clock, self.store_root,
-                                                  self._dispatch, delivery_store_id=delivery_store_id)
+                                                  self._dispatch, self._arm_lifecycle_stop,
+                                                  delivery_store_id=delivery_store_id)
             with self._condition:
                 if self.is_stopping():
                     return None
@@ -1126,6 +1131,22 @@ class ApiService:
             raise ConnectionError('bridge is stopping')
         return self._dispatch(state, request, principal=principal)
 
+    def _arm_lifecycle_stop(self):
+        # Called by the lifecycle handler only after confirming the durable Store stop.
+        self._request_stop.committed = True
+
+    def _finish_lifecycle_reply(self):
+        # The same request thread reaches this boundary even if its peer is gone.
+        if not getattr(self._request_stop, 'committed', False):
+            return
+        del self._request_stop.committed
+        with self._lifecycle_stop_lock:
+            if self._lifecycle_stop_started:
+                return
+            self._lifecycle_stop_started = True
+        threading.Thread(target=self.stop, kwargs={'exit_status': 0},
+                         name='engine-lifecycle-stop').start()
+
     def _open_console_at(self, item_id: str) -> str:
         bridge = self._bridge
         if bridge is None:
@@ -1141,7 +1162,8 @@ class ApiService:
             open_backend=lambda: _DiscoveryConnection(self.socket_path), runtime_dir=self.runtime_dir,
             page_registry=self.registry, page_state=lambda: api_protocol.ConnectionState(
                 'connected', None, artifact.protocol, artifact.digest),
-            drain_seconds=BRIDGE_STOP_DRAIN, admission=self._admits)
+            drain_seconds=BRIDGE_STOP_DRAIN, admission=self._admits,
+            after_page_reply=self._finish_lifecycle_reply)
         return self._bridge.start()
 
     def _queue_pass(self, projects):
@@ -1290,14 +1312,17 @@ class ApiService:
                 request = self._read_request(client, state)
                 if request is None or not self._admits():
                     break
-                answer = self._dispatch(state, request)
-                if answer.response is not None:
-                    operation = request.op if isinstance(request, api_wire.ApiRequest) else None
-                    context = None
-                    if (operation == 'protocol.schema' and 'result' in answer.response):
-                        context = api_registry.DiscoveryValidationContext('schema_reply',
-                            answer.state.negotiated_protocol, answer.state.negotiated_schema_digest)
-                    client.sendall(api_wire.encode_api_response(answer.response, self.registry, operation, context))
+                try:
+                    answer = self._dispatch(state, request)
+                    if answer.response is not None:
+                        operation = request.op if isinstance(request, api_wire.ApiRequest) else None
+                        context = None
+                        if (operation == 'protocol.schema' and 'result' in answer.response):
+                            context = api_registry.DiscoveryValidationContext('schema_reply',
+                                answer.state.negotiated_protocol, answer.state.negotiated_schema_digest)
+                        client.sendall(api_wire.encode_api_response(answer.response, self.registry, operation, context))
+                finally:
+                    self._finish_lifecycle_reply()
                 state = answer.state
                 if answer.close:
                     break

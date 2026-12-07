@@ -1227,6 +1227,16 @@ def hook_words(code: str) -> tuple[str, str, str]:
     return strings.render(stem + "-cause"), strings.render(remedy), strings.render(stem + "-unblocker")
 
 
+def authority_remedy(code: str) -> str:
+    """Render the Authority remedy keyed by a catalogue code."""
+    if not code.startswith("authority."):
+        raise KeyError(code)
+    key = "error-authority-" + code.removeprefix("authority.") + "-remedy"
+    if key not in strings.INVENTORY:
+        raise KeyError(code)
+    return strings.render(key)
+
+
 def explain_for(code):
     if code not in ERRORS:
         raise KeyError(code)

@@ -98,15 +98,20 @@ class TerminalTests(unittest.TestCase):
         graph = component.definitions
         unknown = replace(graph.operations[0], effect='future_effect')
         broken = replace(component, definitions=replace(graph, operations=(unknown, *graph.operations[1:])))
-        components = (*api_platform.platform_components()[:-1], broken)
-        composition = api_compose.compose_components(components)
+        components = api_platform.platform_components()
+
+        def replace_terminal(replacement):
+            return tuple(replacement if current.owner == component.owner else current
+                         for current in components)
+
+        composition = api_compose.compose_components(replace_terminal(broken))
         with self.assertRaisesRegex(api_registry.RegistryCompileError, 'invalid_definition'):
             api_registry.compile_registry(composition.definitions, composition.handlers,
                                           (errors.api_error_catalog(),))
         duplicate = replace(component, definitions=replace(
             graph, types=(*graph.types, d.TypeDef('OpaqueId', d.String('.*')))))
         with self.assertRaisesRegex(api_compose.CompositionError, 'duplicate_type'):
-            api_compose.compose_components((*components[:-1], duplicate))
+            api_compose.compose_components(replace_terminal(duplicate))
 
     def test_challenge_single_use(self):
         challenge = self.port.challenge()

@@ -22,6 +22,7 @@ const state = {
 let viewKey = '';
 let noticeKey = '';
 let activeRead = null;
+let projectNamesCsrf = null;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -78,6 +79,11 @@ const api = {
   },
 };
 
+function clearProjectNames() {
+  projectNamesCsrf = null;
+  if (state.snapshot?.projectNames) state.snapshot = { ...state.snapshot, projectNames: null };
+}
+
 async function session(launch) {
   const options = launch ? {
     method: 'POST',
@@ -86,6 +92,7 @@ async function session(launch) {
   } : undefined;
   const result = await request('/api/session', options);
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
+  if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
 }
 
@@ -93,6 +100,7 @@ function signOut() {
   state.csrf = null;
   state.signedOut = true;
   state.snapshot = null;
+  projectNamesCsrf = null;
   state.draft = '';
   state.message = '';
   state.lost = false;
@@ -277,8 +285,13 @@ function kindName(item) {
   return kinds.get(item.kind) ?? 'Queue item';
 }
 
-function metadata(item) {
-  const parts = [element('span', kindName(item), 'kind'), element('span', item.project_id ?? 'all projects')];
+function projectLabel(id, names) {
+  return typeof id === 'string' && names && Object.hasOwn(names, id) ? names[id] : id;
+}
+
+function metadata(item, names) {
+  const parts = [element('span', kindName(item), 'kind'),
+    element('span', projectLabel(item.project_id, names) ?? 'all projects')];
   const asker = item.actor_address ?? item.answer_to;
   if (asker) parts.push(element('span', 'from ' + asker));
   parts.push(element('time', formatTime(item.raised_at_ms, 'ms')));
@@ -295,7 +308,8 @@ function listView(snapshot) {
   select.id = 'queue-project';
   const label = element('label', 'Project');
   label.htmlFor = select.id;
-  const scopes = [['machine', 'All projects'], ...snapshot.projects.map(project => [project, project])];
+  const names = snapshot.projectNames;
+  const scopes = [['machine', 'All projects'], ...snapshot.projects.map(id => [id, projectLabel(id, names)])];
   for (const [scope, name] of scopes) {
     const option = element('option', name);
     option.value = scope;
@@ -312,10 +326,10 @@ function listView(snapshot) {
   section.append(toolbar);
   if (snapshot.items.length === 0) section.append(element('p', 'No pending items.'));
   for (const item of snapshot.items) {
-    const lines = messageLines(item, item.project_id);
+    const lines = messageLines(item, projectLabel(item.project_id, names));
     const row = element('article', undefined, 'queue-item');
     const title = lines[0] || kindName(item);
-    row.append(metadata(item), element('h2', title), element('p', lines.slice(1).join('\n'), 'message'));
+    row.append(metadata(item, names), element('h2', title), element('p', lines.slice(1).join('\n'), 'message'));
     if (item.kind === 'notice') {
       const actions = element('div', undefined, 'actions');
       actions.append(
@@ -415,12 +429,12 @@ function hostNoticeDetail(item, sentence) {
   return parts;
 }
 
-function detailView({ item, events }) {
+function detailView({ item, events, projectNames }) {
   const section = element('section', undefined, 'detail');
   const back = button('Back to the list', () => {
     if (canAct()) views.show('list');
   }, 'back');
-  const lines = messageLines(item, item.project_id);
+  const lines = messageLines(item, projectLabel(item.project_id, projectNames));
   section.append(back);
   if (item.kind === 'notice' && events.some(event => event.event_kind === 'opened')) {
     const status = element('p', 'Opened: this notice is cleared from the list. It stays in the history.', 'status');
@@ -428,7 +442,7 @@ function detailView({ item, events }) {
     section.append(status);
   }
   const hostDetail = hostNoticeDetail(item, lines[0]);
-  section.append(metadata(item), ...(hostDetail ?? [
+  section.append(metadata(item, projectNames), ...(hostDetail ?? [
     element('h1', lines[0] || kindName(item)),
     element('p', lines.slice(1).join('\n'), 'message'),
   ]));
@@ -512,6 +526,9 @@ async function refresh() {
   const { itemId, scope } = state;
   try {
     if (!state.csrf) await session();
+    const csrf = state.csrf;
+    // Status supplies labels only. It must not delay or fail the queue read.
+    const namesRead = api.read('engine.status').catch(() => null);
     const list = await pages('queue.list', { scope, state: 'pending', page_size: '100' },
       'continuation', 'items');
     const items = list.values.filter(item => item.state === 'pending')
@@ -519,7 +536,9 @@ async function refresh() {
     const projects = scope === 'machine'
       ? [...new Set(items.map(item => item.project_id).filter(Boolean))].sort()
       : state.snapshot?.projects ?? [scope];
-    let next = { items, projects, scope, noticeBound: list.first.queue_event_position };
+    const projectNames = state.snapshot?.scope === scope && projectNamesCsrf === csrf
+      ? state.snapshot.projectNames : null;
+    let next = { items, projects, scope, noticeBound: list.first.queue_event_position, projectNames };
     if (itemId) {
       try {
         const detail = await pages('queue.get', { item_id: itemId, history_page_size: '100' }, 'history_continuation', 'events');
@@ -535,6 +554,19 @@ async function refresh() {
     state.snapshot = next;
     state.sessionRechecked = false;
     state.lost = false;
+    void namesRead.then(result => {
+      if (requestId !== state.request || state.scope !== scope || state.itemId !== itemId
+          || state.signedOut || state.csrf !== csrf || state.snapshot !== next) return;
+      const entries = Array.isArray(result?.projects) ? result.projects
+        .filter(project => typeof project?.project_id === 'string'
+          && typeof project.name === 'string' && project.name.length > 0)
+        .map(project => [project.project_id, project.name]) : [];
+      // Stable key order keeps an unchanged mapping from rebuilding the view.
+      entries.sort(([a], [b]) => a < b ? -1 : a === b ? 0 : 1);
+      projectNamesCsrf = entries.length ? csrf : null;
+      state.snapshot = { ...next, projectNames: entries.length ? Object.fromEntries(entries) : null };
+      render();
+    });
   } catch (failure) {
     if (requestId !== state.request) return;
     state.lost = true;
@@ -559,7 +591,9 @@ const views = {
   async show(name, params = {}) {
     const previousId = state.itemId;
     state.itemId = name === 'item' ? params.itemId : null;
-    state.scope = params.scope ?? state.scope;
+    const scope = params.scope ?? state.scope;
+    if (scope !== state.scope) clearProjectNames();
+    state.scope = scope;
     if (previousId !== state.itemId) state.draft = '';
     state.message = '';
     state.loading = true;

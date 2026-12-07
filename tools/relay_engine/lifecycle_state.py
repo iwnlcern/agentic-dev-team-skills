@@ -263,6 +263,27 @@ def state_json(state: EngineState) -> dict:
     }
 
 
+def diagnostic_state_json(state: DiagnosticEngineState) -> dict:
+    if type(state) is not DiagnosticEngineState:
+        raise TypeError('diagnostic_engine_state_required')
+    state.__post_init__()
+    diagnostic = state.diagnostic
+    return {
+        'format': 'adt-engine-diagnostic-status-v1',
+        'state': 'running',
+        'mode': 'held_diagnostic',
+        'pid': str(state.pid),
+        'runtime_instance_id': diagnostic.runtime_instance_id,
+        'build_id': diagnostic.verified_build_id,
+        'schema_digest': diagnostic.verified_schema_digest,
+        'held_causes': list(diagnostic.held_causes),
+        'projects': None,
+        'workers': None,
+        'stopped_at': None,
+        'stopped_by': None,
+    }
+
+
 def probe_held_diagnostic(root: str, *, deadline: float | None = None) -> HeldProbeOutcome:
     """Verify one held discovery reply on the socket derived for the selected root."""
     return _probe_held_diagnostic(root, deadline=deadline)

@@ -170,6 +170,74 @@ class AdtTests(unittest.TestCase):
         self.assertEqual(set(result), {'relay_id', 'handle', 'created_at'})
         self.assertEqual(self.rows('SELECT id FROM relays'), [(result['relay_id'],)])
 
+    def test_restart_with_project_stop_admits_transfer(self):
+        from relay_engine import store_layout
+
+        receiver = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+        with closing(store_layout.open_ledger(self.root, receiver, create=True)) as conn, conn:
+            conn.execute("INSERT INTO projects(id,name,created_at) VALUES (?,'receiver',1)",
+                         (receiver,)).close()
+            conn.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                         " VALUES ('remote-team',?,'remote','pair',1,'operator')", (receiver,)).close()
+            conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                         " VALUES ('receiver-seat','remote-team','implementer','occupied')").close()
+        receiver_file = store_layout.ledger_path(self.root, receiver)
+        receiver_file.chmod(0o600)
+        with closing(store_layout.open_ledger(self.root, fixture.P)) as conn, conn:
+            conn.execute("INSERT INTO cross_project_allows"
+                         "(receiver_project_id,revision,granted_at,granted_by)"
+                         " VALUES (?,1,1,'operator')", (receiver,)).close()
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, receiver, 'receiver', 1)
+            store_layout.activate_project(conn, receiver)
+            # This stopped row is the sole stand-in for the earlier engine run.
+            store_layout.record_stop(conn, 'project', receiver, 'fixture')
+        before = receiver_file.read_bytes()
+
+        tools = Path(__file__).resolve().parents[2]
+        cli = [sys.executable, '-B', str(tools / 'adt')]
+        with fixture.private_idle(self.admitted) as (fd, env), subprocess.Popen(
+            [*cli, 'engine', 'serve', '--store-root', str(self.root)], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, pass_fds=(fd,),
+        ) as engine:
+            try:
+                self.assertTrue(select.select([engine.stdout], [], [], CHILD_START_S)[0],
+                                'engine did not publish a ready line')
+                ready = engine.stdout.readline().strip()
+                self.assertTrue(Path(ready).is_file(), ready)
+                flags = ['--key', str(self.key_path()), '--ready', ready]
+                signed = subprocess.run([*cli, 'sign-in', '--host', 'codex',
+                    '--host-session-id', 'row60-test', '--operation-key', 'row60-sign', *flags],
+                    capture_output=True, text=True, timeout=CHILD_START_S)
+                self.assertEqual(signed.returncode, 0, signed.stderr)
+
+                path = self.base / 'row60.md'
+                path.write_bytes(draft(to='remote.implementer@receiver'))
+                sent = subprocess.run([*cli, 'submit', str(path), '--submission-key', 'row60-submit',
+                    '--session-id', json.loads(signed.stdout)['session_id'], *flags],
+                    capture_output=True, text=True, timeout=CHILD_START_S)
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+                relay = json.loads(sent.stdout)['relay_id']
+            finally:
+                if engine.poll() is None:
+                    engine.terminate()
+                try:
+                    engine.communicate(timeout=CHILD_REFUSAL_S)
+                except subprocess.TimeoutExpired:
+                    engine.kill()
+                    engine.communicate()
+                    raise
+
+        self.assertEqual(self.rows(
+            "SELECT receiver_project_id,state FROM xproject_transfers WHERE relay_id=?", (relay,)),
+            [(receiver, 'allowed')])
+        self.assertEqual(self.rows(
+            "SELECT to_state,reason FROM xproject_events WHERE relay_id=?", (relay,)),
+            [('allowed', 'receiver_stopped')])
+        self.assertEqual(self.rows(
+            "SELECT relay_id FROM xproject_deliveries WHERE relay_id=?", (relay,)), [])
+        self.assertEqual(receiver_file.read_bytes(), before)
+
     def test_adt_submit_record_unchanged_but_slip(self):
         self.begin()
         status, out, err = self.submit()

@@ -349,6 +349,254 @@ class ApiServiceTests(QuietStderrTestCase):
             store_layout.add_key_route(conn, key_id, project, next(self.tick))
         return project, {'key_id': key_id, 'key_secret': key_secret}
 
+    def _page_engine_stop_fixture(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
+                                    bridge_port=0, notifier_mode='off',
+                                    admission=self.admitted.receipt)
+        _, ready = self.start(service)
+        self.assertIsNotNone(service._listener)
+        bridge = service._bridge
+        server = bridge._server
+        origin = ready['bridge_origin']
+        session, token = server.create_session(server.launch_page._page_secret.value)
+        headers = {'Origin': origin, 'Content-Type': 'application/json',
+                   'Cookie': f'{server.cookie_name}={session}', 'X-ADT-CSRF': token}
+        client = HTTPConnection(urlsplit(origin).netloc, timeout=3)
+        self.addCleanup(client.close)
+        return service, client, headers
+
+    def test_page_engine_stop_answers_before_listener_stops(self):
+        from relay_engine import api_operator_bridge as bridge
+
+        service, client, headers = self._page_engine_stop_fixture()
+        listener = service._listener
+        before_headers, after_body, stop_threads, stopped = [], [], [], threading.Event()
+        end_headers, reply, stop = bridge._RequestHandler.end_headers, bridge._RequestHandler._reply, service.stop
+
+        def observe_headers(handler):
+            with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+                before_headers.extend((row.scope, row.stopped_by) for row in store_layout.open_stops(db))
+            return end_headers(handler)
+
+        def observe_body(handler, *args, **kwargs):
+            reply(handler, *args, **kwargs)
+            after_body.append((listener.fileno() >= 0, threading.current_thread()))
+
+        def observe_stop(**kwargs):
+            stop_threads.append(threading.current_thread())
+            try:
+                return stop(**kwargs)
+            finally:
+                stopped.set()
+
+        with (patch.object(bridge._RequestHandler, 'end_headers', observe_headers),
+              patch.object(bridge._RequestHandler, '_reply', observe_body),
+              patch.object(service, 'stop', side_effect=observe_stop) as drain):
+            client.request('POST', '/api/op/engine.stop', '{}', headers)
+            response = client.getresponse()
+            self.assertEqual((response.status, json.loads(response.read())),
+                             (200, {'request_id': '1', 'result': {'result': 'stopping'}}))
+            self.assertTrue(stopped.wait(3))
+        self.assertEqual(before_headers, [('store', 'engine_stop|page')])
+        self.assertEqual(len(after_body), 1)
+        self.assertTrue(after_body[0][0], 'the listener was closed before the reply was written')
+        drain.assert_called_once_with(exit_status=0)
+        self.assertIsNot(after_body[0][1], stop_threads[0])
+        self.assertIsNone(service._listener)
+
+    @staticmethod
+    def _post_page_engine_stop(client, headers):
+        client.request('POST', '/api/op/engine.stop', '{}', headers)
+        response = client.getresponse()
+        return response.status, json.loads(response.read())
+
+    def _assert_page_engine_stop_recovers(self, service, client, headers, by):
+        from relay_engine import api_operator_bridge as bridge
+
+        reply, stop, stopped = bridge._RequestHandler._reply, service.stop, threading.Event()
+        before_reply = []
+
+        def observe_reply(handler, *args, **kwargs):
+            with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+                before_reply.append([(row.scope, row.project_id, row.stopped_by)
+                                     for row in store_layout.open_stops(db)])
+                self.assertEqual(len(store_layout.stop_events_after(db, 0)), 1)
+            return reply(handler, *args, **kwargs)
+
+        def observe_stop(**kwargs):
+            try:
+                return stop(**kwargs)
+            finally:
+                stopped.set()
+
+        with (patch.object(bridge._RequestHandler, '_reply', observe_reply),
+              patch.object(service, 'stop', side_effect=observe_stop) as drain):
+            self.assertEqual(self._post_page_engine_stop(client, headers),
+                             (200, {'request_id': '1', 'result': {'result': 'stopping'}}))
+            self.assertTrue(stopped.wait(3))
+        self.assertEqual(before_reply, [[('store', None, by)]])
+        drain.assert_called_once_with(exit_status=0)
+        self.assertIsNone(service._listener)
+
+    def test_page_engine_stop_recovers_an_already_open_store_stop(self):
+        service, client, headers = self._page_engine_stop_fixture()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.record_stop(db, 'store', None, 'engine_stop|terminal')
+        self._assert_page_engine_stop_recovers(service, client, headers, 'engine_stop|terminal')
+
+    def test_page_engine_stop_recovers_an_indeterminate_commit_with_a_row(self):
+        service, client, headers = self._page_engine_stop_fixture()
+        record = store_layout.record_stop
+
+        def commit_early(db, *args):
+            event = record(db, *args)
+            db.execute('COMMIT').close()
+            return event
+
+        with patch.object(store_layout, 'record_stop', side_effect=commit_early) as write:
+            self._assert_page_engine_stop_recovers(service, client, headers, 'engine_stop|page')
+        write.assert_called_once()
+
+    def test_page_engine_stop_refuses_indeterminate_without_an_open_store_stop(self):
+        service, client, headers = self._page_engine_stop_fixture()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.record_stop(db, 'project', P, 'project_stop|terminal')
+        record = store_layout.record_stop
+
+        def rollback_early(db, *args):
+            event = record(db, *args)
+            db.execute('ROLLBACK').close()
+            return event
+
+        with patch.object(store_layout, 'record_stop', side_effect=rollback_early) as write:
+            status, answer = self._post_page_engine_stop(client, headers)
+            self.assertEqual((status, answer['error']['code'], answer['error']['cause']['kind']),
+                             (503, 'E_API_UNAVAILABLE', 'runtime_not_ready'))
+        write.assert_called_once()
+        self.assertFalse(service.is_stopping())
+        with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+            self.assertEqual([(row.scope, row.project_id) for row in store_layout.open_stops(db)],
+                             [('project', P)])
+
+    def test_concurrent_page_engine_stops_both_answer_with_one_row_and_drain(self):
+        from http.client import HTTPConnection
+        from relay_engine import api_operator_bridge as bridge
+
+        service, first, headers = self._page_engine_stop_fixture()
+        # Hold the first reply until both handlers have reached the HTTP reply boundary.
+        before_replies = threading.Barrier(2, timeout=3)
+        after_replies = threading.Event()
+        stopped = threading.Event()
+        reply, stop = bridge._RequestHandler._reply, service.stop
+        finish = service._bridge._after_page_reply
+        observed, finished = [], []
+
+        def observe_reply(handler, *args, **kwargs):
+            with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+                observed.append([(row.scope, row.project_id, row.stopped_by)
+                                 for row in store_layout.open_stops(db)])
+            before_replies.wait()
+            return reply(handler, *args, **kwargs)
+
+        def observe_finish():
+            finish()
+            finished.append(None)
+            if len(finished) == 2:
+                after_replies.set()
+
+        def observe_stop(**kwargs):
+            try:
+                return stop(**kwargs)
+            finally:
+                stopped.set()
+
+        with (closing(HTTPConnection(first.host, first.port, timeout=3)) as second,
+              ThreadPoolExecutor(2) as clients,
+              patch.object(bridge._RequestHandler, '_reply', observe_reply),
+              patch.object(service._bridge, '_after_page_reply', observe_finish),
+              patch.object(service, 'stop', side_effect=observe_stop) as drain):
+            replies = [clients.submit(self._post_page_engine_stop, client, headers)
+                       for client in (first, second)]
+            self.assertEqual([future.result(5) for future in replies],
+                             [(200, {'request_id': '1', 'result': {'result': 'stopping'}})] * 2)
+            self.assertTrue(after_replies.wait(3))
+            self.assertTrue(stopped.wait(3))
+            drain.assert_called_once_with(exit_status=0)
+        self.assertEqual(observed, [[('store', None, 'engine_stop|page')]] * 2)
+        self.assertIsNone(service._listener)
+
+    def test_page_engine_stop_survives_lost_answer(self):
+        from http.client import RemoteDisconnected
+        from relay_engine import api_operator_bridge as bridge
+
+        service, client, headers = self._page_engine_stop_fixture()
+        stopped = threading.Event()
+        stop = service.stop
+        committed = []
+
+        def lose_answer(*args, **kwargs):
+            with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+                committed.extend((row.scope, row.stopped_by) for row in store_layout.open_stops(db))
+            raise BrokenPipeError('fixture lost the connection after the commit')
+
+        def observe_stop(**kwargs):
+            try:
+                return stop(**kwargs)
+            finally:
+                stopped.set()
+
+        with (patch.object(bridge._RequestHandler, '_reply', lose_answer),
+              patch.object(service, 'stop', side_effect=observe_stop)):
+            client.request('POST', '/api/op/engine.stop', '{}', headers)
+            with self.assertRaises(RemoteDisconnected):
+                client.getresponse()
+            self.assertTrue(stopped.wait(3))
+        self.assertEqual(committed, [('store', 'engine_stop|page')])
+        self.assertIsNone(service._listener)
+
+    def test_terminal_engine_stop_answers_before_listener_stops(self):
+        from relay_engine.api_principals import OperatorPrincipal
+
+        _, ready = self.start()
+        conn = self.connect(ready)
+        terminal = self.service.operation_ports['operator.terminal-act']
+        challenge = conn.call('operator.terminal-challenge', {})['result']
+        stop, stopped = self.service.stop, threading.Event()
+
+        def observe_stop(**kwargs):
+            try:
+                return stop(**kwargs)
+            finally:
+                stopped.set()
+
+        with (patch.object(terminal, '_verify', return_value=OperatorPrincipal('terminal')) as verified,
+              patch.object(self.service, 'stop', side_effect=observe_stop) as drain):
+            reply = conn.call('operator.terminal-act', {
+                'challenge_id': challenge['challenge_id'], 'purpose': 'engine_stop',
+                'args_base64': 'e30=', 'signature_base64': 'AA==',
+            })
+            self.assertEqual(reply['result']['purpose'], 'engine_stop')
+            self.assertEqual(json.loads(base64.b64decode(reply['result']['result_base64'])),
+                             {'result': 'stopping'})
+            verified.assert_called_once()
+            self.assertTrue(stopped.wait(3))
+        drain.assert_called_once_with(exit_status=0)
+
+    def test_page_engine_stop_write_failure_does_not_stop(self):
+        service, client, headers = self._page_engine_stop_fixture()
+        with patch.object(store_layout, 'record_stop', side_effect=OSError('fixture write failed')) as record:
+            client.request('POST', '/api/op/engine.stop', '{}', headers)
+            response = client.getresponse()
+            self.assertNotEqual(response.status, 200)
+            self.assertIn('error', json.loads(response.read()))
+            record.assert_called_once()
+        self.assertFalse(service.is_stopping())
+        with closing(store_layout.open_catalogue_readonly(self.root)) as db:
+            self.assertEqual(store_layout.open_stops(db), [])
+
     def test_connection_ids_and_is_open(self):
         ids = []
         dispatch = self.service._dispatch

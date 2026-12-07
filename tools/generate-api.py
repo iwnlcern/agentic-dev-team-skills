@@ -291,25 +291,32 @@ unsafe use where while async await dyn abstract become box do final gen macro ov
 typeof unsized virtual yield try'''.split())
 
 
+def _rust_field_name(name):
+    if name in {'crate', 'self', 'Self', 'super'}:
+        raise ValueError('rust_reserved_identifier')
+    return f'r#{name}' if name in RUST_KEYWORDS else name
+
+
 def _rust_types(registry):
     d = api_definitions
     out = []
     names = _binding_names(registry)
     for name, node in registry.types.items():
         shape = node.shape
-        if name in RUST_KEYWORDS or (isinstance(shape, d.Record) and
-                any(field.name in RUST_KEYWORDS for field in shape.fields)):
+        if name in RUST_KEYWORDS:
             raise ValueError('rust_reserved_identifier')
         prefix = '#[derive(Clone,Debug,PartialEq)]\n'
         check = f'if !validate_type({_quoted(name)},v) {{return Err(());}}'
         if isinstance(shape, d.Record):
-            fields = ','.join(f'pub {f.name}: ' + (f'Option<{f.type_ref.name}>' if f.optional else f.type_ref.name) for f in shape.fields)
-            out.append(prefix + f'pub struct {name} {{{fields}}}')
-            reads, writes = [], []
+            fields, reads, writes = [], [], []
             for f in shape.fields:
+                ident = _rust_field_name(f.name)
                 key = _quoted(f.name)
-                reads.append(f'{f.name}: ' + (f'v.object()?.get({key}).map({f.type_ref.name}::from_value).transpose()?' if f.optional else f'{f.type_ref.name}::from_value(v.get({key})?)?'))
-                writes.append((f'if let Some(value)=&self.{f.name}{{o.insert({key}.to_string(),value.to_value());}}' if f.optional else f'o.insert({key}.to_string(),self.{f.name}.to_value());'))
+                field_type = f.type_ref.name
+                fields.append(f'pub {ident}: ' + (f'Option<{field_type}>' if f.optional else field_type))
+                reads.append(f'{ident}: ' + (f'v.object()?.get({key}).map({field_type}::from_value).transpose()?' if f.optional else f'{field_type}::from_value(v.get({key})?)?'))
+                writes.append((f'if let Some(value)=&self.{ident}{{o.insert({key}.to_string(),value.to_value());}}' if f.optional else f'o.insert({key}.to_string(),self.{ident}.to_value());'))
+            out.append(prefix + f'pub struct {name} {{{",".join(fields)}}}')
             mutable = 'mut ' if writes else ''
             out.append(f'impl WireType for {name}{{fn from_value(v:&Value)->Result<Self,()>{{{check}Ok(Self{{{",".join(reads)}}})}}fn to_value(&self)->Value{{let {mutable}o=BTreeMap::new();{"".join(writes)}Value::Object(o)}}}}')
         elif isinstance(shape, d.LiteralSet):

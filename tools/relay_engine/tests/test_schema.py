@@ -48,6 +48,7 @@ INDEXES = {
     "seat_sessions": {("seat_id",), ("host", "host_session_id")},
     "token_counts": {("bundle_id",)},
     "verification_answers": {("claim_relay_id",)},
+    "xproject_recipients": {("relay_id",)},
     "xproject_transfers": {("receiver_project_id", "state"), ("receiver_project_id", "admit_seq")},
 }
 
@@ -556,7 +557,7 @@ class TestShape(Store):
         stored = {name for (name,) in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'")}
         self.assertEqual(stored, named)
-        self.assertEqual(len(named), 36)
+        self.assertEqual(len(named), 37)
 
 
 class TestChecks(Store):

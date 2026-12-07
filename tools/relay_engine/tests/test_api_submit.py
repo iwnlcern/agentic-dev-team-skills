@@ -1073,9 +1073,11 @@ class SubmitServiceTests(unittest.TestCase):
                 self.assertEqual(self.rows('SELECT count(*) FROM relays'), [(0,)])
 
     def test_platform_is_one_component(self):
-        self.assertCountEqual([component.owner for component in api_platform.platform_components()],
-                              ['platform', 'console', 'authority', 'terminal'])
-        platform = ('console.open-at', 'delivery.acknowledge', 'delivery.claim', 'delivery.list',
+        components = api_platform.platform_components()
+        self.assertCountEqual([component.owner for component in components],
+                              ['platform', 'console', 'authority', 'terminal', 'act'])
+        platform = ('engine.status', 'engine.stop', 'engine.project-stop', 'engine.project-start',
+                    'console.open-at', 'delivery.acknowledge', 'delivery.claim', 'delivery.list',
                     'delivery.wait', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
                     'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.claim', 'seat.identify', 'seat.issue', 'seat.replace', 'seat.replace-top',
                     'session.doorbell-state', 'session.end', 'session.is-open', 'session.resume', 'session.sign-in')
@@ -1085,7 +1087,16 @@ class SubmitServiceTests(unittest.TestCase):
         owners = dict.fromkeys(platform, 'platform') | dict.fromkeys(queue, 'console')
         owners.update(dict.fromkeys(terminal, 'terminal'))
         owners['authority.end-hold'] = 'authority'
+        owners.update(dict.fromkeys(('authority.act', 'seat.find'), 'act'))
         self.assertEqual(self.build.composition.owners, owners)
+        authority = next(component for component in components if component.owner == 'authority')
+        act = next(component for component in components if component.owner == 'act')
+        existing = next(op for op in authority.definitions.operations if op.name == 'authority.end-hold')
+        clash = dataclasses.replace(act,
+            definitions=dataclasses.replace(act.definitions, operations=(*act.definitions.operations, existing)),
+            handlers=act.handlers | {existing.name: authority.handlers[existing.name]})
+        with self.assertRaisesRegex(api_compose.CompositionError, '^duplicate_operation$'):
+            api_compose.compose_components(tuple(clash if c.owner == 'act' else c for c in components))
         self.assertIs(self.ports['relay.submit'], self.ports['session.sign-in'])
         self.assertIs(self.ports['relay.inbox'], self.ports['relay.submit'])
         self.assertIs(self.ports['relay.inbox-foreign'], self.ports['relay.submit'])

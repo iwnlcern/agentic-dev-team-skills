@@ -118,6 +118,7 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
             'authority.release_restore', 'queue.answer', 'queue.open',
             'queue.dismiss', 'queue.dismiss_all', 'queue.go_ahead_without_review',
             'queue.waive_verification', 'seat_replace_top',
+            'engine_stop', 'project_stop', 'project_start',
         }
         local = {
             'engine_start': (('engine', 'run'), 'owner_start.authorize_owner_start'),
@@ -128,7 +129,7 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
             'unmark': (('store', 'unmark'), 'store_cli._terminal_check'),
         }
         owed = {
-            'engine_stop', 'project_stop', 'project_start', 'restore',
+            'restore',
             'adopt_restored', 'abandonment', 'new_folder_pass', 'answer_5d',
             'slip.revoke', 'slip.reissue',
             'checkout_register', 'checkout_unregister', 'seat_unseat',

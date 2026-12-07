@@ -29,6 +29,18 @@ class MachineResult:
 
 
 @dataclass(frozen=True)
+class OrderedStatusJSON:
+    value: object
+
+    def __str__(self):
+        return json.dumps(self.value, ensure_ascii=False, separators=(',', ':'))
+
+
+def ordered_status_json(value):
+    return OrderedStatusJSON(value)
+
+
+@dataclass(frozen=True)
 class ExistingTargets:
     value: str
 
@@ -37,6 +49,10 @@ class ExistingTargets:
 
 
 INVENTORY = {
+    "engine-status-line": "{line}",
+    "engine-status-store-record-line": "{line}",
+    "engine-status-json": "{result}",
+    "engine-status-gap": "",
     "show-root-hint": "hint: {path} is inside the relay root {root}; pass {rel}, with --root {root} or from a directory inside the root",
     "engine-root-admission-summary": "engine-root admission: {judged} judged at admission, {with_findings} with findings, {failed} judging failed, {unevaluated} never judged, {exempt} engine-authored",
     "p9-notice-unopened-subject": "Liveness: {addressee} has not opened {relay} for {minutes} minutes.",
@@ -394,6 +410,8 @@ _VALIDATORS.update({
     ("explain-remedy", "remedy"): _is_text,
     ("rejected-value", "digest"): _is_digest12,
     ("rejected-value", "length"): _is_count,
+    ("engine-status-line", "line"): _is_show_text,
+    ("engine-status-json", "result"): lambda value: isinstance(value, OrderedStatusJSON),
     ("command-result", "result"): _is_machine_result,
     ("reference-line", "line"): lambda value: value == "" or _is_show_text(value),
     ("adt-refusal", "result"): _is_machine_result,
@@ -577,6 +595,7 @@ def _is_stop_record_field(value):
     return isinstance(value, str) and '\r' not in value and '\n' not in value
 
 
+_VALIDATORS[('engine-status-store-record-line', 'line')] = _is_stop_record_field
 for _field in ('runtime_instance_id', 'written_at'):
     _VALIDATORS[('store-stop-record-header', _field)] = _is_stop_record_field
 for _key in ('store-stop-record-item-not-committed',

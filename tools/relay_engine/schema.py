@@ -925,6 +925,8 @@ _INDEXES = (
     " WHERE role = 'to' AND delivered_at IS NULL AND opened_at IS NULL",
     "CREATE INDEX IF NOT EXISTS recipients_open ON recipients (relay_id)"
     " WHERE role = 'to' AND answered_by IS NULL",
+    "CREATE INDEX IF NOT EXISTS xproject_recipients_unopened_to ON xproject_recipients (relay_id)"
+    " WHERE role = 'to' AND opened_at IS NULL",
     "CREATE INDEX IF NOT EXISTS foreign_edges_source_target"
     " ON foreign_edges (source_project_id, target_relay_id)",
     "CREATE INDEX IF NOT EXISTS edges_from ON edges (from_relay_id)",

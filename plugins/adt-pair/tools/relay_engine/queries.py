@@ -37,6 +37,7 @@ from relay_engine.submit import OPERATOR_SEAT_ID, new_uuid7, party_sql
 
 UNOPENED_MS = 900_000  # amendment 4 A4.4 (operator P9): 15 minutes from admission
 IDLE_MS = 3_600_000  # 60 minutes without activity while holding open must-act work
+IDLE_FOREIGN_CANDIDATES = 64
 TOKEN_SOURCES = frozenset({"host-log", "host-reported"})
 BLOCKING_STATUSES = ("open", "fixed")
 
@@ -170,6 +171,30 @@ class Flag:
     created_at: int
     since_ms: int
     origin_project_id: str
+
+
+@dataclass(frozen=True)
+class LivenessFlags:
+    flags: list[Flag]
+    incomplete: frozenset[str]
+
+
+ForeignCandidateKey = tuple[str, str, str]  # source project, relay id, receiving seat
+
+
+@dataclass(frozen=True)
+class ConfirmedForeignWork:
+    source_project_id: str
+    relay_id: str
+    handle: int
+    needs: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class ConfirmResult:
+    confirmed: Mapping[ForeignCandidateKey, ConfirmedForeignWork]
+    stale: frozenset[ForeignCandidateKey]
 
 
 @dataclass(frozen=True)
@@ -498,6 +523,68 @@ def foreign_rows(conn_p, receiver_project_id: str, seat_id: str, relay_ids, *,
     return tuple(rows)
 
 
+def confirm_foreign_candidates(conn_p, receiver_project_id: str,
+                               candidates: Sequence[ForeignCandidateKey]) -> ConfirmResult:
+    """Confirm source-scoped TO keys in one read snapshot; absence is not outage.
+
+    The caller bounds the candidates and owns the read source. Neither errors
+    from that reader nor an indeterminate release verdict mean stale.
+    """
+    from relay_engine import xproject
+
+    conn = submit._guarded(conn_p)
+    snapshot_owned = not conn.in_transaction
+    if snapshot_owned:
+        conn.execute("BEGIN").close()
+    denied = False
+
+    def authorize(action, _arg1, _arg2, _database, _trigger):
+        nonlocal denied
+        if action in {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+                      sqlite3.SQLITE_RECURSIVE}:
+            return sqlite3.SQLITE_OK
+        denied = True
+        return sqlite3.SQLITE_DENY
+
+    confirmed = {}
+    stale = set()
+    try:
+        with conn.guard(authorize):
+            for key in candidates:
+                if key in confirmed or key in stale:
+                    continue
+                source, relay_id, seat = key
+                if source == receiver_project_id:
+                    stale.add(key)
+                    continue
+                with closing(conn.execute(
+                    "SELECT handle, needs, created_at, body_sha256 FROM relays"
+                    " WHERE id = ? AND project_id = ?", (relay_id, source),
+                )) as cursor:
+                    row = cursor.fetchone()
+                if row is None:
+                    stale.add(key)
+                    continue
+                handle, needs, created, digest = row
+                reader = ForeignReader(receiver_project_id, seat)
+                recipient = _foreign_recipient(conn, relay_id, reader, digest)
+                if recipient is None or recipient[0] != "to":
+                    stale.add(key)
+                    continue
+                target = ForeignReadTarget(relay_id, digest, source, receiver_project_id, seat, "to")
+                released = xproject.release(conn, target)
+                if denied or not conn.in_transaction or (released is not True and released is not False):
+                    raise ValueError("foreign release did not yield a definite answer")
+                if released is False:
+                    stale.add(key)
+                else:
+                    confirmed[key] = ConfirmedForeignWork(source, relay_id, handle, needs, created)
+    finally:
+        if snapshot_owned and conn.in_transaction:
+            conn.execute("ROLLBACK").close()
+    return ConfirmResult(MappingProxyType(confirmed), frozenset(stale))
+
+
 def foreign_reply_targets(conn_q, seat_id: str) -> frozenset[tuple[str, str]]:
     with closing(conn_q.execute(
         "SELECT e.source_project_id, e.target_relay_id FROM foreign_edges e"
@@ -669,16 +756,7 @@ def open_liveness_notices(conn, project_id) -> tuple[tuple[str, str | None, str 
         return tuple(tuple(row) for row in cursor)
 
 
-def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=IDLE_MS,
-                   *, operator_waiting: frozenset[str] | None = None):
-    """P9 liveness flags for the orchestrator (amendment 4 A4.4): a TO addressee
-    of a relay with NEEDS other than none that has not opened it unopened_ms
-    after admission, delivered or not and active or not ("unopened"); and a
-    seat holding open must-act work (act or answer, unanswered) with no
-    activity for idle_ms, counted from the later of its last activity and the
-    admission of its newest open must-act relay ("idle", naming that relay).
-    A seat with an unanswered QUESTION to the operator is never flagged; CC
-    and the specials, which are not seats, never flag."""
+def _local_liveness_inputs(conn, project_id, unopened_cutoff, operator_waiting):
     if operator_waiting is not None and not isinstance(operator_waiting, frozenset):
         raise ValueError("operator_waiting is a frozenset or None")
     # Both rules start from the open TO rows (recipients_open, a partial index),
@@ -696,8 +774,8 @@ def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=ID
         " CROSS JOIN relays r ON r.id = c.relay_id"
         " WHERE r.project_id = ? AND c.role = 'to' AND r.needs != 'none'"
         " AND c.opened_at IS NULL AND c.answered_by IS NULL AND r.created_at <= ? AND "
-        + exempt, (project_id, now_ms - unopened_ms))]
-    newest = {}  # seat -> (created_at, handle, relay id, last activity) of its newest open must-act
+        + exempt, (project_id, unopened_cutoff))]
+    newest = {}  # seat -> (created_at, handle, relay id, origin, activity)
     for relay_id, handle, seat_id, created, active in conn.execute(
             "SELECT r.id, r.handle, " + party_sql("c.") + ", r.created_at, a.last_request_at"
             " FROM recipients c"
@@ -705,14 +783,114 @@ def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=ID
             " LEFT JOIN seat_activity a ON a.seat_id = c.seat_id"
             " WHERE r.project_id = ? AND c.role = 'to' AND r.needs IN ('act', 'answer')"
             " AND c.answered_by IS NULL AND " + exempt, (project_id,)):
-        newest[seat_id] = max(newest.get(seat_id, (created, handle, relay_id, active)),
-                              (created, handle, relay_id, active))
-    flags += [Flag("idle", relay_id, handle, seat_id, created, max(created, active or 0), project_id)
-              for seat_id, (created, handle, relay_id, active) in newest.items()
-              if max(created, active or 0) <= now_ms - idle_ms]
+        work = created, handle, relay_id, project_id, active
+        newest[seat_id] = max(newest.get(seat_id, work), work)
     if operator_waiting is not None:
         flags = [flag for flag in flags if flag.seat_id not in operator_waiting]
-    return sorted(flags, key=lambda f: (f.created_at, f.seat_id, f.rule))
+        newest = {seat: work for seat, work in newest.items() if seat not in operator_waiting}
+    return flags, newest
+
+
+def _foreign_unopened_flags(conn, project_id, cutoff, foreign_waiting):
+    with closing(conn.execute(
+        "SELECT r.id, r.handle, c.address, r.created_at, c.receiver_project_id, c.seat_id"
+        " FROM xproject_recipients c CROSS JOIN relays r ON r.id = c.relay_id"
+        " CROSS JOIN xproject_transfers t ON t.relay_id = c.relay_id"
+        " AND t.receiver_project_id = c.receiver_project_id"
+        " WHERE t.state IN ('held', 'allowed', 'delivered')"
+        " AND r.project_id = ? AND c.role = 'to' AND c.opened_at IS NULL"
+        " AND r.needs != 'none' AND r.created_at <= ?", (project_id, cutoff),
+    )) as cursor:
+        return [Flag("unopened", relay, handle, address, created, created, project_id)
+                for relay, handle, address, created, receiver, seat in cursor
+                if seat not in foreign_waiting.get(receiver, ())]
+
+
+def unopened_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=IDLE_MS,
+                   *, operator_waiting: frozenset[str] | None = None,
+                   foreign_waiting: Mapping[str, frozenset[str]] | None = None):
+    """P9 liveness flags for the orchestrator (amendment 4 A4.4): a TO addressee
+    of a relay with NEEDS other than none that has not opened it unopened_ms
+    after admission, delivered or not and active or not ("unopened"); and a
+    seat holding open must-act work (act or answer, unanswered) with no
+    activity for idle_ms, counted from the later of its last activity and the
+    admission of its newest open must-act relay ("idle", naming that relay).
+    A seat with an unanswered QUESTION to the operator is never flagged; CC
+    and the specials, which are not seats, never flag. Pass the receiving
+    projects' question snapshot (possibly empty) to include foreign TO rows
+    for held, allowed and delivered transfers. Omitting it preserves the
+    local-only result."""
+    return liveness_flags(conn, project_id, now_ms, unopened_ms, idle_ms,
+                          operator_waiting=operator_waiting, foreign_waiting=foreign_waiting).flags
+
+
+def liveness_flags(conn, project_id, now_ms, unopened_ms=UNOPENED_MS, idle_ms=IDLE_MS,
+                   *, operator_waiting: frozenset[str] | None = None,
+                   foreign_waiting: Mapping[str, frozenset[str]] | None = None,
+                   foreign_work: Mapping[str, Sequence[ConfirmedForeignWork]] | None = None,
+                   clipped_seats: frozenset[str] = frozenset(),
+                   unavailable_seats: frozenset[str] = frozenset()) -> LivenessFlags:
+    """Evaluate local and confirmed foreign work, and identify incomplete idle reads.
+
+    A clipped seat is complete when waiting for the operator or known to
+    be recent. Unavailable seats always remain incomplete.
+    """
+    unopened_cutoff, idle_cutoff = now_ms - unopened_ms, now_ms - idle_ms
+    flags, newest = _local_liveness_inputs(conn, project_id, unopened_cutoff, operator_waiting)
+    if foreign_waiting is not None:
+        flags += _foreign_unopened_flags(conn, project_id, unopened_cutoff, foreign_waiting)
+
+    def is_waiting(seat):
+        if operator_waiting is not None:
+            return seat in operator_waiting
+        return _awaiting_local_operator(conn, project_id, seat)
+
+    for seat, candidates in (foreign_work or {}).items():
+        if seat in unavailable_seats or is_waiting(seat):
+            continue
+        replies = foreign_reply_targets(conn, seat)
+        eligible = [(work.created_at, work.handle, work.relay_id, work.source_project_id)
+                    for work in candidates if work.needs in ("act", "answer")
+                    and (work.source_project_id, work.relay_id) not in replies]
+        if eligible:
+            latest = max(eligible)
+            if seat not in newest or latest > newest[seat][:4]:
+                activity = newest[seat][4] if seat in newest else _last_activity(conn, seat)
+                newest[seat] = (*latest, activity)
+
+    incomplete = set(unavailable_seats)
+    for seat in clipped_seats - incomplete:
+        if is_waiting(seat):
+            continue
+        work = newest.get(seat)
+        activity = work[4] if work else _last_activity(conn, seat)
+        if not ((work is not None and work[0] > idle_cutoff)
+                or (activity is not None and activity > idle_cutoff)):
+            incomplete.add(seat)
+
+    for seat, (created, handle, relay, origin, activity) in newest.items():
+        if seat in incomplete or seat in clipped_seats:
+            continue
+        since = max(created, activity or 0)
+        if since <= idle_cutoff:
+            flags.append(Flag("idle", relay, handle, seat, created, since, origin))
+    return LivenessFlags(sorted(flags, key=lambda f: (f.created_at, f.seat_id, f.rule)),
+                         frozenset(incomplete))
+
+
+def _awaiting_local_operator(conn, project_id, seat):
+    with closing(conn.execute(
+        "SELECT 1 FROM relays q JOIN recipients o ON o.relay_id = q.id"
+        " WHERE q.sender_seat_id = ? AND q.project_id = ? AND q.kind = 'QUESTION'"
+        " AND o.role = 'to' AND o.answered_by IS NULL LIMIT 1", (seat, project_id),
+    )) as cursor:
+        return cursor.fetchone() is not None
+
+
+def _last_activity(conn, seat):
+    with closing(conn.execute("SELECT last_request_at FROM seat_activity WHERE seat_id = ?", (seat,))) as cursor:
+        row = cursor.fetchone()
+    return row[0] if row is not None else None
 
 
 def points_to(conn, relay_id):

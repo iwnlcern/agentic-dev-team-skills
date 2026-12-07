@@ -1,0 +1,254 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000003",
+              "kind": "notice",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "answer_to": null,
+              "actor_address": null,
+              "raised_position": "4",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"sentence\":\"<project> is ready.\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}",
+              "subkind": "project_started"
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000004",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "unknown-project",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "3",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\":\"Unknown project\",\"body\":\"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "ledger",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "2",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"Ledger project\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000005",
+              "kind": "notice",
+              "state": "pending",
+              "revision": "7",
+              "project_id": null,
+              "answer_to": null,
+              "actor_address": null,
+              "raised_position": "0",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"sentence\": \"Global notice.\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}",
+              "subkind": "engine_stopped"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999"
+        }
+      },
+      "after": {
+        "engine.status": [
+          {
+            "args": {},
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "projects": [
+                  {
+                    "project_id": "payments",
+                    "name": "Payments Platform"
+                  },
+                  {
+                    "project_id": "ledger",
+                    "name": "Ledger Operations"
+                  },
+                  {
+                    "project_id": "unused-project",
+                    "name": "Not in the queue"
+                  },
+                  {
+                    "project_id": "null",
+                    "name": "Not a global label"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "args": {
+        "scope": "ledger",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "ledger",
+              "answer_to": "payments.planner",
+              "actor_address": "payments.planner",
+              "raised_position": "2",
+              "raised_at_ms": "1793787120000",
+              "texts": "{\"subject\": \"Ledger project\", \"body\": \"Body\"}",
+              "pins": "{}",
+              "choices": "[\"yes\",\"no\"]",
+              "popup_text": null,
+              "fields": null,
+              "condition_key": "{}"
+            }
+          ],
+          "continuation": null,
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999"
+        }
+      },
+      "after": {
+        "engine.status": [
+          {
+            "args": {},
+            "status": 403,
+            "body": {
+              "error": "refused"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "engine.status": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "projects": [
+            {
+              "project_id": "payments",
+              "name": "Payments Platform"
+            },
+            {
+              "project_id": "ledger",
+              "name": "Ledger Operations"
+            },
+            {
+              "project_id": "unused-project",
+              "name": "Not in the queue"
+            },
+            {
+              "project_id": "null",
+              "name": "Not a global label"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "queue.get": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000003",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000003",
+            "kind": "notice",
+            "state": "dismissed",
+            "revision": "7",
+            "project_id": "payments",
+            "answer_to": null,
+            "actor_address": null,
+            "raised_position": "4",
+            "raised_at_ms": "1793787120000",
+            "texts": "{\"sentence\":\"<project> is ready.\"}",
+            "pins": "{}",
+            "choices": "[\"yes\",\"no\"]",
+            "popup_text": null,
+            "fields": null,
+            "condition_key": "{}",
+            "subkind": "project_started"
+          },
+          "events": [],
+          "continuation": null
+        }
+      }
+    }
+  ],
+  "queue.open": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000003",
+        "expected_revision": "7",
+        "operation_key": "00000000000040008000000000000001"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item_id": "22222222-2222-7222-8222-000000000003",
+          "revision": "8",
+          "state": "dismissed",
+          "receipt": "open",
+          "replayed": "false"
+        }
+      }
+    }
+  ]
+}

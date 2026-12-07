@@ -299,7 +299,7 @@ class TestGenerator(unittest.TestCase):
         from relay_engine import api_schema
         generator = load_generator()
         original = generator.build_registry()
-        for field in ('type', 'match', 'self'):
+        for field in ('crate', 'self', 'Self', 'super'):
             compiled = replace(original, types=dict(original.types,
                 KeywordRecord=d.TypeDef('KeywordRecord', d.Record((
                     d.FieldDef(field, d.TypeRef('OpaqueId')),)))))
@@ -316,6 +316,64 @@ class TestGenerator(unittest.TestCase):
                 d.FieldDef('kind', d.TypeRef('OpaqueId')),)))))
         self.assertIn(b'pub kind: OpaqueId', generator.emit_rust(compiled,
             api_schema.export_schema(compiled, '3.0')))
+
+    def test_rust_keyword_record_fields_round_trip(self):
+        from relay_engine import api_schema
+        original = registry()
+        compiled = replace(original, types=dict(original.types,
+            KeywordText=d.TypeDef('KeywordText', d.String('[a-z]+', min_length=1)),
+            KeywordRecord=d.TypeDef('KeywordRecord', d.Record((
+                d.FieldDef('type', d.TypeRef('KeywordText')),
+                d.FieldDef('match', d.TypeRef('KeywordText'), optional=True))))))
+        artifact = api_schema.export_schema(compiled, '3.0')
+        binding = load_generator().emit_rust(compiled, artifact)
+        rust = toolchain()['rustc']
+        version = subprocess.run(rust + ['--version'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(version.returncode, 0, version.stderr)
+        self.assertTrue(exact_version('rustc', version.stdout), version.stdout)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            driver = folder / 'main.rs'
+            driver.write_text("""mod api;
+use api::{parse_strict_json, KeywordRecord, WireType};
+
+fn main() {
+    let input = parse_strict_json(br#"{"type":"t","match":"m"}"#).unwrap();
+    let record = KeywordRecord::from_value(&input).unwrap();
+    assert_eq!(record.r#type.0, "t");
+    assert_eq!(record.r#match.as_ref().unwrap().0, "m");
+    assert_eq!(record.to_value(), input, "wire key must stay plain");
+    let absent = parse_strict_json(br#"{"type":"t"}"#).unwrap();
+    let record = KeywordRecord::from_value(&absent).unwrap();
+    assert!(record.r#match.is_none());
+    assert_eq!(record.to_value(), absent);
+}
+""")
+            def compile_binding(source):
+                (folder / 'api.rs').write_bytes(source)
+                binary = folder / 'keyword_record'
+                result = subprocess.run(rust + ['--edition', '2021', '-D', 'warnings',
+                    str(driver), '-o', str(binary)], capture_output=True, text=True, timeout=90)
+                return result, binary
+
+            result, binary = compile_binding(binding)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            raw_key = binding.replace(b'o.insert("type".to_string()', b'o.insert("r#type".to_string()', 1)
+            self.assertNotEqual(raw_key, binding)
+            result, binary = compile_binding(raw_key)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('wire key must stay plain', result.stderr)
+
+            bare_field = binding.replace(b'pub r#type:', b'pub type:', 1)
+            self.assertNotEqual(bare_field, binding)
+            result, _ = compile_binding(bare_field)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('found keyword', result.stderr)
 
     def test_runtime_constants_refuses_unknown_token(self):
         from relay_engine import api_wire
@@ -985,6 +1043,33 @@ class TestGeneratedConsumers(unittest.TestCase):
             with self.subTest(language=language):
                 self.run_consumer(language, cases=cases, controls=False)
 
+    def test_act_ref_consumer_round_trip(self):
+        operation, request_id = 'authority.act', '7'
+        effect = {'kind': 'pr-merge', 'ref': 'refs/heads/x', 'head': 'abc', 'pr': '84', 'target': 'v3'}
+        invalid_effect = dict(effect)
+        invalid_effect['r#ref'] = invalid_effect.pop('ref')
+        args = {'host': 'codex', 'host_session_id': 'h-1', 'seat_id': 's-1', 'project_id': 'p-1',
+                'git_common_dir': '/checkout/.git', 'deadline_at_ms': '1700000000000', 'effect': effect}
+        invalid_args = dict(args, effect=invalid_effect)
+
+        def frame(value):
+            body = jcs.jcs_encode({'op': operation, 'request_id': request_id, 'args': value})
+            return (len(body).to_bytes(4, 'big') + body).hex()
+
+        cases = [
+            ({'action': 'encode_checked', 'operation': operation, 'id': request_id,
+              'value': args}, {'hex': frame(args)}),
+            ({'action': 'decode_request', 'operation': operation, 'id': request_id,
+              'type': 'ActLookupActArgs', 'frame': frame(args)}, {'args': args}),
+            ({'action': 'encode_checked', 'operation': operation, 'id': request_id,
+              'value': invalid_args}, {'invalid': True}),
+            ({'action': 'decode_request', 'operation': operation, 'id': request_id,
+              'type': 'ActLookupActArgs', 'frame': frame(invalid_args)}, {'unavailable': True}),
+        ]
+        for language in ('rs', 'ts'):
+            with self.subTest(language=language):
+                self.run_consumer(language, cases=cases, controls=False)
+
     def test_manifest_matches_artifacts(self):
         from relay_engine import api_schema
         root = TOOLS / 'relay_engine/generated/api'
@@ -994,12 +1079,13 @@ class TestGeneratedConsumers(unittest.TestCase):
         self.assertEqual(manifest['schema_byte_count'], str(artifact.byte_count))
         self.assertEqual(manifest['protocol'], '3.0')
         self.assertEqual(manifest['operations'], [
-            'authority.end-hold', 'console.open-at', 'delivery.acknowledge', 'delivery.claim',
-            'delivery.list', 'delivery.wait', 'operator.terminal-act', 'operator.terminal-challenge',
+            'authority.act', 'authority.end-hold', 'console.open-at', 'delivery.acknowledge', 'delivery.claim',
+            'delivery.list', 'delivery.wait', 'engine.project-start', 'engine.project-stop',
+            'engine.status', 'engine.stop', 'operator.terminal-act', 'operator.terminal-challenge',
             'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema', 'queue.answer', 'queue.dismiss',
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
             'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit',
-            'seat.claim', 'seat.identify', 'seat.issue', 'seat.replace', 'seat.replace-top', 'session.doorbell-state', 'session.end',
+            'seat.claim', 'seat.find', 'seat.identify', 'seat.issue', 'seat.replace', 'seat.replace-top', 'session.doorbell-state', 'session.end',
             'session.is-open', 'session.resume', 'session.sign-in',
         ])
         self.assertEqual(set(manifest['bindings']), {'api_3_0.rs', 'api_3_0.ts'})
