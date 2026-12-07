@@ -568,6 +568,7 @@ INVENTORY.update({
     'store-cancel-finished-cutover': ('Migration {job} has finished moving the project; '
                                       'use adt store migrate undo {job} instead.'),
     'store-cancel-already': 'Migration {job} was already cancelled.',
+    'store-cancel-already-undone': 'Migration {job} was already undone; there is nothing to cancel.',
     'store-cancel-in-progress': 'Cancellation of {job} has started; run adt store migrate cancel {job} again.',
     'store-cancel-first-write': ('Project {project} has v3 work since the move, so cancel cannot put it '
                                  'back; the way back is restoring the backup taken just before the move.'),

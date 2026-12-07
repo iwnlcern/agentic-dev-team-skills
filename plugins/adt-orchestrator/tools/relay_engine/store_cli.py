@@ -433,6 +433,8 @@ def _cancel_refusal(error, stdout):
             strings.emit('stdout', 'store-cancel-finished-cutover', job=job, output=stdout)
         case 'already-cancelled':
             strings.emit('stdout', 'store-cancel-already', job=job, output=stdout)
+        case 'already-undone':
+            strings.emit('stdout', 'store-cancel-already-undone', job=job, output=stdout)
         case 'cancel-in-progress':
             strings.emit('stdout', 'store-cancel-in-progress', job=job, output=stdout)
         case 'first-v3-write':

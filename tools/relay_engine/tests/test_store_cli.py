@@ -482,6 +482,23 @@ class TestMigrationCommands(unittest.TestCase):
                 self.assertEqual(out.splitlines()[-1], line)
                 self.assertEqual((root / 'api-service.lock').read_bytes(), b'')
 
+    def test_cancel_refuses_running_store(self):
+        from unittest.mock import patch
+
+        migrate, root, _, _, job = self.fixtures._cancel_cutover('cancel-running-store')
+        rows = self.fixtures._migration_journal_rows(root, job)
+        (root / 'api-service.lock').touch(mode=0o600, exist_ok=True)
+        with store_layout.IncumbentGuard.acquire(root) as guard:
+            lifecycle_lock.write_record(guard._lock_fd, lifecycle_lock.HolderRecord(os.getpid(), 'engine'))
+            lock = root / 'api-service.lock'
+            record = lock.read_bytes()
+            with patch.object(migrate, 'cancel') as cancel:
+                status, out = self.command(root, 'cancel', job)
+            cancel.assert_not_called()
+            self.assertEqual((status, out), (1, 'Stop the engine first: adt engine stop\n'))
+            self.assertEqual(lock.read_bytes(), record)
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), rows)
+
     def test_ask_preserves_literal_answer(self):
         from relay_engine import store_cli
 
@@ -569,6 +586,43 @@ class TestMigrationCommands(unittest.TestCase):
                       f'continue {job} again to finish it.', out)
         status, out = self.command(root, 'continue', job)
         self.assertEqual(status, 0, out)
+
+    def test_continue_selected_before_check(self):
+        from unittest.mock import patch
+        from relay_engine.tests.test_store_migrate import QuietClock
+
+        migrate, root, turns, legacy, _ = self.fixtures._cutover_fixture('select-before-check')
+        job = self.fixtures.start(migrate, root, turns, legacy)
+        self.assertEqual(self.fixtures.checkpoint(root, job)[0], 'manifest')
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='continue'),
+                         'continue')
+        clock = QuietClock()
+        with patch.object(migrate.time, 'sleep', clock.sleep), patch.object(
+                migrate.time, 'monotonic', clock.monotonic):
+            status, out = self.command(root, 'continue', job, answers='f\nyes\n')
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.fixtures.checkpoint(root, job)[0], 'cutover')
+
+    def test_cancel_drift_line_names_the_changed_file(self):
+        f = self.fixtures._cancel_cutover('cancel-drift-cli', 'cutover-activate')
+        _, root, _, legacy, job = f
+        path = legacy / '.engine.migrated-to-v3' / 'ledger.db'
+        path.write_bytes(b'changed legacy ledger')
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        line = out.splitlines()[-1]
+        self.assertIn(f'v3 cannot put back {legacy} safely', line)
+        self.assertIn(f'contents or mode changed: {path}', line)
+        self.assertTrue(line.endswith('Nothing was changed.'))
+
+    def test_cancel_already_undone_line(self):
+        f = self.fixtures._undo_fixture('cancel-undone-cli')
+        migrate, root, turns, _, job = f[:5]
+        self.fixtures._undo_call(migrate, root, turns, job)
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-1], f'Migration {job} was already undone; '
+                         'there is nothing to cancel.')
 
     def test_undo_command_binds_console_step(self):
         from unittest.mock import patch

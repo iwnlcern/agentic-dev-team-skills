@@ -3041,18 +3041,109 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertFalse(lock.exists())
         self._cancel_refused(f, 'not-started')
         self.assertFalse(lock.exists())
+        with self.assertRaises(f[0].CancelRefused) as missing:
+            self._cancel_call((*f[:4], PRIOR_JOB))
+        self.assertEqual(missing.exception.reason, 'no-job')
+        real_lock = store_backup.jobs_lock
+        with real_lock(f[1]), mock.patch.object(
+                store_backup, 'jobs_lock', lambda root: real_lock(root, wait_s=0)):
+            with self.assertRaises(store_backup.JobsBusy):
+                self._cancel_call(f)
         migrate, root, turns, _, job = f
         migrate.cutover(root, turns, job, NOW_MS + 1)
         self._cancel_refused(f, 'finished-cutover')
         drift = self._cancel_cutover('cancel-drift', 'cutover-activate')
         (drift[3] / '.engine.migrated-to-v3' / 'ledger.db').write_bytes(b'changed legacy bytes')
         self._cancel_refused(drift, 'root-drift')
+        with self.assertRaises(drift[0].CancelRefused) as changed:
+            self._cancel_call(drift)
+        self.assertIn('ledger.db', changed.exception.details['detail'])
+        self.assertIn('changed', changed.exception.details['detail'])
         held = self._cancel_cutover('cancel-another-holder', 'cutover-backup', after=True)
         _, root, turns, _, job = held
         scope = store_layout.project_scope(self.checkpoint(root, job)[1]['project_id'])
         turns.run(store_steps.Declared('written', {}), lambda c:
                   store_layout.take_holds(c['catalogue'], PRIOR_JOB, 'undo', (scope,), NOW_MS))
         self._cancel_refused(held, 'other-hold')
+
+    def test_cancel_already_undone(self):
+        f = self._undo_fixture('cancel-already-undone')[:5]
+        self._undo_call(f[0], f[1], f[2], f[4])
+        self.assertEqual(self.checkpoint(f[1], f[4])[0], 'undo')
+        self._cancel_refused(f, 'already-undone')
+
+    def test_cancel_uncommitted_reserve_with_no_hold_is_state_a(self):
+        f = self._cancel_cutover('cancel-reserve-not-committed', 'cutover-reserve', after=True)
+        _, root, turns, legacy, job = f
+        project = self.checkpoint(root, job)[1]['project_id']
+        self.assertIsNone(self._undo_route_state(turns, project))
+        turns.run(store_steps.Declared('written', {}),
+                  lambda conns: store_layout.release_holds(conns['catalogue'], job))
+        before = self._undo_files(legacy), source_snapshot(self._cancel_lanes(f)[1].parent)
+        self.assertEqual(self._cancel_select(f), 'cancel')
+        self._cancel_call(f)
+        self._cancel_finished(f, absent_route=True, clear_sources=False)
+        self.assertEqual((self._undo_files(legacy),
+                          source_snapshot(self._cancel_lanes(f)[1].parent)), before)
+
+    def test_cancel_refused_reservation_is_state_a(self):
+        f = self._cancel_cutover('cancel-refused-reservation', 'cutover-reserve', after=True)
+        migrate, root, turns, legacy, job = f
+        _, data = self.checkpoint(root, job)
+        turns.run(store_steps.Declared('written', {}), lambda c:
+                  store_layout.reserve_project(c['catalogue'], PROJECT, 'fixture', NOW_MS))
+        with self.assertRaises(store_layout.NameTaken):
+            migrate.cutover(root, turns, job, NOW_MS + 1)
+        self.assertFalse(self._cutover_holds(turns, job))
+        ledger, staging, parked = self._cancel_lanes(f)
+        before = source_snapshot(staging.parent), self._undo_files(legacy)
+        rows = self._migration_journal_rows(root, job)
+        self.assertEqual(self._cancel_select(f), 'cancel')
+        self._cancel_call(f)
+        self._cancel_finished(f, absent_route=True, clear_sources=False)
+        after = self._migration_journal_rows(root, job)
+        self.assertEqual(after[0][:-1], rows[0])
+        self.assertEqual(after[1:], rows[1:])
+        self.assertEqual((source_snapshot(staging.parent), self._undo_files(legacy)), before)
+        self.assertFalse(ledger.exists())
+        self.assertFalse(parked.exists())
+        self.assertEqual(self._cutover_route(turns, PROJECT), 'creating')
+        self.assertEqual(self._cutover_route(turns, data['project_id']), 'not-found')
+
+    def test_cancel_selector_checks_admission(self):
+        for blocker in ('other-hold', 'unsafe-source', 'wrong-route', 'partial-hold'):
+            with self.subTest(blocker=blocker):
+                f = self._cancel_cutover('cancel-selector-' + blocker)
+                migrate, root, turns, _, job = f
+                _, data = self.checkpoint(root, job)
+                scope = store_layout.project_scope(data['project_id'])
+                if blocker == 'other-hold':
+                    def interfere(conns):
+                        cat = conns['catalogue']
+                        cat.execute('DELETE FROM maintenance_holds WHERE scope=?', (scope,)).close()
+                        store_layout.take_holds(cat, PRIOR_JOB, 'undo', (scope,), NOW_MS)
+                    turns.run(store_steps.Declared('written', {}), interfere)
+                elif blocker == 'unsafe-source':
+                    ledger, staging, _ = self._cancel_lanes(f)
+                    ledger.symlink_to(staging)
+                elif blocker == 'wrong-route':
+                    turns.run(store_steps.Declared('written', {}), lambda c: c['catalogue'].execute(
+                        'UPDATE project_routes SET held_by_job=? WHERE project_id=?',
+                        (PRIOR_JOB, data['project_id'])).close())
+                else:
+                    turns.run(store_steps.Declared('written', {}), lambda c: c['catalogue'].execute(
+                        'DELETE FROM maintenance_holds WHERE scope=?', (scope,)).close())
+                if blocker == 'partial-hold':
+                    with self.assertRaises(migrate.HoldMissing):
+                        self._cancel_call(f)
+                else:
+                    self._cancel_refused(f, 'unsafe-state' if blocker == 'wrong-route' else blocker)
+                self.assertEqual(self._cancel_select(f), 'restore')
+                backup, = (root / 'backups').glob('*-before-move')
+                with self.assertRaises(store_backup.RestoreRefused) as stopped:
+                    store_backup.restore(root, backup, PRIOR_JOB, serving_stopped=True,
+                                         confirm=False, now_ms=NOW_MS + 4)
+                self.assertEqual(stopped.exception.reason, 'job-open')
 
     def test_cancel_sets_aside_opaque_file(self):
         f = self._cancel_cutover('cancel-opaque')
@@ -3193,6 +3284,74 @@ class StoreMigrationCopyTests(unittest.TestCase):
         f[0].cutover(f[1], f[2], f[4], NOW_MS + 2)
         self.assertEqual(self.checkpoint(f[1], f[4])[0], 'cutover')
 
+        with self.subTest(step='before-backup-or-resume'):
+            self._assert_next_step_before_backup_and_cancel_replay()
+        with self.subTest(step='unclassifiable'):
+            self._assert_next_step_unclassifiable_does_not_name_cancel()
+
+    def _assert_next_step_before_backup_and_cancel_replay(self):
+        f = self._cutover_fixture('continue-selected-before-backup')
+        migrate, root, turns, _, job = f
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='continue'),
+                         'continue')
+        migrate.cutover(root, turns, job, NOW_MS + 1)
+        self.assertEqual(self.checkpoint(root, job)[0], 'cutover')
+
+        f = self._cancel_interrupted_undo('cancel-selected-state-c', 'undo-route',
+                                          method='intent', after=True)
+        migrate, root, turns, _, job = f
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='undo'), 'cancel')
+        self._cancel_call(f)
+        self._cancel_finished(f)
+
+        f = self._cancel_cutover('cancel-selected-replay')
+        migrate, root, turns, _, job = f
+        self._cancel_cut_at(f, 'cancel-route', 'receipt', lambda: self._cancel_call(f), after=True)
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='cancel'), 'cancel')
+        self._cancel_call(f)
+        self._cancel_finished(f)
+
+    def _assert_next_step_unclassifiable_does_not_name_cancel(self):
+        f = self._cancel_cutover('cancel-unclassifiable')
+        migrate, root, turns, _, job = f
+        turns.run(store_steps.Declared('written', {}),
+                  lambda conns: store_layout.release_holds(conns['catalogue'], job))
+        self._cancel_refused(f, 'unsafe-state')
+        self.assertEqual(migrate.migration_next_command(root, turns, job, action='cancel'), 'restore')
+        backup, = (root / 'backups').glob('*-before-move')
+        report = store_backup.restore(root, backup, PRIOR_JOB, serving_stopped=True,
+                                      confirm=False, now_ms=NOW_MS + 4)
+        self.assertEqual(report.mode, 'readable')
+
+    def test_cancel_rejects_new_wal_after_route_receipt(self):
+        self._check_cancel_late_wal('cancel-route', 'receipt')
+
+    def test_cancel_rejects_new_wal_after_route_intent(self):
+        self._check_cancel_late_wal('cancel-route', 'intent')
+
+    def test_cancel_rejects_new_wal_after_lane_intent(self):
+        self._check_cancel_late_wal('cancel-set-aside', 'intent')
+
+    def _check_cancel_late_wal(self, step, boundary):
+        f = self._cancel_cutover(f'cancel-inventory-{step}-{boundary}')
+        migrate, root, turns, _, job = f
+        ledger, _, parked = self._cancel_lanes(f)
+        ledger.write_bytes(b'original project evidence')
+        self._cancel_cut_at(f, step, boundary, lambda: self._cancel_call(f), after=True)
+        wal = Path(str(ledger) + '-wal')
+        wal.write_bytes(b'new evidence after the route receipt')
+        journal = self._migration_journal_rows(root, job)
+        holds = self._cutover_holds(turns, job)
+        with self.assertRaises(store_steps.StepStateUnknown) as got:
+            self._cancel_call(f)
+        self.assertNotIn('-wal', got.exception.before['source'])
+        self.assertIn('-wal', got.exception.observed['source'])
+        self.assertEqual(self._migration_journal_rows(root, job), journal)
+        self.assertEqual(self._cutover_holds(turns, job), holds)
+        self.assertEqual(ledger.read_bytes(), b'original project evidence')
+        self.assertEqual(wal.read_bytes(), b'new evidence after the route receipt')
+        self.assertFalse((parked / 'project' / ledger.name).exists())
+
     def test_cancel_orphaned_wal(self):
         f = self._cancel_cutover('cancel-orphan-wal')
         ledger, _, parked = self._cancel_lanes(f)
@@ -3290,19 +3449,42 @@ class StoreMigrationCopyTests(unittest.TestCase):
         return turns.run(store_steps.Declared('read', {}), observe)
 
     def test_cancel_spares_other_projects(self):
-        migrate, root, turns, legacy, job = self._cutover_fixture('cancel-spares-unrelated')
-        with closing(store_layout.open_catalogue(root)) as cat, cat:
-            store_layout.reserve_project(cat, PROJECT, 'unrelated', NOW_MS)
-            store_layout.activate_project(cat, PROJECT)
-        with closing(store_layout.open_ledger(root, PROJECT, create=True)) as other, other:
-            other.execute('INSERT INTO projects (id,name,created_at) VALUES (?,?,?)',
-                          (PROJECT, 'unrelated', NOW_MS)).close()
-        f = migrate, root, turns, legacy, job
-        ledger = store_layout.ledger_path(root, PROJECT)
-        self._cancel_cut_at(f, 'cutover-activate', 'receipt')
-        catalogue, data = self._cancel_other_projects(root, turns, job), ledger.read_bytes()
-        self.assertTrue(catalogue[0])
-        self._cancel_call(f)
-        self._cancel_finished(f)
-        self.assertEqual((self._cancel_other_projects(root, turns, job), ledger.read_bytes()),
-                         (catalogue, data))
+        from relay_engine.api_principals import ServicePrincipal
+        from relay_engine.operator_queue import records
+
+        for case in ('a', 'b', 'c', 'd'):
+            with self.subTest(case=case):
+                label = 'cancel-spares-unrelated-' + case
+                if case == 'a':
+                    f = self._cancel_cutover(label, 'cutover-backup', after=True)
+                elif case == 'b':
+                    f = self._cancel_cutover(label, 'cutover-activate', 'receipt')
+                elif case == 'c':
+                    f = self._cancel_interrupted_undo(label, 'undo-route', method='intent', after=True)
+                else:
+                    f = self._cancel_cutover(label)
+                    self._cancel_cut_at(f, 'cancel-route', 'receipt',
+                                        lambda: self._cancel_call(f), after=True)
+                _, root, turns, _, job = f
+                with closing(store_layout.open_catalogue(root)) as cat, cat:
+                    store_layout.reserve_project(cat, PROJECT, 'unrelated', NOW_MS)
+                    store_layout.activate_project(cat, PROJECT)
+                    go_ahead = records.raise_item(
+                        cat, ServicePrincipal('authority_service'),
+                        records.RaiseRequest('merge_go_ahead', None, PROJECT,
+                                             {'sentence': 'Other project go-ahead.'}, {},
+                                             'other-go-ahead', 'other-operation'),
+                        NOW_MS, enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
+                    )
+                    self.assertIsInstance(go_ahead, records.RaiseResult)
+                with closing(store_layout.open_ledger(root, PROJECT, create=True)) as other, other:
+                    other.execute('INSERT INTO projects (id,name,created_at) VALUES (?,?,?)',
+                                  (PROJECT, 'unrelated', NOW_MS)).close()
+                ledger = store_layout.ledger_path(root, PROJECT)
+                before = self._cancel_other_projects(root, turns, job), ledger.read_bytes()
+                self.assertTrue(before[0][0])
+                self.assertTrue(before[0][1])
+                self._cancel_call(f, queue_step=records.undo_step)
+                self._cancel_finished(f, absent_route=case == 'a', clear_sources=case != 'a')
+                self.assertEqual((self._cancel_other_projects(root, turns, job), ledger.read_bytes()),
+                                 before)
