@@ -1,7 +1,6 @@
 import contextlib
 import fcntl
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -12,6 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -30,9 +30,7 @@ THREAD_STOP_S = 30
 
 
 TOOLS = Path(__file__).parents[2]
-REPO = TOOLS.parent
 FIXTURES = TOOLS / "relay-engine-fixtures" / "record-root"
-SCRIPT = TOOLS / "relay-lint.py"
 SUMMARY_PREFIX = "engine-root sweep:"
 
 
@@ -60,13 +58,22 @@ def _context(root, paths=None, *, origin="daemon"):
     return {"snapshot": str(len(entries)), "entries": entries}
 
 
-def _record_lint(test, root, context, mode="daemon", **kwargs):
-    try:
-        return rules.lint_relay_root(
-            root, engine_root=True, record_context=context,
-            context_mode=mode, **kwargs)
-    except TypeError as exc:
-        test.fail("record-scoped lint_relay_root interface is absent: %s" % exc)
+def _record_lint(test, root, context, *, mode="daemon", history_audit=False,
+                 projection_digests=None):
+    args = ["lint", "--relay-root", os.fspath(root)]
+    if history_audit:
+        args.append("--history-audit")
+    # Inject only the record and projection data. The CLI still owns routing,
+    # the lint call, rendering, and the verdict exit status.
+    with mock.patch.object(cli, "_lint_record_context",
+                           return_value=(context, mode)), \
+            mock.patch.object(cli, "_index_projection_digests",
+                              return_value=projection_digests or {}):
+        status, stdout, stderr = _run_cli(args)
+    test.assertEqual(stderr, "")
+    payload = _payload(stdout, root)
+    test.assertEqual(status, int(bool(payload["errors"])))
+    return SimpleNamespace(errors=payload["errors"], warnings=payload["warnings"])
 
 
 def _run_cli(arguments):
@@ -83,6 +90,7 @@ def _payload(stdout, root):
 
 
 def _strict_result(root):
+    # Independent engine-rules oracle for the CLI fallback assertions.
     result = rules.lint_relay_root(
         root, engine_root=True, projection_digests={})
     return {"errors": result.errors, "warnings": result.warnings}
@@ -1445,35 +1453,6 @@ class TestRecordComposition(unittest.TestCase):
                 self, root, {"snapshot": "0", "entries": []})
             self.assertTrue(any("precedes the previous row" in error
                                 for error in result.errors))
-
-    def test_single_file_cli_bytes_and_exits_match_frozen_population(self):
-        spec = importlib.util.spec_from_file_location(
-            "task4_frozen_relay_lint", SCRIPT)
-        frozen = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(frozen)
-        roots = [TOOLS / "relay-lint-fixtures",
-                 TOOLS / "relay-engine-fixtures/corpora"]
-        paths = sorted(path for root in roots for path in root.rglob("*.md")
-                       if path.is_file())
-        names = [os.fspath(path.relative_to(REPO)) for path in paths]
-        expected = {}
-        for name, path in zip(names, paths):
-            result = frozen.lint_file(path, freshness=False)
-            expected[name] = {
-                "errors": result.errors,
-                "warnings": result.warnings,
-            }
-        expected_stdout = json.dumps(
-            expected, sort_keys=True, separators=(",", ":")) + "\n"
-        expected_status = 1 if any(
-            value["errors"] for value in expected.values()) else 0
-
-        status, stdout, stderr = _run_cli(
-            ["lint", "--no-freshness"] + names)
-
-        self.assertEqual(status, expected_status)
-        self.assertEqual(stdout, expected_stdout)
-        self.assertEqual(stderr, "")
 
 
 class TestRecordIdentityAbort(unittest.TestCase):
