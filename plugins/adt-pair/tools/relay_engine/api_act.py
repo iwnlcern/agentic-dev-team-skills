@@ -136,7 +136,8 @@ def post_notice(post: Callable[[QueueEntry], bool], found: SeatFind,
     # The enqueue contract is nonblocking; a full or unavailable queue never
     # changes the probe result or causes a retry here.
     try:
-        post(entry)
+        if post(entry) is False:
+            _notice_diagnostic(subkind, 'post_refused')
     except Exception:
         _notice_diagnostic(subkind, 'post_refused')
 
@@ -146,7 +147,6 @@ def _runtime_not_ready():
 
 
 def _missing_notice_post(entry: QueueEntry) -> bool:
-    _notice_diagnostic(entry.args['subkind'], 'post_refused')
     return False
 
 

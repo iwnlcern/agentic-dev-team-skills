@@ -189,9 +189,6 @@ class AdtTests(unittest.TestCase):
                          " VALUES ('receiver-seat','remote-team','implementer','occupied')").close()
         receiver_file = store_layout.ledger_path(self.root, receiver)
         receiver_file.chmod(0o600)
-        if restore_held:
-            with closing(store_layout.open_ledger(self.root, receiver)) as conn:
-                restore_cancel.cancel_all(conn, receiver, 'fixture-restore', 1)
         with closing(store_layout.open_ledger(self.root, fixture.P)) as conn, conn:
             conn.execute("INSERT INTO cross_project_allows"
                          "(receiver_project_id,revision,granted_at,granted_by)"
@@ -202,11 +199,34 @@ class AdtTests(unittest.TestCase):
             if not restore_held:
                 # This stopped row is the sole stand-in for the earlier engine run.
                 store_layout.record_stop(conn, 'project', receiver, 'fixture')
-        before = receiver_file.read_bytes()
 
         tools = Path(__file__).resolve().parents[2]
         cli = [sys.executable, '-B', str(tools / 'adt')]
-        with fixture.private_idle(self.admitted) as (fd, env), subprocess.Popen(
+        key = str(self.key_path())
+
+        def sign_sender(ready):
+            signed = subprocess.run([*cli, 'sign-in', '--host', 'codex',
+                '--host-session-id', 'row60-test', '--operation-key', 'row60-sign',
+                '--key', key, '--ready', str(ready)],
+                capture_output=True, text=True, timeout=CHILD_START_S)
+            self.assertEqual(signed.returncode, 0, signed.stderr)
+            return json.loads(signed.stdout)['session_id']
+
+        admission = self.admitted
+        if restore_held:
+            initial_ready, _ = self.start()
+            fixture.wait_for_served(self.service, receiver)
+            session_id = sign_sender(initial_ready)
+            # Stop the writer before placing the hold on the receiver ledger.
+            self.service.stop()
+            admission = fixture.AdmissionFixture(*self.service._retired_admission)
+            with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+                store_layout.record_stop(conn, 'project', receiver, 'fixture')
+            with closing(store_layout.open_ledger(self.root, receiver)) as conn:
+                restore_cancel.cancel_all(conn, receiver, 'fixture-restore', 1)
+        before = receiver_file.read_bytes()
+
+        with fixture.private_idle(admission) as (fd, env), subprocess.Popen(
             [*cli, 'engine', 'serve', '--store-root', str(self.root)], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, pass_fds=(fd,),
         ) as engine:
@@ -215,11 +235,26 @@ class AdtTests(unittest.TestCase):
                                 'engine did not publish a ready line')
                 ready = engine.stdout.readline().strip()
                 self.assertTrue(Path(ready).is_file(), ready)
-                flags = ['--key', str(self.key_path()), '--ready', ready]
-                signed = subprocess.run([*cli, 'sign-in', '--host', 'codex',
-                    '--host-session-id', 'row60-test', '--operation-key', 'row60-sign', *flags],
-                    capture_output=True, text=True, timeout=CHILD_START_S)
-                self.assertEqual(signed.returncode, 0, signed.stderr)
+                flags = ['--key', key, '--ready', ready]
+                if restore_held:
+                    # Ready can precede the sender project's writer join on restart.
+                    deadline = time.monotonic() + CHILD_START_S
+                    while True:
+                        try:
+                            sender = store_layout.open_ledger_readonly(self.root, fixture.P)
+                            break
+                        except store_layout.LayoutFault as fault:
+                            if (fault.cause != 'no-writer' or engine.poll() is not None
+                                    or time.monotonic() >= deadline):
+                                raise
+                            time.sleep(0.01)
+                    with closing(sender):
+                        self.assertEqual(sender.execute(
+                            "SELECT id FROM seat_sessions WHERE host='codex'"
+                            " AND host_session_id='row60-test' AND ended_at IS NULL"
+                        ).fetchall(), [(session_id,)], 'pre-hold CLI session did not survive restart')
+                else:
+                    session_id = sign_sender(ready)
 
                 def sender_snapshot():
                     with closing(store_layout.open_ledger_readonly(self.root, fixture.P)) as sender:
@@ -229,7 +264,7 @@ class AdtTests(unittest.TestCase):
                 path = self.base / 'receiver.md'
                 path.write_bytes(draft(to='remote.implementer@receiver'))
                 sent = subprocess.run([*cli, 'submit', str(path), '--submission-key', 'row60-submit',
-                    '--session-id', json.loads(signed.stdout)['session_id'], *flags],
+                    '--session-id', session_id, *flags],
                     capture_output=True, text=True, timeout=CHILD_START_S)
                 if restore_held:
                     self.assertEqual((sent.returncode, sent.stdout), (75, ''), sent.stderr)

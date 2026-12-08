@@ -381,7 +381,7 @@ class SessionTests(unittest.TestCase):
         class ObserveLock:
             def __enter__(self):
                 if first_scanned.is_set():
-                    second_checkpoint.put('lock')
+                    second_checkpoint.put(('lock', lock.locked()))
                 return lock.__enter__()
 
             def __exit__(self, *exc):
@@ -389,8 +389,8 @@ class SessionTests(unittest.TestCase):
 
         def scan(*args, **kwargs):
             result = real_scan(*args, **kwargs)
-            if kwargs['exclude'] == B:
-                second_checkpoint.put('scan')
+            if kwargs.get('exclude') == B:
+                second_checkpoint.put(('scan', False))
             return result
 
         def submit(project, job):
@@ -410,11 +410,13 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(first_scanned.wait(timeout=5))
                 second = pool.submit(self.call, args=self.signing(b), state=states[1])
                 # Without the lock, let B finish writing before A's already-scanned job.
-                if second_checkpoint.get(timeout=5) == 'scan':
+                checkpoint, held_at_b_arrival = second_checkpoint.get(timeout=5)
+                if checkpoint == 'scan':
                     second.result(timeout=5)
             finally:
                 release_first.set()
             responses = [f.result(timeout=5).response for f in (first, second)]
+        self.assertTrue(held_at_b_arrival, 'sign-in lock did not cover submit when B arrived')
         self.assertEqual(sum('result' in response for response in responses), 1)
         (error,) = (response['error'] for response in responses if 'error' in response)
         self.assertEqual(error['cause']['kind'], 'session_open_on_other_seat')

@@ -571,9 +571,14 @@ class ActApiTests(unittest.TestCase):
                     return mode != 'full'
                 diagnostic_fault = RuntimeError('diagnostics failed') if mode == 'sink_failed' else None
                 with (patch.object(act, 'probe', return_value=found),
-                      patch.object(strings, 'report_diagnostic', side_effect=diagnostic_fault)):
+                      patch.object(strings, 'report_diagnostic', side_effect=diagnostic_fault) as diagnostic):
                     context = SimpleNamespace(port=Mock(), clock=lambda: 1, post=post)
                     responses.append(self.dispatch(FIND, FIND_ARGS, act.act_port_factory(context)))
+                if mode == 'full':
+                    diagnostic.assert_called_once()
+                    logged, = diagnostic.call_args.args
+                    subkind = 'seat_record_missing' if form == 'seat' else 'seat_ambiguous'
+                    self.assertEqual(logged.args, (subkind, 'post_refused'))
             self.assertEqual(responses[1:], [responses[0]] * 4)
             self.assertEqual(responses[0]['result']['kind'], form)
 
