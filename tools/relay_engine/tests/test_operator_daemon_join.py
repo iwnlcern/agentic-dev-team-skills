@@ -2593,13 +2593,26 @@ def foreground_fixture_main():
     actual_run_owner = owner_start.run_owner
 
     def run_owner(root_arg, project, **options):
-        options.update(authorize=authorize, launch=launch, birth_provider=synthetic_birth)
+        birth = owner_start.production_birth if mode.startswith('real-birth') else synthetic_birth
+        options.update(authorize=authorize, launch=launch, birth_provider=birth)
         return actual_run_owner(root_arg, project, **options)
 
     adt = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
     with (patch.object(store_layout, 'production_root', return_value=root),
           patch.object(operator_terminal, '_installed_key', return_value=installed_key(pub, None)),
           patch.object(owner_start, 'run_owner', side_effect=run_owner)):
+        if mode.startswith('real-birth'):
+            from relay_engine import approval_seal
+            approval_seal.production_root = lambda: root.parent / 'birth-seal'
+        if mode in ('real-birth-cut', 'real-birth-after-project'):
+            materialize = store_layout.IncumbentGuard._materialize_birth
+
+            def interrupt(guard, *args, **kwargs):
+                if mode == 'real-birth-after-project':
+                    materialize(guard, *args, **kwargs)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            store_layout.IncumbentGuard._materialize_birth = interrupt
         if mode == 'blocked-restart':
             store_layout.open_catalogue = unexpected_open
             store_layout.open_ledger = unexpected_open
@@ -3278,6 +3291,68 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
         self.assertEqual((idle.lock, proof.prior_epoch), (arm.lock, arm.owner.epoch))
         with store_layout.IncumbentGuard.acquire(self.root, expected_lock=arm.lock) as guard:
             guard.verify_idle(idle, proof)
+
+    def test_cut_first_birth_remedy_and_retry(self):
+        cut = subprocess.run(self._command('real-birth-cut'), capture_output=True, timeout=20)
+        self.assertEqual(cut.returncode, -signal.SIGKILL, cut.stderr)
+        self.assertEqual(self._arm().phase, 'armed')
+        self.assertFalse(store_layout.catalogue_path(self.root).exists())
+        arm_path = self.root / store_layout._INCUMBENT
+        parked = self.base / 'parked-arm'
+        arm_path.rename(parked)
+        unreadable = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        parked.rename(arm_path)
+        self.assertEqual(unreadable.returncode, 1, unreadable.stderr)
+        self.assertNotIn(b'Remove only', unreadable.stderr)
+        refused = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        lines = [line for line in refused.stderr.decode().splitlines() if 'Remove only' in line]
+        self.assertEqual(len(lines), 1, refused.stderr)
+        self.assertIn(str(self.root), lines[0])
+        self.assertNotIn(str(self.receipts.parent), lines[0])
+        self.assertNotIn('birth-seal', lines[0])
+        shutil.rmtree(self.root)
+        self.assertTrue(self.receipts.is_dir())
+        with subprocess.Popen(self._command('real-birth', project=str(uuid4())),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
+            try:
+                self.assertTrue(self._ready(owner).is_file())
+            finally:
+                owner.terminate()
+                _, stderr = owner.communicate(timeout=20)
+            self.assertEqual(owner.returncode, 0, stderr)
+        finished = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        self.assertEqual(finished.returncode, 1, finished.stderr)
+        self.assertNotIn(b'Remove only', finished.stderr)
+
+    def test_cut_birth_with_active_project_never_prints_remedy(self):
+        cut = subprocess.run(self._command('real-birth-after-project'), capture_output=True,
+                             timeout=20)
+        self.assertEqual(cut.returncode, -signal.SIGKILL, cut.stderr)
+        self.assertEqual(self._arm().phase, 'armed')
+        with closing(store_layout._immutable_incumbent_read(
+                store_layout.catalogue_path(self.root))) as catalogue:
+            self.assertEqual(store_layout.route_state(catalogue, P), 'active')
+        refused = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertNotIn(b'Remove only', refused.stderr)
+
+    def test_migrated_store_never_prints_birth_remedy(self):
+        from relay_engine.tests.test_store_migrate import NOW_MS, StoreMigrationCopyTests
+
+        fixture = StoreMigrationCopyTests()
+        fixture.scratch = self.base
+        migrate, root, turns, _, job = fixture._cutover_fixture('migrated-remedy-control')
+        _, data = fixture.checkpoint(root, job)
+        migrate.cutover(root, turns, job, NOW_MS + 1)
+        self.assertEqual(fixture._cutover_route(turns, data['project_id']), 'active')
+        self.root = root
+        owner_dir = root.parent / '.adt-owner'
+        owner_dir.mkdir(mode=0o700)
+        (owner_dir / 'receipts').mkdir(mode=0o700)
+        refused = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertNotIn(b'Remove only', refused.stderr)
 
     def test_owner_terminal_ctrl_c_reaps_and_retains(self):
         import pty

@@ -11,6 +11,7 @@ import pwd
 import secrets
 import sys
 import threading
+from uuid import uuid4
 
 from . import seal_slots as slots, strings
 from .seal_files import SealFolder, mac as _key_mac
@@ -100,6 +101,50 @@ def production_root() -> Path:
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     return home / ('Library/Application Support/adt-approval-seal' if sys.platform == 'darwin'
                    else '.local/share/adt-approval-seal')
+
+
+def _same_root(first: Path, second: Path) -> bool:
+    if first == second:
+        return True
+    try:
+        return os.path.samestat(first.lstat(), second.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def resolve_seal_root(store_root, seal_root=None) -> Path:
+    """Choose the seal root without creating or writing either directory."""
+    from . import store_layout
+
+    try:
+        store = Path(store_root).resolve()
+        production_store = store_layout.production_root().resolve()
+        is_production = _same_root(store, production_store)
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+        raise ValueError('seal_root_required') from error
+    production_seal = production_root()
+    if is_production:
+        if seal_root is not None:
+            raise ValueError('seal_root_not_allowed')
+        return production_seal
+    try:
+        raw = os.fspath(seal_root)
+        seal = Path(raw)
+        if (raw == str(seal) and seal.is_absolute() and seal.resolve() == seal
+                and not _same_root(seal, store)
+                and not _same_root(seal, production_seal.resolve())):
+            return seal
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+        raise ValueError('seal_root_required') from error
+    raise ValueError('seal_root_required')
+
+
+@contextmanager
+def install_for_root(root, *, clock_ms, report):
+    """Install a fresh runtime service and preserve the install errors."""
+    service = SealService(root, runtime_instance_id=str(uuid4()), clock_ms=clock_ms, report=report)
+    with install(service):
+        yield service
 
 
 @contextmanager

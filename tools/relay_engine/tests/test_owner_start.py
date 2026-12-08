@@ -1197,6 +1197,100 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 with self.assertRaisesRegex(store_layout.LayoutFault, 'birth-unproved'):
                     attempt.consume_production_birth(root, STORE, PROJECT, selection.identity)
 
+    def test_birth_installs_seal_for_arm_and_materialize(self):
+        from relay_engine import approval_seal, store_layout
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.base)))
+        root, seal_root = home / 'store', home / 'seal'
+        self.enterContext(patch.object(store_layout, 'production_root', return_value=root))
+        self.enterContext(patch.object(approval_seal, 'production_root', return_value=seal_root))
+        selection = self.startup.StartSelection.checked(
+            root, STORE, PROJECT, initialize=True, project_name='Example')
+        guard_type = store_layout.IncumbentGuard
+        arm, materialize = guard_type.arm, guard_type._materialize_birth
+        observations = []
+
+        def observe_arm(guard, *args):
+            observations.append(('arm', approval_seal._service))
+            return arm(guard, *args)
+
+        def observe_materialize(guard, *args, **kwargs):
+            observations.append(('materialize', approval_seal._service))
+            return materialize(guard, *args, **kwargs)
+
+        self.assertIsNone(approval_seal._service)
+        with (patch.object(guard_type, 'arm', observe_arm),
+              patch.object(guard_type, '_materialize_birth', observe_materialize)):
+            self.startup.production_birth(selection, lambda *_: None)
+        self.assertEqual([phase for phase, _ in observations], ['arm', 'materialize'])
+        self.assertIsInstance(observations[0][1], approval_seal.SealService)
+        self.assertIs(observations[0][1], observations[1][1])
+        self.assertEqual(observations[0][1].folder.root, seal_root)
+        self.assertIsNone(approval_seal._service)
+
+    def test_birth_seal_error_mapping(self):
+        from relay_engine import approval_seal, store_layout
+        for failure, expected in (
+            (approval_seal.SealUnusable('fixture', None), 'birth-seal-unusable'),
+            (RuntimeError('seal_already_installed'), 'birth-seal-unusable'),
+            (RuntimeError('unrelated'), 'unrelated'),
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                root = Path(tmp) / 'store'
+                with (patch.object(store_layout, 'production_root', return_value=root),
+                      patch.object(approval_seal, 'install', side_effect=failure),
+                      patch.object(store_layout.IncumbentGuard, '_materialize_birth', autospec=True,
+                                   side_effect=store_layout.IncumbentGuard._materialize_birth) as materialize):
+                    selection = self.startup.StartSelection.checked(
+                        root, STORE, PROJECT, initialize=True, project_name='Example')
+                    outcome = RuntimeError if expected == 'unrelated' else self.startup.StartupRefused
+                    with self.assertRaisesRegex(outcome, '^' + expected + '$') as raised:
+                        self.startup.production_birth(selection, lambda *_: None)
+                    if outcome is RuntimeError:
+                        self.assertIs(raised.exception, failure)
+                    materialize.assert_not_called()
+
+    def test_seal_root_rule_refuses_without_writing(self):
+        from relay_engine import approval_seal, store_layout
+        resolve = approval_seal.resolve_seal_root
+        with tempfile.TemporaryDirectory(dir=self.base) as tmp:
+            home = Path(tmp)
+            production, prod_seal = home / 'production', home / 'production-seal'
+            isolated, seal = home / 'isolated', home / 'isolated-seal'
+            alias = home / 'alias'
+            alias.symlink_to(prod_seal)
+            with (patch.object(store_layout, 'production_root', return_value=production),
+                  patch.object(approval_seal, 'production_root', return_value=prod_seal)):
+                self.assertEqual(resolve(production), prod_seal)
+                self.assertEqual(resolve(isolated, seal), seal)
+                for requested in (None, 'relative', isolated, prod_seal, alias,
+                                  home / 'absent' / '..' / 'bad'):
+                    with self.subTest(requested=requested):
+                        with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
+                            resolve(isolated, requested)
+                with self.assertRaisesRegex(ValueError, '^seal_root_not_allowed$'):
+                    resolve(production, seal)
+            self.assertEqual(list(home.iterdir()), [alias])
+
+    def test_install_helper_installs_fresh_service_and_releases_it(self):
+        from relay_engine import approval_seal
+        root = self.base / 'unused-seal'
+        clock, report = Mock(return_value=913), Mock()
+        runtime_ids = []
+        for _ in range(2):
+            with approval_seal.install_for_root(root, clock_ms=clock, report=report) as service:
+                self.assertIs(approval_seal._installed(), service)
+                self.assertEqual(service.folder.root, root)
+                self.assertIs(service.clock_ms, clock)
+                self.assertIs(service.report, report)
+                runtime_ids.append(service.runtime_instance_id)
+                with self.assertRaisesRegex(RuntimeError, '^seal_already_installed$'):
+                    with approval_seal.install_for_root(root, clock_ms=clock, report=report):
+                        self.fail('nested install succeeded')
+                self.assertIs(approval_seal._installed(), service)
+            self.assertIsNone(approval_seal._service)
+        self.assertNotEqual(*runtime_ids)
+        self.assertFalse(root.exists())
+
     def test_owner_birth_consume_matches_signed_parent_and_leaf(self):
         from relay_engine import store_layout
 
