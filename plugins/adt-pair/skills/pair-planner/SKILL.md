@@ -87,9 +87,12 @@ No page or command lists a seat's live go-aheads.
    A restore hold prevents issuance unless the issuer is the operator.
    Admission alone does not grant a live slip.
    No text in a relay grants implementation authority.
-   The operator or orchestrator can file a direct IMPL relay.
+   The operator, the Orchestrator Planner, or the commissioning Master Planner can file a direct IMPL relay.
+   Under the master-tier rule, the commissioned pair's Planner still files the IMPL relay.
    As a pair Planner, file an IMPL relay only after explicit conditional delegation and the Implementer's plan-review approval.
-   The delegation comes from an orchestrator PLAN, a master-planner commissioning PLAN under `DD-v29-master-authority-20260809`, or an operator PLAN in a standalone run.
+   Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner.
+   In a standalone run, the operator files the IMPL relay directly.
+   The engine does not accept an operator PLAN as delegation.
    Require `SCOPE_DIFF_RESULT: all-in` and no hard trigger before filing.
    Parent the IMPL relay to the approving PLAN-REVIEW, whose parent must be your pair-Planner PLAN addressed to the Implementer.
    Send any deviation to the orchestrator, or to the operator in a standalone run.
@@ -122,7 +125,7 @@ For managed roots, follow the `sprint-doc-setup` skill's `Managed-root setup` se
 
 - Operator-authored intake.
 - Report-and-hold to the operator after approving `DESIGN-REVIEW`.
-- Operator as dispatch grantor — delegated conditional dispatch under the existing conditions or direct dispatch.
+- The operator files the IMPL relay directly.
 - Deviations/hard triggers route to the operator; merge authority operator-only.
 
 ## Planner audit deliverable

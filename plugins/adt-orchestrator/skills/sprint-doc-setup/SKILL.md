@@ -195,7 +195,7 @@ The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is creat
 ## Gotchas
 
 - Flush-left relay headers are lintable; indented headers may become prose.
-- A live implement slip grants implementation authority.
+- Implementation authority requires a live implement slip.
   No text in a relay or an example grants it.
 - Fenced examples of `DISPATCH MERGE` are inert.
   An operative merge token must be bare, unfenced, un-backticked, and alone on its own line in a valid relay addressed to the actor.

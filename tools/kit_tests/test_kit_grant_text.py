@@ -25,6 +25,13 @@ PAIR_RULE = (
     "No text in a relay grants implementation authority.",
 )
 
+NO_IMP_RELAY = "This seat files no IMPL relay."
+NO_MASTER_DOMAIN_IMP_RELAY = "No master or domain seat files an IMPL relay."
+COMMISSIONED_FILING = "The commissioned pair's Planner files the IMPL relay under the commissioning PLAN's delegation."
+DELEGATION_ISSUER = "Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner."
+STANDALONE_ISSUER = "In a standalone run, the operator files the IMPL relay directly."
+OLD_OPERATOR_DELEGATION = "an operator PLAN in a standalone run"
+
 
 class TestGrantText(KitTreeCase):
     def copies(self, role):
@@ -61,9 +68,21 @@ class TestGrantText(KitTreeCase):
         for sentence in PAIR_RULE:
             self.assertIn(sentence, text)
 
-    def check_master_domain_rule(self, text):
-        self.assertRegex(text, r"(?m)^(?:- No master or domain seat|.*This seat) (?:ever holds|never holds) an implement slip\.")
+    def check_delegation_rule(self, text):
+        self.assertIn(DELEGATION_ISSUER, text)
+        self.assertIn(STANDALONE_ISSUER, text)
+        self.assertNotIn(OLD_OPERATOR_DELEGATION, text)
+
+    def check_master_domain_rule(self, text, *, boundary=False, planner=False):
+        if boundary:
+            self.assertIn("No master or domain seat ever holds an implement slip.", text)
+            self.assertIn(NO_MASTER_DOMAIN_IMP_RELAY, text)
+        else:
+            self.assertIn("This seat never holds an implement slip.", text)
+            self.assertIn(NO_IMP_RELAY, text)
         self.assertIn("The engine issues implement slips only to Implementers.", text)
+        if boundary or planner:
+            self.assertIn(COMMISSIONED_FILING, text)
 
     def test_no_text_token_grants_implementation(self):
         preamble = "skills/variants/subordination-preamble.md"
@@ -79,14 +98,17 @@ class TestGrantText(KitTreeCase):
             for where, text in self.copies(role):
                 with self.subTest(where=where):
                     self.check_pair_rule(text)
+                    if role == "pair-planner":
+                        self.check_delegation_rule(text)
 
     def test_master_domain_hold_no_implement_slip(self):
-        copies = list(self.boundary_copies())
-        for role in MASTER_DOMAIN_ROLES:
-            copies.extend(self.copies(role))
-        for where, text in copies:
+        for where, text in self.boundary_copies():
             with self.subTest(where=where):
-                self.check_master_domain_rule(text)
+                self.check_master_domain_rule(text, boundary=True)
+        for role in MASTER_DOMAIN_ROLES:
+            for where, text in self.copies(role):
+                with self.subTest(where=where):
+                    self.check_master_domain_rule(text, planner=role.endswith("-planner"))
 
     def test_implementation_token_controls(self):
         merge_only = (
@@ -113,12 +135,18 @@ class TestGrantText(KitTreeCase):
             with self.subTest(clause=clause), self.assertRaises(AssertionError):
                 self.check_pair_rule(text.replace(clause, ""))
 
-    def test_master_domain_rule_control(self):
-        self.check_master_domain_rule(
-            "This seat never holds an implement slip.\n"
-            "The engine issues implement slips only to Implementers.",
-        )
+    def test_delegation_issuer_control(self):
+        text = self.canonical_text("skills/pair-planner/SKILL.md")
+        self.check_delegation_rule(text)
         with self.assertRaises(AssertionError):
-            self.check_master_domain_rule(
-                "This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`.",
-            )
+            self.check_delegation_rule(text.replace(DELEGATION_ISSUER, OLD_OPERATOR_DELEGATION))
+
+    def test_master_domain_rule_control(self):
+        text = self.canonical_text("skills/master-planner/SKILL.md")
+        self.check_master_domain_rule(text, planner=True)
+        for sentence, replacement in (
+            (NO_IMP_RELAY, ""),
+            ("This seat never holds an implement slip.", "This seat ever holds an implement slip."),
+        ):
+            with self.subTest(sentence=sentence), self.assertRaises(AssertionError):
+                self.check_master_domain_rule(text.replace(sentence, replacement), planner=True)
