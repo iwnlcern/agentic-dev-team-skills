@@ -128,7 +128,8 @@ If you run adt engine status, stop or start, or adt console open, at the very mo
 
 Install the upgrade.
 
-- A running session keeps the plugin version it started with, so restart a root's seat sessions before restarting the engine; an engine on the newer kit refuses older seats with `E-VERSION-MISMATCH`.
+- A running session keeps the plugin version it started with.
+  Restart the legacy seats before restarting their 2.9.7 relay daemon, which refuses older seats with `E-VERSION-MISMATCH`.
 - `codex plugin add` deletes the previous version's cache while running Codex seats still use it, whereas Claude Code keeps each version folder that a running session still uses, marking it with per-session files in that folder's `.in_use` directory; restart Codex seats as soon as Codex is updated.
 - Codex holds every kit hook after every kit update ("plugin contents changed; hook approval required"); approve them again with `/hooks` in each Codex seat.
 - A resumed Codex session runs no hook until its first turn, so type once in it before expecting its relay watch to re-arm.
@@ -205,8 +206,12 @@ implementation into governance seats.
 
 ## Running the engine
 
+Before the first start, run `adt operator install-check` once to install the kit's password check.
+Use an administrator password if the installation asks for one.
+
 In the operator terminal, run `adt engine run --store-root ROOT --project-id ID`.
-Approve the start when the kit asks for your computer's administrator password.
+Use your home folder's `.adt` directory for `ROOT`.
+Use your own account password when the kit's check asks for it.
 Keep that terminal open while the engine serves.
 On the first run for a new store, add `--initialize --project-name NAME`.
 
@@ -229,6 +234,18 @@ If you run adt engine status, stop or start, or adt console open, at the very mo
 Run `adt console open` to open the operator page for a serving store.
 If the selected store is unavailable, check the operator launch terminal for the refusal.
 If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+If a lifecycle command refuses and refers you to this section, check the reason it printed.
+
+- If sudo does not ask for a password, the kit cannot tell that you asked for the action.
+  Use a sudo rule that requires a password for the kit's check.
+- Your account is not allowed to run the kit's password check with sudo.
+  Your account's sudo rule must allow the helper.
+- An account other than root can change the Python that the check uses.
+  Use a Python installation that only root can change.
+- The store's machine database could not be opened.
+  The command cannot stop or start the engine in this case.
+  Nothing changed.
 
 The status command distinguishes five states.
 
