@@ -1097,7 +1097,9 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 _, stderr = daemon.communicate(timeout=5)
                 elapsed = time.monotonic() - sent
                 self.assertEqual(daemon.returncode, 0 if phase == 'pre_ready' else 75, stderr)
-                self.assertLess(elapsed, 2 if early else 5, f'daemon stderr={stderr!r}')
+                # Main-Mac probe 20261207-221242: 3 s clears the early tail (1.835 s)
+                # but still rejects the 4 s late wait on the early path.
+                self.assertLess(elapsed, 3 if early else 5, f'daemon stderr={stderr!r}')
                 if early:
                     self.assertFalse(issued.exists())
                     saved_exit = read_optional(parked_exit)
