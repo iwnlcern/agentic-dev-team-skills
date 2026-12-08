@@ -45,9 +45,9 @@ Master-tier teams use `adt-master:<role skill>`.
 
 For engine judgement, use the nearest parent team's eligible Orchestrator Reviewer.
 If no parent has one, the service can use the project's only eligible Orchestrator Reviewer.
-If there is none, this alpha has no way to review or waive the team's claims; tell the operator.
+If there is none, this alpha has no way to assign one or waive the team's claims; tell the operator.
 
-If a seat you issued loses its key, run `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID`.
+If a seat you issued loses its key, file a new boot relay to that seat, then run `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that relay's id.
 If your window closes, reclaim the top seat from a fresh session when the seat is free.
 If its old occupancy still blocks the claim, ask the operator to unseat it or run `adt seat replace-top SEAT_ADDRESS`.
 
