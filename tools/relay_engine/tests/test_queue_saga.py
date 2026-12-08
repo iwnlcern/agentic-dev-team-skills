@@ -163,6 +163,60 @@ class TestQueueRecordAnswer(unittest.TestCase):
         self.assertEqual(json.loads(readback['item']['answer']['answer']),
                          {'choice': 'Go exactly', 'text': 'Exact text\nsecond line'})
 
+        @contextmanager
+        def authority_fixture(case):
+            engine = case()
+            try:
+                engine.setUp()
+                yield engine
+            finally:
+                engine.doCleanups()
+
+        for kind, choice, fixture, call_module, call_name in (
+                ('merge_go_ahead', 'go_ahead', authority_cases.TestMergeApply,
+                 merges, 'operator_go_ahead'),
+                ('verification_held', 'waive', authority_cases.TestWaiverApply,
+                 claims, 'apply_waiver')):
+            with self.subTest(kind=kind), authority_fixture(fixture) as engine:
+                if kind == 'merge_go_ahead':
+                    pins = dict(claim_id=engine.requested(), repository_id=engine.repository,
+                                pr=engine.pr, head=engine.head, target_branch='main')
+                else:
+                    _, claim = engine.claim()
+                    request, _ = engine.request(claim)
+                    pins = dict(claim_relay_id=claim.relay_id, claim_kind='plan',
+                                expected_request_relay_id=request)
+                raised = records.raise_item(self.c, ServicePrincipal('authority_service'),
+                    records.RaiseRequest(kind, None, P, {'sentence': 'Operator action'},
+                                         pins, pins, f'raise-terminal-{kind}'),
+                    self.f.clock, enabled=kinds.ENABLED_TAGS)
+                self.assertIsInstance(raised, records.RaiseResult)
+                item = self.view(raised.item_id)
+                if kind == 'merge_go_ahead':
+                    refusal = self.refused(item, 'surface_not_allowed', principal=self.panel,
+                        value={'choice': 'go_ahead_without_review'}, key='panel-without-review')
+                    self.assertEqual(refusal.code, 'E_QUEUE_INVALID')
+
+                value = {'choice': choice}
+                result = self.answer(item, principal=terminal, value=value, key=f'terminal-{choice}')
+                self.assertNotIsInstance(result, records.QueueRefusal)
+                self.assertEqual((result['item_id'], result['revision'], result['state']),
+                                 (item.item_id, item.revision + 1, 'applying'))
+                readback = operations.get_item(self.c, item.item_id, 10, None)
+                self.assertEqual(json.loads(readback['item']['answer']['answer']), value)
+                answered = readback['events'][-1]
+                self.assertEqual(answered['event_kind'], 'answered')
+                self.assertEqual(json.loads(answered['detail']), {'surface': 'terminal'})
+                job = saga.load_apply_job(self.c, item.item_id)
+                self.assertEqual((job.call_args['call'], job.call_args['surface']),
+                                 (call_name, 'terminal'))
+
+                with mock.patch.object(call_module, call_name, wraps=getattr(call_module, call_name)) as apply:
+                    outcome = saga.apply_authority(engine.conn, job, self.f.clock)
+                apply.assert_called_once()
+                self.assertEqual(apply.call_args.kwargs['surface'], 'terminal')
+                self.assertEqual(outcome.status, 'applied', outcome)
+
     def test_answer_event_stores_surface(self):
         for surface in ('page', 'frank_panel', 'terminal'):
             with self.subTest(surface=surface):
