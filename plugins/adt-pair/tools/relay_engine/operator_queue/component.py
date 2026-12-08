@@ -130,6 +130,11 @@ def _normalize_raise(args):
     pins = kinds.pins_value(kind, subkind, args['pins'])
     if isinstance(pins, records.QueueRefusal):
         return pins
+    if kind == 'cross_project_permission':
+        restore_job = pins.get('expected_restore_job') if isinstance(pins, Mapping) else None
+        if (not isinstance(restore_job, str) or '\x00' in restore_job
+                or len(restore_job) > api_wire.MAX_API_FRAME):
+            return records.QueueRefusal('E_QUEUE_INVALID', 'subject_unresolved')
     return dict(args, condition_key=key, pins=pins)
 
 
@@ -423,7 +428,8 @@ _KEY_FIELDS = {
 
 _PINS_FIELDS = {
     'cross_project_permission': (('relay_id', 'OpaqueId'), ('expected_body_sha256', 'Digest'),
-                                 ('expected_allow_revision', 'QueueInteger')),
+                                 ('expected_allow_revision', 'QueueInteger'),
+                                 ('expected_restore_job', 'QueueText')),
     'merge_go_ahead': (('claim_id', 'OpaqueId'), ('repository_id', 'OpaqueId'),
                       ('pr', 'QueueInteger'), ('head', 'OpaqueId'), ('target_branch', 'OpaqueId')),
     'verification_held': (('claim_relay_id', 'OpaqueId'), ('claim_kind', 'QueueClaimKind'),

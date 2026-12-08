@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from relay_engine import supervision
 from relay_engine.api_principals import ServicePrincipal
-from relay_engine.operator_queue.records import JobUnavailable, QueueRefusal
+from relay_engine.operator_queue.records import JobUnavailable, OpenCondition, QueueRefusal
 
 
 class RecordingQueue:
@@ -310,14 +310,11 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotEqual(reconcile[2][1]["operation_key"], first_call[1]["operation_key"])
 
     def test_recovery_at_start_clears_stale_notice(self):
-        stale = SimpleNamespace(kind="notice", subkind="worker_stalled", item_id="stale",
-                                condition_key="queue_reconcile")
-        inactive = SimpleNamespace(kind="notice", subkind="notifier_unhealthy", item_id="old-notify",
-                                   condition_key="notify_worker")
-        foreign = SimpleNamespace(kind="notice", subkind="notifier_unhealthy", item_id="foreign",
-                                  condition_key="notifier")
-        unsupported_worker = SimpleNamespace(kind="notice", subkind="worker_stalled",
-                                             item_id="backup", condition_key="store_backup_daily")
+        stale = OpenCondition("notice", "worker_stalled", "queue_reconcile", "stale", {}, "pending")
+        inactive = OpenCondition("notice", "notifier_unhealthy", "notify_worker", "old-notify", {}, "pending")
+        foreign = OpenCondition("notice", "notifier_unhealthy", "notifier", "foreign", {}, "pending")
+        unsupported_worker = OpenCondition("notice", "worker_stalled", "store_backup_daily",
+                                          "backup", {}, "pending")
         refused = QueueRefusal("E_API_UNAVAILABLE", "runtime_not_ready")
         answers = iter((refused, refused, (stale, inactive, foreign, unsupported_worker)))
         self.queue.read_effect = lambda: next(answers)
@@ -333,8 +330,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual([call[1] for call in self.queue_calls("clear")], ["old-notify", "stale"])
 
     def test_watchdog_continues_after_malformed_recovery_row(self):
-        stale = SimpleNamespace(kind="notice", subkind="notifier_unhealthy", item_id="stale",
-                                condition_key="notify_worker")
+        stale = OpenCondition("notice", "notifier_unhealthy", "notify_worker", "stale", {}, "pending")
         answers = iter(((object(),), (stale,)))
         self.queue.read_effect = lambda: next(answers)
         self.start_controlled()
@@ -345,8 +341,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual([call[1] for call in self.queue_calls("clear")], ["stale"])
 
     def test_clear_requires_a_protocol_success_outcome(self):
-        stale = SimpleNamespace(kind="notice", subkind="notifier_unhealthy", item_id="stale",
-                                condition_key="notify_worker")
+        stale = OpenCondition("notice", "notifier_unhealthy", "notify_worker", "stale", {}, "pending")
         self.queue.read_effect = lambda: (stale,)
         answers = iter((SimpleNamespace(outcome="unrecognized"), {"item_id": "stale"},
                         SimpleNamespace(outcome="already_closed")))
@@ -358,8 +353,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual([call[1] for call in self.queue_calls("clear")], ["stale"] * 3)
 
     def test_start_recovers_notify_without_ringing(self):
-        old = SimpleNamespace(kind="notice", subkind="notifier_unhealthy", item_id="old-notify",
-                              condition_key="notify_worker")
+        old = OpenCondition("notice", "notifier_unhealthy", "notify_worker", "old-notify", {}, "pending")
         self.queue.read_effect = lambda: (old,)
         alarms = []
         self.start_controlled(self.worker("queue_notify", lambda _now: None),
@@ -416,8 +410,8 @@ class WatchdogTests(unittest.TestCase):
 
         def read():
             if permitted:
-                return (SimpleNamespace(kind="notice", subkind="notifier_unhealthy",
-                                        condition_key="notify_worker", item_id="notify_worker"),)
+                return (OpenCondition("notice", "notifier_unhealthy", "notify_worker",
+                                      "notify_worker", {}, "pending"),)
             return QueueRefusal("E_API_UNAVAILABLE", "runtime_not_ready")
 
         self.queue.read_effect = read

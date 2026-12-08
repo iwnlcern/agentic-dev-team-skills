@@ -12,7 +12,7 @@ from relay_engine import api_principals, store_layout
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.api_protocol import SeatBinding
 from relay_engine.jcs import jcs_encode
-from relay_engine.operator_queue import kinds, records
+from relay_engine.operator_queue import kinds, records, saga
 from relay_engine.tests.test_catalogue import P, Q, QUEUE_TABLES
 
 
@@ -367,6 +367,43 @@ class TestQueueRecords(unittest.TestCase):
         merge = self.raise_it(self.authority, self.request('merge_go_ahead', None))
         self.assertEqual([r.item_id for r in records.open_condition_items(self.conn, self.engine, P)], [doorbell.item_id])
         self.assertEqual([r.item_id for r in records.open_condition_items(self.conn, self.authority, P)], [merge.item_id])
+
+    def test_open_condition_items_carry_pins_and_state(self):
+        key = dict(relay_id='relay', body_sha256='a' * 64, receiver_project_id=Q)
+        pins = dict(relay_id='relay', expected_body_sha256='a' * 64,
+                    expected_allow_revision=0, expected_restore_job='')
+        item = self.raise_it(self.transfer, self.request(
+            'cross_project_permission', None, key=key, pins=pins))
+
+        def check_read(state):
+            (row,) = records.open_condition_items(self.conn, self.transfer, P)
+            self.assertEqual((row.kind, row.subkind, row.condition_key, row.item_id),
+                             ('cross_project_permission', None, key, item.item_id))
+            self.assertEqual((row.pins, row.state), (pins, state))
+
+        check_read('pending')
+        answer = saga.record_answer(self.conn, OperatorPrincipal('page'), item.item_id,
+                                    item.revision, {'choice': 'allow_once'}, 'answer', 200,
+                                    frank_conformed=False, top_seat_address=None)
+        self.assertEqual(answer['state'], 'applying')
+        check_read('applying')
+
+    def test_open_condition_items_keep_stored_shape(self):
+        key = dict(relay_id='relay', body_sha256='a' * 64, receiver_project_id=Q)
+        pins = dict(relay_id='relay', expected_body_sha256='a' * 64,
+                    expected_allow_revision=0, expected_restore_job='')
+        item = self.raise_it(self.transfer, self.request(
+            'cross_project_permission', None, key=key, pins=pins))
+        # A historical row has the old shape. Only the read sees that shape.
+        del pins['expected_restore_job']
+        self.conn.execute('UPDATE queue_items SET pins=? WHERE item_id=?',
+                          (jcs_encode(pins).decode('utf-8'), item.item_id)).close()
+        before = self.snapshot()
+        changes = self.conn.total_changes
+        (row,) = records.open_condition_items(self.conn, self.transfer, P)
+        self.assertEqual(row.pins, pins)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.conn.total_changes, changes)
 
     def test_seal_condition_matrix(self):
         from relay_engine.operator_queue import notice_text
