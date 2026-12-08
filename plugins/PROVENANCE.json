@@ -308,7 +308,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/pair-planner/SKILL.md",
-    "sha256": "71174e0d724d0dddcbd7094c5f89945adc82b1f01c82bf141465205d03d88e33",
+    "sha256": "03cfbefc092be7512b2273f9f5d54311b9e4b38e728eeee02ac3c6201fb3903d",
     "source": "skills/variants/pair-planner/SKILL.md"
   },
   {
@@ -11798,7 +11798,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/pair-planner/SKILL.md",
-    "sha256": "71174e0d724d0dddcbd7094c5f89945adc82b1f01c82bf141465205d03d88e33",
+    "sha256": "03cfbefc092be7512b2273f9f5d54311b9e4b38e728eeee02ac3c6201fb3903d",
     "source": "skills/variants/pair-planner/SKILL.md"
   },
   {
@@ -23192,7 +23192,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/skills/pair-planner/SKILL.md",
-    "sha256": "4b06bf7037f945ef475319a9dd3c8c3864fcb0f69f7a5f9bd55d91086e335e0e",
+    "sha256": "1263482b61b664f4c7581fbec7820e5fedf32486b4a4302297ad9ac76c4fd596",
     "source": "skills/pair-planner/SKILL.md"
   },
   {

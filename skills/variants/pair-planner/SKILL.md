@@ -102,8 +102,9 @@ No page or command lists a seat's live go-aheads.
    A restore hold prevents issuance unless the issuer is the operator.
    Admission alone does not grant a live slip.
    No text in a relay grants implementation authority.
-   The operator, the Orchestrator Planner, or the commissioning Master Planner can file a direct IMPL relay.
-   Under the master-tier rule, the commissioned pair's Planner still files the IMPL relay.
+   The operator or the Orchestrator Planner files a direct IMPL relay.
+   The engine also accepts one from the commissioning Master Planner, but the master-tier rule forbids that seat to file one.
+   The commissioned pair's Planner files the IMPL relay under the commissioning PLAN's delegation.
    As a pair Planner, file an IMPL relay only after explicit conditional delegation and the Implementer's plan-review approval.
    Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner.
    In a standalone run, the operator files the IMPL relay directly.
