@@ -1643,69 +1643,75 @@ class ApiService:
                 pass
             raise
         self._stop_supervisor(supervisor_attempt)
-        if attempt is not None:
-            epoch = self._foreground
-            if self.writer is not None:
-                settled = self.writer.settle_service_stop(attempt)
-                foreground_retiring = isinstance(epoch, _ForegroundEpoch) and epoch.retiring
-                if foreground_retiring:
-                    epoch._writer_settle_returned = True
-                if settled is not True:
+        writer_settled = self.writer is None
+        try:
+            if attempt is not None:
+                epoch = self._foreground
+                if self.writer is not None:
+                    settled = self.writer.settle_service_stop(attempt)
+                    foreground_retiring = isinstance(epoch, _ForegroundEpoch) and epoch.retiring
+                    if foreground_retiring:
+                        epoch._writer_settle_returned = True
+                    if settled is not True:
+                        raise OSError('store retirement incomplete')
+                    writer_settled = True
+                    if foreground_retiring and not self._start_refused_after_writer:
+                        # Settling the writer alone does not prove retirement of a
+                        # refused start. The observer retains its default 75.
+                        epoch._settled_exit_status = epoch._requested_exit_status
+                        if time.monotonic() < attempt.hard:
+                            report = self._write_lifecycle_stop_report(epoch, self.writer, attempt)
+                            if report.abandoned and epoch._process_owner:
+                                os._exit(epoch._requested_exit_status)
+            elif self.writer is not None:
+                if not self.writer.settle_private_io(None):
                     raise OSError('store retirement incomplete')
-                if foreground_retiring and not self._start_refused_after_writer:
-                    # Settling the writer alone does not prove retirement of a
-                    # refused start. The observer retains its default 75.
-                    epoch._settled_exit_status = epoch._requested_exit_status
-                    if time.monotonic() < attempt.hard:
-                        report = self._write_lifecycle_stop_report(epoch, self.writer, attempt)
-                        if report.abandoned and epoch._process_owner:
-                            os._exit(epoch._requested_exit_status)
-        elif self.writer is not None:
-            if not self.writer.settle_private_io(None):
-                raise OSError('store retirement incomplete')
-        if deadline is not None and time.monotonic() >= deadline:
-            raise OSError('retirement deadline reached')
-        self.writer = None
-        if self._start_identity_proved:
-            self._admission_unresolved = False
-        if self._locator_inode is not None:
-            name = lifecycle_paths._LIVE_LOCATOR
-            locator = Path(self.store_root) / name
-            self._guard._check_lock()
-            if self._inode(locator) != self._locator_inode:
-                raise OSError('live locator changed')
-            os.unlink(name, dir_fd=self._guard._root_fd)
-            self._locator_inode = None
-        if self._runtime_inode is not None:
-            self._withdraw_runtime()
-        self._runtime_inode = self.runtime_dir = None
-        identity = None
-        if self._guard is not None:
-            self._guard._check_lock()
-            identity = self._guard.lock_identity
-            if self._owned_arm is not None and not self._admission_unresolved:
-                if self._checkpointing:
-                    raise OSError('checkpoint epoch remains armed')
-                if self._early_admission_members is not None:
-                    self._guard._check_admitted_members(self._owned_arm, self._early_admission_members)
-                proof = self._guard._retirement_proof(self._owned_arm, b'all original service I/O settled')
-                idle = self._guard.retire(self._owned_arm, proof)
-                self._retired_admission = idle, proof
-                self._early_admission_members = None
-                self._owned_arm = None
-                if self._retirement_fd is not None:
-                    fd, self._retirement_fd = self._retirement_fd, None
-                    _write_private_frame(fd, store_layout._encode_idle_receipt(idle, proof),
-                                         deadline if deadline is not None else time.monotonic() + 2)
-            self._guard._check_lock()
-            self._guard.close()
-            self._guard = None
-            self._lock_fd = None
-        if self._retirement_fd is not None:
-            fd, self._retirement_fd = self._retirement_fd, None
-            os.close(fd)
-        # Store retirement and lock release must not depend on seal I/O.
-        self._stop_seal(deadline)
+                writer_settled = True
+            if deadline is not None and time.monotonic() >= deadline:
+                raise OSError('retirement deadline reached')
+            self.writer = None
+            if self._start_identity_proved:
+                self._admission_unresolved = False
+            if self._locator_inode is not None:
+                name = lifecycle_paths._LIVE_LOCATOR
+                locator = Path(self.store_root) / name
+                self._guard._check_lock()
+                if self._inode(locator) != self._locator_inode:
+                    raise OSError('live locator changed')
+                os.unlink(name, dir_fd=self._guard._root_fd)
+                self._locator_inode = None
+            if self._runtime_inode is not None:
+                self._withdraw_runtime()
+            self._runtime_inode = self.runtime_dir = None
+            identity = None
+            if self._guard is not None:
+                self._guard._check_lock()
+                identity = self._guard.lock_identity
+                if self._owned_arm is not None and not self._admission_unresolved:
+                    if self._checkpointing:
+                        raise OSError('checkpoint epoch remains armed')
+                    if self._early_admission_members is not None:
+                        self._guard._check_admitted_members(self._owned_arm, self._early_admission_members)
+                    proof = self._guard._retirement_proof(self._owned_arm, b'all original service I/O settled')
+                    idle = self._guard.retire(self._owned_arm, proof)
+                    self._retired_admission = idle, proof
+                    self._early_admission_members = None
+                    self._owned_arm = None
+                    if self._retirement_fd is not None:
+                        fd, self._retirement_fd = self._retirement_fd, None
+                        _write_private_frame(fd, store_layout._encode_idle_receipt(idle, proof),
+                                             deadline if deadline is not None else time.monotonic() + 2)
+                self._guard._check_lock()
+                self._guard.close()
+                self._guard = None
+                self._lock_fd = None
+            if self._retirement_fd is not None:
+                fd, self._retirement_fd = self._retirement_fd, None
+                os.close(fd)
+        finally:
+            # Settle the writer first, then let Store retirement finish or raise.
+            if writer_settled:
+                self._stop_seal(deadline)
         if attempt is None:
             self._restore_signals()
             return None

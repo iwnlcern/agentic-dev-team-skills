@@ -2,7 +2,7 @@
 import base64
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from contextlib import closing, contextmanager, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr
 from dataclasses import dataclass, replace
 import fcntl
 import hashlib
@@ -5826,10 +5826,43 @@ class EngineServeSealSetupTests(unittest.TestCase):
         self.assertIsNone(service.writer)
         self.assertEqual((root / store_layout._INCUMBENT).read_bytes(), original)
 
-    def test_seal_uninstalls_after_writer_settlement(self):
+    def test_late_retirement_error_uninstalls_seal_and_allows_next_start(self):
         from relay_engine import api_service, approval_seal
 
-        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix='as-ws-', dir='/tmp'))
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix='as-wf-', dir='/tmp'))
+        root = Path(temporary).resolve() / 'store'
+        receipt = admitted_store_fixture(root, P, project_name='seal').receipt
+        seal = root.with_name('seal')
+        first = api_service.ApiService(str(root), clock=lambda: 1, admission=receipt,
+                                       seal_root=seal)
+        self.addCleanup(first.stop)
+        self.assertIsNotNone(first.start())
+        wait_for_served(first, P)
+        installed = approval_seal._installed()
+
+        def fail_runtime_withdrawal():
+            self.assertIsNone(first.writer)
+            self.assertIs(approval_seal._installed(), installed)
+            raise OSError('fixture late retirement error')
+
+        with patch.object(first, '_withdraw_runtime', side_effect=fail_runtime_withdrawal):
+            with self.assertRaisesRegex(OSError, '^fixture late retirement error$'):
+                first.stop()
+        self.assertIsNone(approval_seal._service)
+        self.assertIsNone(first._seal_install)
+        first.stop()
+
+        second = api_service.ApiService(str(root), clock=lambda: 2,
+                                        admission=first._retired_admission, seal_root=seal)
+        self.addCleanup(second.stop)
+        self.assertIsNotNone(second.start())
+        wait_for_served(second, P)
+        self.assertIsNot(approval_seal._installed(), installed)
+
+    def test_unsettled_writer_keeps_seal_installed(self):
+        from relay_engine import api_service, approval_seal
+
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix='as-wu-', dir='/tmp'))
         root = Path(temporary).resolve() / 'store'
         receipt = admitted_store_fixture(root, P, project_name='seal').receipt
         service = api_service.ApiService(str(root), clock=lambda: 1, admission=receipt,
@@ -5838,14 +5871,38 @@ class EngineServeSealSetupTests(unittest.TestCase):
         self.assertIsNotNone(service.start())
         wait_for_served(service, P)
         installed = approval_seal._installed()
-        observations = []
-        real_settle = service.writer.settle_private_io
-
-        def settle(deadline):
-            observations.append(approval_seal._service)
-            return real_settle(deadline)
-
-        with patch.object(service.writer, 'settle_private_io', side_effect=settle):
-            service.stop()
-        self.assertEqual(observations, [installed])
+        with patch.object(service.writer, 'settle_private_io', return_value=False):
+            with self.assertRaisesRegex(OSError, '^store retirement incomplete$'):
+                service.stop()
+        self.assertIs(approval_seal._installed(), installed)
+        service.stop()
         self.assertIsNone(approval_seal._service)
+
+    def test_seal_uninstalls_after_writer_settlement(self):
+        from relay_engine import api_service, approval_seal
+
+        for method in ('settle_private_io', 'settle_service_stop'):
+            with self.subTest(method=method), ExitStack() as cleanup:
+                temporary = cleanup.enter_context(
+                    tempfile.TemporaryDirectory(prefix='as-ws-', dir='/tmp'))
+                root = Path(temporary).resolve() / 'store'
+                receipt = admitted_store_fixture(root, P, project_name='seal').receipt
+                service = api_service.ApiService(str(root), clock=lambda: 1, admission=receipt,
+                                                 seal_root=root.with_name('seal'))
+                cleanup.callback(service.stop)
+                if method == 'settle_service_stop':
+                    service.arm_foreground()
+                self.assertIsNotNone(service.start())
+                wait_for_served(service, P)
+                installed = approval_seal._installed()
+                observations = []
+                real_settle = getattr(service.writer, method)
+
+                def settle(argument):
+                    observations.append(approval_seal._service)
+                    return real_settle(argument)
+
+                with patch.object(service.writer, method, side_effect=settle):
+                    service.stop()
+                self.assertEqual(observations, [installed])
+                self.assertIsNone(approval_seal._service)
