@@ -171,7 +171,13 @@ class AdtTests(unittest.TestCase):
         self.assertEqual(self.rows('SELECT id FROM relays'), [(result['relay_id'],)])
 
     def test_restart_with_project_stop_admits_transfer(self):
-        from relay_engine import store_layout
+        self.check_receiver_submit(restore_held=False)
+
+    def test_restore_held_receiver_escalates_without_admission(self):
+        self.check_receiver_submit(restore_held=True)
+
+    def check_receiver_submit(self, *, restore_held):
+        from relay_engine import restore_cancel, store_layout
 
         receiver = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
         with closing(store_layout.open_ledger(self.root, receiver, create=True)) as conn, conn:
@@ -183,6 +189,9 @@ class AdtTests(unittest.TestCase):
                          " VALUES ('receiver-seat','remote-team','implementer','occupied')").close()
         receiver_file = store_layout.ledger_path(self.root, receiver)
         receiver_file.chmod(0o600)
+        if restore_held:
+            with closing(store_layout.open_ledger(self.root, receiver)) as conn:
+                restore_cancel.cancel_all(conn, receiver, 'fixture-restore', 1)
         with closing(store_layout.open_ledger(self.root, fixture.P)) as conn, conn:
             conn.execute("INSERT INTO cross_project_allows"
                          "(receiver_project_id,revision,granted_at,granted_by)"
@@ -190,8 +199,9 @@ class AdtTests(unittest.TestCase):
         with closing(store_layout.open_catalogue(self.root)) as conn, conn:
             store_layout.reserve_project(conn, receiver, 'receiver', 1)
             store_layout.activate_project(conn, receiver)
-            # This stopped row is the sole stand-in for the earlier engine run.
-            store_layout.record_stop(conn, 'project', receiver, 'fixture')
+            if not restore_held:
+                # This stopped row is the sole stand-in for the earlier engine run.
+                store_layout.record_stop(conn, 'project', receiver, 'fixture')
         before = receiver_file.read_bytes()
 
         tools = Path(__file__).resolve().parents[2]
@@ -211,11 +221,25 @@ class AdtTests(unittest.TestCase):
                     capture_output=True, text=True, timeout=CHILD_START_S)
                 self.assertEqual(signed.returncode, 0, signed.stderr)
 
-                path = self.base / 'row60.md'
+                def sender_snapshot():
+                    with closing(store_layout.open_ledger_readonly(self.root, fixture.P)) as sender:
+                        return tuple(sender.iterdump())
+
+                sender_before = sender_snapshot() if restore_held else None
+                path = self.base / 'receiver.md'
                 path.write_bytes(draft(to='remote.implementer@receiver'))
                 sent = subprocess.run([*cli, 'submit', str(path), '--submission-key', 'row60-submit',
                     '--session-id', json.loads(signed.stdout)['session_id'], *flags],
                     capture_output=True, text=True, timeout=CHILD_START_S)
+                if restore_held:
+                    self.assertEqual((sent.returncode, sent.stdout), (75, ''), sent.stderr)
+                    self.assertEqual(json.loads(sent.stderr), {
+                        'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+                        'cause': {'kind': 'receiver_unavailable'}, 'remedy': 'ask_top_seat',
+                    })
+                    self.assertEqual(sender_snapshot(), sender_before)
+                    self.assertEqual(receiver_file.read_bytes(), before)
+                    return
                 self.assertEqual(sent.returncode, 0, sent.stderr)
                 relay = json.loads(sent.stdout)['relay_id']
             finally:

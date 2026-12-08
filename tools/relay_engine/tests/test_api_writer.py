@@ -3707,6 +3707,65 @@ class JoinTests(ProjectWriterFixture):
         writer.close()
         self.assertFalse(thread_observations[0].is_alive())
 
+    def test_receiver_hold_yields_to_a_pending_join(self):
+        self.make_ledger(Q)
+        entered, release = threading.Event(), threading.Event()
+
+        def prepare(_, project):
+            if project == Q:
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('receiver join was not released')
+
+        writer = self.join_writer(join=prepare)
+        self.wait_join(writer.join_project(P), 'served')
+        before = self.value()
+
+        def run(turn):
+            turn.read_receiver(Q, 'required', lambda _conn: self.fail('receiver unexpectedly served'))
+
+        def required_reason():
+            result = writer.submit_transfer(api_writer.TransferJob(P, run))
+            self.assertEqual((result.commit, result.fault), (False, 'receiver_required'))
+            self.assertEqual(result.value.project_id, Q)
+            self.assertEqual(self.value(), before)
+            return result.value.reason
+
+        self.assertEqual(required_reason(), 'project_not_served')
+        with writer._lock:
+            writer._held[Q] = api_writer.Hold('other', 'fixture')
+        self.assertEqual(required_reason(), 'held')
+        with writer._lock:
+            ticket = writer._queue_join(api_writer._JoinSlot(Q, api_writer.JoinTicket()))
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(required_reason(), 'project_not_served')
+        finally:
+            release.set()
+        self.wait_join(ticket, 'served')
+
+    def test_stale_receiver_successor_refuses_then_fresh_join_serves(self):
+        self.make_ledger(Q)
+        writer = self.join_writer()
+        self.wait_join(writer.join_project(P), 'served')
+        with writer._lock:
+            earlier = writer._join_epochs(Q)
+        writer.end_hold(Q)
+        with writer._lock:
+            stale = writer._queue_join(api_writer._JoinSlot(
+                Q, api_writer.JoinTicket(), issued_epochs=earlier))
+        self.wait_join(stale, 'not_served')
+        before = self.value()
+
+        def run(turn):
+            turn.read_receiver(Q, 'required', lambda _conn: self.fail('stale join served'))
+
+        result = writer.submit_transfer(api_writer.TransferJob(P, run))
+        self.assertEqual((result.commit, result.fault), (False, 'receiver_required'))
+        self.assertEqual((result.value.project_id, result.value.reason), (Q, 'project_not_served'))
+        self.assertEqual(self.value(), before)
+        self.wait_join(writer.join_project(Q), 'served')
+
     def test_slow_join_does_not_delay_other_project(self):
         self.make_ledger(Q)
         entered, release = threading.Event(), threading.Event()
@@ -4160,7 +4219,7 @@ class GuardedWriterFixture(unittest.TestCase):
         return error.exception
 
     @contextmanager
-    def ledger_connects(self, project, *, swap_on_first=False, fail_close_once=False):
+    def ledger_connects(self, project, *, swap_on_first=False, fail_close_once=False, after_first=None):
         path = store_layout.ledger_path(self.root, project)
         handles, closed = [], []
         real_connect = sqlite3.connect
@@ -4183,6 +4242,8 @@ class GuardedWriterFixture(unittest.TestCase):
                 replacement.write_bytes(path.read_bytes())
                 replacement.chmod(0o600)
                 replacement.replace(path)
+            if after_first is not None and len(handles) == 1:
+                after_first()
             return conn
 
         def retire_test_handles():
@@ -5713,6 +5774,142 @@ class GuardedTransferModeTests(GuardedWriterFixture):
         self.assertEqual((observed[0].project_id, observed[0].reason), (Q, 'layout_fault'))
         self.assertEqual(outcome, api_writer.JobOutcome(False, observed[0], False, 'receiver_required'))
         self.assertEqual(self.value(), before)
+
+    def stopped_receiver_refusal(self, interleave, reason):
+        writer = self.writer
+        self.admit_second()
+        writer.open_project(Q)
+        self.assertEqual(writer.request_project_stop(Q, 'fixture'), 'stopped')
+        self.flush(writer)
+        before = self.value()
+
+        def run(turn):
+            with closing(turn.catalogue.execute(
+                    'SELECT project_id FROM engine_stops WHERE ended_at IS NULL')) as rows:
+                self.assertIn((Q,), rows.fetchall())
+            with interleave():
+                turn.read_receiver(Q, 'required', self.read_name, route='stopped')
+            self.fail('receiver read unexpectedly succeeded')
+
+        outcome = self.transfer(writer, run)
+        self.assertEqual((outcome.commit, outcome.fault), (False, 'receiver_required'))
+        self.assertEqual((outcome.value.project_id, outcome.value.reason), (Q, reason))
+        self.assertEqual(self.value(), before)
+
+    def test_stopped_receiver_without_later_stop_is_retryable(self):
+        @contextmanager
+        def interleave():
+            path = store_layout.catalogue_path(self.root)
+            with closing(sqlite3.connect(path)) as catalogue, catalogue:
+                store_layout.record_start(catalogue, 'project', Q, 'fixture')
+            yield
+        self.stopped_receiver_refusal(interleave, 'stopped_read_changed')
+
+    def test_stopped_receiver_catalogue_open_error_is_retryable(self):
+        def interleave():
+            return mock.patch.object(store_layout, 'open_catalogue_readonly',
+                                     side_effect=sqlite3.OperationalError('fixture catalogue busy'))
+        self.stopped_receiver_refusal(interleave, 'guard_catalogue_unavailable')
+
+    def test_guard_catalogue_layout_fault_is_retryable(self):
+        def interleave():
+            return mock.patch.object(store_layout, 'open_catalogue_readonly',
+                                     side_effect=store_layout.LayoutFault('no-identity'))
+        self.stopped_receiver_refusal(interleave, 'guard_catalogue_unavailable')
+
+    def test_stopped_receiver_missing_file_is_ledger_unproved(self):
+        @contextmanager
+        def interleave():
+            path = store_layout.ledger_path(self.root, Q)
+            saved = path.with_suffix('.saved')
+            path.rename(saved)
+            try:
+                yield
+            finally:
+                saved.rename(path)
+        self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_changed_ledger_during_connect_is_unproved(self):
+        self.stopped_receiver_refusal(
+            lambda: self.ledger_connects(Q, swap_on_first=True), 'ledger_unproved')
+
+    def test_stopped_receiver_project_row_proof(self):
+        for case in ('missing_table', 'empty_table', 'wrong_project'):
+            with self.subTest(case=case):
+                if case != 'missing_table':
+                    self.doCleanups()
+                    self.setUp()
+
+                @contextmanager
+                def interleave():
+                    path = store_layout.ledger_path(self.root, Q)
+                    with closing(sqlite3.connect(path)) as ledger, ledger:
+                        if case == 'missing_table':
+                            ledger.execute('DROP TABLE projects').close()
+                        elif case == 'empty_table':
+                            ledger.execute('DELETE FROM projects').close()
+                        else:
+                            ledger.execute('UPDATE projects SET id=?', (P,)).close()
+                    yield
+
+                self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_rejects_ledger_mode_or_link_count(self):
+        for case in ('mode', 'link_count'):
+            with self.subTest(case=case):
+                if case != 'mode':
+                    self.doCleanups()
+                    self.setUp()
+
+                @contextmanager
+                def interleave():
+                    path = store_layout.ledger_path(self.root, Q)
+                    if case == 'mode':
+                        path.chmod(0o640)
+                    else:
+                        os.link(path, path.with_suffix('.link'))
+                    yield
+
+                self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_stopped_receiver_rechecks_open_ledger_identity(self):
+        def interleave():
+            original = self.writer._open_guarded
+
+            def open_guarded(project, **options):
+                result = original(project, **options)
+                self.assertEqual((project, options['purpose']), (Q, 'stopped_read'))
+                ledger = store_layout.ledger_path(self.root, project)
+                replacement = ledger.with_suffix('.replacement')
+                replacement.write_bytes(ledger.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(ledger)
+                return result
+
+            return mock.patch.object(self.writer, '_open_guarded', side_effect=open_guarded)
+
+        self.stopped_receiver_refusal(interleave, 'ledger_unproved')
+
+    def test_replaced_stopped_receiver_folder_keeps_retry_reason(self):
+        def replace_folder():
+            path = store_layout.ledger_path(self.root, Q)
+            original = path.parent.with_name('previous-project')
+            path.parent.rename(original)
+            path.parent.mkdir(mode=0o700)
+            path.write_bytes((original / path.name).read_bytes())
+            path.chmod(0o600)
+
+        self.stopped_receiver_refusal(
+            lambda: self.ledger_connects(Q, after_first=replace_folder), 'layout_fault')
+
+    def test_stopped_receiver_journal_keeps_retry_reason(self):
+        @contextmanager
+        def interleave():
+            path = store_layout.ledger_path(self.root, Q)
+            path.with_name(path.name + '-journal').touch(mode=0o600)
+            yield
+
+        self.stopped_receiver_refusal(interleave, 'layout_fault')
 
     def test_stopped_route_guard_sees_a_hold_after_the_turn_snapshot(self):
         self.stopped_guard_snapshot_case('late_hold')

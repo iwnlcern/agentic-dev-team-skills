@@ -323,6 +323,12 @@ def _follow_up(job, data, attempt, path, *, variant=None):
     _unknown_transfer(variant=variant)
 
 
+def _receiver_refusal(error):
+    if isinstance(error, ReceiverRequired) and error.reason in ('held', 'rollback_failed', 'ledger_unproved'):
+        return ComponentRefusal('E_API_UNAVAILABLE', 'receiver_unavailable')
+    return ComponentRefusal('E_API_UNAVAILABLE', 'admission_not_stored')
+
+
 def _transfer_result(outcome, issuance=None):
     if outcome.commit:
         if isinstance(outcome.value, submit.TurnRefusal):
@@ -330,7 +336,9 @@ def _transfer_result(outcome, issuance=None):
         return _admitted_result(outcome.value, issuance)
     if outcome.fault in ('commit_unknown', 'stop_commit_unknown'):
         return ComponentRefusal('E_API_UNAVAILABLE', 'admission_unknown')
-    if outcome.fault in ('commit_failed', 'stop_unwritten', 'receiver_required'):
+    if outcome.fault == 'receiver_required':
+        return _receiver_refusal(outcome.value)
+    if outcome.fault in ('commit_failed', 'stop_unwritten'):
         return ComponentRefusal('E_API_UNAVAILABLE', 'admission_not_stored')
     return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 
@@ -429,7 +437,9 @@ class SubmitService:
             finally:
                 approvals.end_turn(holder, end)
             return _answer_transfer(job, data, attempt, outcome, raised)
-        except (ReceiverRequired, submit.RouteChanged):
+        except ReceiverRequired as error:
+            return _receiver_refusal(error)
+        except submit.RouteChanged:
             return ComponentRefusal('E_API_UNAVAILABLE', 'admission_not_stored')
         except errors.EngineError as error:
             return map_refusal(error)

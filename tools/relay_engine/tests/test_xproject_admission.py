@@ -159,6 +159,137 @@ class CrossProjectAdmission(_SubmitServiceFixture, unittest.TestCase):
         self.refused(self.send(), 'admission_not_stored')
         self.assertEqual(self.counts(), (0,) * len(TABLES))
 
+    def sender_dump(self):
+        path = store_layout.ledger_path(self.root, P)
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            return tuple(conn.iterdump())
+
+    def receiver_refusal(self, expected, remedy, *, check_receiver=False):
+        real = self.writer.submit_transfer
+        before = self.sender_dump()
+        receiver_path = store_layout.ledger_path(self.root, Q)
+        # A normal SQLite reader can create WAL sidecars, which would exercise a
+        # different guard before the restore hold. Observe the stopped file directly.
+        receiver_before = receiver_path.read_bytes() if check_receiver else None
+        for raised in (False, True):
+            def submit_transfer(job):
+                outcome = real(job)
+                self.assertEqual((outcome.commit, outcome.fault), (False, 'receiver_required'))
+                if raised:
+                    raise outcome.value
+                return outcome
+
+            with self.subTest(raised=raised), mock.patch.object(
+                    self.writer, 'submit_transfer', side_effect=submit_transfer):
+                reply = self.send(key=f'receiver-{raised}')
+                self.assertEqual(self.sender_dump(), before)
+                if check_receiver:
+                    self.assertEqual(receiver_path.read_bytes(), receiver_before)
+                self.assertEqual(reply['error'], {
+                    'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+                    'cause': {'kind': expected}, 'remedy': remedy,
+                })
+
+    def seed_stopped_restore_hold(self):
+        from relay_engine import restore_cancel
+
+        self.guarded_setup()
+        self.seed()
+        self.assertEqual(self.writer.request_project_stop(Q, 'fixture'), 'stopped')
+        # A subsequent writer job drains the posted stop before reading the route.
+        self.write(lambda _conn: None)
+        with self.writer._lock:
+            self.assertEqual(self.writer._transfer_receiver_route(Q), 'stopped')
+        path = store_layout.ledger_path(self.root, Q)
+        with closing(store_layout.open_ledger(self.root, Q)) as receiver:
+            receiver.execute('BEGIN IMMEDIATE').close()
+            chain = approvals.mint_chain(receiver, Q, predecessor=None, job_id=None)
+            receiver.commit()
+            with path.open('rb') as ledger:
+                self.approval_service.set_current(Q, chain, ledger_fd=ledger.fileno(),
+                                                  expected=None, bind='first')
+            restore_cancel.cancel_all(receiver, Q, 'fixture-restore', 1)
+
+    def release_stopped_restore_hold(self):
+        from relay_engine import restore_cancel
+
+        with closing(store_layout.open_ledger(self.root, Q)) as receiver, \
+                approval_seal.install(self.approval_service):
+            restore_cancel.release(receiver, Q, 'operator', 2, surface='terminal')
+            self.assertIsNone(restore_cancel.held(receiver, Q))
+
+    def test_stopped_restore_held_receiver_escalates_until_release(self):
+        self.seed_stopped_restore_hold()
+        self.receiver_refusal('receiver_unavailable', 'ask_top_seat', check_receiver=True)
+        self.release_stopped_restore_hold()
+        self.admitted(self.send(key='receiver-released'))
+
+    def test_restore_released_stopped_receiver_admits(self):
+        # An independently runnable base control, even when the preceding test is red.
+        self.seed_stopped_restore_hold()
+        self.release_stopped_restore_hold()
+        self.admitted(self.send(key='receiver-released'))
+
+    def test_held_receiver_transition_guards_keep_retry_remedy(self):
+        self.seed(served=False)
+        guards = {'pending_start': self.writer._pending_project_start,
+                  'pending_stop': self.writer._pending_project_stop,
+                  'unavailable': self.writer._closing_projects}
+        with mock.patch.dict(self.writer._held, {Q: api_writer.Hold('other', 'fixture')}):
+            for state, guard in guards.items():
+                with self.subTest(state=state):
+                    with self.writer._lock:
+                        guard.add(Q)
+                    try:
+                        self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+                    finally:
+                        with self.writer._lock:
+                            guard.discard(Q)
+
+    def test_held_receiver_escalates_on_both_reply_routes(self):
+        self.seed(served=False)
+        # The CLI witness exercises the actual held join; drive both handler
+        # reply shapes here from the writer's resulting state.
+        with mock.patch.dict(self.writer._held, {Q: api_writer.Hold('other', 'fixture')}):
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+
+    def test_queued_receiver_still_retries_on_both_reply_routes(self):
+        self.seed(served=False)
+        slot = api_writer._JoinSlot(Q, api_writer.JoinTicket())
+        with (mock.patch.dict(self.writer._held, {Q: api_writer.Hold('other', 'fixture')}),
+              mock.patch.dict(self.writer._join_slot, {Q: slot})):
+            self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
+    def test_receiver_rollback_failed_escalates_on_both_reply_routes(self):
+        self.seed()
+        # Stand in for an unresolved close recorded by the writer.
+        with mock.patch.dict(self.writer._rollback_errors, {Q: OSError('fixture-close')}):
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+
+    def test_receiver_identity_changed_escalates_on_both_reply_routes(self):
+        self.seed()
+        path = store_layout.ledger_path(self.root, Q)
+        os.rename(path, path.with_suffix('.orig'))
+        try:
+            path.touch(mode=0o600)
+            self.receiver_refusal('receiver_unavailable', 'ask_top_seat')
+        finally:
+            path.with_suffix('.orig').replace(path)
+
+    def test_receiver_read_error_still_retries_on_both_reply_routes(self):
+        self.seed()
+        with mock.patch.object(submit, 'check_project', side_effect=sqlite3.OperationalError('busy')):
+            self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
+    def test_retryable_layout_discriminators_keep_wire_remedy(self):
+        self.seed()
+        # The guarded writer tests independently reach both source sites.
+        for reason in ('stopped_read_changed', 'guard_catalogue_unavailable', 'layout_fault'):
+            with self.subTest(reason=reason), mock.patch.object(
+                    self.writer, '_transfer_read_receiver',
+                    return_value=api_writer.ReceiverUnavailable(Q, reason)):
+                self.receiver_refusal('admission_not_stored', 'retry_same_submission')
+
     def test_route_changed_not_stored(self):
         self.seed()
         real = self.writer.submit_transfer

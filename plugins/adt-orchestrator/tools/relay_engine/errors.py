@@ -1293,6 +1293,7 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
             ("held_identity_unavailable", "inspect_held_store"),
             ("authority_unavailable", "retry_same_submission"),
             ("admission_not_stored", "retry_same_submission"),
+            ("receiver_unavailable", "ask_top_seat"),
             ("admission_unknown", "retry_same_submission"),
         )),
         ("E_API_NOT_FOUND", "lookup", "ApiLookupCause", (

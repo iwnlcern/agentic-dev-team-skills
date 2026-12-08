@@ -333,7 +333,7 @@ class TestErrorCatalog(unittest.TestCase):
             ('schema_digest', 'Digest', False),
         ])
         registry = p.discovery_registry()
-        self.assertEqual(len(registry.error_arms()), 75)
+        self.assertEqual(len(registry.error_arms()), 76)
         expected = {
             'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
             'cause': {'kind': 'held_identity_unavailable', 'runtime_instance_id': 'held-runtime',
@@ -420,6 +420,7 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_UNAVAILABLE', 'unavailable', 'runtime_not_ready', 'restore_expected_runtime'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'schema_unavailable', 'restore_expected_runtime'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'held_identity_unavailable', 'inspect_held_store'),
+                ('E_API_UNAVAILABLE', 'unavailable', 'receiver_unavailable', 'ask_top_seat'),
                 ('E_API_INTERNAL', 'internal', 'handler_fault', 'report_nonsecret_failure'),
                 ('E_API_AUTH', 'auth', 'not_operator', 'use_operator_surface'),
                 ('E_API_AUTH', 'auth', 'not_asking_seat', 'withdraw_own_item'),
@@ -834,7 +835,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 75)
+        self.assertEqual(len(self.compile().error_arms()), 76)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -917,7 +918,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 75)
+        self.assertEqual(len(registry.error_arms()), 76)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]

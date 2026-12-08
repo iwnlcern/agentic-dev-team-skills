@@ -247,7 +247,8 @@ class TurnClosed(Exception):
 @dataclass(frozen=True)
 class ReceiverUnavailable:
     project_id: str
-    reason: Literal['project_not_served', 'layout_fault', 'rollback_failed', 'read_error']
+    reason: Literal['project_not_served', 'layout_fault', 'rollback_failed', 'read_error',
+                    'held', 'ledger_unproved', 'stopped_read_changed', 'guard_catalogue_unavailable']
 
 
 class ReceiverRequired(Exception):
@@ -558,6 +559,14 @@ class UndeclaredFile(ValueError):
     """A job declaration does not match its writer-owned files."""
 
 
+class FileIdentityUnproved(UndeclaredFile):
+    """A named file is missing or has a different identity."""
+
+
+class _StoppedReceiverRestoreHeld(store_layout.LayoutFault):
+    """A stopped ledger itself has an unreleased restore hold."""
+
+
 class WriterUnavailable(Exception):
     """A stable reason for a writer refusal, without request material."""
 
@@ -589,9 +598,11 @@ def _require_identity(path, expected):
     try:
         if _identity(path) == expected:
             return
+    except FileNotFoundError:
+        raise FileIdentityUnproved() from None
     except OSError:
-        pass
-    raise UndeclaredFile()
+        raise UndeclaredFile() from None
+    raise FileIdentityUnproved()
 
 
 @dataclass(frozen=True)
@@ -2286,8 +2297,11 @@ class StoreWriter:
 
         def check():
             self._check_store_open()
-            if guard.runtime_members(arm, project_id, phase='connected') != members:
+            observed = guard.runtime_members(arm, project_id, phase='connected')
+            if observed[:-1] != members[:-1]:
                 raise store_layout.LayoutFault('member-changed')
+            if observed[-1] != members[-1]:
+                raise store_layout.ReceiverLedgerUnproved('member-changed')
             require_admission()
 
         def on_failed_close(conn, failure):
@@ -2304,6 +2318,8 @@ class StoreWriter:
             if restore_held and not restore_release:
                 if cleanup is not None:
                     cleanup._restore_hold = True
+                if purpose == 'stopped_read':
+                    raise _StoppedReceiverRestoreHeld('incumbent-hold')
                 raise store_layout.LayoutFault('incumbent-hold')
             conn.isolation_level = None
             self._check_store_open()
@@ -2997,7 +3013,20 @@ class StoreWriter:
         if any(stop.scope == 'store' for stop in stops):
             raise store_layout.LayoutFault('incumbent-hold')
         if not any(stop.scope == 'project' and stop.project_id == project for stop in stops):
-            raise store_layout.LayoutFault('member-unproved')
+            raise store_layout.StoppedReadChanged('member-unproved')
+
+    def _transfer_receiver_route(self, project):
+        # The caller holds the state lock. During a transition the caller
+        # should retry, even if an earlier hold is still visible.
+        try:
+            return self._declared_read_route(project)
+        except WriterUnavailable as error:
+            if (error.reason == 'project_not_served' and project in self._held
+                    and project not in self._join_slot and self._project_available(project)
+                    and project not in self._pending_project_start
+                    and project not in self._pending_project_stop):
+                raise WriterUnavailable('held') from None
+            raise
 
     def _transfer_read_receiver(self, turn, project, fn, route):
         request = turn._request
@@ -3010,21 +3039,21 @@ class StoreWriter:
                 if transient:
                     with self._changed:
                         self._require_transfer_running()
-                        if self._declared_read_route(project) != route:
+                        if self._transfer_receiver_route(project) != route:
                             raise WriterUnavailable('project_not_served')
                     # G-GUARD owns its transaction and sees a later snapshot
                     # than the one pinned by this turn.
                     try:
                         catalogue = store_layout.open_catalogue_readonly(self._root)
-                    except (OSError, sqlite3.Error) as error:
-                        raise store_layout.LayoutFault('member-unproved') from error
+                    except (OSError, sqlite3.Error, store_layout.LayoutFault) as error:
+                        raise store_layout.GuardCatalogueUnavailable('member-unproved') from error
                     turn._guard_catalogues[project] = catalogue
                     conn, members = self._open_guarded(project, purpose='stopped_read',
                                                        guard_catalogue=catalogue)
                     self._require_transfer_stopped_snapshot(turn._conns['catalogue'], project)
                 with self._changed:
                     self._require_transfer_running()
-                    if self._declared_read_route(project) != route:
+                    if self._transfer_receiver_route(project) != route:
                         raise WriterUnavailable('project_not_served')
                     if transient:
                         _require_identity(self._file_path(project), members[-1])
@@ -3034,13 +3063,21 @@ class StoreWriter:
                         self._check_binding(project, binding)
                         conn = request.receiver = binding.conn
                     request.receiver_project = project
+            except _StoppedReceiverRestoreHeld:
+                return ReceiverUnavailable(project, 'held')
+            except (store_layout.ReceiverLedgerUnproved, FileIdentityUnproved):
+                return ReceiverUnavailable(project, 'ledger_unproved')
+            except store_layout.StoppedReadChanged:
+                return ReceiverUnavailable(project, 'stopped_read_changed')
+            except store_layout.GuardCatalogueUnavailable:
+                return ReceiverUnavailable(project, 'guard_catalogue_unavailable')
             except store_layout.LayoutFault as error:
                 reason = 'rollback_failed' if error.cause == 'close-unresolved' else 'layout_fault'
                 return ReceiverUnavailable(project, reason)
             except UndeclaredFile:
                 return ReceiverUnavailable(project, 'layout_fault')
             except WriterUnavailable as error:
-                if error.reason not in ('project_not_served', 'rollback_failed'):
+                if error.reason not in ('project_not_served', 'rollback_failed', 'held'):
                     raise
                 return ReceiverUnavailable(project, error.reason)
 

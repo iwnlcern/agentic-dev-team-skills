@@ -93,10 +93,12 @@ class ActApiTests(unittest.TestCase):
 
     def test_operations_compile(self):
         components = api_platform.platform_components()
-        component = act.act_component()
+        act_indexes = tuple(i for i, component in enumerate(components) if component.owner == 'act')
+        self.assertEqual(len(act_indexes), 1)
+        act_index, = act_indexes
+        component = components[act_index]
         graph = component.definitions
-        self.assertEqual(components[-1].owner, 'act')
-        base = api_compose.compose_components(components[:-1])
+        base = api_compose.compose_components(components[:act_index] + components[act_index + 1:])
         self.assertEqual(dict(self.build.composition.owners), dict(base.owners) | {FIND: 'act', ACT: 'act'})
         self.assertEqual(len(graph.types), 21)
 
@@ -120,7 +122,8 @@ class ActApiTests(unittest.TestCase):
 
         def compile_changed(**changes):
             replacement = replace(component, definitions=replace(graph, **changes))
-            composition = api_compose.compose_components((*components[:-1], replacement))
+            composition = api_compose.compose_components(
+                (*components[:act_index], replacement, *components[act_index + 1:]))
             return api_registry.compile_registry(composition.definitions, composition.handlers,
                                                   (errors.api_error_catalog(),))
 

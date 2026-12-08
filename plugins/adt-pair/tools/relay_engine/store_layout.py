@@ -28,6 +28,18 @@ class LayoutFault(Exception):
         super().__init__(cause)
 
 
+class ReceiverLedgerUnproved(LayoutFault):
+    """The named ledger itself, rather than its routing or guard, failed proof."""
+
+
+class StoppedReadChanged(LayoutFault):
+    """A required project stop is absent from a catalogue snapshot."""
+
+
+class GuardCatalogueUnavailable(LayoutFault):
+    """The independent stopped-read catalogue check could not read its snapshot."""
+
+
 class RouteUnavailable(Exception):
     """A route is absent or its durable creation has not completed."""
 
@@ -224,27 +236,33 @@ def open_ledger_runtime(root, project_id: str, *, check: Callable[[], None],
     if any(retained_key == key for retained_key, _, _ in _UNOWNED_CLOSES):
         raise LayoutFault('close-unresolved')
     check()
-    if not path.exists():
-        raise LayoutFault('missing')
+    def require_present():
+        try:
+            path.stat()
+        except FileNotFoundError:
+            raise ReceiverLedgerUnproved('missing') from None
+        except OSError as exc:
+            raise LayoutFault('member-unproved') from exc
+
+    require_present()
     try:
         conn = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)
     except sqlite3.OperationalError:
-        if not path.exists():
-            raise LayoutFault('missing') from None
+        require_present()
         raise
     try:
         check()
         has_projects = _row(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'")
         if not _created and has_projects is None:
-            raise LayoutFault('no-project-row')
+            raise ReceiverLedgerUnproved('no-project-row')
         projects = []
         if has_projects is not None:
             with closing(conn.execute('SELECT id FROM projects NOT INDEXED LIMIT 2')) as rows:
                 projects = rows.fetchall()
         if not _created and not projects:
-            raise LayoutFault('no-project-row')
+            raise ReceiverLedgerUnproved('no-project-row')
         if projects and projects != [(project_id,)]:
-            raise LayoutFault('wrong-project')
+            raise ReceiverLedgerUnproved('wrong-project')
         _pragma(conn, 'PRAGMA foreign_keys=ON')
         schema.init_v3(conn)
         _configure(conn)
@@ -1732,7 +1750,12 @@ class IncumbentGuard:
             raise ValueError('unknown runtime admission purpose')
         if catalogue.in_transaction:
             raise LayoutFault('member-unproved')
-        _pragma(catalogue, 'BEGIN')
+        try:
+            _pragma(catalogue, 'BEGIN')
+        except sqlite3.Error as exc:
+            if purpose == 'stopped_read':
+                raise GuardCatalogueUnavailable('member-unproved') from exc
+            raise
         try:
             _require_admission_identity(catalogue, armed.store, project_id)
             if any_hold(catalogue) is not None:
@@ -1744,11 +1767,17 @@ class IncumbentGuard:
             if purpose == 'join' and stopped:
                 raise LayoutFault('incumbent-hold')
             if purpose == 'stopped_read' and not stopped:
-                raise LayoutFault('member-unproved')
+                raise StoppedReadChanged('member-unproved')
         except sqlite3.Error as exc:
-            raise LayoutFault('member-unproved') from exc
+            fault = GuardCatalogueUnavailable if purpose == 'stopped_read' else LayoutFault
+            raise fault('member-unproved') from exc
         finally:
-            _pragma(catalogue, 'ROLLBACK')
+            try:
+                _pragma(catalogue, 'ROLLBACK')
+            except sqlite3.Error as exc:
+                if purpose == 'stopped_read':
+                    raise GuardCatalogueUnavailable('member-unproved') from exc
+                raise
 
     def _member_identities(self, project, *, sidecar_free=True, catalogue_sidecar_free=None):
         if catalogue_sidecar_free is None:
@@ -1776,7 +1805,15 @@ class IncumbentGuard:
 
                 catalogue = member(self._root_fd, catalogue_path(self._path).name,
                                    catalogue_sidecar_free)
-                ledger = member(selected, ledger_path(self._path, project).name, sidecar_free)
+                ledger_name = ledger_path(self._path, project).name
+                if sidecar_free:
+                    _require_no_sidecars(selected, ledger_name)
+                try:
+                    ledger = _owned_inode(os.stat(ledger_name, dir_fd=selected, follow_symlinks=False))
+                except FileNotFoundError as exc:
+                    raise ReceiverLedgerUnproved('member-unproved') from exc
+                except LayoutFault as exc:
+                    raise ReceiverLedgerUnproved(exc.cause) from exc
             except OSError as exc:
                 raise LayoutFault('member-unproved') from exc
         self._check_lock()
@@ -1907,13 +1944,17 @@ class _DirectoryHandle:
         os.close(self.fd)
 
 
-def _sidecar_free_member(directory, name):
+def _require_no_sidecars(directory, name):
     for suffix in ('-wal', '-shm', '-journal'):
         try:
             os.stat(name + suffix, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             continue
         raise LayoutFault('journal-unresolved')
+
+
+def _sidecar_free_member(directory, name):
+    _require_no_sidecars(directory, name)
     return _owned_inode(os.stat(name, dir_fd=directory, follow_symlinks=False))
 
 

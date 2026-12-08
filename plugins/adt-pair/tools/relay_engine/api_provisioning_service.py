@@ -5,7 +5,9 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from enum import Enum
+import os
 import sqlite3
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -83,6 +85,7 @@ class _Seat:
     seat_id: str
     role: str
     state: str
+    fresh: bool = False
 
     def address(self):
         return addresses.render(addresses.Address(self.team, self.role, self.project))
@@ -175,7 +178,57 @@ class ClaimRequest:
     parent: str | None
 
 
-def _claim_target(conn, request):
+_SECOND_SEAT_ROLES = {
+    'master': 'master-reviewer',
+    'domain': 'domain-reviewer',
+    'orchestrator': 'orchestrator-reviewer',
+    'pair': 'implementer',
+}
+
+
+def open_team_step(conn, *, project_id: str, team: str, level: str,
+                   parent_id: str | None, now_ms: int) -> str:
+    """Open a team in the caller's ledger transaction, without committing."""
+    team_id, top_id, second_id = (new_uuid7(now_ms) for _ in range(3))
+    conn.execute('INSERT INTO team_instances(id,project_id,name,level,parent_instance_id,'
+                 " opened_at,opened_by) VALUES (?,?,?,?,?,?,'claim')",
+                 (team_id, project_id, team, level, parent_id, now_ms)).close()
+    conn.executemany("INSERT INTO seats(id,team_instance_id,role,state) VALUES (?,?,?,'vacant')",
+                     ((top_id, team_id, identity_import.TOP_SEAT_ROLES[level]),
+                      (second_id, team_id, _SECOND_SEAT_ROLES[level]))).close()
+    conn.execute('UPDATE projects SET top_seat_id=? WHERE id=? AND top_seat_id IS NULL',
+                 (top_id, project_id)).close()
+    return top_id
+
+
+def _claim_parent(conn, project, parent):
+    return _one(conn, 'SELECT id FROM team_instances'
+                ' WHERE project_id=? AND name=? AND closed_at IS NULL', (project, parent))
+
+
+def _open_claim_team(conn, request, now_ms):
+    project = _one(conn, 'SELECT id FROM projects WHERE name=?', (request.project,))
+    if project is None:
+        return _lookup('project_unknown')
+    project_id = project[0]
+    level = next((level for level, role in identity_import.TOP_SEAT_ROLES.items()
+                  if role == request.role), None)
+    if level is None:
+        return _INVALID
+    parent_id = None
+    if request.parent is not None:
+        parent = _claim_parent(conn, project_id, request.parent)
+        if parent is None:
+            return _lookup('seat_unknown')
+        parent_id = parent[0]
+    top = open_team_step(conn, project_id=project_id, team=request.team, level=level,
+                         parent_id=parent_id, now_ms=now_ms)
+    (team_id,) = _one(conn, 'SELECT team_instance_id FROM seats WHERE id=?', (top,))
+    return _Seat(project_id, request.project, request.team, team_id, level,
+                 None, top, request.role, 'vacant', fresh=True)
+
+
+def _claim_target(conn, request, now_ms):
     levels = identity_import.TOP_SEAT_ROLES
     row = _one(conn, 'SELECT p.id,p.name,t.name,t.id,t.level,t.closed_at'
                ' FROM team_instances t JOIN projects p ON p.id=t.project_id'
@@ -183,15 +236,13 @@ def _claim_target(conn, request):
                ' ORDER BY t.closed_at IS NOT NULL,t.opened_at DESC LIMIT 1',
                (request.project, request.team))
     if row is None:
-        return _lookup('seat_unknown')
+        return _open_claim_team(conn, request, now_ms)
     role = levels.get(row[4])
     if role != request.role:
         return _conflict('top_role_mismatch')
     if row[5] is not None:
         return _auth('seat_stood_down')
-    if request.parent is not None and _one(conn,
-            'SELECT 1 FROM team_instances WHERE project_id=? AND name=? AND closed_at IS NULL',
-            (row[0], request.parent)) is None:
+    if request.parent is not None and _claim_parent(conn, row[0], request.parent) is None:
         return _lookup('seat_unknown')
     seat = _one(conn, 'SELECT id,role,state FROM seats WHERE team_instance_id=? AND role=?',
                 (row[3], role))
@@ -215,14 +266,54 @@ def _key_for_publication(root, seat, key_id, key_path):
     return secret
 
 
+class _ClaimPublication:
+    """Hand a newly opened seat's private folder to known-rollback cleanup."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._discarded = False
+        self._folder = None
+
+    def publish(self, root, seat, key_id, key_path):
+        folder = (root, seat.project_id, seat.seat_id, key_id, os.path.dirname(key_path))
+        try:
+            return _key_for_publication(root, seat, key_id, key_path)
+        finally:
+            with self._lock:
+                discarded = self._discarded
+                if not discarded:
+                    self._folder = folder
+            # A stop can tell the caller that no commit is possible before this
+            # writer finishes publishing. The last side to arrive owns cleanup.
+            if discarded:
+                self._remove(folder)
+
+    def discard(self):
+        with self._lock:
+            self._discarded = True
+            folder, self._folder = self._folder, None
+        if folder is not None:
+            self._remove(folder)
+
+    @staticmethod
+    def _remove(folder):
+        root, project_id, seat_id, key_id, directory = folder
+        try:
+            files.delete_occupant_files(root, project_id, seat_id, key_id)
+            os.rmdir(directory)
+        except OSError:
+            # Do not expose filesystem paths or remove any other entry.
+            pass
+
+
 def _end_occupant(conn, occupant, now_ms):
     conn.execute('UPDATE seat_sessions SET ended_at=? WHERE occupant_id=? AND ended_at IS NULL',
                  (now_ms, occupant)).close()
     conn.execute('UPDATE seat_occupants SET ended_at=? WHERE id=?', (now_ms, occupant)).close()
 
 
-def _claim(conn, request, root, now_ms):
-    seat = _claim_target(conn, request)
+def _claim(conn, request, root, now_ms, publication=None):
+    seat = _claim_target(conn, request, now_ms)
     if isinstance(seat, ComponentRefusal):
         return JobOutcome(False, seat)
     key_id = request.key_id
@@ -254,8 +345,9 @@ def _claim(conn, request, root, now_ms):
 
     if decision in (ClaimDecision.IN_USE, ClaimDecision.RECENT):
         return JobOutcome(False, _conflict(decision.value))
+    publish = publication.publish if seat.fresh and publication is not None else _key_for_publication
     try:
-        secret = _key_for_publication(root, seat, key_id, key_path)
+        secret = publish(root, seat, key_id, key_path)
     except files.KeyFileInvalid:
         return JobOutcome(False, _conflict('key_file_invalid'))
     if decision is ClaimDecision.REPLACE:
@@ -291,10 +383,18 @@ class ProvisionJob:
     binding: SeatBinding | None
     store_root: str
     now_ms: int
+    publication: _ClaimPublication | None = None
 
     def run(self, conn) -> JobOutcome:
         if self.act is Act.CLAIM:
-            return _claim(conn, self.request, self.store_root, self.now_ms)
+            try:
+                return _claim(conn, self.request, self.store_root, self.now_ms, self.publication)
+            except BaseException:
+                # The claim body has no commit path. A raise from submit itself
+                # is different: a caller interrupted while waiting gets no receipt.
+                if self.publication is not None:
+                    self.publication.discard()
+                raise
         operator = self.act is Act.REPLACE_TOP
         seat = (_operator_target(conn, self.request) if operator
                 else _issue_target(conn, self.request, self.binding))
@@ -441,20 +541,33 @@ class ProvisioningService:
             with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
                 route = _one(catalogue, 'SELECT project_id,state,held_by_job FROM project_routes WHERE name=?',
                              (args['project'],))
-            if route is None:
-                return _lookup('project_unknown')
-            project, state, holder = route
-            if state == 'creating':
-                return _conflict('project_held') if holder else _lookup('project_unknown')
-            if project not in port.served_projects():
-                return _NOT_READY
             now = self.context.clock()
+            if route is None or route[1] == 'creating':
+                if route is not None and route[2] is not None:
+                    return _conflict('project_held')
+                if 'parent' in args:
+                    return _lookup('seat_unknown')
+                creation = port.request_project_create(args['project'], now)
+                if creation.answer == 'project_held':
+                    return _conflict('project_held')
+                if creation.answer in ('refused', 'indeterminate'):
+                    return _FAULT
+                if creation.answer != 'served' or creation.project_id is None:
+                    return _NOT_READY
+                project = creation.project_id
+            else:
+                project = route[0]
+                if project not in port.served_projects():
+                    return _NOT_READY
             refusal = self._reserve(project, key_id, now)
             if refusal is not None:
                 return refusal
             request = ClaimRequest(args['project'], args['team'], args['role'], key_id, args.get('parent'))
+            publication = _ClaimPublication()
             outcome = port.submit(project, ProvisionJob(frozenset({port.ledger_file(project)}),
-                                        Act.CLAIM, request, None, root, now))
+                                        Act.CLAIM, request, None, root, now, publication))
+            if not outcome.commit and not outcome.indeterminate:
+                publication.discard()
         except (store_layout.LayoutFault, OSError, sqlite3.Error, UndeclaredFile, WriterUnavailable):
             return _NOT_READY
         if outcome.indeterminate or outcome.fault is not None:

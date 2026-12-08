@@ -17,7 +17,7 @@ import time
 from typing import Literal
 import uuid
 
-from relay_engine import store_evidence, store_layout, store_steps, version
+from relay_engine import store_evidence, store_layout, store_steps, strings, version
 
 
 _REASONS = ('daily', 'before-move', 'before-update')
@@ -474,7 +474,10 @@ def _restore_checkpoints(conn):
     checkpoints = {}
     for phase, raw in _rows(conn, 'SELECT phase,data FROM checkpoints ORDER BY id'):
         if phase in checkpoints and phase != 'restore-abandoned':
-            raise ValueError(f'duplicate restore checkpoint: {phase}')
+            raise strings.named_refusal(
+                ValueError(f'duplicate restore checkpoint: {phase}'),
+                'store-migration-refusal-restore-duplicate', phase=phase,
+            )
         checkpoints[phase] = json.loads(raw)
     return checkpoints
 
@@ -949,13 +952,19 @@ def _restore_parents(path, root, *, missing=False):
                 return
             raise
         if not stat.S_ISDIR(mode):
-            raise ValueError('restore path is not an ordinary directory')
+            raise strings.named_refusal(
+                ValueError('restore path is not an ordinary directory'),
+                'store-migration-refusal-restore-directory',
+            )
 
 
 def _ordinary_file(path, parent):
     _restore_parents(path, parent)
     if not stat.S_ISREG(os.lstat(path).st_mode):
-        raise ValueError('restore member is not an ordinary file')
+        raise strings.named_refusal(
+            ValueError('restore member is not an ordinary file'),
+            'store-migration-refusal-restore-file',
+        )
 
 
 def _verified_backup(directory):

@@ -126,6 +126,7 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
             'migrate_start': (('store', 'migrate', 'start'), 'store_cli._terminal_check'),
             'migrate_continue': (('store', 'migrate', 'continue'), 'store_cli._terminal_check'),
             'migrate_undo': (('store', 'migrate', 'undo'), 'store_cli._terminal_check'),
+            'migrate_cancel': (('store', 'migrate', 'cancel'), 'store_cli._terminal_check'),
             'unmark': (('store', 'unmark'), 'store_cli._terminal_check'),
         }
         owed = {

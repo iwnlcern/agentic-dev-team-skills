@@ -187,9 +187,11 @@ def store_group(confirm, *, prove=None, require=require_operator,
         resume.add_argument('job', metavar='JOB')
         undo = actions.add_parser('undo', help='Put the project back before its first v3 write')
         undo.add_argument('job', metavar='JOB')
+        cancel = actions.add_parser('cancel', help='Put back a stopped project migration')
+        cancel.add_argument('job', metavar='JOB')
         unmark = nested.add_parser('unmark', help='Put back 2.9.7 folders after a store restore')
         unmark.add_argument('job', metavar='JOB')
-        for action in (start, resume, undo, unmark):
+        for action in (start, resume, undo, cancel, unmark):
             action.add_argument('--store-root', default=None, metavar='PATH')
             action.set_defaults(handler=lambda args: _run_migration(
                 args, require=require, prove=prove, stdin=sys.stdin if stdin is None else stdin,
@@ -245,7 +247,10 @@ def _job_state(root, job):
             "OR step LIKE 'marker-%' LIMIT 1",
         ) is not None
     if data.get('job_id') != job:
-        raise ValueError(f'The journal does not belong to migration {job}.')
+        raise strings.named_refusal(
+            ValueError(f'The journal does not belong to migration {job}.'),
+            'store-migration-refusal-cli-other-job', job=job,
+        )
     return phase, data, started
 
 
@@ -294,7 +299,10 @@ def _start(root, args, turns, check, stdout):
     mode = 'takeover' if args.takeover else 'new-project'
     name = args.project
     if len(roots) != len(set(roots)) or any('..' in Path(path).parts for path in roots):
-        raise ValueError('Migration needs unique legacy root paths without "..".')
+        raise strings.named_refusal(
+            ValueError('Migration needs unique legacy root paths without "..".'),
+            'store-migration-refusal-cli-roots',
+        )
     manifest = store_migrate.MigrationManifest(mode, name, tuple(Path(path) for path in roots))
     matches = find_started(root, manifest)
     if len(matches) > 1:
@@ -313,7 +321,20 @@ def _start(root, args, turns, check, stdout):
         check('migrate_start', {'store_root': str(root), 'mode': mode, 'project': name, 'roots': roots},
               f'Start moving project {name} into store {root} from {", ".join(roots)}',
               store_layout.read_store_id(root))
-        job = store_migrate.start(root, turns, manifest, time.time_ns() // 1_000_000)
+        try:
+            job = store_migrate.start(root, turns, manifest, time.time_ns() // 1_000_000)
+        except store_layout.NameTaken as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-name', project=name), output=stdout)
+            return 1
+        except store_layout.HoldConflict as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-hold', job=error.holder_job_id), output=stdout)
+            return 1
+        except store_layout.ReservationChanged as error:
+            strings.emit_refusal(strings.named_refusal(
+                error, 'store-migration-refusal-start-reservation', project=name), output=stdout)
+            return 1
         strings.emit('stdout', 'store-started', job=job, project=field(name), output=stdout)
     for path in roots:
         strings.emit('stdout', 'store-start-notice', path=field(path), output=stdout)
@@ -322,11 +343,19 @@ def _start(root, args, turns, check, stdout):
 
 def _resume(root, job, turns, check, stdin, stdout):
     phase, data, cutover_started = _job_state(root, job)
+    if phase == 'cancel':
+        raise store_migrate.CancelRefused('already-cancelled', job=job)
     if data is None:
-        raise ValueError(f'Migration {job} has no committed manifest.')
+        raise strings.named_refusal(
+            ValueError(f'Migration {job} has no committed manifest.'),
+            'store-migration-refusal-cli-no-manifest', job=job,
+        )
     store_id = store_layout.read_store_id(root)
     if data['store_id'] != store_id:
-        raise store_migrate.JobOrphaned(f'Store changed for migration {job}')
+        raise strings.named_refusal(
+            store_migrate.JobOrphaned(f'Store changed for migration {job}'),
+            'store-migration-refusal-orphan', job=job,
+        )
     name = data['project_name']
     strings.emit('stdout', 'store-project', project=field(name), output=stdout)
     for item in data['roots']:
@@ -367,7 +396,10 @@ def _resume(root, job, turns, check, stdin, stdout):
             return 1
         phase = 'check'
     elif phase not in ('check', 'cutover'):
-        raise ValueError(f'Migration {job} cannot continue from {phase}.')
+        raise strings.named_refusal(
+            ValueError(f'Migration {job} cannot continue from {phase}.'),
+            'store-migration-refusal-cli-continue-phase', job=job, phase=phase,
+        )
 
     if phase == 'check':
         if not cutover_started:
@@ -379,27 +411,126 @@ def _resume(root, job, turns, check, stdin, stdout):
                 lines = report.lines()
                 rendered = '\n'.join(lines) + '\n'
                 if report.unresolved() or hashlib.sha256(rendered.encode('utf-8')).hexdigest() != digest:
-                    raise ValueError(f'The report for job {job} does not match the validated report.')
+                    raise strings.named_refusal(
+                        ValueError(f'The report for job {job} does not match the validated report.'),
+                        'store-migration-refusal-cli-report-mismatch', job=job,
+                    )
                 _show_report(lines, stdout)
             strings.emit('stdout', 'store-migration-report-path', path=field(report_path), output=stdout)
             strings.emit('stdout', 'store-report-sha256', digest=digest, output=stdout)
             if ask(strings.render('store-migration-yes-prompt', project=field(name)), stdin, stdout) != 'yes':
                 return 1
             if _report_digest(report_path, root) != digest:
-                raise ValueError(f'The report for job {job} changed since it was shown.')
+                raise strings.named_refusal(
+                    ValueError(f'The report for job {job} changed since it was shown.'),
+                    'store-migration-refusal-cli-report-changed', job=job,
+                )
         store_migrate.cutover(root, turns, job, time.time_ns() // 1_000_000)
     strings.emit('stdout', 'store-migration-served', project=field(name), output=stdout)
     strings.emit('stdout', 'store-migration-undo-advice', job=job, output=stdout)
     return 0
 
 
-def _undo(root, job, turns, check, stdout):
-    phase, data, _ = _job_state(root, job)
-    if phase not in ('cutover', 'undo'):
-        raise ValueError(f'Undo requires a completed cutover, not {phase}.')
+def _cancel(root, job, turns, check, stdout):
+    try:
+        _phase, data, _started = _job_state(root, job)
+    except (FileNotFoundError, ValueError, sqlite3.OperationalError, store_layout.LayoutFault) as error:
+        raise store_migrate.CancelRefused('no-job', job=job) from error
+    if data is None:
+        raise store_migrate.CancelRefused('no-job', job=job)
     store_id = store_layout.read_store_id(root)
     if data['store_id'] != store_id:
-        raise store_migrate.JobOrphaned(f'Store changed for migration {job}')
+        raise strings.named_refusal(
+            store_migrate.JobOrphaned(f'Store changed for migration {job}'),
+            'store-migration-refusal-orphan', job=job,
+        )
+    check('migrate_cancel', {'store_root': str(root), 'job': job},
+          f'Cancel the stopped migration of project {data["project_name"]} (job {job}) in store {root}',
+          store_id)
+    result = store_migrate.cancel(root, turns, job, queue_step=operator_queue.undo_step,
+                                  blocked_error=operator_queue.UndoBlocked,
+                                  now_ms=time.time_ns() // 1_000_000)
+    strings.emit('stdout', 'store-cancel-done', job=field(result.job_id),
+                 project=field(result.project_name), folder=field(result.folder), output=stdout)
+    return 0
+
+
+_CANCEL_SOURCE_REASONS = {
+    'not an ordinary file': 'store-cancel-source-not-file',
+    'owned by another user': 'store-cancel-source-other-owner',
+    'a destination name is already taken': 'store-cancel-source-destination-taken',
+    'different file system': 'store-cancel-source-filesystem',
+}
+
+
+def _cancel_refusal(error, stdout, *, command_job):
+    for item in error.details.get('items', ()):
+        strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
+                     state=field(item.state), names_as=field(item.names_as), output=stdout)
+    details = {key: field(value) for key, value in error.details.items()
+               if key not in ('detail', 'why')}
+    job = details.get('job')
+    match error.reason:
+        case 'no-job':
+            strings.emit('stdout', 'store-cancel-no-job', job=job, output=stdout)
+        case 'not-started':
+            strings.emit('stdout', 'store-cancel-not-started', job=job, output=stdout)
+        case 'finished-cutover':
+            strings.emit('stdout', 'store-cancel-finished-cutover', job=job, output=stdout)
+        case 'already-cancelled':
+            strings.emit('stdout', 'store-cancel-already', job=job, output=stdout)
+        case 'already-undone':
+            strings.emit('stdout', 'store-cancel-already-undone', job=job, output=stdout)
+        case 'cancel-in-progress':
+            strings.emit('stdout', 'store-cancel-in-progress', job=job, output=stdout)
+        case 'first-v3-write':
+            strings.emit('stdout', 'store-cancel-first-write', project=details['project'], output=stdout)
+            strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
+        case 'root-drift':
+            strings.emit('stdout', 'store-cancel-root-drift', path=details['path'],
+                         detail=strings.refusal_text(error.__cause__, 'store-cancel-root-unverified'),
+                         output=stdout)
+            if store_migrate._cancel_root_next_command(error) == 'restore':
+                strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
+            else:
+                strings.emit('stdout', 'store-cancel-root-retry', job=command_job, output=stdout)
+        case 'queue-blocked':
+            strings.emit('stdout', 'store-cancel-queue', job=job, output=stdout)
+        case 'other-hold':
+            strings.emit('stdout', 'store-cancel-hold', job=job, other=details['other'],
+                         scope=details['scope'], output=stdout)
+        case 'unsafe-source':
+            if isinstance(error.__cause__, PermissionError):
+                fallback = 'store-cancel-source-permission'
+            else:
+                fallback = _CANCEL_SOURCE_REASONS.get(error.details['why'], 'store-cancel-source-unverified')
+            strings.emit('stdout', 'store-cancel-unsafe-source', path=details['path'],
+                         why=strings.refusal_text(error.__cause__, fallback), output=stdout)
+        case 'unsafe-state':
+            strings.emit('stdout', 'store-cancel-unsafe-state', job=job, output=stdout)
+        case 'undo-release':
+            strings.emit('stdout', 'store-cancel-undo-release', job=job, output=stdout)
+        case 'cutover-release':
+            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
+        case _:
+            raise error
+
+
+def _undo(root, job, turns, check, stdout):
+    phase, data, _ = _job_state(root, job)
+    if phase == 'cancel':
+        raise store_migrate.CancelRefused('already-cancelled', job=job)
+    if phase not in ('cutover', 'undo'):
+        raise strings.named_refusal(
+            ValueError(f'Undo requires a completed cutover, not {phase}.'),
+            'store-migration-refusal-undo-phase', phase=phase,
+        )
+    store_id = store_layout.read_store_id(root)
+    if data['store_id'] != store_id:
+        raise strings.named_refusal(
+            store_migrate.JobOrphaned(f'Store changed for migration {job}'),
+            'store-migration-refusal-orphan', job=job,
+        )
     name = data['project_name']
     for item in data['roots']:
         strings.emit('stdout', 'store-legacy-folder', path=field(item['path']), output=stdout)
@@ -417,6 +548,7 @@ def _undo(root, job, turns, check, stdout):
         else:
             for kind in error.items:
                 strings.emit('stdout', 'store-undo-first-write', kind=field(kind), output=stdout)
+            strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
         return 1
     for path in result.restored_roots:
         strings.emit('stdout', 'store-undo-root-back', path=field(path), output=stdout)
@@ -442,7 +574,10 @@ def _unmark_offer(root, job, store_id):
         offers.extend(row for row in report['moved_jobs'] if
                       row['job_id'] == job and row['state'] == 'journal' and row['marked_roots'])
     if len(offers) > 1:
-        raise ValueError(f'More than one completed restore offers to put back the folders for job {job}.')
+        raise strings.named_refusal(
+            ValueError(f'More than one completed restore offers to put back the folders for job {job}.'),
+            'store-migration-refusal-cli-offers', job=job,
+        )
     return offers[0] if offers else None
 
 
@@ -461,7 +596,10 @@ def _prior_unmark(root, confirmation):
         except FileNotFoundError:
             continue
     if len(jobs) > 1:
-        raise ValueError(f'More than one unmark job has the same confirmation for {confirmation.job_id}.')
+        raise strings.named_refusal(
+            ValueError(f'More than one unmark job has the same confirmation for {confirmation.job_id}.'),
+            'store-migration-refusal-cli-unmark-jobs', job=confirmation.job_id,
+        )
     return jobs[0] if jobs else None
 
 
@@ -481,7 +619,10 @@ def _unmark(root, job, turns, check, stdout):
     name = offer['project_name']
     _, source, _ = _job_state(root, job)
     if source is None or source['project_name'] != name or source['store_id'] == store_id:
-        raise ValueError(f'The restore offer for {job} no longer names an orphaned migration.')
+        raise strings.named_refusal(
+            ValueError(f'The restore offer for {job} no longer names an orphaned migration.'),
+            'store-migration-refusal-cli-offer-stale', job=job,
+        )
     catalogue = store_layout.catalogue_path(root)
     store_backup._ordinary_file(catalogue, root)
     with closing(store_backup._offline_read(catalogue)) as conn:
@@ -497,17 +638,154 @@ def _unmark(root, job, turns, check, stdout):
                      'route_state': state, 'owner_job': owner},
           f'Put back the 2.9.7 folders of project {name} (job {job}) in store {root}', store_id)
     now = time.time_ns() // 1_000_000
-    result = store_migrate.unmark_after_restore(root, turns, confirmation,
-                                                existing or submit.new_uuid7(now), now)
+    try:
+        result = store_migrate.unmark_after_restore(root, turns, confirmation,
+                                                    existing or submit.new_uuid7(now), now)
+    except store_steps.StepStateUnknown as error:
+        _show_migration_stop(root, turns, job, 'unmark', error, stdout, unmark_roots=offer['marked_roots'])
+        return 1
     if result.lapsed:
         strings.emit('stdout', 'store-unmark-lapsed', output=stdout)
         _show_owner(result.store_id, result.route_state, result.owner_job, stdout)
         if result.detail:
-            strings.emit('stdout', 'store-migration-refusal', line=field(result.detail), output=stdout)
+            strings.emit_refusal(result.refusal, output=stdout)
         return 1
     for path in offer['marked_roots']:
         strings.emit('stdout', 'store-undo-root-back', path=field(path), output=stdout)
     return 0
+
+
+def _stop_file_facts(state, aliases):
+    # Admit explicit paths and digest/absence facts, never a route, lock,
+    # journal record, or arbitrary exception string.
+    if not isinstance(state, dict):
+        return {}
+    result = {}
+    embedded = state.get('path')
+    if isinstance(embedded, str) and Path(embedded).is_absolute():
+        result[embedded] = state
+    for key, value in state.items():
+        if not isinstance(key, str):
+            continue
+        if key in aliases or Path(key).is_absolute():
+            if value is None or isinstance(value, dict):
+                result[aliases.get(key, key)] = value
+    sides = state.get('sidefiles')
+    if isinstance(sides, dict):
+        for key, base in aliases.items():
+            suffixes = sides.get(key)
+            if isinstance(suffixes, list):
+                for suffix in ('-wal', '-shm'):
+                    result[base + suffix] = {} if suffix in suffixes else None
+    return result
+
+
+def _stop_field(facts, *, expected):
+    rows = []
+    for path, states in sorted(facts.items()):
+        words = []
+        for state in states:
+            sha = None if state is None else state.get('sha256')
+            if (isinstance(sha, str) and len(sha) == 64
+                    and all(char in '0123456789abcdef' for char in sha)):
+                words.append(strings.render('store-migration-stop-digest', digest=sha))
+            elif state is None:
+                words.append(strings.render('store-migration-stop-file-absent'))
+            else:
+                words.append(strings.render('store-migration-stop-file-unverified'))
+        rows.append(strings.render('store-migration-stop-file', path=field(path),
+                                   state=' or '.join(dict.fromkeys(words))))
+    if rows:
+        return ', '.join(rows)
+    if expected:
+        return strings.render('store-migration-stop-expected')
+    return strings.render('store-migration-stop-unverified')
+
+
+def _stop_context(root, job, error, command):
+    aliases = {}
+    past_release = False
+    if job is None or command not in ('continue', 'undo'):
+        return aliases, past_release
+    try:
+        with _job_read(root, job) as conn:
+            journal = store_steps.Journal(conn)
+            step = 'cutover-release' if command == 'continue' else 'undo-release'
+            past_release = store_migrate._cancel_intent_exists(journal, step)
+            if any(isinstance(state, dict) and {'src', 'dst'} <= state.keys()
+                   for state in (error.before, error.after, error.observed)):
+                undone = str(root / 'migrations' / job / 'undone' / 'ledger.sqlite3')
+                move, _ = store_migrate._cutover_log(
+                    journal, 'move', lambda target: isinstance(target, dict)
+                    and (target.get('dst') == undone) == (command == 'undo'),
+                )
+                if move is not None:
+                    aliases = {lane: target for lane in ('src', 'dst')
+                               if isinstance(target := move.target.get(lane), str)
+                               and Path(target).is_absolute()}
+    except (OSError, ValueError, sqlite3.Error, store_layout.LayoutFault):
+        # Unreadable evidence must not replace the original stop.
+        pass
+    return aliases, past_release
+
+
+def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roots=()):
+    if job is None:
+        strings.emit('stdout', 'store-migration-stop-no-job', output=stdout)
+    else:
+        strings.emit('stdout', 'store-migration-stop', job=job, output=stdout)
+
+    aliases, past_release = _stop_context(root, job, error, command)
+    before = _stop_file_facts(error.before, aliases)
+    after = _stop_file_facts(error.after, aliases)
+    observed = _stop_file_facts(error.observed, aliases)
+    expected = {path: [facts[path] for facts in (before, after) if path in facts]
+                for path in before.keys() | after.keys()}
+    strings.emit('stdout', 'store-migration-stop-match', output=stdout,
+                 expected=_stop_field(expected, expected=True),
+                 found=_stop_field({path: [value] for path, value in observed.items()}, expected=False))
+
+    if command == 'unmark':
+        candidates = []
+        for state, facts in ((error.observed, observed), (error.before, before), (error.after, after)):
+            candidates.extend(facts)
+            if isinstance(state, str) and Path(state).is_absolute():
+                candidates.append(state)
+        roots = {Path(path) for path in unmark_roots if Path(path).is_absolute()}
+        matched = {legacy for legacy in roots if any(Path(path).is_relative_to(legacy)
+                                                     for path in candidates)}
+        if len(matched) == 1:
+            legacy, = matched
+            strings.emit('stdout', 'store-migration-stop-unmark', root=field(legacy), output=stdout)
+        else:
+            strings.emit('stdout', 'store-migration-stop-unmark-unknown', output=stdout)
+        return
+    if job is None:
+        return
+    try:
+        next_command = store_migrate.migration_next_command(root, turns, job, action=command,
+                                                           refusal=error)
+    except Exception:
+        # A broken read-only selection must not obscure a stop already shown.
+        next_command = 'restore'
+    if next_command == 'no-job':
+        return
+    if command == 'cancel':
+        strings.emit('stdout', 'store-migration-stop-cancel-retry-alpha', job=job, output=stdout)
+        return
+    match next_command:
+        case 'cancel':
+            strings.emit('stdout', 'store-migration-stop-cancel', job=job, output=stdout)
+        case 'continue' if past_release:
+            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
+        case 'continue':
+            strings.emit('stdout', 'store-migration-stop-continue', job=job, output=stdout)
+        case 'undo' if past_release:
+            strings.emit('stdout', 'store-cancel-undo-release', job=job, output=stdout)
+        case 'undo':
+            strings.emit('stdout', 'store-migration-stop-undo', job=job, output=stdout)
+        case 'restore':
+            strings.emit('stdout', 'store-migration-stop-restore-alpha', output=stdout)
 
 
 def _run_migration(args, *, require, prove, stdin, stdout):
@@ -518,24 +796,33 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         guard._check_lock()
 
     command = 'unmark' if args.store_command == 'unmark' else args.migration_command
+    job = None
     if command != 'start':
         try:
             job = store_layout._canonical_job(args.job)
         except ValueError:
-            strings.emit('stdout', 'store-job-invalid', job=repr(args.job), output=stdout)
+            if args.job:
+                strings.emit('stdout', 'store-job-invalid', job=field(args.job), output=stdout)
+            else:
+                strings.emit('stdout', 'store-migration-job-empty', output=stdout)
             return 2
     root = _command_root(args.store_root)
     try:
         holder = 'adt store unmark' if command == 'unmark' else f'adt store migrate {command}'
         with held_store(root, holder) as guard:
             turns = store_steps.DirectTurns(root)
-            if command == 'start':
-                return _start(root, args, turns, check, stdout)
-            if command == 'undo':
-                return _undo(root, job, turns, check, stdout)
-            if command == 'unmark':
-                return _unmark(root, job, turns, check, stdout)
-            return _resume(root, job, turns, check, stdin, stdout)
+            try:
+                if command == 'start':
+                    return _start(root, args, turns, check, stdout)
+                if command == 'cancel':
+                    return _cancel(root, job, turns, check, stdout)
+                if command == 'undo':
+                    return _undo(root, job, turns, check, stdout)
+                if command == 'unmark':
+                    return _unmark(root, job, turns, check, stdout)
+                return _resume(root, job, turns, check, stdin, stdout)
+            except store_steps.StepStateUnknown as error:
+                _show_migration_stop(root, turns, job, command, error, stdout)
     except StoreBusy as error:
         _show_busy(error.record, stdout)
     except OperatorCheckRefused as error:
@@ -544,10 +831,18 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         strings.emit('stdout', 'store-jobs-busy', output=stdout)
     except store_backup.JobsLockError as error:
         strings.emit('stdout', 'store-job-lock-error', error=field(error.errno_name), output=stdout)
+    except store_migrate.CancelRefused as error:
+        _cancel_refusal(error, stdout, command_job=job)
     except store_migrate.RestoreOpen as error:
         strings.emit('stdout', 'store-restore-open', job=field(error.job_id), output=stdout)
-    except (store_steps.StepStateUnknown, ValueError) as error:
-        strings.emit('stdout', 'store-migration-refusal', line=field(str(error) or type(error).__name__), output=stdout)
+    except store_migrate.CutoverStarted as error:
+        strings.emit_refusal(strings.named_refusal(
+            error, 'store-migration-refusal-cutover-started', job=job), output=stdout)
+    except store_migrate.CopiedSourceError as error:
+        strings.emit_refusal(strings.named_refusal(
+            error, 'store-migration-refusal-copied-source', job=error.job_id), output=stdout)
+    except ValueError as error:
+        strings.emit_refusal(error, output=stdout)
     except client.RemoteError:
         strings.emit('stdout', 'store-legacy-status-unknown', output=stdout)
     except (OSError, sqlite3.Error, store_layout.LayoutFault) as error:
