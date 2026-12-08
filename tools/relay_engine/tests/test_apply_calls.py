@@ -854,6 +854,49 @@ class TestMergeRaisers(RaiserFixture, TestMergeApply):
                          pr=self.pr, head=self.head, target_branch='main',
                          verification_state='pending', blocking_findings=[], reviewer='absent'))
 
+    def test_go_ahead_item_pins_reviewer_unanswerable(self):
+        for arm in ('stood-down', 'team-closed', 'renewed'):
+            with self.subTest(arm=arm):
+                fixture = TestMergeRaisers()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp()
+                fixture.assign_merge_reviewer()
+                claim = fixture.requested()
+
+                def recorded_route():
+                    return fixture.conn.execute(
+                        'SELECT request_relay_id, reviewer_seat_id FROM verification_requests'
+                        ' WHERE claim_relay_id=? AND kind=?', (claim, 'merge')).fetchone()
+
+                route = recorded_route()
+                self.assertIsNotNone(route[0])
+                self.assertEqual(route[1], SECOND.seat_id)
+                previous = None
+                if arm == 'renewed':
+                    fixture.poll(fixture.clock)
+                    previous = fixture._merge_item()
+                    self.assertEqual(previous.pins['reviewer'], 'assigned')
+                with fixture.conn:
+                    if arm == 'team-closed':
+                        fixture.conn.execute(
+                            'UPDATE team_instances SET closed_at=? WHERE id=?',
+                            (fixture.clock, SECOND.team_instance_id)).close()
+                    else:
+                        fixture.conn.execute("UPDATE seats SET state='stood-down' WHERE id=?",
+                                             (SECOND.seat_id,)).close()
+                fixture.poll(fixture.clock + 1)
+                item = fixture._merge_item()
+                self.assertEqual(item.pins['reviewer'], 'absent')
+                self.assertEqual(item.pins['claim_id'], claim)
+                self.assertEqual(recorded_route(), route)
+                if previous is not None:
+                    self.assertEqual(item.condition_key, previous.condition_key)
+                    self.assertNotEqual(item.item_id, previous.item_id)
+                    closed_at, = fixture.catalogue.execute(
+                        'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?',
+                        (previous.item_id,)).fetchone()
+                    self.assertIsNotNone(closed_at)
+
     def test_go_ahead_item_renews_on_change(self):
         from relay_engine.operator_queue import records
 
