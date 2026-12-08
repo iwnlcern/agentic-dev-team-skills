@@ -235,9 +235,11 @@ def step_table(repo):
                           BOTH, ("tools/kit_tests",), summary=True))
     if (repo / "tools/release_check_tests").is_dir():
         # Mac only: its Docker tests need the host's Docker.
+        covers = ("tools/release_check_tests",) + tuple(
+            _rel(repo, path) for path in sorted((repo / "tools/release_check_tests").glob("test_*.py")))
         steps.append(Step("release_check_tests",
                           [python, "-m", "unittest", "discover", "-s", "tools/release_check_tests"],
-                          MAC, ("tools/release_check_tests",), summary=True))
+                          MAC, covers, summary=True))
     if (repo / "tools/release_check_sampler_tests").is_dir():
         steps.append(Step("release_check_sampler_tests",
                           [python, "-m", "unittest", "discover", "-s", "tools/release_check_sampler_tests"],
@@ -1531,6 +1533,33 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         return 2
 
 
+def _run_operator_acts(args, repo, environ):
+    from release_stage_r import operator_acts, rows
+
+    if sys.platform != "darwin":
+        print("release-check operator-acts: macOS only; Linux awaits the image grant", file=sys.stderr)
+        return 2
+    if not operator_acts.has_terminal():
+        print("release-check operator-acts: operator terminal required", file=sys.stderr)
+        return 2
+    try:
+        if not _under_home(args.out, environ):
+            raise SetupError("operator-acts --out must be a new directory under $HOME")
+        out = Path(args.out)
+        out.mkdir(parents=True, mode=0o700)
+        results = operator_acts.run_rows(operator_acts.Session(repo))
+        status = rows.exit_status(results)
+        report = {"command": "operator-acts", "commit": _commit(repo), "exit": status,
+                  "rows": [dataclasses.asdict(result) for result in results]}
+        report_path = out / "operator-acts.json"
+        _write_json(report_path, report)
+        print(f"release-check: operator-acts exit {status} ({report_path})", file=sys.stderr)
+        return status
+    except (OSError, SetupError, ValueError) as error:
+        print(f"release-check operator-acts: {error}", file=sys.stderr)
+        return 2
+
+
 def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=()):
     environ = dict(os.environ if environ is None else environ)
     parser = argparse.ArgumentParser(prog="release-check.py", description=__doc__.split("\n\n")[0])
@@ -1560,6 +1589,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             subcommand.add_argument("--harness-mismatch-witness", help="named version or schema mismatch witness")
         if name == "all":
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
+    operator_acts = commands.add_parser("operator-acts", help="run checked acts on macOS with the operator")
+    operator_acts.add_argument("--out", required=True, help="new results directory under $HOME")
     batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
     batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report"))
     batch.add_argument("--file", required=True, type=Path, help="pinned batch JSON file")
@@ -1596,6 +1627,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             return 0
         if args.command == "image":
             return _run_image_command(args, environ)
+        if args.command == "operator-acts":
+            return _run_operator_acts(args, repo, environ)
         if args.command == "stage-r" or args.command in STAGE_R_SELECTIONS:
             return _run_stage_r(args, parser, repo, environ, exclusions, history)
         if args.in_container:
