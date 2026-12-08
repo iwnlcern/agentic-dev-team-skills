@@ -883,9 +883,11 @@ class StageR(unittest.TestCase):
 
         session = mock.Mock(repo=TOOLS.parent)
         events = []
+        cycles = []
         run = migration.MigrationRun(session, self.home, "test-head")
 
-        def cycle(area, store, anchor, *, initialize=False):
+        def cycle(area, store, anchor, *, seal_root, initialize=False):
+            cycles.append((store, seal_root, initialize))
             events.append("initialize and stop" if initialize else "restart and stop")
 
         @contextlib.contextmanager
@@ -925,6 +927,9 @@ class StageR(unittest.TestCase):
         self.assertEqual(events, ["initialize and stop", "start r10-fixture", "notice and stop r10fixture",
                                   "continue r10-fixture", "restart and stop", "retain", "refuse unmark",
                                   "start r10-undo", "notice and stop r10undo", "continue r10-undo", "undo"])
+        area = self.home / "fixture"
+        self.assertEqual(cycles, [(area / "store", area / "approval-seal", True),
+                                  (area / "store", area / "approval-seal", False)])
         args = session.act.call_args.args
         self.assertEqual(args[:5], ("store", "migrate", "undo", "r10-undo", "--store-root"))
         self.assertTrue(Path(args[-1]).is_relative_to(self.home))

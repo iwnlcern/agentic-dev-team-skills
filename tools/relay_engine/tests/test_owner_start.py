@@ -246,6 +246,44 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
         self.assertEqual(list(selection.seal_root.iterdir()), [])
         self.assertEqual(list(production.iterdir()), [])
 
+    def test_missing_case_variant_seal_root_refused_before_birth_and_serve(self):
+        startup, seal, _, selection, production = self._isolated_seal_fixture()
+        workspace = selection.root.parent
+        production = workspace / production.name
+        with patch.object(seal, 'production_root', return_value=production):
+            for root_name in (selection.root, production):
+                candidate = root_name.with_name(root_name.name.upper())
+                with self.subTest(root_name=root_name.name, entry='birth'):
+                    with self.assertRaisesRegex(startup.StartupRefused, '^startup_selection$'):
+                        startup.isolated_selection(selection.root, PROJECT, seal_root=candidate,
+                                                   initialize=True, project_name='Example')
+                with self.subTest(root_name=root_name.name, entry='serve'):
+                    with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
+                        seal.resolve_seal_root(selection.root, candidate)
+                self.assertEqual(list(workspace.iterdir()), [])
+            self.assertEqual(seal.resolve_seal_root(selection.root, selection.seal_root),
+                             selection.seal_root)
+            self.assertEqual(
+                startup.isolated_selection(selection.root, PROJECT, seal_root=selection.seal_root,
+                                           initialize=True, project_name='Example').seal_root,
+                selection.seal_root,
+            )
+
+    def test_isolated_seal_root_refuses_production_sibling(self):
+        startup, seal, _, selection, production = self._isolated_seal_fixture()
+        workspace = selection.root.parent
+        production = workspace / production.name
+        with patch.object(seal, 'production_root', return_value=production):
+            self.assertEqual(
+                startup.isolated_selection(selection.root, PROJECT, seal_root=selection.seal_root,
+                                           initialize=True, project_name='Example').seal_root,
+                selection.seal_root,
+            )
+            with self.assertRaisesRegex(startup.StartupRefused, '^startup_selection$'):
+                startup.isolated_selection(selection.root, PROJECT, seal_root=production,
+                                           initialize=True, project_name='Example')
+        self.assertEqual(list(workspace.iterdir()), [])
+
     def test_isolated_path_never_opens_production_seal(self):
         import builtins
         startup, seal, layout, selection, production = self._isolated_seal_fixture()

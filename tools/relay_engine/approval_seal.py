@@ -112,6 +112,12 @@ def _same_root(first: Path, second: Path) -> bool:
         return False
 
 
+def _case_variant_leaf(first: Path, second: Path) -> bool:
+    return (first.name != second.name
+            and first.name.casefold() == second.name.casefold()
+            and _same_root(first.parent, second.parent))
+
+
 def resolve_seal_root(store_root, seal_root=None) -> Path:
     """Choose the seal root without creating or writing either directory."""
     from . import store_layout
@@ -135,6 +141,12 @@ def resolve_seal_root(store_root, seal_root=None) -> Path:
                 and not any(_same_root(parent, store) for parent in seal.parents)
                 and not any(_same_root(parent, seal) for parent in store.parents)
                 and not _same_root(seal, production_seal.resolve())):
+            try:
+                seal.lstat()
+            except FileNotFoundError:
+                if any(_case_variant_leaf(seal, other)
+                       for other in (store, production_seal, production_seal.resolve())):
+                    raise ValueError('seal_root_required') from None
             return seal
     except (OSError, RuntimeError, ValueError, TypeError) as error:
         raise ValueError('seal_root_required') from error

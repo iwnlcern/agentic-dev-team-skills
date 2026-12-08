@@ -117,6 +117,9 @@ def _isolated_seal_root(value, root, workspace_fd):
     try:
         leaf = os.stat(seal_root.name, dir_fd=workspace_fd, follow_symlinks=False)
     except FileNotFoundError:
+        if any(approval_seal._case_variant_leaf(seal_root, other)
+               for other in (root, *production_paths)):
+            raise StartupRefused('startup_selection') from None
         return seal_root
     if stat.S_ISLNK(leaf.st_mode):
         raise StartupRefused('startup_selection')
