@@ -333,6 +333,226 @@ class SweepTests(test_api_writer.ProjectWriterFixture):
                 writer.close()
 
 
+class CurrentAllowsTests(test_api_writer.ProjectWriterFixture):
+    def pair_with_allows(self):
+        from relay_engine import approval_seal, seal_renderer
+
+        self.make_ledger(Q)
+        for project in (P, Q):
+            with closing(store_layout.open_ledger(self.root, project)) as conn:
+                records_seal.bind_existing_ledger(self, conn)
+        writer = self.writer()
+        test_api_writer.serve_for_test(writer, Q)
+        service = approval_seal._installed()
+        renderer = seal_renderer.SealRenderer(
+            service, store_root=self.root,
+            open_reader=lambda root, project: sqlite3.connect(
+                store_layout.ledger_path(root, project), isolation_level=None),
+            events_after=approvals.events_after, clock_ms=approvals._at_ms,
+            tick=lambda _seconds: False, wait=lambda event, seconds: event.wait(seconds), bound_s=5,
+        )
+        service.attach_renderer(renderer)
+        self.addCleanup(renderer.stop)
+        for sender, receiver, handle in ((P, Q, 1), (Q, P, 2)):
+            renderer.ledger_opened(sender)
+            self.addCleanup(renderer.ledger_closing, sender)
+            def seed(conn, project=sender):
+                conn.execute(
+                    'INSERT INTO team_instances (id,project_id,name,level,opened_at,opened_by) '
+                    "VALUES ('receiver-team',?,'receiver','pair',1,'operator')", (project,),
+                ).close()
+                conn.execute(
+                    'INSERT INTO seats (id,team_instance_id,role,state) '
+                    "VALUES ('receiver-seat','receiver-team','implementer','vacant')",
+                ).close()
+                return api_writer.JobOutcome(True, None)
+            self.assertTrue(writer.submit(sender, self.job(seed, sender)).commit)
+            SweepTests.add_pending(self, writer, [receiver], sender=sender, first=handle)
+        for sender, receiver, handle in ((P, Q, 1), (Q, P, 2)):
+            result = self.entry().xproject_answer(
+                writer, sender, f'relay-{handle}', receiver, 'always', 'operator', 10 + handle,
+                surface='page', apply_key=f'allow-{handle}', expected_body_sha256=DIGEST,
+                expected_allow_revision=0, expected_restore_job='',
+            )
+            self.assertEqual(result.status, 'applied')
+        return writer
+
+    @staticmethod
+    def entry():
+        return import_module('relay_engine.api_xproject')
+
+    def current_allows(self, writer):
+        entry = self.entry()
+        self.assertTrue(hasattr(entry, 'current_allows'), 'current_allows is not on the base')
+        return entry.current_allows(writer)
+
+    def revoke_row(self, writer, row):
+        result = self.entry().xproject_revoke(
+            writer, row.sender_project_id, row.receiver_project_id, 'operator', 20,
+            surface='terminal', apply_key='revoke-listed', expected_allow_revision=row.revision,
+            expected_restore_job=row.restore_job,
+        )
+        self.assertEqual(result.status, 'applied')
+        self.assertIsNone(result.stale_pin)
+
+    @staticmethod
+    def select(conn, sql):
+        with closing(conn.execute(sql)) as cursor:
+            return cursor.fetchall()
+
+    def test_current_allows_rows(self):
+        writer = self.pair_with_allows()
+        def restored(conn):
+            conn.execute(
+                'INSERT INTO restore_cancels VALUES (?, ?, 0, 2, 3, ?)',
+                (P, 'restore-job-p', 'operator'),
+            ).close()
+            return api_writer.JobOutcome(True, None)
+        self.assertTrue(writer.submit(P, self.job(restored, P)).commit)
+        expected = [
+            (sender, receiver, granted_at, revision, job)
+            for sender in (P, Q)
+            for receiver, granted_at, revision, job in writer.read(
+                sender, lambda conn: self.select(conn,
+                    'SELECT a.receiver_project_id, a.granted_at, a.revision, '
+                    "COALESCE(r.job_id, '') FROM cross_project_allows a "
+                    'LEFT JOIN restore_cancels r ON 1=1 WHERE a.revoked_at IS NULL ORDER BY a.receiver_project_id'),
+            )
+        ]
+        self.assertEqual(expected, [(P, Q, 11, 1, 'restore-job-p'), (Q, P, 12, 1, '')])
+        with patch.object(xproject, 'restore_generation', wraps=xproject.restore_generation) as generation:
+            listed = self.current_allows(writer)
+        self.assertEqual([call.args[1] for call in generation.call_args_list], [P, Q])
+        self.assertEqual(listed.unreadable, ())
+        self.assertEqual(listed.rows, tuple(self.entry().AllowRow(*row) for row in expected))
+        self.revoke_row(writer, listed.rows[0])
+        self.assertEqual(self.current_allows(writer).rows, listed.rows[1:])
+
+    def test_listed_row_revokes_without_stale_pin(self):
+        writer = self.pair_with_allows()
+        row = next(row for row in self.current_allows(writer).rows if row.sender_project_id == P)
+        self.revoke_row(writer, row)
+        self.assertNotIn(row, self.current_allows(writer).rows)
+
+    def test_project_not_served_is_named(self):
+        writer = self.pair_with_allows()
+        underlying = writer.read
+
+        def read(project, fn):
+            if project == P:
+                with writer._lock:
+                    writer._served.remove(P)
+            return underlying(project, fn)
+
+        with patch.object(writer, 'read', side_effect=read) as calls:
+            listed = self.current_allows(writer)
+        self.assertEqual([call.args[0] for call in calls.call_args_list], [P, Q])
+        self.assertEqual(listed.unreadable, (P,))
+        self.assertEqual(listed.rows, (self.entry().AllowRow(Q, P, 12, 1, ''),))
+
+    def assert_read_fault(self, writer, fault):
+        with (patch.object(writer, 'read', side_effect=fault) as read,
+              self.assertRaises(type(fault)) as raised):
+            self.current_allows(writer)
+        self.assertIs(raised.exception, fault)
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0], P)
+
+    def assert_guard_fault(self, writer, cause, fault_type=store_layout.LayoutFault):
+        underlying, seen = writer.read, []
+
+        def read(project, fn):
+            try:
+                return underlying(project, fn)
+            except fault_type as fault:
+                seen.append((project, fault))
+                raise
+
+        with (patch.object(writer, 'read', side_effect=read) as calls,
+              self.assertRaises(fault_type) as caught):
+            self.current_allows(writer)
+        self.assertEqual(seen, [(P, caught.exception)])
+        self.assertIs(seen[0][1], caught.exception)
+        if cause is not None:
+            self.assertEqual(caught.exception.cause, cause)
+        calls.assert_called_once()
+
+    def test_layout_faults_propagate(self):
+        import os
+
+        from relay_engine.tests.test_store_layout import TestRuntimeAdmission
+
+        fixture = TestRuntimeAdmission()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        writer = api_writer.StoreWriter(fixture.root, runtime_instance_id='current-allows-guard')
+        writer.start()
+        self.addCleanup(writer.close)
+        for project in (P, Q):
+            test_api_writer.serve_for_test(writer, project)
+            writer._project_members[project] = fixture.guard.runtime_members(
+                fixture.armed, project, phase='connected',
+            )
+        writer.bind_store_arm(fixture.guard, fixture.armed, lambda: False, ())
+        self.addCleanup(setattr, writer, '_store_guard', None)
+
+        def blocked_ledger(root, project):
+            self.assertEqual((root, project), (fixture.root, P))
+            raise store_layout.LayoutFault('missing')
+
+        with (self.subTest(fault='ledger unreadable'),
+              patch.object(store_layout, 'open_ledger_readonly', side_effect=blocked_ledger)):
+            self.assert_guard_fault(writer, 'missing')
+
+        with (self.subTest(fault='undeclared file'),
+              patch.object(writer, '_check_binding', side_effect=api_writer.UndeclaredFile())):
+            self.assert_guard_fault(writer, None, api_writer.UndeclaredFile)
+
+        open_ = os.open
+
+        def blocked_projects(path, flags, *args, **kwargs):
+            if path == 'projects' and kwargs.get('dir_fd') == fixture.guard._root_fd:
+                raise PermissionError('test projects directory unavailable')
+            return open_(path, flags, *args, **kwargs)
+
+        with (self.subTest(fault='shared projects folder'),
+              patch.object(store_layout.os, 'open', side_effect=blocked_projects)):
+            self.assertEqual(writer.read_catalogue(
+                lambda conn: self.select(conn, 'SELECT 1')), [(1,)])
+            self.assert_guard_fault(writer, 'member-unproved')
+
+        with self.subTest(fault='shared incumbent record'):
+            fixture._replace_arm()
+            self.assert_guard_fault(writer, 'incumbent-changed')
+
+    def test_store_wide_fault_propagates(self):
+        writer = self.writer_pair()
+        for reason in ('stopped', 'closed', 'store_held'):
+            with self.subTest(reason=reason):
+                self.assert_read_fault(writer, api_writer.WriterUnavailable(reason))
+
+    def test_current_allows_writes_nothing(self):
+        writer = self.pair_with_allows()
+        approvals_rows = lambda conn: self.select(conn, 'SELECT * FROM approvals ORDER BY id')
+        before = writer.read(P, approvals_rows)
+        underlying = writer.read
+        changes = []
+
+        def read(project, fn):
+            def checked(conn):
+                before_changes = conn.total_changes
+                result = fn(conn)
+                changes.append((project, before_changes, conn.total_changes))
+                return result
+            return underlying(project, checked)
+
+        with patch.object(writer, 'read', side_effect=read):
+            self.current_allows(writer)
+        self.assertEqual([project for project, _, _ in changes], [P, Q])
+        self.assertTrue(all(before == after for _, before, after in changes))
+        self.assertEqual(writer.read(P, approvals_rows), before)
+
+
 class ProjectionTests(test_api_writer.ProjectWriterFixture):
     principal = ServicePrincipal('xproject_transfer')
     add_pending = SweepTests.add_pending

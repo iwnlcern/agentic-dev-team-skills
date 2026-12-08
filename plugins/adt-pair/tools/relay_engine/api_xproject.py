@@ -290,6 +290,44 @@ def xproject_revoke(writer: api_writer.StorePort, sender: str, receiver_project_
     return _submit_entry(writer, sender, apply_key, apply)
 
 
+@dataclass(frozen=True)
+class AllowRow:
+    sender_project_id: str
+    receiver_project_id: str
+    granted_at: int
+    revision: int
+    restore_job: str
+
+
+@dataclass(frozen=True)
+class CurrentAllows:
+    rows: tuple[AllowRow, ...]
+    unreadable: tuple[str, ...]
+
+
+def current_allows(store: api_writer.StorePort) -> CurrentAllows:
+    """List current allows with the pins needed for a later revoke."""
+    def read(conn: sqlite3.Connection, project: str) -> tuple[AllowRow, ...]:
+        restore_job = xproject.restore_generation(conn, project)
+        with closing(conn.execute(
+            'SELECT receiver_project_id, granted_at, revision FROM cross_project_allows '
+            'WHERE revoked_at IS NULL ORDER BY receiver_project_id'
+        )) as cursor:
+            return tuple(AllowRow(project, receiver, granted_at, revision, restore_job)
+                         for receiver, granted_at, revision in cursor)
+
+    rows = []
+    unreadable = []
+    for project in sorted(store.served_projects()):
+        try:
+            rows.extend(store.read(project, lambda conn: read(conn, project)))
+        except api_writer.WriterUnavailable as fault:
+            if fault.reason != 'project_not_served':
+                raise
+            unreadable.append(project)
+    return CurrentAllows(tuple(rows), tuple(unreadable))
+
+
 _PERMISSION = 'cross_project_permission'
 
 
