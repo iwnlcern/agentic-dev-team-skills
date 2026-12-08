@@ -639,7 +639,7 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
 
         claim = self.requested()
         nested_principal = ServicePrincipal('authority_service')
-        row = OpenCondition('merge_go_ahead', None, dict(claim_id=claim, head=self.head), 'item')
+        row = OpenCondition('merge_go_ahead', None, dict(claim_id=claim, head=self.head), 'item', {}, 'pending')
         nested_queue = mock.Mock()
         nested_queue.open_condition_items.return_value = []
         nested_queue.run.return_value = {}
