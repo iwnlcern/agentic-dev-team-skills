@@ -355,6 +355,9 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     except lifecycle_paths.StoreUnreadable as error:
         _act_lines(error.line)
         return 1, None
+    except lifecycle_paths.RuntimeFolderUnavailable as error:
+        _act_lines(str(error))
+        return 1, None
     except (ValueError, OSError, errors.EngineError) as error:
         _act_lines(lifecycle_paths.identity_line(root, error))
         return 1, None
@@ -407,6 +410,9 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
         if ready.store_id != store_id:
             return None
         client = api_client.ApiClient.open(ready, deadline=deadline)
+    except lifecycle_paths.RuntimeFolderUnavailable as error:
+        _act_lines(str(error))
+        return 1
     except (api_client.LocalRefusal, api_client.EndpointUnavailable, lifecycle_paths.StoreUnreadable, errors.EngineError,
             OSError, sqlite3.Error, store_layout.LayoutFault, ValueError):
         return None
@@ -506,7 +512,7 @@ class CommandIO:
 
 
 def run_act(act, store_root, project, *, io: CommandIO):
-    # Once the proof can be sent, an interrupt no longer proves no act was recorded.
+    # An interrupt cannot establish that a request did not reach its destination.
     write_possible = False
 
     def mark_write_possible():
@@ -516,9 +522,12 @@ def run_act(act, store_root, project, *, io: CommandIO):
     try:
         return _run_act(act, store_root, project, io, mark_write_possible)
     except KeyboardInterrupt:
-        if write_possible:
-            raise
-        return _cancelled(act)
+        if not write_possible:
+            return _cancelled(act)
+        subject = 'the engine' if project is None else 'the project'
+        _act_lines('Cancelled, but the request may already have been sent.',
+                   f"adt engine status shows {subject}'s state.")
+        return 130
 
 
 def _run_act(act, store_root, project, io, mark_write_possible):
@@ -576,7 +585,11 @@ def _run_act(act, store_root, project, io, mark_write_possible):
         if live is not None:
             return live
         time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
-    if manager is not None and (io.manager_start is None or not io.manager_start(manager)):
+    if manager is not None:
+        if io.manager_start is not None:
+            mark_write_possible()
+            if io.manager_start(manager):
+                return code
         _act_lines('The engine could not be started by its service manager. Run this command again.',
                    f'To run it in this terminal: adt engine serve --store-root {quote(root)}')
         return code or 1

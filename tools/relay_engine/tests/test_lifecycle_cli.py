@@ -412,6 +412,27 @@ class LifecycleActTests(unittest.TestCase):
                     self.assertIsNotNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
                 self.assertEqual(self.stops(), [])
 
+    def test_ctrl_c_during_offline_record_reports_possible_send(self):
+        with (self.confirm(), patch.object(api_writer, 'record_lifecycle_act',
+                                           side_effect=KeyboardInterrupt) as record):
+            try:
+                result = self.run_act('stop', 'alpha')
+            except KeyboardInterrupt:
+                self.fail("CLI did not render cancellation after possible send")
+            self.assertEqual(result, (
+                130, "Cancelled, but the request may already have been sent.\n"
+                     "adt engine status shows the project's state.\n", ''))
+        record.assert_called_once()
+        self.assertEqual(self.stops(), [])
+
+    def test_ctrl_c_during_manager_launch_reports_possible_send(self):
+        start = Mock(side_effect=KeyboardInterrupt)
+        self.assertEqual(self.run_act('start', manager_start=start), (
+            130, "Cancelled, but the request may already have been sent.\n"
+                 "adt engine status shows the engine's state.\n", ''))
+        start.assert_called_once_with(store_layout.read_store_id(self.root))
+        self.assertEqual(self.stops(), [])
+
     def test_store_target_reports_torn_identity_read(self):
         with patch.object(store_layout, 'read_store_id', side_effect=sqlite3.DatabaseError):
             code, out, err = self.run_act('stop')
@@ -427,8 +448,7 @@ class LifecycleActTests(unittest.TestCase):
             for act in ('stop', 'start'):
                 with self.subTest(act=act):
                     result = self.run_act(act)
-                    self.assertEqual(result, (1, f'The engine store at {os.path.realpath(self.root)} '
-                                                  'could not be read (ValueError). Run this command again.\n', ''))
+                    self.assertEqual(result, (1, 'The runtime folder is not private to you.\n', ''))
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [])
 
@@ -798,6 +818,20 @@ class LifecycleLiveActTests(unittest.TestCase):
                                 lifecycle_hooks={'prove': prove, 'confirm_live': confirm})
         return code, out.getvalue(), err.getvalue()
 
+    def test_live_unsafe_runtime_folder_has_defined_refusal(self):
+        self.start()
+        runtime = Path(os.environ['HOME']) / '.adt'
+        runtime.mkdir(mode=0o755, exist_ok=True)
+        with patch.dict(os.environ, {'XDG_RUNTIME_DIR': ''}):
+            runtime.chmod(0o755)
+            clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 61]), sleep=Mock())
+            confirm = Mock(side_effect=AssertionError('asked for proof'))
+            with patch.object(lifecycle_cli, 'time', clock):
+                self.assertEqual(self.run_live_act('stop', confirm, None), (
+                    1, 'The runtime folder is not private to you.\n', ''))
+        confirm.assert_not_called()
+        self.assertEqual(self.stops(), [])
+
     def test_unknown_project_refuses_without_waiting_for_silent_holder(self):
         self.start()
         # Keep the real Store writer and catalogue open, but make discovery
@@ -861,6 +895,26 @@ class LifecycleLiveActTests(unittest.TestCase):
             with self.subTest(line=line):
                 confirm = Mock(side_effect=operator_terminal.ActNotSent(line))
                 self.assertEqual(self.run_live_act('stop', confirm, None), (status, expected, ''))
+        self.assertEqual(self.stops(), [])
+
+    def test_ctrl_c_after_live_proof_reports_possible_send(self):
+        self.start()
+        proof = Mock(return_value=b'synthetic-signature')
+
+        def confirm(_client, _purpose, _args, *, act_line, prove, typed_refusals):
+            self.assertTrue(typed_refusals)
+            self.assertEqual(prove(b'message', act_line), b'synthetic-signature')
+            raise KeyboardInterrupt
+
+        with patch.object(lifecycle_cli, '_tty_prove', return_value=proof):
+            try:
+                result = self.run_live_act('stop', confirm, proof)
+            except KeyboardInterrupt:
+                self.fail("CLI did not render cancellation after possible send")
+            self.assertEqual(result, (
+                130, "Cancelled, but the request may already have been sent.\n"
+                     "adt engine status shows the project's state.\n", ''))
+        proof.assert_called_once()
         self.assertEqual(self.stops(), [])
 
     def test_live_answer_lost_uses_its_line_and_status_hint(self):
@@ -1018,7 +1072,7 @@ class LifecycleLiveActTests(unittest.TestCase):
                 status, out, err = self.run_live_act('start', Mock(return_value={'result': answer}), None)
                 self.assertEqual((status, err, out.splitlines()[0]), (code, '', line))
 
-    def test_stop_and_start_items_order(self):
+    def _stop_and_start_items_order_notices(self):
         import runpy
 
         other, _key = service.ApiServiceTests._second_routed_project(self)
@@ -1046,7 +1100,11 @@ class LifecycleLiveActTests(unittest.TestCase):
             )) as cursor:
                 return cursor.fetchall()
 
-        self.assertEqual(self.service.writer.read_catalogue(notices), [
+        return self.service.writer.read_catalogue(notices), other
+
+    def test_stop_and_start_items_order(self):
+        notices, other = self._stop_and_start_items_order_notices()
+        self.assertEqual(notices, [
             ('project_stopped', page.P), ('project_stopped', other), ('project_started', page.P),
         ])
 
@@ -1061,9 +1119,10 @@ class LifecycleLiveActTests(unittest.TestCase):
                     events.append(replace(event, event_id=position))
             return events
 
-        with (patch.object(store_layout, 'stop_events_after', row_high_water),
-              self.assertRaisesRegex(AssertionError, 'project_started')):
-            self.test_stop_and_start_items_order()
+        with patch.object(store_layout, 'stop_events_after', row_high_water):
+            notices, other = self._stop_and_start_items_order_notices()
+        self.assertNotIn(('project_started', page.P), notices)
+        self.assertEqual(notices, [('project_stopped', page.P), ('project_stopped', other)])
 
     def test_service_up_through_confirm_with_service(self):
         import runpy
@@ -1090,7 +1149,6 @@ class LifecycleLiveActTests(unittest.TestCase):
         self.assertIn(b'\x00project_stop\x00', message)
         self.assertEqual(verify.call_args.args[:2], (message, b'synthetic-signature'))
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
-
 
     def test_service_helper_refusals_and_transport_loss(self):
         import runpy
@@ -1136,6 +1194,51 @@ class LifecycleLiveActTests(unittest.TestCase):
                 self.assertEqual(result, expected)
                 self.assertEqual(trace, order)
                 self.assertEqual(self.stops(), [])
+
+    def test_service_helper_rejects_duplicate_line_and_false_no_change_controls(self):
+        import runpy
+        from functools import partial
+
+        self.start()
+        helper = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))['confirm_with_service']
+        original = api_client.ApiClient.call
+        line = f'Stop project alpha ({page.P}) in store {os.path.realpath(self.root)}'
+        expected = (75, "unknown\nadt engine status shows the project's state.\n", line + '\n')
+
+        def call(client, op, args):
+            if op == 'operator.terminal-act':
+                raise api_client.EndpointUnavailable('unknown')
+            return original(client, op, args)
+
+        def show(text):
+            print(text, file=sys.stderr)
+
+        checked = partial(helper, show=show)
+
+        def output_early(client, purpose, args, *, act_line, **kwargs):
+            show(act_line)
+            return checked(client, purpose, args, act_line=act_line, **kwargs)
+
+        def false_no_change(*args, **kwargs):
+            try:
+                return checked(*args, **kwargs)
+            except operator_terminal.ActAnswerLost as error:
+                raise operator_terminal.ActAnswerLost('Nothing changed.') from error
+
+        proof = Mock(return_value=b'synthetic-signature')
+        with (patch.object(lifecycle_cli, '_tty_prove', return_value=proof),
+              patch.object(api_client.ApiClient, 'call', call)):
+            self.assertEqual(self.run_live_act('stop', checked, proof), expected)
+            for confirm, bad_result in (
+                (output_early, (75, expected[1], (line + '\n') * 2)),
+                (false_no_change, (75, expected[1].replace('unknown', 'Nothing changed.'), expected[2])),
+            ):
+                with self.subTest(confirm=confirm.__name__):
+                    result = self.run_live_act('stop', confirm, proof)
+                    self.assertEqual(result, bad_result)
+                    with self.assertRaises(AssertionError):
+                        self.assertEqual(result, expected)
+        self.assertEqual(self.stops(), [])
 
 
 class LifecycleTransferReplayTests(unittest.TestCase):
