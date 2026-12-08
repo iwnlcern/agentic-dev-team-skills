@@ -413,6 +413,11 @@ class ServiceStartRefused(Exception):
                           'store_held', 'start_fault', 'catalogue_unopenable',
                           'console_page_unavailable'}:
             raise ValueError('unknown service start refusal')
+        if entry is not None and (reason != 'console_page_unavailable' or entry not in (
+                'relay_engine/console_page/index.html',
+                'relay_engine/console_page/page.js',
+                'relay_engine/console_page/page.css')):
+            raise ValueError('invalid page entry')
         self.reason = reason
         self.project = project
         self.entry = entry

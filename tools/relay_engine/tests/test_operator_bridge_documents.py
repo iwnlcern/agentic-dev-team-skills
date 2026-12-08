@@ -3,11 +3,12 @@ from contextlib import closing
 from http.client import HTTPConnection
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from relay_engine import api_operator_bridge, api_service, version
+from relay_engine import api_operator_bridge, api_service, lifecycle_paths, store_layout, version
 from relay_engine.tests import test_api_service as fixture
 
 
@@ -64,16 +65,9 @@ class OperatorBridgeDocumentsTests(DocumentFixture, unittest.TestCase):
                 self.assertEqual(self.service._bridge.status().get('route', 0), count + 1)
 
     def test_page_files_read_once(self):
-        self.start_page()
-        for path, (filename, content_type) in DOCUMENTS.items():
-            with self.subTest(path=path):
-                (self.page / filename).write_bytes(b'changed while the service was running')
-                for _ in range(2):
-                    status, headers, body = self.request('GET', path)
-                    self.assertEqual((status, headers.get('Content-Type'), body),
-                                     (200, content_type, self.original[filename]))
-
-    def test_page_files_unavailable_precede_fingerprint(self):
+        runtime = Path(lifecycle_paths.runtime_dir(
+            self.admitted.idle.store, platform=sys.platform, environ=os.environ, home=str(self.home)))
+        ready = runtime / 'ready.json'
         open_file = os.open
         for filename, _ in DOCUMENTS.values():
             target = self.page / filename
@@ -107,12 +101,47 @@ class OperatorBridgeDocumentsTests(DocumentFixture, unittest.TestCase):
                         fingerprint.assert_not_called()
                         self.assertIsNone(self.service.ready_path)
                         self.assertIsNone(self.service._bridge)
+                        self.assertFalse(os.path.lexists(runtime))
+                        self.assertFalse(os.path.lexists(ready))
+                        with store_layout.IncumbentGuard.acquire(self.root):
+                            pass
                     finally:
                         if fault == 'directory':
                             target.rmdir()
                         target.write_bytes(self.original[filename])
         self.assertEqual(str(api_service.ServiceStartRefused('bridge_port_unavailable')),
                          'bridge_port_unavailable')
+
+        self.start_page()
+        self.assertTrue(ready.is_file())
+        for path, (filename, content_type) in DOCUMENTS.items():
+            with self.subTest(path=path):
+                (self.page / filename).write_bytes(b'changed while the service was running')
+                for _ in range(2):
+                    status, headers, body = self.request('GET', path)
+                    self.assertEqual((status, headers.get('Content-Type'), body),
+                                     (200, content_type, self.original[filename]))
+
+    def test_large_page_file_is_served_byte_exact(self):
+        expected = bytes(range(256)) * 4097
+        (self.page / 'page.js').write_bytes(expected)
+        self.start_page()
+        status, headers, body = self.request('GET', '/page.js')
+        self.assertEqual((status, headers.get('Content-Type'), body),
+                         (200, 'text/javascript; charset=utf-8', expected))
+
+    def test_bridge_rejects_non_roster_page_keys(self):
+        with self.assertRaisesRegex(ValueError, '^invalid page file names$'):
+            api_operator_bridge.OperatorBridge(
+                port=0, run_id='run', store_id='store', clock_ms=lambda: 0,
+                dispatch=None, supervisor_post=None,
+                page_files={'index.html': b'', 'page.js': b'', 'extra.css': b''})
+
+    def test_start_refusal_rejects_non_roster_entries(self):
+        for reason, entry in (('bridge_port_unavailable', 'relay_engine/console_page/page.js'),
+                              ('console_page_unavailable', '/foreign/page.js')):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, '^invalid page entry$'):
+                api_service.ServiceStartRefused(reason, entry=entry)
 
     def test_no_bridge_does_not_load_page_files(self):
         self.service.bridge_port = None

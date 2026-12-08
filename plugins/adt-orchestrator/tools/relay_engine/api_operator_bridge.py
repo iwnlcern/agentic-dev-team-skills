@@ -376,8 +376,10 @@ def load_page_files(engine_dir: str) -> Mapping[str, bytes]:
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise OSError('not a regular file')
-                with os.fdopen(fd, 'rb', closefd=False) as stream:
-                    pages[filename] = stream.read()
+                chunks = []
+                while chunk := os.read(fd, 1024 * 1024):
+                    chunks.append(chunk)
+                pages[filename] = b''.join(chunks)
             finally:
                 os.close(fd)
         except OSError:
@@ -392,6 +394,8 @@ class OperatorBridge:
                  page_files: Mapping[str, bytes]):
         self._port = port
         self._page_files = dict(page_files)
+        if self._page_files.keys() != {filename for filename, _ in _PAGE_ASSETS.values()}:
+            raise ValueError('invalid page file names')
         self._after_page_reply = None
         self._run_id = run_id
         self._store_id = store_id

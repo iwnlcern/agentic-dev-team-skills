@@ -10904,7 +10904,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "e5e5282b2a2a5f0b99eca64834f12b1bd2c5f4ef6579ee2177a1f351707757c3",
+    "sha256": "f087e636851b00965d2a42e03e13a2e675bd1aa27ac0ed6f5e7883e592ff3e21",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
@@ -10964,7 +10964,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_service.py",
-    "sha256": "24fd259eb1f20b9add3994d4651eda627375a3d57aeecb85e758053a68f07e2f",
+    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -22382,7 +22382,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "e5e5282b2a2a5f0b99eca64834f12b1bd2c5f4ef6579ee2177a1f351707757c3",
+    "sha256": "f087e636851b00965d2a42e03e13a2e675bd1aa27ac0ed6f5e7883e592ff3e21",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
@@ -22442,7 +22442,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_service.py",
-    "sha256": "24fd259eb1f20b9add3994d4651eda627375a3d57aeecb85e758053a68f07e2f",
+    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -33764,7 +33764,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_operator_bridge.py",
-    "sha256": "e5e5282b2a2a5f0b99eca64834f12b1bd2c5f4ef6579ee2177a1f351707757c3",
+    "sha256": "f087e636851b00965d2a42e03e13a2e675bd1aa27ac0ed6f5e7883e592ff3e21",
     "source": "tools/relay_engine/api_operator_bridge.py"
   },
   {
@@ -33824,7 +33824,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_service.py",
-    "sha256": "24fd259eb1f20b9add3994d4651eda627375a3d57aeecb85e758053a68f07e2f",
+    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
     "source": "tools/relay_engine/api_service.py"
   },
   {

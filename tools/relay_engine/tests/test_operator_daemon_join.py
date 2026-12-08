@@ -89,8 +89,6 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
         self.assets.mkdir()
         fixture = Path(__file__).with_name('console_page_walk') / 'smoke_page' / 'index.html'
         self.assets.joinpath('index.html').write_bytes(fixture.read_bytes())
-        self.assets.joinpath('page.css').write_text('#smoke {display: block;}')
-        self.assets.joinpath('page.js').write_text('document.querySelector("#smoke");')
         self.asset_patch = patch.object(api_operator_bridge, '_PAGE_DIRECTORY', self.assets)
 
     def request(self, origin, path, *, payload=None, headers=None):
