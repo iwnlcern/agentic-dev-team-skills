@@ -35,7 +35,7 @@ class AnswerIndeterminate(Exception):
 
 
 class AnswerNotWritten(Exception):
-    def __init__(self, apply_key: str, fault: str):
+    def __init__(self, apply_key: str, fault: str | None):
         self.apply_key, self.fault = apply_key, fault
         super().__init__(apply_key, fault)
 
@@ -234,9 +234,9 @@ def _submit_entry(writer, sender, apply_key, apply):
             except Exception:
                 pass
         return outcome.value
-    if outcome.fault is not None:
-        raise AnswerNotWritten(apply_key, outcome.fault)
-    raise outcome.value
+    if outcome.fault is None and isinstance(outcome.value, xproject.ApplyRefused):
+        raise outcome.value
+    raise AnswerNotWritten(apply_key, outcome.fault)
 
 
 def xproject_answer(writer: api_writer.StorePort, sender: str, relay_id: str,

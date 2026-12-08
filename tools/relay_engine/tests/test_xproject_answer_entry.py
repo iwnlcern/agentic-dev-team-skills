@@ -158,13 +158,24 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
         self.assertEqual(self.snapshot(), baseline)
 
     def test_entry_sender_not_served(self):
-        baseline = self.snapshot()
-        epoch = SimpleNamespace(attempt=None, admission_closed=True)
-        with patch.object(self.port, '_epoch', epoch):
-            with self.assertRaises(api_writer.WriterUnavailable) as caught:
-                self.answer()
-        self.assertEqual(caught.exception.reason, 'stopped')
-        self.assertEqual(self.snapshot(), baseline)
+        def snapshot():
+            # The stopped project no longer accepts StorePort.read.
+            with closing(store_layout.open_ledger_readonly(self.root, P)) as conn:
+                tables = (*test_xproject.TABLES, 'xproject_transfers',
+                          'xproject_deliveries', 'xproject_events')
+                rows = []
+                for table in tables:
+                    with closing(conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid')) as cursor:
+                        rows.append(cursor.fetchall())
+                events = approvals.events_after(conn, P, self.chain_id, 0)
+                return rows, tuple(event for event in events if event.kind.startswith('xproject-'))
+
+        baseline = snapshot()
+        self.assertEqual(self.port.request_project_stop(P, 'operator'), 'stopped')
+        with self.assertRaises(api_writer.WriterUnavailable) as caught:
+            self.answer()
+        self.assertEqual(caught.exception.reason, 'project_not_served')
+        self.assertEqual(snapshot(), baseline)
 
     def classes(self, invoke, indeterminate, unwritten):
         result = xproject.ApplyOutcome('applied', 'receipt', None)
@@ -174,7 +185,7 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
             for fault in faults:
                 with self.subTest(indeterminate=is_unknown, fault=fault), patch.object(
                         self.port, 'submit_transfer',
-                        return_value=api_writer.JobOutcome(is_unknown, result, is_unknown, fault)):
+                        return_value=api_writer.JobOutcome(False, None, is_unknown, fault)):
                     with self.assertRaises(error) as caught:
                         invoke()
                     self.assertEqual((caught.exception.apply_key, caught.exception.fault),
@@ -190,6 +201,12 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
                                    'rollback_failed', 'hold_release_close_failed', 'another'),
                      ('stop_unwritten', 'commit_failed', 'sender_not_opened', 'turn_violation',
                       'receiver_required', 'another'))
+
+    def test_entry_unwritten_without_refusal(self):
+        with patch.object(self.port, 'submit_transfer', return_value=api_writer.JobOutcome(False, None)):
+            with self.assertRaises(api_xproject.AnswerNotWritten) as caught:
+                self.answer()
+        self.assertEqual((caught.exception.apply_key, caught.exception.fault), ('answer', None))
 
     def retry_committed_outcome(self, fault):
         commit = api_writer._commit_sender
@@ -368,11 +385,13 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
             with patch.object(self.port, '_permit_commit', return_value=False), self.assertRaises(
                     api_xproject.AnswerNotWritten):
                 self.answer(relay='relay-2', apply_key='rolled-back', expected_allow_revision=1)
-            for commit, indeterminate, expected in ((True, False, None),
-                                                     (True, True, api_xproject.AnswerIndeterminate)):
-                with patch.object(self.port, 'submit_transfer', return_value=api_writer.JobOutcome(
-                        commit, xproject.ApplyOutcome('applied', 'receipt', None),
-                        indeterminate, 'rollback_failed')), redirect_stderr(io.StringIO()):
+            result = xproject.ApplyOutcome('applied', 'receipt', None)
+            for outcome, expected in (
+                    (api_writer.JobOutcome(True, result, fault='rollback_failed'), None),
+                    (api_writer.JobOutcome(False, None, True, 'rollback_failed'),
+                     api_xproject.AnswerIndeterminate)):
+                with patch.object(self.port, 'submit_transfer', return_value=outcome), redirect_stderr(
+                        io.StringIO()):
                     if expected is None:
                         self.answer()
                     else:
