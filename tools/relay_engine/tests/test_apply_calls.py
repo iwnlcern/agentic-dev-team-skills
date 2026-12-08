@@ -691,7 +691,7 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
         from relay_engine.operator_queue.records import OpenCondition
 
         stale = OpenCondition('merge_go_ahead', None,
-                              dict(claim_id='older-claim', head=self.head), 'old-item')
+                              dict(claim_id='older-claim', head=self.head), 'old-item', {}, 'pending')
         queue = mock.Mock()
         queue.open_condition_items.return_value = [stale]
         queue.run.return_value = {}
