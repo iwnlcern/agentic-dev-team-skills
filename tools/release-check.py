@@ -1513,7 +1513,7 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         if all(getattr(args, key, None) for key in ("harness_workspace", "harness_manifest",
                                                     "harness_mismatch_witness")):
             present.add(rows.HARNESS_HANDOFF)
-        results = rows.run_rows(selected, present)
+        results = rows.run_rows(selected, present, include_linux=args.command == "all")
         status = rows.exit_status(results, full_failed=full_failed)
         report = {"command": args.command, "commit": _commit(repo), "exit": status,
                   "rows": [dataclasses.asdict(result) for result in results]}
@@ -1533,6 +1533,17 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         return 2
 
 
+R10_ARCHIVE = Path("docs/sprints/archive/2026-10-13-v2.9.7-prod-fixes/.relays/v297")
+
+
+def _pinned_r10_archive(repo, path):
+    if path is None:
+        raise SetupError("supply --archive-root for real-root input")
+    if path != common_git_dir(repo).parent / R10_ARCHIVE:
+        raise SetupError("--archive-root must name the pinned 2.9.7 archive")
+    return path
+
+
 def _run_operator_acts(args, repo, environ):
     from release_stage_r import operator_acts, rows
 
@@ -1543,13 +1554,26 @@ def _run_operator_acts(args, repo, environ):
         print("release-check operator-acts: operator terminal required", file=sys.stderr)
         return 2
     try:
+        copy, manifest, pin = args.real_root_copy, args.real_root_manifest, args.real_root_pin
+        if (copy is None) != (manifest is None):
+            raise SetupError("supply both --real-root-copy and --real-root-manifest")
+        if copy is None and (pin is not None or args.first_real_root):
+            raise SetupError("real-root answer pin options require a copy and manifest")
+        if copy is not None and pin is None and not args.first_real_root:
+            raise SetupError("supply --real-root-pin, or --first-real-root on the first run")
+        if copy is None and args.archive_root is not None:
+            raise SetupError("--archive-root requires a real-root copy and manifest")
+        archive = None if copy is None else _pinned_r10_archive(repo, args.archive_root)
         if not _under_home(args.out, environ):
             raise SetupError("operator-acts --out must be a new directory under $HOME")
-        out = Path(args.out)
+        out = Path(args.out).resolve()
         out.mkdir(parents=True, mode=0o700)
-        results = operator_acts.run_rows(operator_acts.Session(repo))
+        head = _commit(repo)
+        session = operator_acts.Session(repo, scratch=out)
+        results = operator_acts.run_rows(session, out, head, archive_root=archive,
+                                        copy=copy, manifest=manifest, pin=pin)
         status = rows.exit_status(results)
-        report = {"command": "operator-acts", "commit": _commit(repo), "exit": status,
+        report = {"command": "operator-acts", "commit": head, "exit": status,
                   "rows": [dataclasses.asdict(result) for result in results]}
         report_path = out / "operator-acts.json"
         _write_json(report_path, report)
@@ -1558,6 +1582,24 @@ def _run_operator_acts(args, repo, environ):
     except (OSError, SetupError, ValueError) as error:
         print(f"release-check operator-acts: {error}", file=sys.stderr)
         return 2
+
+
+def _stage_real_root(args, repo, environ):
+    from release_stage_r import migration
+
+    try:
+        archive = _pinned_r10_archive(repo, args.archive_root)
+        if not _under_home(args.out, environ):
+            raise SetupError("stage-real-root --out must be a private evidence directory under $HOME")
+        copy, manifest = migration.stage_real_root(Path(args.out).absolute(), archive_root=archive)
+    except migration.SpaceFloor as error:
+        print(f"release-check stage-real-root: {error}", file=sys.stderr)
+        return 1
+    except (OSError, SetupError, ValueError) as error:
+        print(f"release-check stage-real-root: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"copy": str(copy), "manifest": str(manifest)}, sort_keys=True))
+    return 0
 
 
 def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=()):
@@ -1589,8 +1631,17 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             subcommand.add_argument("--harness-mismatch-witness", help="named version or schema mismatch witness")
         if name == "all":
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
+    stage_root = commands.add_parser("stage-real-root", help="stage the R10 archive input on the main Mac")
+    stage_root.add_argument("--out", required=True, help="existing private 0700 evidence directory under $HOME")
+    stage_root.add_argument("--archive-root", required=True, type=Path, help="path of the pinned 2.9.7 archive")
     operator_acts = commands.add_parser("operator-acts", help="run checked acts on macOS with the operator")
     operator_acts.add_argument("--out", required=True, help="new results directory under $HOME")
+    operator_acts.add_argument("--archive-root", type=Path, help="path of the pinned 2.9.7 archive")
+    operator_acts.add_argument("--real-root-copy", type=Path, help="private copy of the pinned 2.9.7 archive")
+    operator_acts.add_argument("--real-root-manifest", type=Path, help="file manifest of the copied archive")
+    pin = operator_acts.add_mutually_exclusive_group()
+    pin.add_argument("--real-root-pin", type=Path, help="answer pin from the first real-root run")
+    pin.add_argument("--first-real-root", action="store_true", help="record the first real-root answer pin")
     batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
     batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report"))
     batch.add_argument("--file", required=True, type=Path, help="pinned batch JSON file")
@@ -1627,6 +1678,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             return 0
         if args.command == "image":
             return _run_image_command(args, environ)
+        if args.command == "stage-real-root":
+            return _stage_real_root(args, repo, environ)
         if args.command == "operator-acts":
             return _run_operator_acts(args, repo, environ)
         if args.command == "stage-r" or args.command in STAGE_R_SELECTIONS:

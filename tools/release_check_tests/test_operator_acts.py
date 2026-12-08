@@ -1,7 +1,9 @@
 """The macOS operator runner never uses live authentication in these tests."""
 
+import json
 import os
 import pty
+import select
 import signal
 import subprocess
 import textwrap
@@ -61,9 +63,73 @@ class OperatorActsTests(TestCase):
         self.assertIn('store migrate continue', step.observed)
         self.assertIn('timed out', step.observed)
 
-    def test_operator_acts_is_separate_and_writes_one_result(self):
+    def test_unmark_requires_the_exact_refusal_for_this_job(self):
+        job = '019a7850-0000-7000-8000-000000000001'
+        expected = f'No completed restore offers to put back the 2.9.7 folders for job {job}.'.encode()
+        for stdout in (b'Store busy.', expected.replace(b'0001.', b'0002.'), expected):
+            with self.subTest(stdout=stdout):
+                run = mock.Mock(return_value=subprocess.CompletedProcess((), 1, stdout=stdout))
+                step = self.session(run).act('store', 'unmark', job, '--store-root', '/fixture')
+                self.assertEqual(run.call_args.kwargs['observe_line'], expected)
+                if stdout == expected:
+                    self.assertEqual(step.observed, {'diagnostic': 'store-unmark-no-offer', 'job': job})
+                else:
+                    self.assertIsInstance(step.observed, str)
+
+    def test_unmark_observer_displays_the_line_before_stub_exits(self):
         from release_stage_r import operator_acts
+
+        job = '019a7850-0000-7000-8000-000000000001'
+        line = f'No completed restore offers to put back the 2.9.7 folders for job {job}.'
+        tools = self.home / 'tools'
+        tools.mkdir()
+        released, result = self.home / 'release-stub', self.home / 'result'
+        (tools / 'adt').write_text(textwrap.dedent(f"""
+            import os, sys, time
+            from pathlib import Path
+            assert os.tcgetpgrp(0) == os.getpgrp()
+            print({line!r}, flush=True)
+            while not Path({str(released)!r}).exists():
+                time.sleep(0.02)
+            sys.exit(1)
+        """))
+        pid, tty = pty.fork()
+        if pid == 0:
+            try:
+                with mock.patch.object(operator_acts, 'ACT_TIMEOUT', 4):
+                    step = operator_acts.Session(self.home).act('store', 'unmark', job)
+                result.write_text(json.dumps({'exit': step.exit, 'observed': step.observed}))
+            finally:
+                os._exit(0)
+        try:
+            observed = bytearray()
+            deadline = time.monotonic() + 2
+            while line.encode() not in observed:
+                left = max(0, deadline - time.monotonic())
+                self.assertTrue(select.select([tty], [], [], left)[0], 'stub stdout was hidden')
+                self.assertTrue(chunk := os.read(tty, 4096))
+                observed.extend(chunk)
+            self.assertFalse(result.exists(), 'the stub had already exited')
+        finally:
+            released.touch()
+            deadline = time.monotonic() + 5
+            while os.waitpid(pid, os.WNOHANG)[0] != pid:
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGTERM)
+                    os.waitpid(pid, 0)
+                    break
+                time.sleep(0.02)
+            os.close(tty)
+        self.assertEqual(json.loads(result.read_text()), {'exit': 1, 'observed': {
+            'diagnostic': 'store-unmark-no-offer', 'job': job,
+        }})
+
+    def test_operator_acts_is_separate_and_writes_one_result(self):
+        from release_stage_r import operator_acts, rows
+        from release_stage_r.migration import REAL_ROOT_INPUT
+        held = [rows.RowResult('R10', 'held', (), (REAL_ROOT_INPUT,))]
         with mock.patch.object(operator_acts, 'has_terminal', return_value=True), \
+             mock.patch.object(operator_acts, 'run_rows', return_value=held), \
              mock.patch.object(self.runner.sys, 'platform', 'darwin'), \
              mock.patch.object(self.runner, '_run_host') as full:
             code, out, _ = self.call('operator-acts')

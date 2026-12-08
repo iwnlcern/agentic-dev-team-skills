@@ -32,6 +32,14 @@ DELEGATION_ISSUER = "Delegation comes from a PLAN with `NEEDS: act` filed by the
 STANDALONE_ISSUER = "In a standalone run, the operator files the IMPL relay directly."
 OLD_OPERATOR_DELEGATION = "an operator PLAN in a standalone run"
 
+DIRECT_ISSUERS = (
+    "The operator or the Orchestrator Planner files a direct IMPL relay.",
+    "The engine also accepts one from the commissioning Master Planner, "
+    "but the master-tier rule forbids that seat to file one.",
+    COMMISSIONED_FILING,
+)
+OLD_MASTER_PERMISSION = re.compile(r"commissioning Master Planner[^.\n]*\bcan file\b")
+
 
 class TestGrantText(KitTreeCase):
     def copies(self, role):
@@ -100,6 +108,15 @@ class TestGrantText(KitTreeCase):
                     self.check_pair_rule(text)
                     if role == "pair-planner":
                         self.check_delegation_rule(text)
+                if role == "pair-planner":
+                    lines = [line.strip() for line in text.splitlines()]
+                    for sentence in DIRECT_ISSUERS:
+                        with self.subTest(where=where, pin=sentence):
+                            self.assertEqual(lines.count(sentence), 1)
+                    with self.subTest(where=where, pin="forbidden Master Planner permission"):
+                        self.assertNotRegex(text, OLD_MASTER_PERMISSION)
+                    with self.subTest(where=where, pin="adjacent direct-issuer sentences"):
+                        self.assertIn("\n".join(DIRECT_ISSUERS), "\n".join(lines))
 
     def test_master_domain_hold_no_implement_slip(self):
         for where, text in self.boundary_copies():

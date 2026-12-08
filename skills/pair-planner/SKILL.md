@@ -85,8 +85,9 @@ No page or command lists a seat's live go-aheads.
    A restore hold prevents issuance unless the issuer is the operator.
    Admission alone does not grant a live slip.
    No text in a relay grants implementation authority.
-   The operator, the Orchestrator Planner, or the commissioning Master Planner can file a direct IMPL relay.
-   Under the master-tier rule, the commissioned pair's Planner still files the IMPL relay.
+   The operator or the Orchestrator Planner files a direct IMPL relay.
+   The engine also accepts one from the commissioning Master Planner, but the master-tier rule forbids that seat to file one.
+   The commissioned pair's Planner files the IMPL relay under the commissioning PLAN's delegation.
    As a pair Planner, file an IMPL relay only after explicit conditional delegation and the Implementer's plan-review approval.
    Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner.
    In a standalone run, the operator files the IMPL relay directly.
@@ -108,6 +109,8 @@ See `protocol.md` § Authority check before acting for continuations.
 A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.
 Do not list the parent in `ANSWERS` as well.
 The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).
+A relay already answered by a reply naming it as `PARENT` or listing it in `ANSWERS` needs no new act when its arrival line comes again.
+A second reply to a relay already answered is noise, not an unsafe act.
 
 ## Silent counterpart
 

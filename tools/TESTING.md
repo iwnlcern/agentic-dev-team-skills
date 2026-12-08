@@ -40,18 +40,28 @@ Run the release runner's own tests (they need Docker):
 
 ## Ordinary batch driver
 
-For an admitted batch, invoke `python3 -B tools/release-check.py batch STAGE --file MANIFEST.json --out OUT` from its dedicated linked worktree.
+On debianHome, run the changed test modules, every test module that imports a changed module, and every trap-list target for a changed path, leaving out the modules the release check excludes.
+Always run every whole-tree scanner, including the census, registry and inventory tests and both generator checks, regardless of what the importer selection picks.
+If changed paths cannot be mapped with certainty, run the whole kept roster once on debianHome and record why in the batch note.
+On the main Mac, run only the named macOS witnesses, such as the Adapter shell suite and launch or host-environment checks that Linux cannot cover.
+Both full legs run only at the first combined integration of the remaining stages and at the alpha release candidate.
+Those milestones use `release-check.py full` with its existing verdict rules.
+
+Attribute a red to the code site its failure names, not the failing test's file.
+When the site is in one member's code, remove that member and have the Tests Planner reissue the note and rerun the rest from the top under the rerun grant.
+A red that names no member's code, or a listed test failing at its recorded signature, goes to Quarantine and does not stop the batch once classified.
+When the site cannot be named, stop and report to the Tests Planner and root.
+Nothing is rerun past a red.
+
+For a stage specified by an admitted batch, invoke `python3 -B tools/release-check.py batch STAGE --file MANIFEST.json --out OUT` from its dedicated linked worktree.
 Use the same manifest and evidence path for every stage, and keep `OUT` under the operator's home and outside the worktree.
-Run `assembly`, `admission`, `mac`, `entry` and `full` in that order.
+The staged driver orders `assembly`, `admission`, `mac`, `entry` and `full`, but the ordinary cadence does not call for a Docker entry pass or the full legs.
 Admission finds Claude Code using the caller's `CLAUDE_BIN` or `PATH` and records the resolved executable for subsequent stages.
-The macOS discovery and single-module entry runs require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
-At Docker entry, run every changed test module, every test module that imports a changed module, and every trap-list target for a changed path, leaving out the modules the release check excludes.
-If changed paths cannot be mapped with certainty, run the whole Linux engine roster once at entry and record why in the batch note.
-Keep the macOS witnesses named in the batch note and the full macOS and Linux legs at every batch tip.
+For macOS discovery witnesses and for single-module entry runs when the stage is invoked, require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
 Reuse a debianHome result in place of repeating the whole engine roster on debianHome before the Mac claim only when its tree is exactly the batch tip's tree and its environment, image, selector and outcome all match.
 If an interrupt or low disk space stops `full`, the driver gives the full runner time to stop its own steps and labelled container before escalating.
 The separate `native` stage needs the sealed assembly and a grant for the configured host.
-Run `report` after all six stage receipts pass.
+Run staged `report` only when all six stage receipts exist and pass, not for ordinary batches that omit stages.
 The operator claims and releases test hosts through the existing relay process, outside this command.
 A failed stage is sealed as stopped and is never overwritten or accepted as input.
 
@@ -79,6 +89,23 @@ Full list entries are the existing full check's step IDs, such as `relay_engine.
 The full stage invokes the existing ordinary full check without changing its step table, exclusions, or verdict rules.
 A batch report is ordinary integration evidence, not a release verdict.
 
+## Quarantine
+
+Each batch note and builder reads this list at the tip.
+Each entry records the unittest ID, the failure's signature line, the date added, and the relay or plan that owns the fix.
+The list holds at most five entries.
+A sixth finding that would enter Quarantine stops the batch for the Tests Planner and root to resolve.
+Remove an entry in the commit that lands its fix and run the whole test module in that commit's verification.
+A quarantined test still runs and its result is reported alongside the batch's other results.
+Quarantine only changes whether the recorded failure blocks the batch.
+Match the seed's regular expression against the first assertion line.
+A test that runs on one host by design and skips elsewhere by its own guard is not a quarantine entry.
+Run it on its designated host at the milestone full runs, and name it as a batch witness on that host when a member's changed paths reach it.
+
+| Unittest ID | Failure signature | Date added | Owner item |
+| --- | --- | --- | --- |
+| `relay_engine.tests.test_parity.TestParity.test_native_blocked_script_leg_matches_frozen_golden` | `^AssertionError: \{'single': \{'tools/relay-engine-fixtures/.* != \{'file_root': \{'tools/relay-lint-fixtures/` | 2026-12-07 | Platform stage 4 step 5, named in `v3-platform/SITREP-pair-planner-20261207-045512.md` |
+
 ## The release check
 
 The check never builds or pulls the release image.
@@ -92,7 +119,7 @@ Verify the tag's absence on the live image store before using the flag.
 The command refuses a resolving tag and keeps the verification statement and lookup in `before.json` before it starts the write, then records the outcome in `after.json`.
 If an idle Docker client hides an existing image and the caller confirms absence, the build can replace the image behind that tag.
 
-The full run happens once, at the release head, through the release check:
+Use the release check at the first combined integration of the remaining stages and at the alpha release candidate:
 
     python3 tools/release-check.py full --out <a directory under $HOME>
 
