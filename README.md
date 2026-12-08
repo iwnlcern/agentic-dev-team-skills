@@ -196,6 +196,31 @@ implementation into governance seats.
 4. Until Authority's guard is built, an agent already working as another seat is not stopped from running `adt seat claim`.
 5. Any program running as your account can read a seat's key file, an agent included.
 
+## Stores and restores
+
+Never put a store file or a project's approval folder back by hand, whether the engine is running or stopped; to go back to an earlier copy, stop the engine and restore through the restore steps, which report what the restore removed.
+
+- To record a project and its 2.9.7 roots for migration, run `adt store migrate start PROJECT ROOT [ROOT ...]`.
+  Supply the project name and each 2.9.7 root.
+- To continue an existing migration, run `adt store migrate continue JOB`.
+- To put a project back after cutover and before its first v3 write, run `adt store migrate undo JOB`.
+- To put back a stopped project migration before cutover, run `adt store migrate cancel JOB`.
+
+Use the migration job ID for `JOB`.
+These commands accept `--store-root PATH` to select the store.
+
+The migration commands can print these refusals, with the job, project or phase filled in where shown.
+
+- The project name {project} is already reserved.
+- Migration {job} already holds this project.
+- The reservation for project {project} changed before migration could start.
+- Migration {job} has already started moving the project and cannot be rebuilt.
+- The saved legacy folder for migration {job} could not be verified.
+- The Store changed for migration {job}.
+- Undo requires a completed cutover, not {phase}.
+
+Restoring a whole store from a backup comes with the full release, and `adt store unmark JOB` refuses in the alpha with “Putting back legacy folders needs operator confirmation.”
+
 ## Requirements
 
 - **Superpowers is not needed.** Each role skill states the practices it relies on, and the Planner skills read a trimmed brainstorming reference vendored with the kit.

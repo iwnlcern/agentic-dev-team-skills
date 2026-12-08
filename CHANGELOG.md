@@ -35,6 +35,10 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - Three shipped statements were wrong: moving an engine-managed sprint root does break its engine record; a relay filename's role comes from the `ROLE` header; Codex re-approval of kit hooks recurs after every kit update.
 - A relative link in the derived pair-planner skill no longer dies one directory deeper.
 
+### Known limitations
+
+- The README documents the alpha migration commands and their refusals, and defers whole-store restore.
+
 ## [3.0.0-alpha.1]
 
 The kit and its API discovery reply report `3.0.0-alpha.1`.
