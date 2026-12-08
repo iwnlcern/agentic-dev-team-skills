@@ -2,9 +2,11 @@
 from contextlib import ExitStack, closing, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime
+import errno
 import io
 import json
 import os
+from shlex import quote
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -423,6 +425,7 @@ class LifecycleActTests(unittest.TestCase):
                 130, "Cancelled, but the request may already have been sent.\n"
                      "adt engine status shows the project's state.\n", ''))
         record.assert_called_once()
+        self.assertIsNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
         self.assertEqual(self.stops(), [])
 
     def test_ctrl_c_during_manager_launch_reports_possible_send(self):
@@ -440,17 +443,51 @@ class LifecycleActTests(unittest.TestCase):
         self.assertEqual(out, f'The engine store at {os.path.realpath(self.root)} could not be read '
                               '(DatabaseError). Run this command again.\n')
 
-    def test_offline_unsafe_runtime_folder_has_defined_refusal(self):
-        runtime = Path(os.environ['HOME']) / '.adt'
-        runtime.mkdir(mode=0o755)
+    def test_offline_unsafe_runtime_folder_names_first_path_and_remedy(self):
+        home = self.root.parent / "other home's"
+        home.mkdir(mode=0o700)
+        runtime = home / '.adt'
+        (runtime / 'run').mkdir(parents=True, mode=0o755)
         runtime.chmod(0o755)
-        with patch.dict(os.environ, {'XDG_RUNTIME_DIR': ''}), self.confirm() as confirm:
+        path = quote(str(runtime))
+        expected = (f'The runtime folder {path} is not private to you. Make it private with: chmod 700 {path}\n'
+                    'Then run this command again.\n')
+        with patch.dict(os.environ, {'HOME': str(home), 'XDG_RUNTIME_DIR': ''}), self.confirm() as confirm:
             for act in ('stop', 'start'):
                 with self.subTest(act=act):
-                    result = self.run_act(act)
-                    self.assertEqual(result, (1, 'The runtime folder is not private to you.\n', ''))
+                    self.assertEqual(self.run_act(act), (1, expected, ''))
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [])
+
+    def _check_other_ready_path_fault(self):
+        for fault, cause in (
+            (ValueError('invalid_runtime_home'), 'invalid_runtime_home'),
+            (PermissionError(errno.EACCES, 'Permission denied'), 'EACCES'),
+        ):
+            expected = f'The runtime folder for this store cannot be used ({cause}). Run this command again.\n'
+            with patch.object(lifecycle_paths, 'ready_file_path', side_effect=fault), self.confirm() as confirm:
+                for act in ('stop', 'start'):
+                    result = self.run_act(act)
+                    self.assertNotIn('not private', result[1])
+                    self.assertEqual(result, (1, expected, ''))
+            confirm.assert_not_called()
+        self.assertEqual(self.stops(), [])
+
+    def test_offline_other_ready_path_fault_names_cause(self):
+        self._check_other_ready_path_fault()
+
+    def test_other_ready_path_fault_rejects_not_private_control(self):
+        store_target = lifecycle_paths.store_target
+
+        def mislabel(*args, **kwargs):
+            try:
+                return store_target(*args, **kwargs)
+            except lifecycle_paths.RuntimeFolderUnavailable as error:
+                raise lifecycle_paths.RuntimeFolderUnavailable('The runtime folder is not private to you.') from error
+
+        with (patch.object(lifecycle_paths, 'store_target', mislabel),
+              self.assertRaisesRegex(AssertionError, 'not private.*found')):
+            self._check_other_ready_path_fault()
 
     def test_offline_confirmation_shows_one_act_line(self):
         prove = Mock(return_value=b'synthetic-signature')
@@ -824,11 +861,15 @@ class LifecycleLiveActTests(unittest.TestCase):
         runtime.mkdir(mode=0o755, exist_ok=True)
         with patch.dict(os.environ, {'XDG_RUNTIME_DIR': ''}):
             runtime.chmod(0o755)
-            clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 61]), sleep=Mock())
+            path = quote(str(runtime))
+            expected = (f'The runtime folder {path} is not private to you. Make it private with: chmod 700 {path}\n'
+                        'Then run this command again.\n')
             confirm = Mock(side_effect=AssertionError('asked for proof'))
-            with patch.object(lifecycle_cli, 'time', clock):
-                self.assertEqual(self.run_live_act('stop', confirm, None), (
-                    1, 'The runtime folder is not private to you.\n', ''))
+            for act in ('stop', 'start'):
+                with self.subTest(act=act):
+                    clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 61]), sleep=Mock())
+                    with patch.object(lifecycle_cli, 'time', clock):
+                        self.assertEqual(self.run_live_act(act, confirm, None), (1, expected, ''))
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [])
 

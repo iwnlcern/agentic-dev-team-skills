@@ -356,7 +356,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         _act_lines(error.line)
         return 1, None
     except lifecycle_paths.RuntimeFolderUnavailable as error:
-        _act_lines(str(error))
+        _act_lines(*error.lines)
         return 1, None
     except (ValueError, OSError, errors.EngineError) as error:
         _act_lines(lifecycle_paths.identity_line(root, error))
@@ -411,7 +411,7 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
             return None
         client = api_client.ApiClient.open(ready, deadline=deadline)
     except lifecycle_paths.RuntimeFolderUnavailable as error:
-        _act_lines(str(error))
+        _act_lines(*error.lines)
         return 1
     except (api_client.LocalRefusal, api_client.EndpointUnavailable, lifecycle_paths.StoreUnreadable, errors.EngineError,
             OSError, sqlite3.Error, store_layout.LayoutFault, ValueError):

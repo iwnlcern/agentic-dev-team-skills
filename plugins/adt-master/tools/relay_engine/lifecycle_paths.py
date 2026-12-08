@@ -2,11 +2,13 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import socket
 import sqlite3
 import stat
@@ -156,6 +158,12 @@ def _base_path(anchor, components):
     return anchor.joinpath(*components)
 
 
+class _UnsafeRuntimeFolder(ValueError):
+    def __init__(self, path: Path):
+        super().__init__('runtime_dir_unsafe')
+        self.path = path
+
+
 def _inspect_directories(anchor, components):
     """Check existing runtime components; missing components are not created."""
     for component in components:
@@ -165,7 +173,7 @@ def _inspect_directories(anchor, components):
         except FileNotFoundError:
             return
         if not _private_directory(status):
-            raise ValueError('runtime_dir_unsafe')
+            raise _UnsafeRuntimeFolder(anchor)
 
 
 def store_key(store_id: str) -> str:
@@ -209,6 +217,10 @@ class StoreUnreadable(Exception):
 class RuntimeFolderUnavailable(ValueError):
     """The ready path cannot use this runtime folder."""
 
+    def __init__(self, *lines: str):
+        super().__init__('\n'.join(lines))
+        self.lines = lines
+
 
 def identity_line(root, fault):
     reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
@@ -248,10 +260,22 @@ def store_target(store_root, *, read_store_id=None) -> StoreTarget:
         raise StoreUnreadable(identity_line(root, error)) from error
     try:
         path = ready_file_path(identity, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
-    except (OSError, ValueError) as error:
-        if isinstance(error, ValueError) and str(error) in ('invalid_store_id', 'unsupported_platform'):
-            raise
-        raise RuntimeFolderUnavailable('The runtime folder is not private to you.') from error
+    except _UnsafeRuntimeFolder as error:
+        folder = quote(str(error.path))
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder {folder} is not private to you. Make it private with: chmod 700 {folder}',
+            'Then run this command again.',
+        ) from error
+    except OSError as error:
+        cause = errno.errorcode.get(error.errno, type(error).__name__)
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder for this store cannot be used ({cause}). Run this command again.',
+        ) from error
+    except ValueError as error:
+        cause = str(error) if type(error) is ValueError and str(error) else type(error).__name__
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder for this store cannot be used ({cause}). Run this command again.',
+        ) from error
     return StoreTarget(root, identity, path)
 
 
