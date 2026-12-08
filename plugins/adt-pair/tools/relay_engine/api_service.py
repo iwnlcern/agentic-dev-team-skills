@@ -6,6 +6,7 @@ import errno
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import select
@@ -21,7 +22,9 @@ import uuid
 
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
 from relay_engine import api_wire, api_writer, catalogue, delivery_state, errors, lifecycle_paths, owner_start
+from relay_engine import approval_seal, approvals, seal_renderer, seal_wiring
 from relay_engine import store_layout, store_steps, strings, supervision, version
+from relay_engine.seal_files import ExclusionKilled, ExclusionStopped
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
@@ -37,6 +40,15 @@ QUEUE_INTERVAL = 1.0
 _ALPHA_SUPERVISION_ROWS = ('engine_liveness',)
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
+
+
+class _ServiceSealRenderer(seal_renderer.SealRenderer):
+    # The Store catalogue does not contain approval records.
+    def catalogue_opened(self):
+        pass
+
+    def catalogue_closing(self, *, deadline=None):
+        return True
 
 
 @dataclass(frozen=True)
@@ -413,7 +425,8 @@ class ServiceStartRefused(Exception):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
                           'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
                           'store_held', 'start_fault', 'catalogue_unopenable',
-                          'console_page_unavailable'}:
+                          'console_page_unavailable', 'seal_install_incomplete',
+                          'seal_root_required', 'seal_root_not_allowed'}:
             raise ValueError('unknown service start refusal')
         if entry is not None and (reason != 'console_page_unavailable' or entry not in (
                 'relay_engine/console_page/index.html',
@@ -569,6 +582,7 @@ class ApiService:
                  admission=None, idle_fd=None, retirement_fd=None, notifier_setup=None,
                  notifier_mode=None, startup_socket=None,
                  writer_hooks: WriterHooks | None = None,
+                 seal_root: Path | None = None, isolated_seal: bool = False,
                  project_join: Callable[[JoinPort, str], None] | None = None,
                  stop_report: Callable[[str | None, float, tuple[int, int] | None, str, float, str], None] | None = None):
         self._requested_store_root = Path(store_root)
@@ -581,7 +595,15 @@ class ApiService:
         self._admission = admission
         self._admission_unresolved = False
         self._start_identity_proved = False
+        if seal_root is not None and writer_hooks is not None:
+            raise ValueError('seal renderer owns writer hooks')
         self._writer_hooks = writer_hooks
+        self._seal_root = seal_root
+        self._isolated_seal = isolated_seal
+        self._seal_install = None
+        self._seal_renderer = None
+        self._seal_custody = None
+        self._seal_tick_stop = threading.Event()
         self._project_join = project_join
         self._join_tickets = {}
         self._early_admission_members = None
@@ -722,7 +744,9 @@ class ApiService:
 
     def _fence_writer(self, attempt):
         writer = self.writer
-        return writer is None or writer.fence_for_stop(attempt)
+        fenced = writer is None or writer.fence_for_stop(attempt)
+        custody = self._seal_custody
+        return (custody is None or custody.close(attempt.work)) and fenced
 
     def _admits(self):
         return (not self._checkpointing and not self.is_stopping()
@@ -853,6 +877,50 @@ class ApiService:
         finally:
             os.unlink(temp, dir_fd=parent)
 
+    def _start_seal(self):
+        if self._seal_root is None or self._seal_install is not None:
+            return
+        log = logging.getLogger(__name__)
+
+        def report(entry):
+            log.warning('approval seal project=%s chain=%s cause=%s errno=%s',
+                        entry.project_id, entry.chain_id, entry.cause, entry.errno_name)
+
+        custody = self._seal_custody = seal_wiring.TmutilCustody(stopping=self.is_stopping)
+        try:
+            with ExitStack() as scope:
+                installed = scope.enter_context(approval_seal.install_for_root(
+                    self._seal_root, clock_ms=self.clock, report=report))
+                self._seal_tick_stop.clear()
+                renderer = _ServiceSealRenderer(
+                    installed, store_root=self.store_root,
+                    open_reader=store_layout.open_ledger_readonly,
+                    events_after=approvals.events_after, clock_ms=self.clock,
+                    tick=lambda seconds: not self._seal_tick_stop.wait(seconds),
+                    wait=threading.Event.wait, bound_s=2)
+                installed.attach_renderer(renderer)
+                run = custody.run_isolated if self._isolated_seal else custody.run
+                exclusion = seal_wiring.apply_exclusion(self._seal_root, run)
+                if exclusion != 'excluded':
+                    log.warning('approval seal backup exclusion status=%s', exclusion)
+                renderer.start()
+                self._writer_hooks = self._seal_renderer = renderer
+                self._seal_install = scope.pop_all()
+        except (ExclusionStopped, ExclusionKilled):
+            if not self.is_stopping():
+                raise
+        except Exception as error:
+            raise ServiceStartRefused('seal_install_incomplete') from error
+
+    def _stop_seal(self, deadline):
+        if self._seal_install is None:
+            return
+        self._seal_tick_stop.set()
+        if not self._seal_renderer.stop(deadline):
+            raise OSError('approval seal retirement incomplete')
+        self._seal_install.close()
+        self._seal_install = self._seal_renderer = self._writer_hooks = None
+
     def start(self) -> str | None:
         if self._listener is not None:
             return self.ready_path
@@ -872,6 +940,9 @@ class ApiService:
             return None
         startup_channel = None
         try:
+            self._start_seal()
+            if self.is_stopping():
+                return None
             self._prepare_admission()
             if self.is_stopping():
                 if self._foreground is None:
@@ -1479,6 +1550,10 @@ class ApiService:
         return report
 
     def _retire_before_writer(self, attempt, deadline):
+        if self._seal_custody is not None:
+            if not self._seal_custody.close(deadline):
+                raise OSError('approval seal exclusion retirement incomplete')
+            self._seal_custody = None
         acquired = (self._notify_lock.acquire() if deadline is None else
                     self._notify_lock.acquire(timeout=max(0, deadline - time.monotonic())))
         if not acquired:
@@ -1579,6 +1654,7 @@ class ApiService:
         elif self.writer is not None:
             if not self.writer.settle_private_io(None):
                 raise OSError('store retirement incomplete')
+        self._stop_seal(deadline)
         if deadline is not None and time.monotonic() >= deadline:
             raise OSError('retirement deadline reached')
         self.writer = None

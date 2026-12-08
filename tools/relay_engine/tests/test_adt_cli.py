@@ -1283,3 +1283,58 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                     status, out, err = self.run_command(['engine', 'serve', '--store-root', str(root)])
                 self.assertEqual((status, out), (1, ''))
                 self.assertEqual(err, expected)
+
+
+class EngineServeSealRootTests(unittest.TestCase):
+    def test_refuses_wrong_root_before_constructing_service(self):
+        from relay_engine import adt_cli, store_layout
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            production = base / 'production'
+            isolated = base / 'isolated'
+            production.mkdir()
+            isolated.mkdir()
+            for root, extra, reason in (
+                (production, ['--seal-root', str(base / 'seal')], 'seal_root_not_allowed'),
+                (isolated, [], 'seal_root_required'),
+                (isolated, ['--seal-root', 'relative'], 'seal_root_required'),
+                (isolated, ['--seal-root', str(isolated / 'seal')], 'seal_root_required'),
+            ):
+                with self.subTest(root=root, extra=extra):
+                    err = io.StringIO()
+                    with (patch.object(store_layout, 'production_root', return_value=production),
+                          patch.object(adt_cli.api_service, 'ApiService') as service,
+                          redirect_stderr(err)):
+                        result = adt_cli.main(['engine', 'serve', '--store-root', str(root), *extra])
+                    self.assertEqual(result, 1)
+                    self.assertIn(reason, err.getvalue())
+                    self.assertNotIn('reinstall', err.getvalue())
+                    service.assert_not_called()
+                    self.assertEqual(list(root.iterdir()), [])
+
+    def test_passes_selected_root_and_kind_to_service(self):
+        from relay_engine import adt_cli, approval_seal, store_layout
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            canonical_store = base / 'production'
+            canonical_seal = base / 'production-seal'
+            isolated_store = base / 'isolated'
+            isolated_seal = base / 'isolated-seal'
+            for root, explicit, selected in (
+                (canonical_store, None, canonical_seal),
+                (isolated_store, isolated_seal, isolated_seal),
+            ):
+                with self.subTest(root=root):
+                    argv = ['engine', 'serve', '--store-root', str(root)]
+                    if explicit is not None:
+                        argv.extend(['--seal-root', str(explicit)])
+                    with (patch.object(store_layout, 'production_root', return_value=canonical_store),
+                          patch.object(approval_seal, 'production_root', return_value=canonical_seal),
+                          patch.object(adt_cli.api_service, 'ApiService') as service):
+                        service.return_value.start.return_value = None
+                        self.assertEqual(adt_cli.main(argv), 0)
+                    self.assertEqual(service.call_args.kwargs['seal_root'], selected)
+                    self.assertIs(service.call_args.kwargs['isolated_seal'], explicit is not None)
+                    service.return_value.stop.assert_called_once()

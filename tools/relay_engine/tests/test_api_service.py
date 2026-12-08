@@ -5524,3 +5524,223 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
                     self.assertIsNone(service.runtime_dir)
                     self.assertIsNone(service.socket_path)
                     self.assertIsNone(service.ready_path)
+
+
+class EngineServeSealSetupTests(unittest.TestCase):
+    def test_install_and_attach_fail_before_store_admission(self):
+        from relay_engine import api_service, approval_seal, store_layout
+
+        for step in ('install', 'attach'):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve() / 'store'
+                root.mkdir()
+                catalogue_file = store_layout.catalogue_path(root)
+                catalogue_file.write_bytes(b'unchanged')
+                if step == 'install':
+                    target, attribute = approval_seal, 'install_for_root'
+                else:
+                    target, attribute = approval_seal.SealService, 'attach_renderer'
+                with patch.object(target, attribute, side_effect=RuntimeError('fixture refusal')):
+                    service = api_service.ApiService(str(root), clock=lambda: 0,
+                                                     seal_root=root.with_name('seal'),
+                                                     isolated_seal=True)
+                    self.addCleanup(service.stop)
+                    with self.assertRaises(api_service.ServiceStartRefused) as refusal:
+                        service.start()
+                self.assertEqual(refusal.exception.reason, 'seal_install_incomplete')
+                self.assertEqual(list(root.iterdir()), [catalogue_file])
+                self.assertEqual(catalogue_file.read_bytes(), b'unchanged')
+                with self.assertRaisesRegex(RuntimeError, '^seal_not_installed$'):
+                    approval_seal._installed()
+
+    def test_isolated_exclusion_and_renderer_follow_writer_lifetime(self):
+        from relay_engine import api_service, approval_seal, seal_wiring
+
+        with tempfile.TemporaryDirectory(prefix='as-seal-', dir='/tmp') as temporary:
+            base = Path(temporary).resolve()
+            root, seal_root = base / 'store', base / 'seal'
+            admission = admitted_store_fixture(root, P, project_name='seal fixture')
+            service = api_service.ApiService(str(root), clock=lambda: 1,
+                                             admission=admission.receipt,
+                                             seal_root=seal_root, isolated_seal=True)
+            try:
+                with (patch.object(seal_wiring, 'apply_exclusion',
+                                   wraps=seal_wiring.apply_exclusion) as apply,
+                      patch.object(seal_wiring, '_spawn_tmutil',
+                                   side_effect=AssertionError('isolated launch called tmutil')) as spawn):
+                    self.assertIsNotNone(service.start())
+                    wait_for_served(service, P)
+                    self.assertEqual(service.start(), service.ready_path)
+                    apply.assert_called_once()
+                    self.assertEqual(apply.call_args.args[0], seal_root)
+                    self.assertEqual(apply.call_args.args[1].__func__,
+                                     seal_wiring.TmutilCustody.run_isolated)
+                    spawn.assert_not_called()
+                renderer = approval_seal._installed().renderer
+                self.assertEqual(renderer.generations(P)[-1].state, 'serving')
+            finally:
+                service.stop()
+            self.assertEqual(renderer.generations(P)[-1].state, 'closed')
+            with self.assertRaisesRegex(RuntimeError, '^seal_not_installed$'):
+                approval_seal._installed()
+
+    def test_production_records_render_across_restart_and_refuse_old_ledger(self):
+        import sqlite3
+        from relay_engine import api_service, approval_seal, approvals, authority, merges, owner_start
+        from relay_engine import seal_wiring, slips
+        from relay_engine.tests import records_seal, records_support, test_merges
+        from relay_engine.tests.test_slips import SlipStore
+        from relay_engine.tests.test_submit import IMPL, ORCH, PLANNER, draft
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='as-seal-', dir='/tmp'))).resolve()
+        root, seal_root = base / 'store', base / 'seal'
+        self.enterContext(patch.object(store_layout, 'production_root', return_value=root))
+        self.enterContext(patch.object(approval_seal, 'production_root', return_value=seal_root))
+        selection = owner_start.StartSelection.checked(
+            str(root), str(uuid4()), P, project_name='production fixture', initialize=True)
+        frame = owner_start.production_birth(selection, lambda *_: None)
+        receipt = store_layout._decode_idle_receipt(frame)
+        ledger = store_layout.ledger_path(root, P)
+        # Use the Authority fixtures for seats, repositories and draft context.
+        # Copy only this project's rows, and mint a scratch first chain on its real ledger.
+        fixture = test_merges.TestMergeClaims('test_merge_claim_files_request')
+        self.addCleanup(fixture.doCleanups)
+        SlipStore.setUp(fixture)
+        with closing(store_layout.open_ledger(root, P)) as conn:
+            fixture_path = fixture.conn.execute('PRAGMA database_list').fetchone()[2]
+            conn.execute('ATTACH DATABASE ? AS fixture', (fixture_path,)).close()
+            tables = (
+                ('team_instances', 'project_id = ?'),
+                ('seats', 'team_instance_id IN (SELECT id FROM team_instances WHERE project_id = ?)'),
+                ('seat_occupants', 'seat_id IN (SELECT seat.id FROM seats seat JOIN team_instances team'
+                                   ' ON team.id = seat.team_instance_id WHERE team.project_id = ?)'),
+                ('repositories', 'project_id = ?'),
+            )
+            for table, condition in tables:
+                conn.execute(f'INSERT INTO main.{table} SELECT * FROM fixture.{table} WHERE {condition}',
+                             (P,)).close()
+            conn.commit()
+            conn.execute('BEGIN IMMEDIATE').close()
+            chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+            conn.commit()
+            old = ledger.with_name('old.sqlite3')
+            with closing(sqlite3.connect(old)) as snapshot:
+                conn.backup(snapshot)
+        records_seal.retire(fixture)
+        with approval_seal.install_for_root(seal_root, clock_ms=lambda: fixture.clock,
+                                            report=lambda _entry: None):
+            fd = os.open(ledger, os.O_RDONLY)
+            try:
+                approval_seal.set_current(P, chain, ledger_fd=fd, expected=None, bind='first')
+            finally:
+                os.close(fd)
+
+        def start(admission):
+            service = api_service.ApiService(str(root), clock=lambda: fixture.clock,
+                                             admission=admission, seal_root=seal_root)
+            self.addCleanup(service.stop)
+            # This fixture has no parent socket. Keep production Store kind checks real.
+            with (patch.object(service, '_check_startup', return_value=('production', None)),
+                  patch.object(seal_wiring, 'apply_exclusion', return_value='excluded') as exclusion):
+                self.assertIsNotNone(service.start())
+                exclusion.assert_called_once()
+                self.assertEqual(exclusion.call_args.args[1].__func__, seal_wiring.TmutilCustody.run)
+            return service
+
+        class RecordTurns:
+            files = frozenset({str(ledger)})
+
+            def run(_, conn):
+                previous = fixture.conn
+                fixture.conn = conn
+                try:
+                    note = fixture.submit(draft(kind='SITREP', to=ORCH.address, bundle='seal-proof'), PLANNER)
+                    _, _, grant = fixture.build(bundle='seal-proof', prefix=note.relay_id)
+                    fixture.bundle_id = fixture.relay(grant.relay_id)['bundle_id']
+                    fixture.merge_grant = grant.relay_id
+                    conn.execute('BEGIN IMMEDIATE').close()
+                    try:
+                        effect = slips.Effect('commit', fixture.repository, fixture.head_branch)
+                        self.assertEqual(authority.act_entry(conn, IMPL.seat_id, effect, fixture.clock).outcome,
+                                         'allow')
+                        approvals.commit(conn)
+                    finally:
+                        if conn.in_transaction:
+                            conn.rollback()
+                    claim = fixture.merge_claim(target='main')
+                    fixture.assert_operator_pending(fixture.request_merge(claim))
+                    applied = merges.operator_go_ahead(
+                        conn, claim, fixture.repository, fixture.pr, fixture.head, 'main',
+                        'operator', fixture.clock, surface='page', apply_key='serve-seal-proof')
+                    self.assertEqual(applied.status, 'applied')
+                    return approvals.events_after(conn, P, chain, -1)
+                finally:
+                    fixture.conn = previous
+
+        service = start(receipt)
+        wait_for_served(service, P)
+        events = service.writer.submit_callee(P, RecordTurns())
+        self.assertTrue({'claim-recorded', 'slip-issued', 'merge-go-ahead', 'branch-bound'}
+                        <= {event.kind for event in events})
+        service.stop()
+
+        restarted = start(service._retired_admission)
+        wait_for_served(restarted, P)
+        self.assertEqual(approval_seal.current_chain(P), chain)
+        self.assertEqual(restarted.writer.read(P, lambda conn: approvals.events_after(conn, P, chain, -1)),
+                         events)
+        self.assertEqual(approval_seal.rendered_through(P, chain), events[-1].number)
+        self.assertFalse(approval_seal._installed().folder.mark_exists(P, chain))
+        restarted.stop()
+
+        records_support.put_back_in_place(ledger, old)
+        reverted = start(restarted._retired_admission)
+        wait_for_served(reverted, P)
+
+        class RefusedTurn:
+            files = frozenset({str(ledger)})
+
+            def run(_, conn):
+                conn.execute('BEGIN IMMEDIATE').close()
+                try:
+                    with self.assertRaises(approvals.RecordsFault) as refusal:
+                        approvals.check_current(conn, P)
+                    self.assertEqual(refusal.exception.cause, 'authority.store-reverted')
+                finally:
+                    conn.rollback()
+
+        reverted.writer.submit_callee(P, RefusedTurn())
+
+    def test_record_commit_controls_require_installed_renderer(self):
+        import sqlite3
+        from relay_engine import approval_seal, approvals, schema
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        ledger = base / 'ledger.sqlite3'
+        with closing(sqlite3.connect(ledger, isolation_level=None)) as conn:
+            schema.init_v3(conn)
+            conn.execute("INSERT INTO projects(id,name,created_at) VALUES (?,'control',1)", (P,)).close()
+            conn.execute('BEGIN IMMEDIATE').close()
+            chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
+            conn.commit()
+            with approval_seal.install_for_root(base / 'seal', clock_ms=lambda: 1,
+                                                report=lambda _entry: None):
+                fd = os.open(ledger, os.O_RDONLY)
+                try:
+                    approval_seal.set_current(P, chain, ledger_fd=fd, expected=None, bind='first')
+                finally:
+                    os.close(fd)
+                conn.execute('BEGIN IMMEDIATE').close()
+                approvals.record(conn, P, 'slip-revoked', {'slip_id': 'control'})
+                approvals.note_settlement(conn, P, chain)
+                with self.assertRaisesRegex(RuntimeError, '^seal_renderer_not_attached$'):
+                    approvals.commit(conn)
+                conn.execute('BEGIN IMMEDIATE').close()
+                approvals.note_settlement(conn, P, chain)
+            try:
+                with self.assertRaises(approvals.CommitRefused) as missing:
+                    approvals.commit(conn)
+                self.assertEqual(str(missing.exception.__cause__), 'seal_not_installed')
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()

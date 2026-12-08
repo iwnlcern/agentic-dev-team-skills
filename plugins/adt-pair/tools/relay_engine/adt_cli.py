@@ -15,7 +15,7 @@ import tempfile
 import unicodedata
 import uuid
 
-from relay_engine import api_client, api_service, strings, store_layout, version
+from relay_engine import api_client, api_service, approval_seal, strings, store_layout, version
 
 
 @dataclass(frozen=True)
@@ -74,6 +74,7 @@ def _parser(groups):
     engine = commands.add_parser('engine').add_subparsers(dest='engine_command', required=True)
     serve = engine.add_parser('serve')
     serve.add_argument('--store-root', required=True)
+    serve.add_argument('--seal-root', metavar='PATH')
     serve.add_argument('--bridge-port', type=_bridge_port)
     serve.add_argument('--terminal-notifier', metavar='PATH')
     status = engine.add_parser('status')
@@ -287,7 +288,8 @@ def _serve_refusal(error, root):
         strings.emit('stderr', 'serve-install-mismatch', path=path, cause=str(error))
     elif error.reason == 'store_locked':
         strings.emit('stderr', 'serve-store-locked', path=path)
-    elif error.reason in ('start_fault', 'catalogue_unopenable', 'store_held'):
+    elif error.reason in ('start_fault', 'catalogue_unopenable', 'store_held',
+                          'seal_root_required', 'seal_root_not_allowed', 'seal_install_incomplete'):
         strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
         if error.reason == 'store_held':
             return 75
@@ -401,6 +403,10 @@ def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_proce
             return args.handler(args)
         if args.command == 'engine':
             try:
+                seal_root = approval_seal.resolve_seal_root(args.store_root, args.seal_root)
+            except ValueError as error:
+                return _serve_refusal(api_service.ServiceStartRefused(str(error)), args.store_root)
+            try:
                 idle_fd, retire_fd = _private_store_channels()
             except store_layout.LayoutFault as error:
                 return _serve_refusal(error, args.store_root)
@@ -413,6 +419,7 @@ def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_proce
             service = api_service.ApiService(args.store_root,
                                              clock=lambda: time.time_ns() // 1000000,
                                              bridge_port=args.bridge_port, stop_report=stop_report,
+                                             seal_root=seal_root, isolated_seal=args.seal_root is not None,
                                              idle_fd=idle_fd, retirement_fd=retire_fd,
                                              startup_socket=startup_socket,
                                              notifier_setup=setup,
