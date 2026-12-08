@@ -618,8 +618,7 @@ class TestQueueNotifier(unittest.TestCase):
         )
         expected = {}
         for kind, pins, phrase in cases:
-            result = self.authority_raise(kind, pins, enabled=(
-                kinds.ENABLED_TAGS | {'pr2x'} if kind == 'cross_project_permission' else kinds.ENABLED_TAGS))
+            result = self.authority_raise(kind, pins, enabled=kinds.ENABLED_TAGS)
             self.assertIsInstance(result, records.RaiseResult)
             expected[result.item_id] = phrase
         question, _, _ = self.raise_it(texts={'subject': 'Question subject', 'body': 'Body'})
@@ -630,7 +629,7 @@ class TestQueueNotifier(unittest.TestCase):
     def test_popup_text_fixed_at_raise(self):
         self.conn.execute('UPDATE project_routes SET name=? WHERE project_id=?',
                           ('payments-gateway', Q)).close()
-        enabled = kinds.ENABLED_TAGS | {'pr2x'}
+        enabled = kinds.ENABLED_TAGS
         old = self.authority_raise('cross_project_permission', {}, enabled=enabled)
         self.conn.execute('UPDATE project_routes SET name=? WHERE project_id=?',
                           ('payments-core', Q)).close()

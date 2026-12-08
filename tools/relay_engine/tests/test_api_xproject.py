@@ -885,7 +885,12 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
         self.add_pending(writer, [Q], first=3)
 
         run = import_module('relay_engine.api_xproject').xproject_project_pass
-        report = run(writer, P, self.principal)
+        tag, = (row.enabled_in for row in kinds.RAISER_MATRIX
+                if row.kind == 'cross_project_permission'
+                and row.principal == self.principal.service)
+        self.assertIn(tag, kinds.ENABLED_TAGS)
+        with patch.object(kinds, 'ENABLED_TAGS', kinds.ENABLED_TAGS - {tag}):
+            report = run(writer, P, self.principal)
         self.assertTrue(report.committed)
         self.assertEqual(report.cleared, 2)
         self.assertEqual(report.inbox_inserted, 1)

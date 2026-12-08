@@ -32,6 +32,10 @@ class PlatformJobPort:
         adapter._store = port
         return adapter
 
+    @property
+    def store_port(self) -> StorePort:
+        return self._store
+
     @staticmethod
     def _call(submit, *args):
         from relay_engine import api_writer
@@ -105,6 +109,10 @@ class _CatalogueOnly:
         from relay_engine.operator_queue import records
 
         raise records.JobUnavailable('store_held')
+
+    @property
+    def store_port(self) -> StorePort:
+        self._unavailable()
 
     def catalogue_with_ledger_read(self, project_id, fn):
         self._unavailable()
@@ -244,11 +252,11 @@ def _question_top_seat(ledger, project_id, item):
 
 class QueueService:
     def __init__(self, port: records.JobPort, runtime: saga.QueueRuntime, clock,
-                 enabled: frozenset[str] = kinds.ENABLED_TAGS, *, dispatch_terminal=None):
+                 enabled: frozenset[str] | None = None, *, dispatch_terminal=None):
         self.port = port
         self.runtime = runtime
         self.clock = clock
-        self.enabled = enabled
+        self.enabled = kinds.ENABLED_TAGS if enabled is None else enabled
         self._dispatch_terminal = dispatch_terminal
 
     def terminal_registrations(self):

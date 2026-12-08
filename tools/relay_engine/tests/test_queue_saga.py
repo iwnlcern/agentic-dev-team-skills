@@ -7,10 +7,11 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from relay_engine import approval_seal, approvals, claims, header, merges
+from relay_engine import api_writer, api_xproject, approval_seal, approvals, claims, header, merges, store_layout, xproject
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
-from relay_engine.operator_queue import ingest, kinds, operations, records, saga
+from relay_engine.operator_queue import component, ingest, kinds, operations, records, saga
 from relay_engine.seal_types import SealUnusable
+from relay_engine.tests import records_seal, test_api_writer, test_api_xproject, test_records_slips
 from relay_engine.tests import test_apply_calls as authority_cases
 from relay_engine.tests.test_queue_ingest import QueueFixture, Port, P, Q
 
@@ -300,12 +301,9 @@ class TestQueueRecordAnswer(unittest.TestCase):
     def test_pr2_rows_enabled(self):
         transfer = ServicePrincipal('xproject_transfer')
         request = records.RaiseRequest('cross_project_permission', None, P, {'sentence': 'Transfer'},
-            {'relay_id': 'relay', 'expected_body_sha256': 'a' * 64, 'expected_allow_revision': 0},
+            {'relay_id': 'relay', 'expected_body_sha256': 'a' * 64,
+             'expected_allow_revision': 0, 'expected_restore_job': ''},
             {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': Q}, 'raise-transfer')
-        before = self.f.snapshot()
-        refusal = records.raise_item(self.c, transfer, request, 1, enabled=kinds.ENABLED_TAGS)
-        self.assertEqual(refusal.cause_kind, 'kind_not_raisable')
-        self.assertEqual(self.f.snapshot(), before)
         authority = ServicePrincipal('authority_service')
         for kind, pins in (
             ('merge_go_ahead', dict(claim_id='claim', repository_id='repo', pr=2,
@@ -320,7 +318,7 @@ class TestQueueRecordAnswer(unittest.TestCase):
                     enabled=kinds.ENABLED_TAGS)
                 self.assertIsInstance(raised, records.RaiseResult)
         self.assertIsInstance(records.raise_item(self.c, transfer, request, 1,
-            enabled=kinds.ENABLED_TAGS | {'pr2x'}), records.RaiseResult)
+            enabled=kinds.ENABLED_TAGS), records.RaiseResult)
 
     def test_record_answer_unroutable(self):
         item = self.question(unroutable=True)
@@ -443,6 +441,83 @@ class TestAuthoritySaga(unittest.TestCase):
         return saga.record_answer(self.c, OperatorPrincipal(surface), raised.item_id, raised.revision,
             {'choice': choice, 'text': text}, 'answer-' + raised.item_id, self.f.clock,
             frank_conformed=False, top_seat_address=None)
+
+    def record_cross_project(self, choice, *, surface='page'):
+        relay_id = f'relay-{len(self.f.items())}'
+        digest = 'a' * 64
+        pins = dict(relay_id=relay_id, expected_body_sha256=digest,
+                    expected_allow_revision=9, expected_restore_job='restore-7')
+        condition = dict(relay_id=relay_id, body_sha256=digest, receiver_project_id=Q)
+        raised = records.raise_item(self.c, ServicePrincipal('xproject_transfer'),
+            records.RaiseRequest('cross_project_permission', None, P, {'sentence': 'Allow transfer'},
+                                 pins, condition, 'raise-'+relay_id),
+            self.f.clock, enabled=frozenset({'pr2x'}))
+        self.assertIsInstance(raised, records.RaiseResult)
+        answer = saga.record_answer(self.c, OperatorPrincipal(surface), raised.item_id, raised.revision,
+            {'choice': choice}, 'answer-'+relay_id, self.f.clock,
+            frank_conformed=False, top_seat_address=None)
+        self.assertEqual(answer['state'], 'applying')
+        self.c.commit()
+        return raised.item_id, pins
+
+    def test_cross_project_call_args(self):
+        for offered, mapped, surface in (('allow_always', 'always', 'page'),
+                                         ('allow_once', 'once', 'terminal'),
+                                         ('deny', 'deny', 'page')):
+            with self.subTest(choice=offered, surface=surface):
+                item, pins = self.record_cross_project(offered, surface=surface)
+                job = self.job(item)
+                self.assertEqual(job.call_args, dict(pins, sender=P, receiver_project_id=Q,
+                    choice=mapped, by_principal='operator', surface=surface, apply_key=job.apply_key))
+                self.assertIsNone(job.draft)
+
+    def test_cross_project_outcomes(self):
+        store_port = object()
+        self.port.store_port = store_port
+        applied = xproject.ApplyOutcome('applied', 'answer-receipt', None)
+        cases = (
+            (applied, 'resolved', None),
+            (xproject.ApplyOutcome('stale', 'restore-receipt', 'source_restored'),
+             'superseded', 'source_restored'),
+            (xproject.ApplyOutcome('stale', 'allow-receipt', 'allow_changed'),
+             'superseded', 'allow_changed'),
+            (xproject.ApplyRefused('subject-unknown'), 'refused', 'subject-unknown'),
+            (api_writer.WriterUnavailable('layout_fault'), 'applying', 'layout_fault'),
+            (api_xproject.AnswerIndeterminate('unused', 'commit_failed'), 'applying', 'commit_failed'),
+            (api_xproject.AnswerNotWritten('unused', 'stop_unwritten'), 'applying', 'stop_unwritten'),
+            (ValueError('invalid call'), 'faulted', 'ValueError'),
+        )
+        with mock.patch.object(self.port, 'callee_ledger',
+                               side_effect=AssertionError('cross-project opened a callee ledger')):
+            for outcome, state, detail in cases:
+                with self.subTest(state=state, detail=detail):
+                    item, _ = self.record_cross_project('allow_once')
+                    job = self.job(item)
+                    patch_args = (dict(side_effect=outcome) if isinstance(outcome, Exception)
+                                  else dict(return_value=outcome))
+                    with mock.patch.object(api_xproject, 'xproject_answer', **patch_args) as entry:
+                        self.reconcile()
+                    entry.assert_called_once_with(store_port, **job.call_args, now_ms=self.f.clock)
+                    actual, phase, reason = self.phase(item)
+                    self.assertEqual(actual, state)
+                    if state == 'applying':
+                        self.assertEqual((phase, reason), ('recorded', detail))
+                        with mock.patch.object(api_xproject, 'xproject_answer',
+                                               return_value=applied) as retry:
+                            self.reconcile()
+                        self.assertEqual(retry.call_args, entry.call_args)
+                        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+                        self.assertEqual(self.job(item).call_args, job.call_args)
+                    else:
+                        stored, = self.c.execute(
+                            'SELECT outcome FROM queue_answers WHERE item_id=?', (item,)).fetchone()
+                        result = json.loads(stored)
+                        if state == 'resolved':
+                            self.assertEqual(result['receipt'], 'answer-receipt')
+                        elif state == 'superseded':
+                            self.assertEqual(result['stale_pin'], detail)
+                        else:
+                            self.assertEqual(result['code'], detail)
 
     def test_large_finding_set_raises(self):
         from relay_engine import api_definitions, api_platform, api_registry
@@ -1006,6 +1081,184 @@ class TestAuthoritySaga(unittest.TestCase):
             other = replace(self.job(item), kind='cross_project_permission')
             self.assertEqual(saga.apply_authority(engine.conn, other, self.f.clock).code, 'ValueError')
             apply.assert_not_called()
+
+
+class TestCrossProjectSaga(test_api_writer.ProjectWriterFixture):
+    def setUp(self):
+        super().setUp()
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            records_seal.bind_existing_ledger(self, conn)
+        self.writer_port = self.writer_pair()
+        self.queue_port = component.PlatformJobPort.over_port(self.writer_port)
+        test_records_slips.attach_renderer(self, P, Path(self.writer_port.ledger_file(P)))
+        test_api_xproject.SweepTests.seat(self, self.writer_port)
+        self.clock = 1700000100000
+
+    def seed(self, first):
+        test_api_xproject.SweepTests.add_pending(self, self.writer_port, [Q], first=first)
+        return f'relay-{first}'
+
+    def project(self):
+        result = api_xproject.xproject_project_pass(
+            self.writer_port, P, ServicePrincipal('xproject_transfer'))
+        self.assertTrue(result.committed, result)
+        return result
+
+    def item_for(self, relay):
+        def find(conn):
+            rows = records._rows(conn, '''
+                SELECT i.item_id, i.revision FROM queue_items i
+                JOIN queue_conditions c USING(item_id)
+                WHERE i.kind='cross_project_permission' AND i.state='pending'
+                AND json_extract(c.condition_key, '$.relay_id')=?
+                AND c.closed_at_ms IS NULL
+            ''', (relay,))
+            self.assertEqual(len(rows), 1, rows)
+            result, = rows
+            return result
+        return self.queue_port.read_catalogue(find)
+
+    def record(self, relay, choice):
+        item, revision = self.item_for(relay)
+        result = self.queue_port.catalogue(lambda conn: saga.record_answer(
+            conn, OperatorPrincipal('page'), item, revision, {'choice': choice},
+            'answer-'+item, self.clock, frank_conformed=False, top_seat_address=None))
+        self.assertEqual(result['state'], 'applying')
+        return item
+
+    def reconcile(self):
+        return saga.reconcile_pass(self.queue_port, saga.QueueRuntime(), lambda: self.clock)
+
+    def saved_job(self, item):
+        return self.queue_port.read_catalogue(lambda conn: saga.load_apply_job(conn, item))
+
+    def phase(self, item):
+        return self.queue_port.read_catalogue(lambda conn: records._one(conn, '''
+            SELECT i.state, a.last_reason, a.outcome FROM queue_items i
+            JOIN queue_answers a USING(item_id) WHERE i.item_id=?
+        ''', (item,)))
+
+    def current(self, relay):
+        def read(conn):
+            transfer = records._one(conn, 'SELECT state FROM xproject_transfers WHERE relay_id=?',
+                                    (relay,))
+            decisions = records._rows(conn, 'SELECT choice FROM cross_project_decisions WHERE relay_id=?',
+                                     (relay,))
+            delivery = records._rows(conn, 'SELECT seat_id FROM xproject_deliveries d '
+                                    'JOIN xproject_recipients r USING (relay_id,receiver_project_id)'
+                                    ' WHERE d.relay_id=?', (relay,))
+            return transfer, decisions, delivery
+        return self.writer_port.read(P, read)
+
+    def sender_outcome(self, item):
+        key = self.saved_job(item).apply_key
+        return self.writer_port.read(P, lambda conn: records._one(conn,
+            'SELECT status, receipt_id FROM cross_project_outcomes WHERE apply_key=?', (key,)))
+
+    def test_cross_project_stopped_sender_retries(self):
+        relay = self.seed(1)
+        self.assertEqual(self.project().raised, 1)
+        item = self.record(relay, 'allow_once')
+        before = self.saved_job(item)
+        self.assertEqual(self.writer_port.request_project_stop(P, 'operator'), 'stopped')
+        self.assertEqual(self.reconcile().transient, 1)
+        self.assertEqual(self.phase(item), ('applying', 'project_not_served', None))
+        self.assertEqual(self.saved_job(item), before)
+        self.assertEqual(self.writer_port.request_project_start(P, 'operator'), 'started')
+        self.flush(self.writer_port)
+        self.assertIn(P, self.writer_port.served_projects())
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.saved_job(item), before)
+        state, _, outcome = self.phase(item)
+        self.assertEqual(state, 'resolved')
+        self.assertEqual(self.sender_outcome(item), ('applied', json.loads(outcome)['receipt']))
+        self.assertEqual(self.current(relay), (('delivered',), [('once',)], [('receiver-seat',)]))
+
+    def apply_before_confirmation(self, item):
+        # Run the exact saved call. Do not perform the catalogue confirm step.
+        # This leaves phase recorded and models a stop between steps 2 and 3.
+        job = self.saved_job(item)
+        return api_xproject.xproject_answer(self.writer_port, **job.call_args, now_ms=self.clock)
+
+    def adopt_sender_snapshot(self, job_id):
+        # Close all handles before replacing the sender file inside this fixture.
+        self.writer_port.close()
+        live = store_layout.ledger_path(self.root, P)
+        with closing(store_layout.open_ledger(self.root, P)) as source:
+            source.execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
+            copy = records_seal.adopt_copy(self, source, P, job_id, self.clock)
+        with closing(copy):
+            replacement = Path(next(path for _, name, path in records._rows(
+                copy, 'PRAGMA database_list') if name == 'main'))
+            copy.execute('PRAGMA wal_checkpoint(TRUNCATE)').close()
+        self.assertEqual(self.root.resolve().parent, Path(self.tmp.name).resolve())
+        self.assertFalse(live.with_name(live.name+'-wal').exists())
+        self.assertFalse(replacement.with_name(replacement.name+'-wal').exists())
+        replacement.replace(live)
+        self.writer_port = self.writer()
+        test_api_writer.serve_for_test(self.writer_port, Q)
+        self.queue_port = component.PlatformJobPort.over_port(self.writer_port)
+        self.assertEqual(self.writer_port.read(P, lambda conn: xproject.restore_generation(conn, P)),
+                         job_id)
+
+    def test_cross_project_answer_end_to_end(self):
+        for index, (choice, accepted, state) in enumerate((
+                ('allow_once', 'once', 'delivered'), ('deny', 'deny', 'denied'),
+                ('allow_always', 'always', 'delivered')), 1):
+            relay = self.seed(index)
+            self.assertEqual(self.project().raised, 1)
+            item = self.record(relay, choice)
+            self.assertEqual(self.reconcile().confirmed, 1)
+            self.assertEqual(self.phase(item)[0], 'resolved')
+            outcome = json.loads(self.phase(item)[2])
+            self.assertEqual(outcome['status'], 'applied')
+            self.assertEqual(self.sender_outcome(item), ('applied', outcome['receipt']))
+            expected_delivery = [('receiver-seat',)] if state == 'delivered' else []
+            expected_decision = [] if accepted == 'always' else [(accepted,)]
+            self.assertEqual(self.current(relay), ((state,), expected_decision, expected_delivery))
+            if accepted == 'always':
+                self.assertEqual(self.writer_port.read(P, lambda conn: xproject.allow_revision(conn, Q)), 1)
+
+        # Remove the standing allow before seeding restore cases. Use the real entry.
+        api_xproject.xproject_revoke(self.writer_port, P, Q, 'operator', self.clock,
+            surface='page', apply_key='fixture-revoke', expected_allow_revision=1,
+            expected_restore_job='')
+        relay = self.seed(4)
+        self.assertEqual(self.project().raised, 1)
+        old_item = self.record(relay, 'allow_once')
+        self.adopt_sender_snapshot('without-outcome')
+        self.assertIsNone(self.sender_outcome(old_item))
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(old_item)[0], 'superseded')
+        self.assertEqual(json.loads(self.phase(old_item)[2])['stale_pin'], 'source_restored')
+        self.assertEqual(self.project().raised, 1)
+        self.assertNotEqual(self.item_for(relay)[0], old_item)
+        self.assertEqual(self.project().raised, 0)
+        fresh = self.record(relay, 'allow_once')
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(fresh)[0], 'resolved')
+
+        relay = self.seed(5)
+        self.assertEqual(self.project().raised, 1)
+        item = self.record(relay, 'allow_once')
+        parked = self.saved_job(item)
+        applied = self.apply_before_confirmation(item)
+        self.assertEqual(applied.status, 'applied')
+        self.assertEqual(self.phase(item)[0], 'applying')
+        self.adopt_sender_snapshot('retained-outcome')
+        before = self.writer_port.read(P, lambda conn: tuple(records._rows(
+            conn, 'SELECT * FROM '+table+' ORDER BY rowid') for table in
+            ('cross_project_decisions', 'xproject_deliveries', 'cross_project_allows')))
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.saved_job(item), parked)
+        self.assertEqual(self.phase(item)[0], 'resolved')
+        self.assertEqual(json.loads(self.phase(item)[2])['receipt'], applied.receipt_id)
+        self.assertEqual(self.sender_outcome(item), ('applied', applied.receipt_id))
+        self.assertEqual(self.project().raised, 0)
+        after = self.writer_port.read(P, lambda conn: tuple(records._rows(
+            conn, 'SELECT * FROM '+table+' ORDER BY rowid') for table in
+            ('cross_project_decisions', 'xproject_deliveries', 'cross_project_allows')))
+        self.assertEqual(after, before)
 
 
 class TestSupersededCondition(unittest.TestCase):

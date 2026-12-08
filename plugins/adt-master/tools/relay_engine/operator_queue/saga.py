@@ -79,6 +79,14 @@ def authority_call_args(item: records.ItemView, answer: Mapping,
                         principal: OperatorPrincipal) -> Mapping:
     pins = json.loads(item.pins)
     choice = answer['choice']
+    if item.kind == 'cross_project_permission':
+        return dict(sender=item.project_id, relay_id=pins['relay_id'],
+                    receiver_project_id=json.loads(item.condition_key)['receiver_project_id'],
+                    choice={'allow_always': 'always', 'allow_once': 'once', 'deny': 'deny'}[choice],
+                    by_principal='operator', surface=principal.surface,
+                    expected_body_sha256=pins['expected_body_sha256'],
+                    expected_allow_revision=pins['expected_allow_revision'],
+                    expected_restore_job=pins['expected_restore_job'])
     if item.kind == 'merge_go_ahead':
         pins.pop('reviewer', None)
     if item.kind == 'merge_go_ahead' and choice == 'go_ahead':
@@ -125,7 +133,7 @@ def record_answer(conn, principal: OperatorPrincipal, item_id, expected_revision
     answer_id = new_uuid7(now_ms)
     apply_key = 'adt-queue-v1:' + records.store_id(conn) + ':' + item_id + ':' + answer_id
     call_args = None
-    if item['kind'] in ('merge_go_ahead', 'verification_held'):
+    if item['kind'] in ('merge_go_ahead', 'verification_held', 'cross_project_permission'):
         view = records.ItemView(**item, events_position=item['raised_position'])
         call_args = records._json(dict(authority_call_args(view, answer, principal), apply_key=apply_key))
     revision = item['revision'] + 1
@@ -214,22 +222,28 @@ def apply_question(ledger_conn, job: ApplyJob, make_context) -> ApplyResult:
         return ApplyResult('transient', None, None, None, str(exc))
 
 
-def apply_authority(ledger_conn, job: ApplyJob, now_ms: int) -> ApplyResult:
+def apply_authority(target, job: ApplyJob, now_ms: int) -> ApplyResult:
+    # Only cross-project answers take the Store port. Platform owns that turn.
     try:
         if job.call_args is None:
             raise ValueError('missing Authority call arguments')
         kwargs = dict(job.call_args)
         name = kwargs.pop('call', None)
-        if job.kind == 'merge_go_ahead' and name == 'operator_go_ahead':
-            call = merges.operator_go_ahead
-        elif job.kind == 'merge_go_ahead' and name == 'operator_go_ahead_without_review':
-            call = merges.operator_go_ahead_without_review
-            kwargs['shown_findings'] = tuple(kwargs['shown_findings'])
-        elif job.kind == 'verification_held' and name == 'apply_waiver':
-            call = claims.apply_waiver
+        if job.kind == 'cross_project_permission':
+            if name is not None:
+                raise ValueError('unknown cross-project call')
+            from relay_engine import api_writer, api_xproject, xproject
+
+            try:
+                outcome = api_xproject.xproject_answer(target, now_ms=now_ms, **kwargs)
+            except xproject.ApplyRefused as exc:
+                return ApplyResult('refused', None, None, exc.code, None)
+            except api_writer.WriterUnavailable as exc:
+                return ApplyResult('transient', None, None, None, exc.reason)
+            except (api_xproject.AnswerIndeterminate, api_xproject.AnswerNotWritten) as exc:
+                return ApplyResult('transient', None, None, None, exc.fault)
         else:
-            raise ValueError('unknown Authority call')
-        outcome = call(ledger_conn, now_ms=now_ms, **kwargs)
+            outcome = _apply_owning_ledger(target, job.kind, name, kwargs, now_ms)
         if outcome.status == 'applied':
             return ApplyResult('applied', outcome.receipt_id, None, None, None)
         if outcome.status == 'stale':
@@ -241,6 +255,19 @@ def apply_authority(ledger_conn, job: ApplyJob, now_ms: int) -> ApplyResult:
         return ApplyResult('faulted', None, None, 'ValueError', None)
     except Exception as exc:
         return ApplyResult('transient', None, None, None, type(exc).__name__)
+
+
+def _apply_owning_ledger(ledger_conn, kind, name, kwargs, now_ms):
+    if kind == 'merge_go_ahead' and name == 'operator_go_ahead':
+        call = merges.operator_go_ahead
+    elif kind == 'merge_go_ahead' and name == 'operator_go_ahead_without_review':
+        call = merges.operator_go_ahead_without_review
+        kwargs['shown_findings'] = tuple(kwargs['shown_findings'])
+    elif kind == 'verification_held' and name == 'apply_waiver':
+        call = claims.apply_waiver
+    else:
+        raise ValueError('unknown Authority call')
+    return call(ledger_conn, now_ms=now_ms, **kwargs)
 
 
 def confirm(catalogue_conn, item_id, result: ApplyResult, now_ms) -> None:
@@ -281,7 +308,7 @@ def confirm(catalogue_conn, item_id, result: ApplyResult, now_ms) -> None:
             (item_id, revision, 'pending', now_ms))
 
 
-def reconcile_pass(port: records.JobPort, runtime: QueueRuntime, now_ms,
+def reconcile_pass(port: records.ReconcileJobPort, runtime: QueueRuntime, now_ms,
                    *, stopping=lambda: False) -> ReconcileReport:
     items = port.read_catalogue(lambda conn: records._rows(conn,
         "SELECT item_id FROM queue_answers WHERE phase='recorded' ORDER BY item_id"))
@@ -292,9 +319,12 @@ def reconcile_pass(port: records.JobPort, runtime: QueueRuntime, now_ms,
         visited += 1
         job = port.read_catalogue(lambda conn: load_apply_job(conn, item_id))
         try:
-            result = port.callee_ledger(job.project_id,
-                lambda conn: (apply_question(conn, job, runtime.make_context) if job.kind == 'question'
-                              else apply_authority(conn, job, now_ms())))
+            if job.kind == 'cross_project_permission':
+                result = apply_authority(port.store_port, job, now_ms())
+            else:
+                result = port.callee_ledger(job.project_id,
+                    lambda conn: (apply_question(conn, job, runtime.make_context) if job.kind == 'question'
+                                  else apply_authority(conn, job, now_ms())))
         except records.JobUnavailable as exc:
             result = ApplyResult('transient', None, None, None, exc.reason)
         except sqlite3.OperationalError as exc:
