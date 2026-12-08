@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .rows import StepRecord
+from .write_scope import permit_r10_child
 
 ACT_TIMEOUT = 180
 _CHECKED = (
@@ -109,8 +110,9 @@ def _run_foreground(command, *, cwd, timeout, observe_line=None, env=None):
         proc = None
         try:
             launcher = (sys.executable, "-c", _FOREGROUND_EXEC, str(read_fd), *command)
-            proc = subprocess.Popen(launcher, cwd=cwd, process_group=0, pass_fds=(read_fd,),
-                                    stdout=subprocess.PIPE if observe_line is not None else None, env=env)
+            with permit_r10_child('operator', launcher, cwd):
+                proc = subprocess.Popen(launcher, cwd=cwd, process_group=0, pass_fds=(read_fd,),
+                                        stdout=subprocess.PIPE if observe_line is not None else None, env=env)
             _foreground(tty, proc.pid)
             os.write(write_fd, b"1")
             try:
@@ -186,9 +188,11 @@ class Session:
         return StepRecord(label, command, code, message, expected)
 
 
-def run_rows(session, out, head, *, copy=None, manifest=None, pin=None):
+def run_rows(session, out, head, *, archive_root, copy=None, manifest=None, pin=None):
     from .migration import MigrationRun, run_r10
 
+    if copy is not None and archive_root is None:
+        raise ValueError('supply an explicit archive root')
     run = MigrationRun(session, out, head)
-    real_root = None if copy is None else lambda: run.real_root(copy, manifest, pin)
+    real_root = None if copy is None else lambda: run.real_root(copy, manifest, pin, archive_root=archive_root)
     return [run_r10(fixture=run.fixtures, real_root=real_root)]

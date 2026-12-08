@@ -17,7 +17,7 @@ import sys
 from uuid import uuid4
 
 from .rows import StepRecord
-from .write_scope import ScopeViolation, WriteScope
+from .write_scope import ScopeViolation, WriteScope, permit_r10_child
 
 
 _NO_OFFER = 'store-unmark-no-offer'
@@ -172,9 +172,6 @@ def run_r10(*, fixture, real_root):
     return RowResult('R10', outcome, tuple(steps), held)
 
 
-ARCHIVE = Path('docs/sprints/archive/2026-10-13-v2.9.7-prod-fixes/.relays/v297')
-
-
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -191,12 +188,15 @@ def _private_dir(path):
         raise ValueError(f'not an owned mode-0700 evidence directory: {path}')
 
 
-def _archive(repo, scratch):
-    result = subprocess.check_output(('git', 'rev-parse', '--path-format=absolute', '--git-common-dir'),
-                                     cwd=repo, env=_fixtures_env(scratch), text=True, timeout=10)
-    source = Path(result.strip()).parent / ARCHIVE
-    if source != source.resolve(strict=True) or source.stat().st_uid != os.geteuid():
-        raise ValueError('the pinned 2.9.7 archive must be a canonical owned directory')
+def _archive(archive_root):
+    if archive_root is None:
+        raise ValueError('supply an explicit archive root')
+    source = Path(archive_root)
+    if not source.is_absolute() or source != source.resolve(strict=True):
+        raise ValueError('the supplied archive must be a canonical owned directory')
+    info = source.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError('the supplied archive must be a canonical owned directory')
     if (source / '.engine' / 'ledger.db-wal').exists():
         raise ValueError('the pinned 2.9.7 archive is not checkpointed')
     return source
@@ -230,15 +230,17 @@ def _check_private_tree(root):
             _private_dir(root / name)
 
 
-def stage_real_root(repo, evidence):
+def stage_real_root(evidence, *, archive_root):
     """Prepare the external archive input on the main Mac before operator-acts."""
+    if archive_root is None:
+        raise ValueError('supply an explicit archive root')
     if sys.platform != 'darwin':
         raise ValueError('the real-root input is restricted to the main Mac')
     evidence = Path(evidence)
     if evidence != evidence.resolve(strict=True) or not evidence.is_relative_to(Path.home()):
         raise ValueError('the evidence directory must be canonical and under the operator home')
     _private_dir(evidence)
-    source = _archive(repo, evidence)
+    source = _archive(archive_root)
     copy = evidence / 'real-root-input'
     manifest = evidence / 'real-root-source-manifest.json'
     if evidence == source or evidence.is_relative_to(source) or copy.exists() or manifest.exists():
@@ -289,7 +291,7 @@ class MigrationRun:
         from relay_engine import store_layout
 
         self.steps = []
-        self.scope = scope = WriteScope(self.out / label)
+        self.scope = scope = WriteScope(self.out / label, self.repo)
         try:
             with scope.observe():
                 run(*args)
@@ -301,14 +303,17 @@ class MigrationRun:
             self.scope = None
             self.steps.append(StepRecord('R10 write scope', (), int(bool(scope.denied)),
                                          {'checked Python writes': scope.checked, 'denied': scope.denied},
-                                         'no unexpected harness writes or out-of-scratch product targets'))
+                                         'No unexpected harness writes or out-of-scratch product targets. '
+                                         'Product child writes outside argument targets are not observed.'))
         return tuple(self.steps)
 
     def fixtures(self):
         return self._case('fixture', self._fixtures)
 
-    def real_root(self, copy, manifest, pin):
-        return self._case('real-root', self._real_root, copy, manifest, pin)
+    def real_root(self, copy, manifest, pin, *, archive_root):
+        if archive_root is None:
+            raise ValueError('supply an explicit archive root')
+        return self._case('real-root', self._real_root, copy, manifest, pin, archive_root)
 
     def _area(self, label):
         area = self.out / label
@@ -321,8 +326,9 @@ class MigrationRun:
         if socket is not None:
             self.scope.check_target(label, socket)
             env['RELAY_SOCKET'] = str(socket)
-        result = subprocess.run(argv, cwd=area, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+        with permit_r10_child('fixture', argv, area):
+            result = subprocess.run(argv, cwd=area, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
         self.add(StepRecord(label, argv, result.returncode, result.returncode, 0))
 
     @contextmanager
@@ -393,8 +399,10 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         transcript = area / ('service-initialize.log' if initialize else 'service-restart.log')
         ready = False
         with os.fdopen(os.open(transcript, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as log:
-            with subprocess.Popen(argv, cwd=area, env=_fixtures_env(area), stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=log, start_new_session=True) as parent:
+            with permit_r10_child('service', argv, area):
+                child = subprocess.Popen(argv, cwd=area, env=_fixtures_env(area), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+            with child as parent:
                 try:
                     with selectors.DefaultSelector() as selector:
                         selector.register(parent.stdout, selectors.EVENT_READ)
@@ -548,9 +556,10 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                                       sorted(set(copied) - set(ledger_paths))):
             self.add(step)
 
-    def _real_root(self, copy, manifest, pin):
+    def _real_root(self, copy, manifest, pin, archive_root):
         from relay_engine import store_backup
 
+        source = _archive(archive_root)
         area = self._area('real-root')
         _private_dir(self.out.parent)
         copy = self._external_path(copy, directory=True)
@@ -558,7 +567,6 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         manifest = self._external_path(manifest)
         expected = json.loads(manifest.read_text())
         pin = json.loads(self._external_path(pin).read_text()) if pin is not None else None
-        source = _archive(self.repo, self.out)
         if copy == source or copy.is_relative_to(source):
             raise ValueError('only a separate real-root copy may migrate')
         reference = file_manifest(source)

@@ -2,13 +2,16 @@
 
 import contextlib
 import importlib.util
+import inspect
 import io
 import json
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -295,16 +298,108 @@ class StageR(unittest.TestCase):
         reference = migration.file_manifest(source)
         return evidence, source, reference
 
+    def test_r10_real_entries_refuse_missing_archive_before_read(self):
+        from release_stage_r import migration, operator_acts
+
+        evidence, source, _ = self._r10_staged_paths()
+        with mock.patch.object(migration, "_archive", return_value=source) as resolve, \
+             mock.patch.object(migration, "file_manifest") as read, \
+             mock.patch.object(migration, "_copy_private_tree") as copy, \
+             mock.patch.object(self.runner.sys, "platform", "darwin"), \
+             mock.patch.object(operator_acts, "has_terminal", return_value=True), \
+             mock.patch.object(operator_acts, "run_rows", return_value=[]) as run, \
+             mock.patch.object(self.runner, "_under_home", return_value=True) as under_home, \
+             mock.patch.object(migration.Path, "home", return_value=self.home.resolve()):
+            commands = (("stage-real-root", (), str(evidence)),
+                        ("operator-acts", ("--real-root-copy", str(evidence), "--real-root-manifest",
+                                           str(evidence / "manifest"), "--first-real-root"), "out"))
+            for command, args, name in commands:
+                with self.subTest(command=command):
+                    code, _, errors = self.call(command, *args, name=name)
+                    self.assertEqual(code, 2, errors)
+                    self.assertIn("--archive-root", errors)
+            for operation in (resolve, read, copy, run, under_home):
+                operation.assert_not_called()
+        self.assertEqual(list(evidence.iterdir()), [])
+        self.assertFalse((self.home / "out").exists())
+
+    @contextlib.contextmanager
+    def _synthetic_cli_archive(self, source):
+        with mock.patch.object(self.runner, "R10_ARCHIVE", Path(source.name)), \
+             mock.patch.object(self.runner, "common_git_dir", return_value=source.parent / ".git"):
+            yield
+
+    def test_r10_given_source_is_checked_without_an_archive_lookup(self):
+        from release_stage_r import migration
+
+        evidence, source, _ = self._r10_staged_paths()
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), evidence, "head")
+        with mock.patch.object(migration.Path, "resolve",
+                               side_effect=AssertionError("no path can be read")), \
+             mock.patch.object(migration, "_copy_private_tree") as copy:
+            for entry in (lambda: migration._archive(None),
+                          lambda: migration.stage_real_root(evidence, archive_root=None),
+                          lambda: run.real_root(None, None, None, archive_root=None),
+                          lambda: run._real_root(None, None, None, None)):
+                with self.assertRaisesRegex(ValueError, "explicit archive root"):
+                    entry()
+            copy.assert_not_called()
+        with mock.patch.object(migration.subprocess, "check_output",
+                               side_effect=AssertionError("no Git lookup")):
+            self.assertEqual(migration._archive(source), source)
+
+    def test_r10_cli_refuses_unpinned_archive_without_opening_it(self):
+        from release_stage_r import migration
+
+        evidence, source, _ = self._r10_staged_paths()
+        with self._synthetic_cli_archive(source), \
+             mock.patch.object(migration, "_archive") as resolve, \
+             mock.patch.object(migration, "_copy_private_tree") as copy:
+            code, _, errors = self.call("stage-real-root", "--archive-root", str(source.with_name("other")),
+                                        name=str(evidence))
+        self.assertEqual(code, 2, errors)
+        self.assertIn("must name the pinned", errors)
+        resolve.assert_not_called()
+        copy.assert_not_called()
+
+    def test_r10_operator_entry_forwards_only_the_supplied_synthetic_archive(self):
+        from release_stage_r import operator_acts
+
+        evidence, source, _ = self._r10_staged_paths()
+        staged = evidence / "real-root-input"
+        manifest = evidence / "real-root-source-manifest.json"
+        with self._synthetic_cli_archive(source), \
+             mock.patch.object(operator_acts, "has_terminal", return_value=True), \
+             mock.patch.object(operator_acts, "Session") as session, \
+             mock.patch.object(operator_acts, "run_rows", return_value=[]) as run, \
+             mock.patch.object(self.runner, "_commit", return_value="head"), \
+             mock.patch.object(self.runner.sys, "platform", "darwin"):
+            code, out, errors = self.call("operator-acts", "--archive-root", str(source),
+                                          "--real-root-copy", str(staged), "--real-root-manifest",
+                                          str(manifest), "--first-real-root")
+        self.assertEqual(code, 0, errors)
+        run.assert_called_once_with(session.return_value, out.resolve(), "head", archive_root=source,
+                                    copy=staged, manifest=manifest, pin=None)
+
+    def _without_guard(self, function, original, replacement):
+        source = inspect.getsource(function)
+        self.assertEqual(source.count(original), 1)
+        code = compile(source.replace(original, replacement), "<synthetic guard control>", "exec")
+        function_code, = [item for item in code.co_consts if isinstance(item, types.CodeType)]
+        mutant = types.FunctionType(function_code, function.__globals__)
+        self.assertIs(mutant.__globals__, function.__globals__)
+        return mutant
+
     def test_stage_real_root_cli_copies_synthetic_source_with_private_directories(self):
         from release_stage_r import migration
 
         evidence, source, reference = self._r10_staged_paths()
-        with mock.patch.object(migration, "_archive", return_value=source), \
+        with self._synthetic_cli_archive(source), \
              mock.patch.object(migration.Path, "home", return_value=self.home.resolve()), \
              mock.patch.object(self.runner.sys, "platform", "darwin"), \
              mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=5 * sum(
                  item["size"] for item in reference.values()))):
-            code, _, errors = self.call("stage-real-root", name=str(evidence))
+            code, _, errors = self.call("stage-real-root", "--archive-root", str(source), name=str(evidence))
         self.assertEqual(code, 0, errors)
         copy = evidence / "real-root-input"
         manifest = evidence / "real-root-source-manifest.json"
@@ -319,15 +414,78 @@ class StageR(unittest.TestCase):
 
         evidence, source, reference = self._r10_staged_paths()
         required = 5 * sum(item["size"] for item in reference.values())
-        with mock.patch.object(migration, "_archive", return_value=source), \
+        with self._synthetic_cli_archive(source), \
              mock.patch.object(migration.Path, "home", return_value=self.home.resolve()), \
              mock.patch.object(self.runner.sys, "platform", "darwin"), \
              mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=required - 1)):
-            code, _, errors = self.call("stage-real-root", name=str(evidence))
+            code, _, errors = self.call("stage-real-root", "--archive-root", str(source), name=str(evidence))
         self.assertEqual(code, 1, errors)
         self.assertIn(str(required - 1), errors)
         self.assertIn(str(required), errors)
         self.assertEqual(list(evidence.iterdir()), [])
+
+    def test_stage_real_root_refuses_custody_failures_without_writing(self):
+        from release_stage_r import migration
+
+        controls = (
+            ("platform", "restricted to the main Mac", "if sys.platform != 'darwin':", "if False:"),
+            ("outside", "under the operator home", " or not evidence.is_relative_to(Path.home())", ""),
+            ("mode", "mode-0700", "    _private_dir(evidence)\n", ""),
+            ("alias", "must be canonical", "evidence != evidence.resolve(strict=True) or ", ""),
+            ("archive", "outside the archive", "evidence == source or evidence.is_relative_to(source) or ", ""),
+            ("existing", "input must be new", " or copy.exists()", ""),
+        )
+        for case, diagnostic, remove, replacement in controls:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary, \
+                 mock.patch.object(self, "home", Path(temporary).resolve()):
+                evidence, source, _ = self._r10_staged_paths()
+                home = self.home
+                if case == "outside":
+                    home = self.home / "unrelated-home"
+                    home.mkdir(mode=0o700)
+                elif case == "mode":
+                    evidence.chmod(0o755)
+                elif case == "alias":
+                    link = evidence.with_name("alias")
+                    link.symlink_to(evidence, target_is_directory=True)
+                    evidence = link
+                elif case == "archive":
+                    evidence = source / "evidence"
+                    evidence.mkdir(mode=0o700)
+                elif case == "existing":
+                    (evidence / "real-root-input").mkdir(mode=0o700)
+                before = tuple(sorted(evidence.iterdir()))
+
+                def resolve(candidate):
+                    self.assertEqual(candidate, source)
+                    return source
+
+                def read(candidate):
+                    self.assertEqual(candidate, source)
+                    return {}
+
+                original = migration.stage_real_root
+                mutant = self._without_guard(original, remove, replacement)
+                with mock.patch.object(migration, "_archive", side_effect=resolve), \
+                     mock.patch.object(migration, "file_manifest", side_effect=read), \
+                     mock.patch.object(migration.Path, "home", return_value=home), \
+                     mock.patch.object(self.runner.sys, "platform", "linux" if case == "platform" else "darwin"), \
+                     mock.patch.object(migration, "_copy_private_tree") as copy:
+                    copy.side_effect = AssertionError("control reached synthetic copy")
+                    if case == "alias":
+                        # lstat still refuses a symlink after the canonical-path guard is removed.
+                        with self.assertRaisesRegex(ValueError, "mode-0700"):
+                            mutant(evidence, archive_root=source)
+                        copy.assert_not_called()
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "control reached synthetic copy"):
+                            mutant(evidence, archive_root=source)
+                        copy.assert_called_once_with(source, evidence / "real-root-input")
+                        copy.reset_mock()
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        original(evidence, archive_root=source)
+                    copy.assert_not_called()
+                self.assertEqual(tuple(sorted(evidence.iterdir())), before)
 
     def test_r10_linux_row_is_held_on_the_image_grant(self):
         from release_stage_r import rows
@@ -353,6 +511,8 @@ class StageR(unittest.TestCase):
         out.mkdir(mode=0o700)
         if variant == "copy":
             (copy / ".engine" / "drafts" / "draft.md").write_bytes(b"changed")
+        if variant == "mode":
+            (copy / ".engine" / "drafts").chmod(0o755)
         run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), out, "head")
         original_manifest = migration.file_manifest
         source_reads = 0
@@ -368,14 +528,14 @@ class StageR(unittest.TestCase):
 
         required_remaining = 4 * sum(item["size"] for item in reference.values())
         free = required_remaining - (variant == "floor")
-        with mock.patch.object(migration, "_archive", return_value=source), \
-             mock.patch.object(migration, "file_manifest", side_effect=read), \
+        with mock.patch.object(migration, "file_manifest", side_effect=read), \
              mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=free)), \
              mock.patch.multiple(run, _service_cycle=mock.DEFAULT, _move=mock.DEFAULT,
                                  _retain=mock.DEFAULT, _real_report=mock.DEFAULT,
                                  _unmark=mock.DEFAULT) as steps:
             steps["_move"].return_value = ("job", {}, {})
-            result = migration.run_r10(fixture=tuple, real_root=lambda: run.real_root(copy, manifest, None))
+            result = migration.run_r10(fixture=tuple,
+                                       real_root=lambda: run.real_root(copy, manifest, None, archive_root=source))
         return result, steps["_move"], copy
 
     def test_r10_run_refuses_unfaithful_copy_before_migration(self):
@@ -383,6 +543,24 @@ class StageR(unittest.TestCase):
         self.assertEqual(result.outcome, "fail")
         self.assertEqual([step.step for step in result.steps if step.exit], ["copy faithful"])
         self.assertTrue(copy.is_dir())
+        move.assert_not_called()
+
+    def test_r10_run_refuses_input_with_a_nonprivate_subdirectory(self):
+        from release_stage_r import migration
+
+        with tempfile.TemporaryDirectory() as temporary, \
+             mock.patch.object(self, "home", Path(temporary).resolve()), \
+             mock.patch.object(migration, "_check_private_tree", return_value=None) as guard:
+            unguarded, unguarded_move, unguarded_copy = self._run_stubbed_real_root("mode")
+        self.assertEqual(unguarded.outcome, "pass")
+        guard.assert_called_once_with(unguarded_copy)
+        unguarded_move.assert_called_once()
+        result, move, copy = self._run_stubbed_real_root("mode")
+        self.assertEqual(result.outcome, "fail")
+        failed, = [step for step in result.steps if step.exit]
+        self.assertIn("mode-0700", failed.observed)
+        self.assertIn(".engine/drafts", failed.observed)
+        self.assertTrue(copy.exists())
         move.assert_not_called()
 
     def test_r10_run_fails_when_the_source_changes(self):
@@ -456,6 +634,66 @@ class StageR(unittest.TestCase):
                 self.assertEqual(list((out / "fixture").iterdir()), [])
                 self.assertFalse((home / "outside.txt").exists())
 
+    def test_r10_scope_refuses_writable_v3_ledger_after_read_only_open(self):
+        from release_stage_r import migration
+
+        for operation in ("file", "sqlite"):
+            with self.subTest(operation=operation):
+                home = self.home.resolve()
+                out = home / operation
+                store = out / "fixture" / "store"
+                target = store / "projects" / "synthetic" / "ledger.sqlite3"
+                target.parent.mkdir(parents=True)
+                with contextlib.closing(sqlite3.connect(target)) as conn:
+                    conn.execute("CREATE TABLE witness(id INTEGER)")
+                original = target.read_bytes()
+                run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), out, "head")
+
+                def fixture():
+                    with contextlib.closing(sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1",
+                                                           uri=True)) as conn:
+                        self.assertEqual(conn.execute("SELECT count(*) FROM witness").fetchone(), (0,))
+                    if operation == "file":
+                        target.write_bytes(b"unexpected harness change")
+                    else:
+                        with contextlib.closing(sqlite3.connect(target)) as conn:
+                            with conn:
+                                conn.execute("INSERT INTO witness VALUES(1)")
+
+                with mock.patch.object(run, "_fixtures", side_effect=fixture):
+                    result = migration.run_r10(fixture=run.fixtures, real_root=None)
+                self.assertEqual(result.outcome, "fail")
+                denied, = [step for step in result.steps if step.exit]
+                self.assertEqual(denied.step, "R10 write scope")
+                self.assertEqual(denied.observed["denied"][0]["path"], str(target))
+                self.assertEqual(target.read_bytes(), original)
+
+    def test_r10_scope_reports_the_boundary_of_child_observation(self):
+        from release_stage_r import migration
+
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), self.home.resolve(), "head")
+        with mock.patch.object(run, "_fixtures", return_value=None):
+            scope, = run.fixtures()
+        self.assertIn("child writes outside argument targets are not observed", scope.expected)
+
+    def test_r10_scope_blocks_an_unnamed_child_process(self):
+        from release_stage_r import migration
+
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), self.home.resolve(), "head")
+        executed = self.home / "test-witness"
+        command = (sys.executable, "-B", "-c",
+                   "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(executed))
+
+        def fixture():
+            area = run._area("fixture")
+            subprocess.run(command, cwd=area, check=True)
+
+        with mock.patch.object(run, "_fixtures", side_effect=fixture):
+            steps = run.fixtures()
+        self.assertEqual([step.step for step in steps if step.exit], ["R10 write scope"])
+        self.assertEqual(steps[-1].observed["denied"][0]["operation"], "subprocess.Popen")
+        self.assertFalse(executed.exists())
+
     def test_r10_scope_allows_disposable_ledger_copy_and_cleanup(self):
         from release_stage_r import migration
 
@@ -476,6 +714,18 @@ class StageR(unittest.TestCase):
         self.assertEqual([step.exit for step in steps], [0])
         self.assertGreater(steps[0].observed["checked Python writes"], 0)
         self.assertEqual(list(areas[0].iterdir()), [])
+
+    def test_r10_operator_scope_rejects_a_different_foreground_launcher(self):
+        from release_stage_r import write_scope
+
+        area = self.home / "real-root"
+        area.mkdir()
+        scope = write_scope.WriteScope(area, TOOLS.parent)
+        argv = (sys.executable, "-c", "pass", "3", sys.executable, str(TOOLS / "adt"), "store", "unmark")
+        with scope.observe(), self.assertRaisesRegex(write_scope.ScopeViolation, "unlisted harness child"):
+            with write_scope.permit_r10_child("operator", argv, area):
+                pass
+        self.assertIsNone(scope.allowed_child)
 
     def test_r10_scope_gives_checked_child_the_step_scratch(self):
         from release_stage_r import migration, operator_acts
@@ -571,7 +821,6 @@ class StageR(unittest.TestCase):
 
         def cycle(area, store, anchor, *, initialize=False):
             events.append("initialize and stop" if initialize else "restart and stop")
-            store.mkdir(exist_ok=True)
 
         @contextlib.contextmanager
         def legacy(area, name):
