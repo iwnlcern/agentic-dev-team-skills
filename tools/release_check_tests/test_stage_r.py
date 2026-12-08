@@ -203,6 +203,195 @@ class StageR(unittest.TestCase):
                 self.assertEqual(gate in result["R4"]["held"], missing)
                 self.assertIn("R4 harness manifest refusal (Task 8)", result["R4"]["held"])
 
+    def _unmark_case(self, mutate, *, code=1, diagnostic="store-unmark-no-offer"):
+        from release_stage_r import migration, rows
+
+        work = self.home / "legacy"
+        store = self.home / "store"
+        retained = self.home / "retained"
+        for root in (work, store, retained):
+            root.mkdir()
+            (root / "relay.md").write_bytes(b"original")
+        lock = store / "api-service.lock"
+        lock.touch(mode=0o600)
+        job = "019a7850-0000-7000-8000-000000000001"
+
+        def refused(*args):
+            self.assertEqual(args, ("store", "unmark", job, "--store-root", str(store)))
+            mutate(work, lock, retained)
+            return rows.StepRecord("adt store unmark", args, code,
+                                   {"diagnostic": diagnostic, "job": job}, "refused")
+
+        session = mock.Mock()
+        session.act.side_effect = refused
+        steps = migration.check_unmark(session, job, store, work, retained)
+        row = rows.RowResult("R10", "fail" if any(step.exit for step in steps) else "pass", steps, ())
+        return rows.exit_status([row]), {step.step: step for step in steps}
+
+    def test_r10_unmark_unexpected_write_fails_the_row_and_exit(self):
+        status, steps = self._unmark_case(lambda work, *_: (work / "relay.md").write_bytes(b"changed"))
+        self.assertEqual(status, 1)
+        self.assertEqual(steps["unmark writes nothing"].exit, 1)
+        self.assertEqual(steps["unmark no-offer refusal"].exit, 0)
+
+    def test_r10_unmark_leftover_lock_record_fails_the_row_and_exit(self):
+        status, steps = self._unmark_case(lambda _, lock, __: lock.write_bytes(b"holder record"))
+        self.assertEqual(status, 1)
+        self.assertEqual(steps["unmark writes nothing"].exit, 1)
+
+    def test_r10_unmark_accepts_only_working_store_lock_times(self):
+        def lock_cycle(_, lock, __):
+            lock.write_bytes(b"holder record")
+            lock.write_bytes(b"")
+
+        status, steps = self._unmark_case(lock_cycle)
+        self.assertEqual(status, 0)
+        self.assertEqual(set(steps), {"unmark no-offer refusal", "unmark writes nothing",
+                                     "unmark retained copy unchanged"})
+
+    def test_r10_unmark_rejects_a_different_failure(self):
+        status, steps = self._unmark_case(lambda *_: None, diagnostic="store-locked")
+        self.assertEqual(status, 1)
+        self.assertEqual(steps["unmark no-offer refusal"].exit, 1)
+
+    def test_r10_unmark_retained_change_fails_the_row_and_exit(self):
+        status, steps = self._unmark_case(lambda _, __, retained: (retained / "relay.md").write_bytes(b"changed"))
+        self.assertEqual(status, 1)
+        self.assertEqual(steps["unmark retained copy unchanged"].exit, 1)
+
+    def test_r10_real_root_reports_input_failures_before_migration(self):
+        from release_stage_r import migration
+
+        source = self.home / "source"
+        work = self.home / "work"
+        for root in (source, work):
+            root.mkdir()
+            (root / "x").write_bytes(b"original")
+        reference = migration.file_manifest(source)
+        (work / "x").write_bytes(b"modified")
+        copied = migration.manifest_check("copy faithful", reference, migration.file_manifest(work))
+        self.assertEqual(copied.exit, 1)
+        (source / "x").write_bytes(b"modified")
+        unchanged = migration.manifest_check("source unchanged", reference, migration.file_manifest(source))
+        self.assertEqual(unchanged.exit, 1)
+        floor = migration.space_check(reference, free=39)
+        self.assertEqual(floor.exit, 1)
+        self.assertEqual(floor.observed, {"free_bytes": 39, "required_bytes": 40})
+
+    def test_r10_real_root_reports_incomplete_accounting(self):
+        from release_stage_r import migration
+
+        steps = migration.accounting_checks({"imported": 1, "deduplicated": 0, "refused": 0}, (),
+                                            ("a.md", "b.md"), ("a.md", "b.md", ".engine/drafts/x"), ())
+        self.assertEqual([step.exit for step in steps], [1, 1])
+
+    def test_r10_real_root_reports_changed_blocking_items(self):
+        from release_stage_r import migration
+
+        for observed in (["new"], [], ["old", "new"]):
+            with self.subTest(observed=observed):
+                self.assertEqual(migration.pin_check(["old"], observed).exit, 1)
+        self.assertEqual(migration.pin_check(["old"], ["old"]).exit, 0)
+
+    def test_r10_missing_real_root_does_not_skip_the_fixture(self):
+        from release_stage_r import migration, rows
+
+        witness = rows.StepRecord("fixture migration", (), 0, "fixture passed", "pass")
+        fixture = mock.Mock(return_value=(witness,))
+        result = migration.run_r10(fixture=fixture, real_root=None)
+        fixture.assert_called_once_with()
+        self.assertEqual(result.outcome, "held")
+        self.assertEqual(result.steps, (witness,))
+        self.assertIn("real-root copy and manifest", result.held[0])
+        self.assertEqual(rows.exit_status([result]), 3)
+
+    def test_r10_failed_fixture_is_not_hidden_by_a_missing_real_root(self):
+        from release_stage_r import migration, rows
+
+        failed = rows.StepRecord("fixture migration", (), 1, "fixture failed", "pass")
+        result = migration.run_r10(fixture=lambda: (failed,), real_root=None)
+        self.assertEqual(rows.exit_status([result]), 1)
+        self.assertEqual(result.steps, (failed,))
+
+    def test_r10_checks_the_fixture_before_the_real_root(self):
+        from release_stage_r import migration, rows
+
+        order = []
+
+        def run(name):
+            order.append(name)
+            return (rows.StepRecord(name, (), 0, "pass", "pass"),)
+
+        result = migration.run_r10(fixture=lambda: run("fixture"), real_root=lambda: run("real-root"))
+        self.assertEqual(order, ["fixture", "real-root"])
+        self.assertEqual(rows.exit_status([result]), 0)
+        self.assertEqual([step.step for step in result.steps], order)
+
+    def test_r10_fixture_uses_checked_commands_after_service_stop(self):
+        from release_stage_r import migration, rows
+
+        session = mock.Mock(repo=TOOLS.parent)
+        events = []
+        run = migration.MigrationRun(session, self.home, "test-head")
+
+        def cycle(area, store, anchor, *, initialize=False):
+            events.append("initialize and stop" if initialize else "restart and stop")
+            store.mkdir(exist_ok=True)
+
+        @contextlib.contextmanager
+        def legacy(area, name):
+            root = area / name
+            root.mkdir()
+            (root / "f").write_bytes(b"fixture")
+            def notice():
+                events.append("notice and stop " + name)
+                return migration.file_manifest(root)
+
+            yield root, notice
+
+        def move(store, work, name, *, notice):
+            events.append("start " + name)
+            source = notice()
+            events.append("continue " + name)
+            return name, {"project_id": "project"}, source
+
+        def retain(*args):
+            events.append("retain")
+            return self.home
+
+        def unmark(*args):
+            events.append("refuse unmark")
+
+        def act(*args):
+            events.append("undo")
+            return rows.StepRecord("checked undo", args, 0, "pass", "pass")
+
+        session.act.side_effect = act
+        with mock.patch.multiple(run, _service_cycle=cycle, _legacy=legacy, _move=move,
+                                 _retain=retain, _unmark=unmark):
+            result = run.fixtures()
+        self.assertEqual([step.step for step in result], ["checked undo", "undo returns the second legacy root unchanged"])
+        self.assertFalse(any(step.exit for step in result))
+        self.assertEqual(events, ["initialize and stop", "start r10-fixture", "notice and stop r10fixture",
+                                  "continue r10-fixture", "restart and stop", "retain", "refuse unmark",
+                                  "start r10-undo", "notice and stop r10undo", "continue r10-undo", "undo"])
+        args = session.act.call_args.args
+        self.assertEqual(args[:5], ("store", "migrate", "undo", "r10-undo", "--store-root"))
+        self.assertTrue(Path(args[-1]).is_relative_to(self.home))
+
+    def test_r10_failing_control_reaches_operator_acts_report_and_exit(self):
+        from release_stage_r import migration, operator_acts, rows
+
+        failed = rows.StepRecord("unmark writes nothing", (), 1, {"working copy": ["changed"]}, "no write")
+        with mock.patch.object(operator_acts, "has_terminal", return_value=True), \
+             mock.patch.object(self.runner.sys, "platform", "darwin"), \
+             mock.patch.object(migration.MigrationRun, "fixtures", return_value=(failed,)):
+            code, out, _ = self.call("operator-acts")
+        self.assertEqual(code, 1)
+        report = json.loads((out / "operator-acts.json").read_text())
+        self.assertEqual(report["exit"], 1)
+        self.assertEqual(report["rows"][0]["steps"][0]["observed"], {"working copy": ["changed"]})
+
     def test_missing_gate_never_calls_row_callback(self):
         from release_stage_r import rows
 

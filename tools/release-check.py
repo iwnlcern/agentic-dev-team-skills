@@ -1513,7 +1513,7 @@ def _run_stage_r(args, parser, repo, environ, exclusions, history):
         if all(getattr(args, key, None) for key in ("harness_workspace", "harness_manifest",
                                                     "harness_mismatch_witness")):
             present.add(rows.HARNESS_HANDOFF)
-        results = rows.run_rows(selected, present)
+        results = rows.run_rows(selected, present, include_linux=args.command == "all")
         status = rows.exit_status(results, full_failed=full_failed)
         report = {"command": args.command, "commit": _commit(repo), "exit": status,
                   "rows": [dataclasses.asdict(result) for result in results]}
@@ -1545,11 +1545,20 @@ def _run_operator_acts(args, repo, environ):
     try:
         if not _under_home(args.out, environ):
             raise SetupError("operator-acts --out must be a new directory under $HOME")
-        out = Path(args.out)
+        copy, manifest, pin = args.real_root_copy, args.real_root_manifest, args.real_root_pin
+        if (copy is None) != (manifest is None):
+            raise SetupError("supply both --real-root-copy and --real-root-manifest")
+        if copy is None and (pin is not None or args.first_real_root):
+            raise SetupError("real-root answer pin options require a copy and manifest")
+        if copy is not None and pin is None and not args.first_real_root:
+            raise SetupError("supply --real-root-pin, or --first-real-root on the first run")
+        out = Path(args.out).resolve()
         out.mkdir(parents=True, mode=0o700)
-        results = operator_acts.run_rows(operator_acts.Session(repo))
+        head = _commit(repo)
+        session = operator_acts.Session(repo, scratch=out)
+        results = operator_acts.run_rows(session, out, head, copy=copy, manifest=manifest, pin=pin)
         status = rows.exit_status(results)
-        report = {"command": "operator-acts", "commit": _commit(repo), "exit": status,
+        report = {"command": "operator-acts", "commit": head, "exit": status,
                   "rows": [dataclasses.asdict(result) for result in results]}
         report_path = out / "operator-acts.json"
         _write_json(report_path, report)
@@ -1591,6 +1600,11 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
     operator_acts = commands.add_parser("operator-acts", help="run checked acts on macOS with the operator")
     operator_acts.add_argument("--out", required=True, help="new results directory under $HOME")
+    operator_acts.add_argument("--real-root-copy", type=Path, help="private copy of the pinned 2.9.7 archive")
+    operator_acts.add_argument("--real-root-manifest", type=Path, help="file manifest of the copied archive")
+    pin = operator_acts.add_mutually_exclusive_group()
+    pin.add_argument("--real-root-pin", type=Path, help="answer pin from the first real-root run")
+    pin.add_argument("--first-real-root", action="store_true", help="record the first real-root answer pin")
     batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
     batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report"))
     batch.add_argument("--file", required=True, type=Path, help="pinned batch JSON file")
