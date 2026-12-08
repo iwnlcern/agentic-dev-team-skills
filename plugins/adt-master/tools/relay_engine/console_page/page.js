@@ -424,6 +424,17 @@ function authorityPins(item) {
   return null;
 }
 
+function waiverWait(raisedAtMs) {
+  if (!/^(?:0|[1-9][0-9]{0,14})$/.test(raisedAtMs)) return 'Unavailable';
+  // The verification has already waited 15 minutes when the queue item is raised.
+  const elapsedMinutes = Math.floor(Math.max(0, Date.now() - Number(raisedAtMs)) / 60000);
+  const totalMinutes = 15 + elapsedMinutes;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const minuteText = minutes + (minutes === 1 ? ' minute' : ' minutes');
+  return hours ? hours + (hours === 1 ? ' hour ' : ' hours ') + minuteText : minuteText;
+}
+
 function authorityRecord(rows) {
   const list = element('dl', undefined, 'authority-record');
   for (const [label, text] of rows) list.append(element('dt', label), element('dd', text));
@@ -479,7 +490,7 @@ function authorityDetail(item) {
       (typeof item.actor_address === 'string' && item.actor_address || 'reviewer unavailable');
     content.append(authorityRecord([
       ['Claim', pins.claim_relay_id], ['Kind', pins.claim_kind], ['Reviewer', reviewer],
-      ['Wait', 'At least 15 minutes'],
+      ['Wait', waiverWait(item.raised_at_ms)],
     ]), element('p', 'No verification result yet.'));
     if (item.state === 'pending') content.append(waiverAction(item, 'Waive this one verification', 'waive',
       'Work can continue without this verification. The waiver is recorded as yours.'));

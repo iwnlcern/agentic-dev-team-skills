@@ -361,11 +361,13 @@ const task4 = {
       body: task4Body(1, 1, { choice: 'go_ahead_without_review' }) }]);
   },
   async waiver_record_first(page, requests) {
+    const raisedAt = 1793787120000; // The waiver_record_first fixture's raised_at_ms.
+    await page.clock.setFixedTime(new Date(raisedAt + 3 * 60 * 60 * 1000));
     await task4OperationKeys(page);
     await task4Open(page, 2, 'Held verification', true);
     await task4Finding(page, 'no reviewer').waitFor({ timeout: 5000 });
     await task4Open(page, 1, 'Held verification');
-    for (const value of ['claim-44', 'plan', 'payments.reviewer', 'At least 15 minutes',
+    for (const value of ['claim-44', 'plan', 'payments.reviewer', '3 hours 15 minutes',
       'No verification result yet.']) {
       await task4Finding(page, value).waitFor({ timeout: 5000 });
       assert.ok(await task4Finding(page, value).evaluate((node, name) => {
