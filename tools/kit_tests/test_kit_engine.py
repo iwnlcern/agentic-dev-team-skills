@@ -32,6 +32,22 @@ class TestAlphaEngine(unittest.TestCase):
         self.assertIsNotNone(engine, 'engine section is absent')
         self.assertIn('`adt engine run --store-root ROOT --project-id ID`', engine)
         self.assertIn('`--initialize --project-name NAME`', engine)
+        install = '`adt operator install-check`'
+        run = '`adt engine run --store-root ROOT --project-id ID`'
+        self.assertTrue(install in engine and engine.index(install) < engine.index(run),
+                        'one-time check must precede the first engine run')
+        self.assertIn("Use your home folder's `.adt` directory for `ROOT`.", engine)
+        for kind, reason in (
+            ('passwordless', "sudo does not ask for a password"),
+            ('not_permitted', "Your account is not allowed to run the kit's password check with sudo."),
+            ('interpreter_unsafe', "An account other than root can change the Python that the check uses."),
+            ('database unavailable', "The store's machine database could not be opened."),
+        ):
+            with self.subTest(refusal=kind):
+                self.assertIn(reason, engine)
+        for line in readme.splitlines():
+            if 'E-VERSION-MISMATCH' in line:
+                self.assertNotRegex(line, r'\bengine\b', 'legacy-only error must not name the engine')
         self.assertIn('Stopping the engine is the operator\'s own act.', engine)
         self.assertIn('This alpha has no start at login.', engine)
         self.assertIn("This alpha has no command that starts an engine for a store outside your home's .adt folder.", engine)
@@ -67,7 +83,7 @@ class TestAlphaEngine(unittest.TestCase):
 
     def test_public_command_paths_parse(self):
         paths = (('engine', 'run'), ('engine', 'status'), ('engine', 'stop'),
-                 ('engine', 'start'), ('console', 'open'))
+                 ('engine', 'start'), ('console', 'open'), ('operator', 'install-check'))
         for path in paths:
             with self.subTest(command=path):
                 result = subprocess.run([sys.executable, '-B', 'tools/adt', *path, '--help'],
