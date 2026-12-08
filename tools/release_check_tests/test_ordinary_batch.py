@@ -8,6 +8,7 @@ import os
 import selectors
 from pathlib import Path
 import py_compile
+import signal
 import subprocess
 import sys
 import tempfile
@@ -809,7 +810,7 @@ class ThirdFoldContracts(unittest.TestCase):
         with mask(0o022):
             self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
 
-    def recovered_after_driver_kill(self, *, exit_worker, change_zone):
+    def recovered_after_driver_kill(self, *, exit_worker, change_zone, record_locale="C", recover_locale=None):
         _, tip = self.make_checkout()
         state = self.root / "worker.json"
         release = self.root / "allow-worker-exit"
@@ -828,7 +829,7 @@ while not pathlib.Path({str(release)!r}).exists():
         )
         env = dict(os.environ, PYTHONPATH=os.pathsep.join(
             [str(Path(__file__).resolve().parent), str(Path(batch.__file__).resolve().parent)]),
-                   TZ="UTC0", LC_ALL="C")
+                   TZ="UTC0", LC_ALL=record_locale)
         def is_live(pid):
             raw = subprocess.check_output(["/bin/ps", "-axo", "pid=,stat="], text=True)
             return any(int(p) == pid and not stat.startswith("Z")
@@ -859,6 +860,8 @@ while not pathlib.Path({str(release)!r}).exists():
                     self.assertFalse(is_live(worker_pid), "workload leader did not exit")
                     self.assertTrue(is_live(leftover_pid), "fixture did not leave a live child")
                 changes = {"TZ": "PST8PDT", "LC_ALL": "POSIX"} if change_zone else {"TZ": "UTC0", "LC_ALL": "C"}
+                if recover_locale is not None:
+                    changes["LC_ALL"] = recover_locale
                 try:
                     with patch.dict(os.environ, changes), batch.host_claim(
                             folder, "next", tip, "debianhome", plan=PLAN, out=folder) as claim:
@@ -927,6 +930,76 @@ while not pathlib.Path({str(release)!r}).exists():
             self.assert_stop("custody-fault", batch._stop_ordinary_group, 4321, {"leftovers": []},
                              leader_start=started, anchor_token="e" * 32)
         signal_group.assert_not_called()
+
+    def test_fold4_recovers_under_a_locale_that_changes_ps_start_time(self):
+        locales = subprocess.check_output(["locale", "-a"], text=True).splitlines()
+        french = next((name for name in locales
+                       if name.lower().replace("-", "") == "fr_fr.utf8"), None)
+        if french is None:
+            self.skipTest("host lacks the fr_FR.UTF-8 locale")
+        ps = ["/bin/ps", "-p", str(os.getpid()), "-o", "lstart="]
+        c_start = subprocess.check_output(ps, env=dict(os.environ, TZ="UTC0", LC_ALL="C")).strip()
+        fr_start = subprocess.check_output(ps, env=dict(os.environ, TZ="UTC0", LC_ALL=french)).strip()
+        self.assertNotEqual(b" ".join(fr_start.split()), b" ".join(c_start.split()),
+                            "the installed French locale must change the actual ps start time")
+        self.recovered_after_driver_kill(exit_worker=False, change_zone=False,
+                                         record_locale=french, recover_locale="C")
+
+    def test_fold4_legacy_receipt_with_wrong_start_time_cannot_signal_group(self):
+        active = self.root / "active.json"
+        row = dict(id="legacy", seat="first", tip=TIP, stage="debianhome", start="start",
+                   end=None, exit=None, step_group={"pgid": 4321, "leader_start": "Mon Dec 7 09:00:00 2026"})
+        batch.write_json(active, row)
+        before = active.read_bytes()
+        different = b"4321 4321 S Mon Dec 7 10:00:00 2026 unrelated\n"
+        with patch.object(batch.subprocess, "check_output", side_effect=[different, b""]), \
+             patch.object(batch.os, "killpg") as signal_group:
+            with self.assertRaises(batch.OrdinaryStop) as raised:
+                with batch.host_claim(self.root, "next", TIP, "debianhome", plan=PLAN, out=self.root):
+                    self.fail("recovery admitted a new claim for the wrong group")
+            self.assertEqual(raised.exception.kind, "custody-fault")
+            signal_group.assert_not_called()
+        self.assertEqual(active.read_bytes(), before)
+        self.assertFalse((self.root / "claims.jsonl").exists())
+
+    def test_fold4_recovery_refuses_kill_if_the_leader_changes_after_term(self):
+        token = "e" * 32
+        started = "Mon Dec 7 10:00:00 2026"
+        owner = f"4321 4321 S {started} anchor {token}\n".encode()
+        replacement = f"4321 4321 S {started} unrelated\n".encode()
+        with patch.object(batch.subprocess, "check_output",
+                          side_effect=[owner, replacement, replacement, b""]), \
+             patch.object(batch.os, "killpg") as signal_group:
+            self.assert_stop("custody-fault", batch._stop_ordinary_group, 4321, {"leftovers": []},
+                             leader_start=started, anchor_token=token)
+        self.assertEqual([call.args[1] for call in signal_group.call_args_list], [signal.SIGTERM, 0])
+
+    def test_fold4_step_started_refuses_an_anchor_with_the_wrong_token(self):
+        active = self.root / "active.json"
+        row = {"id": "current"}
+        batch.write_json(active, row)
+        different = f"4321 4321 S Mon Dec 7 10:00:00 2026 anchor {'f' * 32}\n".encode()
+        claim = batch.HostClaim(active, row)
+        with patch.object(batch.subprocess, "check_output", return_value=different):
+            self.assert_stop("custody-fault", claim.step_started, 4321, "e" * 32)
+        self.assertEqual(batch.read_json(active), {"id": "current"})
+
+    def test_fold4_generator_check_leaves_checkout_admissible(self):
+        source = Path(batch.__file__).resolve().parent.parent
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("GIT_") and key not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+        with mask(0o022):
+            subprocess.run(["git", "clone", "--quiet", "--shared", str(source), str(self.repo)],
+                           env=env, check=True, timeout=60)
+            tip = self.git("rev-parse", "HEAD")
+            batch.check_checkout(self.repo, tip)
+            checked = subprocess.run([sys.executable, "-B", "tools/generate-plugins.py", "--check"],
+                                     cwd=self.repo, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            try:
+                batch.check_checkout(self.repo, tip)
+            except batch.OrdinaryStop as stop:
+                self.fail(f"generator check dirtied the checkout: {stop}")
 
     def test_fold3_held_stderr_is_secondary_to_verified_red(self):
         _, tip = self.make_checkout()

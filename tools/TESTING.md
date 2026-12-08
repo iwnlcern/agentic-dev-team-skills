@@ -148,6 +148,7 @@ Steps do not inherit the lock.
 The checkout guard refuses untracked or ignored modules and packages that the checkout root could supply to a step.
 The checkout root stays on the import path for the tracked `tools` namespace.
 The checkout guard rejects every untracked or ignored `.pyc` in the checkout, including files in `__pycache__`.
+From the checkout root, remove untracked cache bytecode with `git ls-files --others -z -- ':(top,glob)**/__pycache__/*.pyc' | xargs -0 rm -f --`.
 The guard also rejects untracked or ignored links to package directories under `tools/`.
 The driver records a dedicated group leader in `active.json` before it releases the step to run.
 The group leader stays alive after the workload exits so a later driver can identify the group.
@@ -167,6 +168,9 @@ Leave a valid `active.json` for the next driver to reconcile under the lock.
 The next driver stops any recorded live step group before admitting a new claim.
 The driver checks the leader's start time in UTC and its claim token before it signals a recovered group.
 If the inventory fails or the recorded leader does not match, the driver refuses the claim without sending another signal.
+A live group in an older record with a non-UTC start time cannot pass the UTC check.
+Under the existing host lock, inspect that group with `ps` in the record's original time zone and locale.
+Stop the group only if you verify ownership, or wait for it to exit before you retry the claim.
 For a persistent refusal, acquire the existing host lock before inspecting the recorded group.
 Read the recorded group ID, leader start time, and token from `active.json`.
 Compare them with an independent process listing.

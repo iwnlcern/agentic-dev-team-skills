@@ -584,7 +584,7 @@ def check_tree(expected: Path, actual: Path) -> int:
 
 def materialize_reference(check: bool) -> int:
     result = subprocess.run(
-        [sys.executable, str(ROOT / "tools" / "relay"), "reference"],
+        [sys.executable, "-B", str(ROOT / "tools" / "relay"), "reference"],
         cwd=ROOT,
         stdout=subprocess.PIPE,
     )
