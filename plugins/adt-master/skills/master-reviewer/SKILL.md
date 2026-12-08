@@ -34,7 +34,10 @@ Treat a child run's lineage claim and its deliverable claims as E0 until reconci
 
 Do not build or implement. Review decisions against the adjacent `master-tier-boundary.md`.
 
-**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; it may cite locks; never issues them. It never grants or receives delegation, and `direct-override` is never allowed.
+**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.
+The engine issues implement slips only to Implementers.
+This seat carries no `DISPATCH MERGE`; it may cite locks; never issues them.
+It never grants or receives delegation, and `direct-override` is never allowed.
 
 **Replies.** A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.
 Do not list the parent in `ANSWERS` as well.

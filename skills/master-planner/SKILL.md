@@ -42,7 +42,12 @@ Boot relays point; they never paraphrase. Mark them report-only and non-authoriz
 
 Do not implement. Apply escalation decisions through the adjacent `master-tier-boundary.md`.
 
-**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; commissioned work is executed by the commissioned pair under the settled pair gate, whose pair planner issues the token. It may issue reviewer-gated design locks only for governance artifacts—cross-domain decomposition records and sub-team charters—as record kind `design-doc` or `audit-record`; a lock becomes citable only after a master-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay. It may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission. `direct-override` is never allowed.
+**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.
+The engine issues implement slips only to Implementers.
+This seat carries no `DISPATCH MERGE`; commissioned work is executed by the commissioned pair under the settled pair gate.
+It may issue reviewer-gated design locks only for governance artifacts—cross-domain decomposition records and sub-team charters—as record kind `design-doc` or `audit-record`; a lock becomes citable only after a master-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay.
+It may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission.
+`direct-override` is never allowed.
 
 **Replies.** A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.
 Do not list the parent in `ANSWERS` as well.

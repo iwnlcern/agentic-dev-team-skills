@@ -35,19 +35,19 @@ REPLY_ANCHORS: dict[str, tuple[str, str | None]] = {
         '## Orchestrator-review visibility gate',
     ),
     'master-planner': (
-        '**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; commissioned work is executed by the commissioned pair under the settled pair gate, whose pair planner issues the token. It may issue reviewer-gated design locks only for governance artifacts—cross-domain decomposition records and sub-team charters—as record kind `design-doc` or `audit-record`; a lock becomes citable only after a master-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay. It may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission. `direct-override` is never allowed.',
+        '**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.\nThe engine issues implement slips only to Implementers.\nThis seat carries no `DISPATCH MERGE`; commissioned work is executed by the commissioned pair under the settled pair gate.\nIt may issue reviewer-gated design locks only for governance artifacts—cross-domain decomposition records and sub-team charters—as record kind `design-doc` or `audit-record`; a lock becomes citable only after a master-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay.\nIt may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission.\n`direct-override` is never allowed.',
         '## Ready work and real dependencies',
     ),
     'master-reviewer': (
-        '**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; it may cite locks; never issues them. It never grants or receives delegation, and `direct-override` is never allowed.',
+        '**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.\nThe engine issues implement slips only to Implementers.\nThis seat carries no `DISPATCH MERGE`; it may cite locks; never issues them.\nIt never grants or receives delegation, and `direct-override` is never allowed.',
         '## Ready work and real dependencies',
     ),
     'domain-planner': (
-        "**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; commissioned pair work implements the spec-of-record change and cites the domain lock. It may issue reviewer-gated locks only for the domain spec of record and its scoped addenda as record kind `design-doc` or `audit-record`; a lock becomes citable only after a domain-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay. It never grants or receives delegation; its `amend` / `accept` / `decline-with-reason` rulings govern content, while execution rides the requesting sub-team's existing commission. `direct-override` is never allowed.",
+        "**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.\nThe engine issues implement slips only to Implementers.\nThis seat carries no `DISPATCH MERGE`; commissioned pair work implements the spec-of-record change and cites the domain lock.\nIt may issue reviewer-gated locks only for the domain spec of record and its scoped addenda as record kind `design-doc` or `audit-record`; a lock becomes citable only after a domain-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay.\nIt never grants or receives delegation; its `amend` / `accept` / `decline-with-reason` rulings govern content, while execution rides the requesting sub-team's existing commission.\n`direct-override` is never allowed.",
         None,
     ),
     'domain-reviewer': (
-        '**Authority (DD-v29-master-authority-20260809).** This seat carries no `DISPATCH IMPL` or `DISPATCH MERGE`; it may cite locks; never issues them. It never grants or receives delegation, and `direct-override` is never allowed. Consumer review of adjacent specs at locked seams is citation-only by construction.',
+        '**Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.\nThe engine issues implement slips only to Implementers.\nThis seat carries no `DISPATCH MERGE`; it may cite locks; never issues them.\nIt never grants or receives delegation, and `direct-override` is never allowed.\nConsumer review of adjacent specs at locked seams is citation-only by construction.',
         None,
     ),
 }
@@ -92,8 +92,9 @@ class TestSeatReplies(KitTreeCase):
             self.assertEqual(lines.count(lead), 1)
             at = lines.index(lead)
             block = [lead, b2, b3]
-        self.assertGreaterEqual(at, 2)
-        self.assertEqual(lines[at - 2 : at + len(block)], [before, "", *block])
+        anchor = before.splitlines()
+        self.assertGreaterEqual(at, len(anchor) + 1)
+        self.assertEqual(lines[at - len(anchor) - 1 : at + len(block)], [*anchor, "", *block])
         if after is None:
             self.assertEqual(lines[at + len(block) :], [])
             self.assertTrue(text.endswith("\n"))

@@ -3,6 +3,12 @@ Never hand-edit the derived files (`skills/variants/pair-planner/SKILL.md` and `
 
 This plugin tier installs this pair for subordinate operation under the run's governing seats:
 
-- Implementation authority arrives only as an addressed relay dispatch carrying the literal token per the adjacent `protocol.md`; merge authority is a separate operator/orchestrator gate. Do not self-commission, self-dispatch, or infer authority from CC'd context (delegated conditional dispatch per `protocol.md` remains available).
+- Implementation authority requires a live implement slip.
+  The engine may issue one when it admits an IMPL relay with `NEEDS: act` and exactly one `TO`, an Implementer in the issuer's own project.
+  The issuance gates must pass.
+  Admission alone does not grant a live slip.
+  Merge authority is a separate operator/orchestrator gate.
+  Do not self-commission, self-dispatch, or infer authority from CC'd context.
+  Delegated conditional dispatch per `protocol.md` remains available.
 - Route escalations, blockers, scope deviations, and finishing choices up through the pair to the run's governing seats above the pair — orchestrator seats, or the commissioning master seat / operator per the run's charter — rather than deciding cross-lane questions locally.
 - The body below is the adt-pair base skill, byte-identical to the standalone adt-pair tier by design: one canonical base, and this preamble is the only authored-body divergence (the generated banner and provenance source path also differ mechanically).

@@ -239,7 +239,13 @@ class TestRulebook(KitTreeCase):
     def test_delegated_scope_judgment_is_preserved(self):
         planner = self.canonical_text('skills/pair-planner/SKILL.md')
         for row in read_census():
-            if int(row['line']) in (360, 362, 368):
+            number = int(row['line'])
+            if number == 360 or (number == 368 and 'do not issue the token' in row['sentence']):
+                self.assertEqual(row['disposition'], 'rewritten')
+                target = re.fullmatch(r'skills/pair-planner/SKILL\.md:\d+ (.+)', row['target'])
+                self.assertIsNotNone(target, row['target'])
+                self.assertIn(target[1], planner)
+            elif number in (362, 368):
                 self.assertIn(row['disposition'], ('moved', 'rewritten'))
                 self.assertIn(row['sentence'], planner)
         self.assertNotIn('mechanical `SCOPE_DIFF` from `protocol.md`', planner)
@@ -270,7 +276,13 @@ class TestRulebook(KitTreeCase):
         implementer = self.canonical_text('skills/pair-implementer/SKILL.md')
         self.assertIn('## Resume checks', implementer.splitlines())
         for row in read_census():
-            if int(row['line']) in (177, 449, 450, 451):
+            number = int(row['line'])
+            if number == 177:
+                self.assertEqual(row['disposition'], 'rewritten')
+                target = re.fullmatch(r'skills/pair-implementer/SKILL\.md:\d+ (.+)', row['target'])
+                self.assertIsNotNone(target, row['target'])
+                self.assertIn(target[1], implementer)
+            elif number in (449, 450, 451):
                 self.assertIn(row['sentence'], implementer)
                 self.assertIn(row['disposition'], ('moved', 'rewritten'))
         self.assertIn('skills/pair-implementer/SKILL.md', self.canonical_text('shared/protocol.md'))
