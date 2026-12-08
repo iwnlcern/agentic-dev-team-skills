@@ -17,6 +17,7 @@ from relay_engine import (
     api_keys, api_platform, api_protocol as p, api_registry, api_schema, api_sessions, api_wire as w,
     api_writer, errors, slips, store_layout, store_steps, strings,
 )
+from relay_engine.operator_queue.kinds import act_lookup_args_valid
 from relay_engine.tests import records_seal, test_act_lookup as probe_fixtures, test_api_writer as writer_fixtures
 
 FIND = 'seat.find'
@@ -475,6 +476,9 @@ class ActApiTests(unittest.TestCase):
                                 condition_key=condition | {'session_digest': digest}, pins=pins,
                                 texts={'sentence': kind}, operation_key=unique)
                 self.assertEqual(entry.args, expected)
+                self.assertTrue(act_lookup_args_valid(kind, entry.args['condition_key'], entry.args['pins']))
+                self.assertFalse(act_lookup_args_valid(
+                    kind, entry.args['condition_key'] | {'extra': 'unrecognized'}, entry.args['pins']))
                 if form == 'seat':
                     self.assertEqual(entry.args['pins']['seat_id'], entry.args['condition_key']['seat_id'])
                     self.assertEqual(set(entry.args['condition_key']), {'seat_id', 'session_digest'})

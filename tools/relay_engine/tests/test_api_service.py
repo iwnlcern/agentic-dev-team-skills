@@ -24,7 +24,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from relay_engine import api_compose, api_keys, api_platform
+from relay_engine import api_compose, api_keys, api_platform, api_service
 from relay_engine import daemon
 from relay_engine import api_protocol as p, api_writer, jcs, lifecycle_paths, store_layout, store_steps, version
 from relay_engine.tests.test_api_sessions import replace_occupant_for_test
@@ -295,6 +295,10 @@ class NotifierHostEligibilityTests(QuietStderrTestCase):
 
 
 class ApiServiceTests(QuietStderrTestCase):
+    def test_act_context_names_alpha_notice_post(self):
+        context = api_service.TerminalRegistrationContext(Mock(), lambda: 1, 'test-store', Mock())
+        self.assertIs(context.post(Mock()), False)
+
 
     @staticmethod
     def _stop_line(service, *, abandoned=0):

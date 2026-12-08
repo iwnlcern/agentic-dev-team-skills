@@ -10856,7 +10856,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_act.py",
-    "sha256": "c5376521fea15b490c5898800c9c4d5e960eb978332651d3e8cfb40fc8f38736",
+    "sha256": "f9ba9207eac0e800b2087ee060771ebb62f30d68ce89d2c22eee524feeedb80e",
     "source": "tools/relay_engine/api_act.py"
   },
   {
@@ -10976,7 +10976,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_service.py",
-    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
+    "sha256": "303bdf55d2dd667e3efb2c98ed9ea63d205a3b25aeb5e1020d047db5dd2b9007",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -22346,7 +22346,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_act.py",
-    "sha256": "c5376521fea15b490c5898800c9c4d5e960eb978332651d3e8cfb40fc8f38736",
+    "sha256": "f9ba9207eac0e800b2087ee060771ebb62f30d68ce89d2c22eee524feeedb80e",
     "source": "tools/relay_engine/api_act.py"
   },
   {
@@ -22466,7 +22466,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_service.py",
-    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
+    "sha256": "303bdf55d2dd667e3efb2c98ed9ea63d205a3b25aeb5e1020d047db5dd2b9007",
     "source": "tools/relay_engine/api_service.py"
   },
   {
@@ -33740,7 +33740,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_act.py",
-    "sha256": "c5376521fea15b490c5898800c9c4d5e960eb978332651d3e8cfb40fc8f38736",
+    "sha256": "f9ba9207eac0e800b2087ee060771ebb62f30d68ce89d2c22eee524feeedb80e",
     "source": "tools/relay_engine/api_act.py"
   },
   {
@@ -33860,7 +33860,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_service.py",
-    "sha256": "49300be6248b2370e7eff63da9017e2f49140a88aaa1fcac9fe4ac3547f4cf29",
+    "sha256": "303bdf55d2dd667e3efb2c98ed9ea63d205a3b25aeb5e1020d047db5dd2b9007",
     "source": "tools/relay_engine/api_service.py"
   },
   {

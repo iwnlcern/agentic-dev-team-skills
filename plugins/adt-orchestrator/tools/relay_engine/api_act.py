@@ -145,7 +145,8 @@ def _runtime_not_ready():
     return api_protocol.ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 
 
-def _drop_notice(_entry: QueueEntry) -> bool:
+def _missing_notice_post(entry: QueueEntry) -> bool:
+    _notice_diagnostic(entry.args['subkind'], 'post_refused')
     return False
 
 
@@ -154,7 +155,7 @@ def act_port_factory(ctx: ServiceContext) -> ActPort:
     from relay_engine.act_lookup import ProbeRefused
     from relay_engine.api_writer import WriterUnavailable
 
-    post = getattr(ctx, 'post', _drop_notice)
+    post = getattr(ctx, 'post', _missing_notice_post)
 
     def find(host, session, record, *, deadline_at_ms):
         found = probe(ctx.port, host, session, record, deadline_at_ms=deadline_at_ms,

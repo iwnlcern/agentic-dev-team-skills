@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import json
 from pathlib import Path
+from queue import Queue
 import re
 import sqlite3
 import subprocess
@@ -280,6 +281,7 @@ class SessionTests(unittest.TestCase):
         c = self.add_project(C)
         outcome = self.refusal(self.call(args=self.signing(c)), 'session_open_on_other_seat')
         self.assertEqual(outcome.response['error']['cause']['other_project'], P)
+        self.assertEqual(outcome.response['error']['cause']['other_seat'], 'test.' + self.key['seat'])
 
     def test_sign_in_other_seat_refused_after_key_check(self):
         self.success(self.call(args=self.signing()))
@@ -368,16 +370,51 @@ class SessionTests(unittest.TestCase):
 
     def test_sign_ins_serialized_across_projects(self):
         b = self.add_project(B)
-        both = threading.Barrier(2)
+        first_scanned = threading.Event()
+        release_first = threading.Event()
+        second_checkpoint = Queue()
         states = [self.connection(), self.connection()]
+        real_submit = self.service.writer.submit
+        real_scan = api_act.scan
+        lock = self.service.sign_in_lock
 
-        def sign(key, state):
-            both.wait(timeout=3)
-            return self.call(args=self.signing(key), state=state).response
+        class ObserveLock:
+            def __enter__(self):
+                if first_scanned.is_set():
+                    second_checkpoint.put('lock')
+                return lock.__enter__()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = [pool.submit(sign, key, state) for key, state in zip((self.key, b), states)]
-            responses = [f.result(timeout=5) for f in pending]
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+
+        def scan(*args, **kwargs):
+            result = real_scan(*args, **kwargs)
+            if kwargs['exclude'] == B:
+                second_checkpoint.put('scan')
+            return result
+
+        def submit(project, job):
+            if project == P:
+                # This is after the scan but before the writer receives the job.
+                first_scanned.set()
+                if not release_first.wait(timeout=10):
+                    raise AssertionError('first sign-in was not released')
+            return real_submit(project, job)
+
+        with (patch.object(self.service, 'sign_in_lock', ObserveLock()),
+              patch.object(self.service.writer, 'submit', side_effect=submit),
+              patch.object(api_act, 'scan', side_effect=scan),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            first = pool.submit(self.call, args=self.signing(), state=states[0])
+            try:
+                self.assertTrue(first_scanned.wait(timeout=5))
+                second = pool.submit(self.call, args=self.signing(b), state=states[1])
+                # Without the lock, let B finish writing before A's already-scanned job.
+                if second_checkpoint.get(timeout=5) == 'scan':
+                    second.result(timeout=5)
+            finally:
+                release_first.set()
+            responses = [f.result(timeout=5).response for f in (first, second)]
         self.assertEqual(sum('result' in response for response in responses), 1)
         (error,) = (response['error'] for response in responses if 'error' in response)
         self.assertEqual(error['cause']['kind'], 'session_open_on_other_seat')
