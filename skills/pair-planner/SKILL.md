@@ -29,7 +29,7 @@ Do not proxy-author another seat's relay: `FROM` must be your own address.
 Do not spawn your own reviewer for orchestration or pair-review authority; route to the addressed reviewer seat.
 Use qualified role nouns (`pair Planner`, `Implementer`, `Orchestrator Planner`, `Orchestrator Reviewer`) when ambiguity could change who acts.
 
-**Delivery.** For v3, connect with `adt connect --key <key-path> [--switch]` using your existing key (DD-v3-adapter § 4.1–4.2).
+**Delivery.** Follow [Orchestrated delivery](#orchestrated-delivery) for provisioning and the current seat's key.
 At most 20 `TO` relays ring at connect, then `adt connect --list` shows the remainder; CC never rings.
 Read the filed bytes before acting; follow `protocol.md` § Work in progress and § Addressing and delivery.
 Keep the terminal handoff pointer as the fallback.
@@ -122,12 +122,59 @@ A nudge grants nothing, changes no grant and starts no work, and it is no reason
 
 ## Standalone pair (no orchestrator)
 
-For managed roots, follow the `sprint-doc-setup` skill's `Managed-root setup` section.
+Start as the standalone pair's top Planner in a managed project.
+
+1. Run `adt seat claim planner --project NAME --team TEAM [--parent TEAM]` in a fresh session.
+   Use the operator's project, team, and parent names.
+   Omit `--parent` unless the operator supplies a parent.
+   If the team name is missing, suggest the run name and ask the operator to confirm it.
+2. Run `adt connect --key PATH` with the key path printed by the claim.
+3. File one boot relay addressed only to your team's `implementer`.
+   Run `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that seat's qualified address and the filed relay's ID.
+4. Give the operator the printed boot-file path.
+
+Issue seats only in your own team.
+The boot relay and boot file grant no work authority.
+
+Use `adt-pair:pair-planner` for your session and `adt-pair:pair-implementer` for the boot file.
+A new standalone project has no Orchestrator Reviewer by default.
+Its claims wait for the operator's assignment or waiver.
+Use Managed-root setup in the `sprint-doc-setup` skill for first-project and recovery rules.
 
 - Operator-authored intake.
 - Report-and-hold to the operator after approving `DESIGN-REVIEW`.
 - The operator files the IMPL relay directly.
 - Deviations/hard triggers route to the operator; merge authority operator-only.
+
+## Orchestrated delivery
+
+In a managed project, start as the top Planner of your own pair.
+
+1. Run `adt seat claim planner --project NAME --team TEAM [--parent TEAM]` in a fresh session.
+   Use the operator's project, team, and parent names.
+   Omit `--parent` unless the operator supplies a parent.
+   If the team name is missing, suggest the run name and ask the operator to confirm it.
+2. Run `adt connect --key PATH` with the key path printed by the claim.
+3. File one boot relay addressed only to your team's `implementer`.
+   Run `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that seat's qualified address and the filed relay's ID.
+4. Give the operator the printed boot-file path.
+
+Issue seats only in your own team.
+The boot relay and boot file grant no work authority.
+
+Use this skill map for `PLUGIN:SKILL` and for operator launch lines.
+Orchestrated teams use `adt-orchestrator:<role skill>`.
+Standalone pairs use `adt-pair:<role skill>`.
+Master-tier teams use `adt-master:<role skill>`.
+
+For engine judgement, use the nearest parent team's eligible Orchestrator Reviewer.
+If no parent has one, the service can use the project's only eligible Orchestrator Reviewer.
+If there is none, claims wait for the operator's assignment or waiver.
+
+If your window closes, reclaim the top seat from a fresh session when the seat is free.
+If its old occupancy still blocks the claim, ask the operator to unseat it or run `adt seat replace-top SEAT_ADDRESS`.
+
+For an existing occupancy, connect with `adt connect --key <key-path> [--switch]` using the current key.
 
 ## Planner audit deliverable
 
