@@ -6,7 +6,6 @@ import errno
 import hashlib
 import io
 import json
-import logging
 import os
 from pathlib import Path
 import select
@@ -582,7 +581,7 @@ class ApiService:
                  admission=None, idle_fd=None, retirement_fd=None, notifier_setup=None,
                  notifier_mode=None, startup_socket=None,
                  writer_hooks: WriterHooks | None = None,
-                 seal_root: Path | None = None, isolated_seal: bool = False,
+                 seal_root: Path | None = None,
                  project_join: Callable[[JoinPort, str], None] | None = None,
                  stop_report: Callable[[str | None, float, tuple[int, int] | None, str, float, str], None] | None = None):
         self._requested_store_root = Path(store_root)
@@ -599,7 +598,8 @@ class ApiService:
             raise ValueError('seal renderer owns writer hooks')
         self._writer_hooks = writer_hooks
         self._seal_root = seal_root
-        self._isolated_seal = isolated_seal
+        self._isolated_seal = seal_root is not None and not approval_seal._same_root(
+            Path(self.store_root), store_layout.production_root().resolve())
         self._seal_install = None
         self._seal_renderer = None
         self._seal_custody = None
@@ -880,11 +880,8 @@ class ApiService:
     def _start_seal(self):
         if self._seal_root is None or self._seal_install is not None:
             return
-        log = logging.getLogger(__name__)
-
         def report(entry):
-            log.warning('approval seal project=%s chain=%s cause=%s errno=%s',
-                        entry.project_id, entry.chain_id, entry.cause, entry.errno_name)
+            strings.report_diagnostic(RuntimeError(f'approval seal: {entry.cause}'))
 
         custody = self._seal_custody = seal_wiring.TmutilCustody(stopping=self.is_stopping)
         try:
@@ -902,7 +899,7 @@ class ApiService:
                 run = custody.run_isolated if self._isolated_seal else custody.run
                 exclusion = seal_wiring.apply_exclusion(self._seal_root, run)
                 if exclusion != 'excluded':
-                    log.warning('approval seal backup exclusion status=%s', exclusion)
+                    strings.report_diagnostic(RuntimeError(f'approval seal exclusion: {exclusion}'))
                 renderer.start()
                 self._writer_hooks = self._seal_renderer = renderer
                 self._seal_install = scope.pop_all()
@@ -916,8 +913,13 @@ class ApiService:
         if self._seal_install is None:
             return
         self._seal_tick_stop.set()
-        if not self._seal_renderer.stop(deadline):
-            raise OSError('approval seal retirement incomplete')
+        try:
+            closed = self._seal_renderer.stop(deadline)
+        except Exception:
+            closed = False
+        if not closed:
+            strings.report_diagnostic(OSError('approval seal retirement incomplete'))
+            return
         self._seal_install.close()
         self._seal_install = self._seal_renderer = self._writer_hooks = None
 
@@ -942,6 +944,13 @@ class ApiService:
         try:
             self._start_seal()
             if self.is_stopping():
+                epoch = self._foreground
+                if epoch is None:
+                    self.stop()
+                else:
+                    attempt = epoch.attempt
+                    with self._stop_lock:
+                        self._stop_seal(None if attempt is None else attempt.work)
                 return None
             self._prepare_admission()
             if self.is_stopping():
@@ -1654,7 +1663,6 @@ class ApiService:
         elif self.writer is not None:
             if not self.writer.settle_private_io(None):
                 raise OSError('store retirement incomplete')
-        self._stop_seal(deadline)
         if deadline is not None and time.monotonic() >= deadline:
             raise OSError('retirement deadline reached')
         self.writer = None
@@ -1696,6 +1704,8 @@ class ApiService:
         if self._retirement_fd is not None:
             fd, self._retirement_fd = self._retirement_fd, None
             os.close(fd)
+        # Store retirement and lock release must not depend on seal I/O.
+        self._stop_seal(deadline)
         if attempt is None:
             self._restore_signals()
             return None

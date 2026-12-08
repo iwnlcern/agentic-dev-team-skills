@@ -1313,7 +1313,7 @@ class EngineServeSealRootTests(unittest.TestCase):
                     service.assert_not_called()
                     self.assertEqual(list(root.iterdir()), [])
 
-    def test_passes_selected_root_and_kind_to_service(self):
+    def test_passes_selected_root_to_service(self):
         from relay_engine import adt_cli, approval_seal, store_layout
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -1336,5 +1336,4 @@ class EngineServeSealRootTests(unittest.TestCase):
                         service.return_value.start.return_value = None
                         self.assertEqual(adt_cli.main(argv), 0)
                     self.assertEqual(service.call_args.kwargs['seal_root'], selected)
-                    self.assertIs(service.call_args.kwargs['isolated_seal'], explicit is not None)
                     service.return_value.stop.assert_called_once()

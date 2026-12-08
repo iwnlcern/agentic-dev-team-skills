@@ -419,7 +419,7 @@ def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_proce
             service = api_service.ApiService(args.store_root,
                                              clock=lambda: time.time_ns() // 1000000,
                                              bridge_port=args.bridge_port, stop_report=stop_report,
-                                             seal_root=seal_root, isolated_seal=args.seal_root is not None,
+                                             seal_root=seal_root,
                                              idle_fd=idle_fd, retirement_fd=retire_fd,
                                              startup_socket=startup_socket,
                                              notifier_setup=setup,
