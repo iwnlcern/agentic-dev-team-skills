@@ -179,17 +179,20 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
 
     def classes(self, invoke, indeterminate, unwritten):
         result = xproject.ApplyOutcome('applied', 'receipt', None)
-        for is_unknown, faults, error in (
-                (True, indeterminate, api_xproject.AnswerIndeterminate),
-                (False, unwritten, api_xproject.AnswerNotWritten)):
-            for fault in faults:
-                with self.subTest(indeterminate=is_unknown, fault=fault), patch.object(
-                        self.port, 'submit_transfer',
-                        return_value=api_writer.JobOutcome(False, None, is_unknown, fault)):
-                    with self.assertRaises(error) as caught:
-                        invoke()
-                    self.assertEqual((caught.exception.apply_key, caught.exception.fault),
-                                     ('answer' if invoke == self.answer else 'revoke', fault))
+        cases = [(api_writer.JobOutcome(False, None, True, fault), api_xproject.AnswerIndeterminate)
+                 for fault in indeterminate]
+        cases.extend((api_writer.JobOutcome(False, result, False, fault), api_xproject.AnswerNotWritten)
+                     for fault in unwritten)
+        if 'job_ended_transaction' in indeterminate:
+            cases.append((api_writer.JobOutcome(False, result, True, 'job_ended_transaction'),
+                          api_xproject.AnswerIndeterminate))
+        for outcome, error in cases:
+            with self.subTest(outcome=outcome), patch.object(
+                    self.port, 'submit_transfer', return_value=outcome):
+                with self.assertRaises(error) as caught:
+                    invoke()
+                self.assertEqual((caught.exception.apply_key, caught.exception.fault),
+                                 ('answer' if invoke == self.answer else 'revoke', outcome.fault))
         stderr = io.StringIO()
         with patch.object(self.port, 'submit_transfer', return_value=api_writer.JobOutcome(
                 True, result, fault='rollback_failed')), redirect_stderr(stderr):
@@ -207,6 +210,14 @@ class EntryTests(test_api_writer.ProjectWriterFixture):
             with self.assertRaises(api_xproject.AnswerNotWritten) as caught:
                 self.answer()
         self.assertEqual((caught.exception.apply_key, caught.exception.fault), ('answer', None))
+
+    def test_entry_faulted_refusal_is_unwritten(self):
+        refusal = xproject.ApplyRefused('not-operator')
+        with patch.object(self.port, 'submit_transfer', return_value=api_writer.JobOutcome(
+                False, refusal, fault='turn_violation')):
+            with self.assertRaises(api_xproject.AnswerNotWritten) as caught:
+                self.answer()
+        self.assertEqual((caught.exception.apply_key, caught.exception.fault), ('answer', 'turn_violation'))
 
     def retry_committed_outcome(self, fault):
         commit = api_writer._commit_sender
