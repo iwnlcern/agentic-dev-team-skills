@@ -9,6 +9,7 @@ import sqlite3
 import time
 from typing import TYPE_CHECKING, Literal
 
+from relay_engine import strings
 from relay_engine.lifecycle_lock import HolderRecord
 
 if TYPE_CHECKING:
@@ -522,6 +523,10 @@ def _identity_line(root, fault):
     return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
+UNPRINTABLE_STORE_HINT = ("This store's folder name holds characters this terminal cannot show exactly, "
+                          "so no command is shown; give its folder to --store-root yourself.")
+
+
 def lifecycle_command(root, act, *, project=None):
     from relay_engine import owner_start
 
@@ -530,11 +535,18 @@ def lifecycle_command(root, act, *, project=None):
         command += f' --project {quote(project)}'
     if Path(root) != owner_start._production_root():
         command += f' --store-root {quote(str(root))}'
-    return command
+    return command if strings.terminal_field(command) == command else None
 
 
 def store_start_command(root):
     return lifecycle_command(root, 'start')
+
+
+def stopped_store_lines(root, since):
+    line = f'The engine is stopped since {since}.'
+    command = store_start_command(root)
+    return ((line, UNPRINTABLE_STORE_HINT) if command is None else
+            (f'{line} Start it with: {command}',))
 
 
 def cold_start_lines(root, routes, project_id=None):
@@ -562,8 +574,10 @@ def cold_start_lines(root, routes, project_id=None):
             project_id = 'PROJECT_ID'
             choices = ('Projects that can start: ' + ', '.join(
                 f'{active[item]} ({item})' for item in startable),)
-    return (*prefix, f'To start it in this terminal: adt engine run --store-root {quote(root)} '
-            f'--project-id {quote(project_id)}', *choices)
+    command = f'adt engine run --store-root {quote(str(root))} --project-id {quote(project_id)}'
+    if strings.terminal_field(command) != command:
+        return (UNPRINTABLE_STORE_HINT,)
+    return (*prefix, f'To start it in this terminal: {command}', *choices)
 
 
 def _read_offline_status(root):
@@ -620,8 +634,9 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         since = row.stopped_at
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00', since):
             since = since[:-6] + 'Z'
-        return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: {store_start_command(root)}',
-                         path=path, since=since, by=row.stopped_by, restore=clear)
+        lines = stopped_store_lines(root, since)
+        stopped = _ordinary('stopped', lines[0], path=path, since=since, by=row.stopped_by, restore=clear)
+        return replace(stopped, lines=lines)
     observation = _ordinary('down', 'The engine is not running.', path=path, why='ordinary', restore=clear)
     return replace(observation, offline_routes=tuple(routes))
 

@@ -33,6 +33,10 @@ RESTART = (' Run adt engine stop, then adt engine start; if this line repeats, '
            'the store needs the operator.')
 
 
+UNPRINTABLE_HINT = ("This store's folder name holds characters this terminal cannot show exactly, "
+                    "so no command is shown; give its folder to --store-root yourself.")
+
+
 def _non_folder_ready_fault(reason, root):
     if reason == 'invalid_store_id':
         return (patch.object(store_layout, 'read_store_id', return_value='damaged-store-id'),
@@ -278,6 +282,43 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
             self.assertEqual(self.run_status(), (0, 'The engine is stopped since 2026-05-02 10:05. '
                                                  'Start it with: adt engine start\n'))
         convert.assert_called_once_with(STAMP)
+
+    def test_status_suppresses_commands_for_unprintable_root(self):
+        root = Path(self.root) / 'builder\tstore'
+        root.mkdir()
+        since = '2026-05-02 10:05'
+        stopped = state._ordinary('stopped', 'Stopped.', since=STAMP, by='operator')
+        project = state.ProjectLine('p1', 'alpha', 'stopped', STAMP)
+        running = state._ordinary('running', RUNNING, pid=4242, store='serving', projects=(project,))
+        for observation, lines in (
+                (stopped, [f'The engine is stopped since {since}.', UNPRINTABLE_HINT]),
+                (running, [RUNNING, f'Project alpha is stopped since {since}.', UNPRINTABLE_HINT])):
+            with (self.subTest(state=observation.state),
+                  patch.object(state, 'engine_state', return_value=observation),
+                  patch.object(lifecycle_cli, 'printed_stop_time', return_value=since)):
+                code, text = self.run_status(root=root)
+                self.assertEqual((code, text.splitlines()), (0, lines))
+
+    def test_held_status_suppresses_both_commands_for_unprintable_root(self):
+        root = Path(self.root) / 'builder\tstore'
+        root.mkdir()
+        held = state._ordinary('running', RUNNING, pid=4242, store='held',
+                               causes=('catalogue_faulted', 'ingest_fault'))
+        with patch.object(state, 'engine_state', return_value=held):
+            code, text = self.run_status(root=root)
+        self.assertEqual((code, text.splitlines()), (0, [
+            RUNNING, "The engine's catalogue faulted.", "The engine's startup ingest failed.", UNPRINTABLE_HINT,
+        ]))
+
+    def test_status_keeps_command_for_printable_non_ascii_root(self):
+        root = Path(self.root) / 'café store'
+        root.mkdir()
+        stopped = state._ordinary('stopped', 'Stopped.', since=STAMP, by='operator')
+        with patch.object(state, 'engine_state', return_value=stopped):
+            code, text = self.run_status(root=root)
+        self.assertEqual(code, 0)
+        self.assertTrue(text.endswith(f'. Start it with: adt engine start --store-root {quote(str(root))}\n'),
+                        text)
 
     def test_store_start_hint_quotes_path_root(self):
         root = Path(self.root) / "builder's store"
@@ -612,6 +653,30 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
                     continue  # This is a platform limitation, not advice to run a command.
                 if 'adt engine start' in node.value or 'adt engine stop' in node.value:
                     self.fail(f'Lifecycle command outside its renderer: {path.name}:{node.lineno}: {node.value!r}')
+
+    def test_stop_answer_suppresses_command_for_unprintable_root(self):
+        root = self.root.with_name('builder\tstore')
+        self.root.rename(root)
+        self.root = root
+        with self.confirm():
+            code, text, err = self.run_act('stop', 'alpha')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(text.splitlines()[0], 'Project alpha is stopped.')
+        self.assertEqual(text.splitlines()[-1], UNPRINTABLE_HINT)
+        self.assertNotIn('adt engine start', text)
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+    def test_cold_run_hint_requires_a_lossless_root(self):
+        route = SimpleNamespace(project_id=page.P, name='alpha', state='active')
+        for name in ('builder\tstore', 'café store'):
+            root = str(self.root.parent.resolve() / name)
+            with (self.subTest(name=name),
+                  patch.object(store_layout, 'production_root', return_value=Path(root)),
+                  patch.object(owner_start, 'startable_projects', return_value=(page.P,))):
+                expected = ((UNPRINTABLE_HINT,) if '\t' in name else
+                            (f'To start it in this terminal: adt engine run --store-root {quote(root)} '
+                             f'--project-id {page.P}',))
+                self.assertEqual(state.cold_start_lines(root, (route,)), expected)
 
     def test_store_stop_twice_names_the_isolated_root(self):
         with self.confirm() as confirm:

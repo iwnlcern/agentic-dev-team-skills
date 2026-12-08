@@ -52,8 +52,8 @@ def _status_exit(observation):
     return 75
 
 
-def _stopped_line(instant, root):
-    return f'The engine is stopped since {printed_stop_time(instant)}. Start it with: {state.store_start_command(root)}'
+def _stopped_lines(instant, root):
+    return state.stopped_store_lines(root, printed_stop_time(instant))
 
 
 def _status_lines(observation, root):
@@ -63,7 +63,7 @@ def _status_lines(observation, root):
                f'schema {observation.diagnostic.verified_schema_digest}.')
         return
     if observation.state == 'stopped':
-        yield _stopped_line(observation.stopped_since, root)
+        yield from _stopped_lines(observation.stopped_since, root)
     else:
         yield from observation.lines
         if observation.offline_routes is not None:
@@ -71,12 +71,16 @@ def _status_lines(observation, root):
     if observation.state == 'running' and observation.store_state == 'held':
         stop = state.lifecycle_command(root, 'stop')
         start = state.store_start_command(root)
-        restart = f' Run {stop}, then {start}; if this line repeats, the store needs the operator.'
+        omitted = stop is None or start is None
+        restart = '' if omitted else f' Run {stop}, then {start}; if this line repeats, the store needs the operator.'
         for cause in observation.held_causes:
             yield _HELD_LINES.get(cause, f'The engine store is held ({cause}).') + restart
+        if omitted:
+            yield state.UNPRINTABLE_STORE_HINT
         return
     if observation.state != 'running':
         return
+    omitted = False
     for project in observation.projects:
         if project.state == 'served':
             yield f'Project {project.name} is served.'
@@ -85,7 +89,14 @@ def _status_lines(observation, root):
         else:
             since = printed_stop_time(project.stopped_since)
             command = state.lifecycle_command(root, 'start', project=project.name)
-            yield f'Project {project.name} is stopped since {since}. Start it with: {command}'
+            line = f'Project {project.name} is stopped since {since}.'
+            if command is None:
+                yield line
+                omitted = True
+            else:
+                yield f'{line} Start it with: {command}'
+    if omitted:
+        yield state.UNPRINTABLE_STORE_HINT
 
 
 def _stop_record_blocks(root):
@@ -223,13 +234,17 @@ def _unknown_project(act, root, argument, routes):
     return 1
 
 
+def _project_start_hint(root, name, prefix):
+    command = state.lifecycle_command(root, 'start', project=name)
+    return state.UNPRINTABLE_STORE_HINT if command is None else f'{prefix}: {command}'
+
+
 def _already_stopped(root, name, row):
     if name is None:
-        return (_stopped_line(row.stopped_at, root),)
+        return _stopped_lines(row.stopped_at, root)
     since = printed_stop_time(row.stopped_at, now=datetime.now().astimezone(), form='today')
-    command = state.lifecycle_command(root, 'start', project=name)
     return (f'Project {name} is already stopped, since {since}. Nothing changed.',
-            f'To start it again: {command}')
+            _project_start_hint(root, name, 'To start it again'))
 
 
 def _answer_lines(root, act, name, answer, row=None):
@@ -240,7 +255,6 @@ def _answer_lines(root, act, name, answer, row=None):
     if answer in ('stopped', 'stopping'):
         if name is None:
             return (f'The engine is {answer}.',)
-        command = state.lifecycle_command(root, 'start', project=name)
         return (f'{title} is stopped.',
                 "The engine now refuses every request from its agents, so none can send a relay, "
                 "get an approval, or make a commit or merge that needs the engine's permission, "
@@ -249,12 +263,11 @@ def _answer_lines(root, act, name, answer, row=None):
                 "works, such as editing files, pushing to branches the kit does not protect, and "
                 "opening pull requests.",
                 'The other projects in this store keep running.',
-                f'To start it again: {command}')
+                _project_start_hint(root, name, 'To start it again'))
     if answer == 'already_stopped':
         if row is not None:
             return _already_stopped(root, name, row)
-        command = state.lifecycle_command(root, 'start', project=name)
-        return (f'{title} is already stopped.', f'Start it with: {command}')
+        return (f'{title} is already stopped.', _project_start_hint(root, name, 'Start it with'))
     if answer == 'not_recorded':
         return ('Not stopped: the engine could not record the stop. Nothing changed.', retry)
     if answer == 'started':
@@ -390,7 +403,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         return _outcome(root, act, name, 'already_stopped', row), None
     if act == 'start' and row is None:
         if route is not None and store_stop is not None:
-            _act_lines(_stopped_line(store_stop.stopped_at, root))
+            _act_lines(*_stopped_lines(store_stop.stopped_at, root))
             return 1, None
         return 0, _ColdStart(store_id if route is None else None, project_id, routes)
     scope, purpose = ('store', f'engine_{act}') if route is None else ('project', f'project_{act}')
@@ -415,7 +428,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     code = _outcome(root, act, name, answer, row)
     if act == 'start' and answer in ('started', 'not_stopped'):
         if route is not None and store_stop is not None:
-            _act_lines(_stopped_line(store_stop.stopped_at, root))
+            _act_lines(*_stopped_lines(store_stop.stopped_at, root))
             return 1, None
         return code, _ColdStart(store_id if route is None else None, project_id, routes)
     return code, None
