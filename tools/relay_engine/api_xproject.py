@@ -22,6 +22,7 @@ class SweepReport:
     failed_senders: list[str] = field(default_factory=list)
     indeterminate_pages: list[tuple[str, str, int]] = field(default_factory=list)
     stopped: bool = False
+    projections: dict[str, 'ProjectionReport'] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,8 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
 
 
 def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | None,
-                        now_ms: int, *, stop: Event) -> SweepReport:
+                        now_ms: int, *, principal: ServicePrincipal, stop: Event,
+                        make_queue=None) -> SweepReport:
     """Visit one snapshot of served senders, each at a fixed admission fence."""
     report = SweepReport()
     for sender in sorted(writer.served_projects()):
@@ -202,6 +204,11 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
             if exc.reason != 'project_not_served':
                 report.stopped = True
                 break
+        if not (stop.is_set() or report.stopped):
+            result = xproject_project_pass(writer, sender, principal, make_queue=make_queue)
+            report.projections[sender] = result
+            if result.fault in ('stopped', 'closed', 'stop_unwritten', 'stop_commit_unknown'):
+                report.stopped = True
     report.stopped |= stop.is_set()
     return report
 
@@ -289,6 +296,7 @@ class ProjectionReport:
     raised: int = 0
     cleared: int = 0
     deferred: tuple[held_relays.AskKey, ...] = ()
+    skipped: tuple[tuple[held_relays.AskKey, str, str], ...] = ()
     inbox_inserted: int = 0
     inbox_deleted: int = 0
 
@@ -369,11 +377,14 @@ def _reconcile_projection(catalogue, ledger, sender, principal, make_queue):
 
     planned = held_relays.plan_raises(sender, desired, open_items, clears, _ask_markers(catalogue, sender))
     raised = {}
-    stopped = {stop.project_id for stop in store_layout.open_stops(catalogue)} if planned else set()
+    skipped = []
+    stops = store_layout.open_stops(catalogue) if planned else ()
+    stop_store = any(stop.scope == 'store' for stop in stops)
+    stopped = {stop.project_id for stop in stops}
     for ask in planned:
         relay, receiver = ask.key
         sentence = ('Cross-project relay held: the receiving project is stopped.'
-                    if receiver in stopped else 'Allow this cross-project relay?')
+                    if stop_store or receiver in stopped else 'Allow this cross-project relay?')
         key = dict(relay_id=relay, receiver_project_id=receiver,
                    body_sha256=ask.pins['expected_body_sha256'])
         outcome = queue.run('queue.raise', dict(
@@ -381,41 +392,50 @@ def _reconcile_projection(catalogue, ledger, sender, principal, make_queue):
             pins=ask.pins, condition_key=key, operation_key=ask.operation_key,
         ), principal)
         if isinstance(outcome, records.QueueRefusal):
-            return outcome
+            skipped.append((ask.key, outcome.code, outcome.cause_kind))
+            continue
         raised[ask.key] = held_relays.RaiseOutcome(outcome['item_id'], outcome['replayed'],
                                                   ask.operation_key)
 
-    markers = held_relays.ask_rows_for(planned, raised, frozenset(item.item_id for item in open_items))
+    accepted = tuple(ask for ask in planned if ask.key in raised)
+    markers = held_relays.ask_rows_for(accepted, raised, frozenset(item.item_id for item in open_items))
     inbox = held_relays.plan_inbox(sender, held_relays.delivered_recipients(ledger),
                                   _inbox_rows(catalogue, sender))
     held_relays.apply_ask_rows(catalogue, sender, markers)
     held_relays.apply_inbox(catalogue, sender, inbox)
     return ProjectionReport(raised=len(raised),
                             cleared=sum(outcome.outcome != 'clear_pending' for outcome in clears.values()),
-                            deferred=tuple(sorted(deferred)),
+                            deferred=tuple(sorted(deferred)), skipped=tuple(skipped),
                             inbox_inserted=len(inbox.inserts), inbox_deleted=len(inbox.deletes))
 
 
 def xproject_project_pass(writer: api_writer.StorePort, sender: str, principal: ServicePrincipal,
-                          *, make_queue=_projection_queue) -> ProjectionReport:
+                          *, make_queue=None) -> ProjectionReport:
     """Reconcile one served sender in a catalogue write and a sender read."""
     if not isinstance(principal, ServicePrincipal) or principal.service != 'xproject_transfer':
-        raise ValueError('projection needs the xproject_transfer principal')
+        return ProjectionReport(fault='invalid_principal')
+    if make_queue is None:
+        make_queue = _projection_queue
 
     def run(connections):
         result = _reconcile_projection(connections['catalogue'], connections[sender],
                                        sender, principal, make_queue)
         return api_writer.JobOutcome(not isinstance(result, records.QueueRefusal), result)
 
-    job = api_writer.DeclaredJob(store_steps.Declared('written', {sender: 'read'}), run)
     try:
+        job = api_writer.DeclaredJob(store_steps.Declared('written', {sender: 'read'}), run)
         outcome = writer.submit_declared(job)
+        if outcome.commit and not outcome.indeterminate:
+            return replace(outcome.value, committed=True, fault=outcome.fault)
+        refusal = outcome.value if isinstance(outcome.value, records.QueueRefusal) else None
+        return ProjectionReport(indeterminate=outcome.indeterminate, fault=outcome.fault, refusal=refusal)
     except api_writer.WriterUnavailable as error:
         return ProjectionReport(fault=error.reason)
     except (store_layout.LayoutFault, sqlite3.Error, OSError) as error:
         return ProjectionReport(fault=type(error).__name__)
-
-    if outcome.commit and not outcome.indeterminate:
-        return replace(outcome.value, committed=True, fault=outcome.fault)
-    refusal = outcome.value if isinstance(outcome.value, records.QueueRefusal) else None
-    return ProjectionReport(indeterminate=outcome.indeterminate, fault=outcome.fault, refusal=refusal)
+    except Exception as error:
+        try:
+            strings.report_diagnostic(error)
+        except Exception:
+            pass
+        return ProjectionReport(fault='unexpected')
