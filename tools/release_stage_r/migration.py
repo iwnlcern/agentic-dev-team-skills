@@ -1,6 +1,6 @@
 """Read-only R10 checks around the Store operator commands."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -17,6 +17,7 @@ import sys
 from uuid import uuid4
 
 from .rows import StepRecord
+from .write_scope import ScopeViolation, WriteScope
 
 
 _NO_OFFER = 'store-unmark-no-offer'
@@ -201,6 +202,34 @@ def _archive(repo, scratch):
     return source
 
 
+class SpaceFloor(ValueError):
+    """The archive stage failed its measured disk floor before any copy."""
+
+    def __init__(self, step):
+        self.step = step
+        super().__init__(f'not enough free space before archive copy: {step.observed}')
+
+
+def _copy_private_tree(source, destination):
+    destination.mkdir(mode=0o700)
+    _private_dir(destination)
+    for child in sorted(source.iterdir()):
+        target = destination / child.name
+        mode = child.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            _copy_private_tree(child, target)
+        elif stat.S_ISREG(mode):
+            shutil.copy2(child, target, follow_symlinks=False)
+        else:
+            raise ValueError(f'R10 copy contains a non-regular entry: {child}')
+
+
+def _check_private_tree(root):
+    for name, entry in _snapshot(root).items():
+        if stat.S_ISDIR(entry.mode):
+            _private_dir(root / name)
+
+
 def stage_real_root(repo, evidence):
     """Prepare the external archive input on the main Mac before operator-acts."""
     if sys.platform != 'darwin':
@@ -217,9 +246,8 @@ def stage_real_root(repo, evidence):
     before = file_manifest(source)
     space = space_check(before, free=shutil.disk_usage(evidence).free)
     if space.exit:
-        raise ValueError(f'not enough free space before archive copy: {space.observed}')
-    shutil.copytree(source, copy, copy_function=shutil.copy2)
-    copy.chmod(0o700)
+        raise SpaceFloor(space)
+    _copy_private_tree(source, copy)
     for actual in (file_manifest(copy), file_manifest(source)):
         checked = manifest_check('archive preparation', before, actual)
         if checked.exit:
@@ -231,7 +259,7 @@ def stage_real_root(repo, evidence):
 def _fixtures_env(area):
     return {**{name: value for name, value in os.environ.items()
                if name not in {'ADT_READY_FILE', 'ADT_KEY_FILE', 'ADT_SESSION_ID', 'PYTHONPATH', 'PYTHONHOME'}
-               and not name.startswith(('ADT_PRIVATE_', 'GIT_', 'RELAY_'))}, 'TMPDIR': str(area)}
+               and not name.startswith(('ADT_PRIVATE_', 'GIT_', 'RELAY_'))}, 'TMPDIR': str(area), 'PYTHONDONTWRITEBYTECODE': '1'}
 
 
 class _FailedStep(Exception):
@@ -247,6 +275,7 @@ class MigrationRun:
         self.head = head
         self.repo = session.repo.resolve()
         self.steps = []
+        self.scope = None
 
     def add(self, step):
         self.steps.append(step)
@@ -256,23 +285,30 @@ class MigrationRun:
     def note(self, label, observed, expected):
         self.add(StepRecord(label, (), 0, observed, expected))
 
-    def _case(self, run, *args):
+    def _case(self, label, run, *args):
         from relay_engine import store_layout
 
         self.steps = []
+        self.scope = scope = WriteScope(self.out / label)
         try:
-            run(*args)
-        except _FailedStep:
+            with scope.observe():
+                run(*args)
+        except (_FailedStep, ScopeViolation):
             pass
         except (OSError, ValueError, sqlite3.Error, store_layout.LayoutFault, subprocess.SubprocessError) as error:
             self.steps.append(StepRecord('R10 evidence error', (), 1, str(error), 'readable stopped Store evidence'))
+        finally:
+            self.scope = None
+            self.steps.append(StepRecord('R10 write scope', (), int(bool(scope.denied)),
+                                         {'checked Python writes': scope.checked, 'denied': scope.denied},
+                                         'no unexpected harness writes or out-of-scratch product targets'))
         return tuple(self.steps)
 
     def fixtures(self):
-        return self._case(self._fixtures)
+        return self._case('fixture', self._fixtures)
 
     def real_root(self, copy, manifest, pin):
-        return self._case(self._real_root, copy, manifest, pin)
+        return self._case('real-root', self._real_root, copy, manifest, pin)
 
     def _area(self, label):
         area = self.out / label
@@ -280,8 +316,10 @@ class MigrationRun:
         return area
 
     def _run(self, label, argv, area, *, socket=None):
+        self.scope.check_target(label, area)
         env = _fixtures_env(area)
         if socket is not None:
+            self.scope.check_target(label, socket)
             env['RELAY_SOCKET'] = str(socket)
         result = subprocess.run(argv, cwd=area, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
@@ -303,9 +341,11 @@ class MigrationRun:
             nonlocal stopped
             key, = sorted((root / '.engine' / 'seats' / seat).glob('*.key'))
             drafts = root / '.engine' / 'drafts'
-            drafts.mkdir(mode=0o700, exist_ok=True)
             draft = drafts / 'final-notice.md'
-            with draft.open('x') as output:
+            with self.scope.preserve(drafts, draft):
+                drafts.mkdir(mode=0o700, exist_ok=True)
+                output = draft.open('x')
+            with output:
                 output.write(f"""# Final 2.9.7 notice for the synthetic R10 fixture
 
 ROLE: Orchestrator Planner
@@ -343,6 +383,8 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                           (*command, 'daemon', 'stop', *args), area, socket=socket)
 
     def _service_cycle(self, area, store, anchor, *, initialize=False):
+        self.scope.check_target('isolated Store workspace', area)
+        self.scope.check_target('isolated Store root', store)
         argv = (sys.executable, '-s', '-E', '-B', str(self.repo / 'tools/isolated-start.py'),
                 '--candidate', str(self.repo), '--interpreter', sys.executable,
                 '--workspace', str(area), '--root', str(store), '--project', anchor, '--head', self.head)
@@ -374,16 +416,21 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                             'G12 validates ready and retirement; next Store act runs stopped'))
 
     def _act(self, store, *args):
-        step = self.session.act(*args, '--store-root', str(store))
+        step = self._checked_act(store, *args)
         self.add(step)
+
+    def _checked_act(self, store, *args):
+        self.scope.check_target('adt store', store)
+        return self.session.act(*args, '--store-root', str(store))
 
     def _move(self, store, work, name, *, notice=None, on_refusal=None):
         from relay_engine import store_cli, store_migrate
 
+        self.scope.check_target('migration input', work)
         self._act(store, 'store', 'migrate', 'start', name, str(work))
         source = notice() if notice is not None else None
         job, = store_cli.find_started(store, store_migrate.MigrationManifest('new-project', name, (work,)))
-        act = self.session.act('store', 'migrate', 'continue', job, '--store-root', str(store))
+        act = self._checked_act(store, 'store', 'migrate', 'continue', job)
         self.steps.append(act)
         phase, data, _ = store_cli._job_state(store, job)
         if act.exit:
@@ -394,7 +441,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                             {'job': job, 'phase': phase}, 'cutover completed'))
         return job, data, source
 
-    def _retain(self, area, store, work, job, data, source_manifest):
+    def _retain(self, area, store, work, job, data, source_manifest, *, private_copy=False):
         from relay_engine import store_backup, store_layout
 
         retained = area / 'retained'
@@ -405,8 +452,13 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                 imports = cursor.fetchall()
         _snapshot(store)
         _snapshot(work)
-        shutil.copytree(store, retained / 'store', copy_function=shutil.copy2)
-        shutil.copytree(work, retained / 'legacy', copy_function=shutil.copy2)
+        for source, destination in ((store, retained / 'store'), (work, retained / 'legacy')):
+            permit = nullcontext() if self.scope is None else self.scope.preserve(destination, subtree=True)
+            with permit:
+                if private_copy:
+                    _copy_private_tree(source, destination)
+                else:
+                    shutil.copytree(source, destination, copy_function=shutil.copy2)
         files = file_manifest(retained)
         receipt = {'head': self.head, 'project': project, 'job': job, 'state': 'cutover',
                    'source_manifest_sha256': _digest(source_manifest), 'imported_relays': len(imports),
@@ -418,6 +470,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         return retained
 
     def _unmark(self, store, work, retained, job):
+        self.scope.check_target('adt store unmark', store)
         steps = check_unmark(self.session, job, store, work, retained)
         self.steps.extend(steps)
         if any(step.exit for step in steps):
@@ -458,11 +511,13 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         # Store's read-only copied-ledger observer duplicates SQLite files for
         # verification. Keep its temporary duplicate in the run evidence tree.
         previous = tempfile.tempdir
-        tempfile.tempdir = str(area)
-        try:
-            yield
-        finally:
-            tempfile.tempdir = previous
+        temporary = tempfile.TemporaryDirectory(prefix='r10-read-', dir=area)
+        with self.scope.preserve(Path(temporary.name), subtree=True), temporary as folder:
+            tempfile.tempdir = folder
+            try:
+                yield
+            finally:
+                tempfile.tempdir = previous
 
     def _real_report(self, area, store, job, data, source_manifest, ledger_paths, pin):
         from relay_engine import store_import, store_migrate
@@ -499,6 +554,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         area = self._area('real-root')
         _private_dir(self.out.parent)
         copy = self._external_path(copy, directory=True)
+        _check_private_tree(copy)
         manifest = self._external_path(manifest)
         expected = json.loads(manifest.read_text())
         pin = json.loads(self._external_path(pin).read_text()) if pin is not None else None
@@ -522,7 +578,8 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
             self.add(manifest_check('copy faithful', reference, file_manifest(copy)))
             self.add(space_check(reference, free=shutil.disk_usage(area).free, staged=True))
             work = area / 'legacy'
-            copy.rename(work)
+            with self.scope.relocate(copy):
+                copy.rename(work)
             self.add(manifest_check('working copy faithful before migration', reference, file_manifest(work)))
             with closing(store_backup._offline_read(work / '.engine' / 'ledger.db')) as ledger:
                 with closing(ledger.execute('SELECT rendered_path FROM relays ORDER BY seq')) as cursor:
@@ -535,7 +592,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
 
             job, data, _ = self._move(store, work, 'r10-real-root', on_refusal=refused)
             self._service_cycle(area, store, anchor)
-            retained = self._retain(area, store, work, job, data, reference)
+            retained = self._retain(area, store, work, job, data, reference, private_copy=True)
             self._real_report(area, store, job, data, reference, paths, pin)
             self._unmark(store, work, retained, job)
         finally:

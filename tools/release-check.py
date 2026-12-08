@@ -1569,6 +1569,23 @@ def _run_operator_acts(args, repo, environ):
         return 2
 
 
+def _stage_real_root(args, repo, environ):
+    from release_stage_r import migration
+
+    try:
+        if not _under_home(args.out, environ):
+            raise SetupError("stage-real-root --out must be a private evidence directory under $HOME")
+        copy, manifest = migration.stage_real_root(repo, Path(args.out).absolute())
+    except migration.SpaceFloor as error:
+        print(f"release-check stage-real-root: {error}", file=sys.stderr)
+        return 1
+    except (OSError, SetupError, ValueError) as error:
+        print(f"release-check stage-real-root: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"copy": str(copy), "manifest": str(manifest)}, sort_keys=True))
+    return 0
+
+
 def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=()):
     environ = dict(os.environ if environ is None else environ)
     parser = argparse.ArgumentParser(prog="release-check.py", description=__doc__.split("\n\n")[0])
@@ -1598,6 +1615,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             subcommand.add_argument("--harness-mismatch-witness", help="named version or schema mismatch witness")
         if name == "all":
             subcommand.add_argument("--image", type=_parse_image_id, help="pin the full leg image")
+    stage_root = commands.add_parser("stage-real-root", help="stage the R10 archive input on the main Mac")
+    stage_root.add_argument("--out", required=True, help="existing private 0700 evidence directory under $HOME")
     operator_acts = commands.add_parser("operator-acts", help="run checked acts on macOS with the operator")
     operator_acts.add_argument("--out", required=True, help="new results directory under $HOME")
     operator_acts.add_argument("--real-root-copy", type=Path, help="private copy of the pinned 2.9.7 archive")
@@ -1641,6 +1660,8 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             return 0
         if args.command == "image":
             return _run_image_command(args, environ)
+        if args.command == "stage-real-root":
+            return _stage_real_root(args, repo, environ)
         if args.command == "operator-acts":
             return _run_operator_acts(args, repo, environ)
         if args.command == "stage-r" or args.command in STAGE_R_SELECTIONS:

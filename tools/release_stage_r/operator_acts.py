@@ -160,7 +160,12 @@ class Session:
         if self.scratch is not None:
             from .migration import _fixtures_env
 
-            options['env'] = _fixtures_env(self.scratch)
+            from .write_scope import step_scratch
+
+            scratch = step_scratch(self.scratch)
+            options['env'] = _fixtures_env(scratch)
+        else:
+            scratch = self.repo
         if args[:2] == ('store', 'unmark') and len(args) >= 3:
             from relay_engine import strings
 
@@ -169,7 +174,7 @@ class Session:
         try:
             # Inherit stdin and stderr. Only unmark observes one stdout line,
             # and the observer displays its output immediately on the terminal.
-            result = self.run(command, cwd=self.repo, timeout=ACT_TIMEOUT, **options)
+            result = self.run(command, cwd=scratch, timeout=ACT_TIMEOUT, **options)
             code = result.returncode
         except subprocess.TimeoutExpired:
             return StepRecord(label, command, 124, f"{label}: timed out after {ACT_TIMEOUT}s", expected)

@@ -4,6 +4,9 @@ import contextlib
 import importlib.util
 import io
 import json
+import shutil
+import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -278,6 +281,238 @@ class StageR(unittest.TestCase):
         self.assertEqual(floor.exit, 1)
         self.assertEqual(floor.observed, {"free_bytes": 39, "required_bytes": 40})
 
+    def _r10_staged_paths(self):
+        from release_stage_r import migration
+
+        evidence = self.home.resolve() / "evidence"
+        evidence.mkdir(mode=0o700)
+        source = self.home.resolve() / "fake-archive"
+        (source / ".engine" / "drafts").mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(source / ".engine" / "ledger.db")) as db:
+            with db:
+                db.execute("CREATE TABLE relays(seq INTEGER, rendered_path TEXT)")
+        (source / ".engine" / "drafts" / "draft.md").write_bytes(b"synthetic draft")
+        reference = migration.file_manifest(source)
+        return evidence, source, reference
+
+    def test_stage_real_root_cli_copies_synthetic_source_with_private_directories(self):
+        from release_stage_r import migration
+
+        evidence, source, reference = self._r10_staged_paths()
+        with mock.patch.object(migration, "_archive", return_value=source), \
+             mock.patch.object(migration.Path, "home", return_value=self.home.resolve()), \
+             mock.patch.object(self.runner.sys, "platform", "darwin"), \
+             mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=5 * sum(
+                 item["size"] for item in reference.values()))):
+            code, _, errors = self.call("stage-real-root", name=str(evidence))
+        self.assertEqual(code, 0, errors)
+        copy = evidence / "real-root-input"
+        manifest = evidence / "real-root-source-manifest.json"
+        self.assertEqual(json.loads(manifest.read_text()), reference)
+        self.assertEqual(migration.file_manifest(copy), reference)
+        self.assertEqual(migration.file_manifest(source), reference)
+        for folder in (copy, copy / ".engine", copy / ".engine" / "drafts"):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
+
+    def test_stage_real_root_cli_refuses_below_floor_before_any_copy(self):
+        from release_stage_r import migration
+
+        evidence, source, reference = self._r10_staged_paths()
+        required = 5 * sum(item["size"] for item in reference.values())
+        with mock.patch.object(migration, "_archive", return_value=source), \
+             mock.patch.object(migration.Path, "home", return_value=self.home.resolve()), \
+             mock.patch.object(self.runner.sys, "platform", "darwin"), \
+             mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=required - 1)):
+            code, _, errors = self.call("stage-real-root", name=str(evidence))
+        self.assertEqual(code, 1, errors)
+        self.assertIn(str(required - 1), errors)
+        self.assertIn(str(required), errors)
+        self.assertEqual(list(evidence.iterdir()), [])
+
+    def test_r10_linux_row_is_held_on_the_image_grant(self):
+        from release_stage_r import rows
+
+        with mock.patch.object(rows.sys, "platform", "linux"):
+            code, out, errors = self.call("stage-r", "--rows", "R10")
+        self.assertEqual(code, 3, errors)
+        row, = self.report(out)["rows"]
+        self.assertEqual(row, {"row": "R10", "outcome": "held", "steps": [],
+                               "held": ["R10 Linux operator-acts image (root's image grant)"]})
+
+    def _run_stubbed_real_root(self, variant):
+        from release_stage_r import migration
+
+        evidence, source, reference = self._r10_staged_paths()
+        copy = evidence / "copy"
+        shutil.copytree(source, copy)
+        for folder in (copy, copy / ".engine", copy / ".engine" / "drafts"):
+            folder.chmod(0o700)
+        manifest = evidence / "manifest.json"
+        manifest.write_text(json.dumps(reference))
+        out = evidence / "out"
+        out.mkdir(mode=0o700)
+        if variant == "copy":
+            (copy / ".engine" / "drafts" / "draft.md").write_bytes(b"changed")
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), out, "head")
+        original_manifest = migration.file_manifest
+        source_reads = 0
+
+        def read(root):
+            nonlocal source_reads
+            result = original_manifest(root)
+            if root == source:
+                source_reads += 1
+                if variant == "source" and source_reads == 2:
+                    result.pop(".engine/drafts/draft.md")
+            return result
+
+        required_remaining = 4 * sum(item["size"] for item in reference.values())
+        free = required_remaining - (variant == "floor")
+        with mock.patch.object(migration, "_archive", return_value=source), \
+             mock.patch.object(migration, "file_manifest", side_effect=read), \
+             mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=free)), \
+             mock.patch.multiple(run, _service_cycle=mock.DEFAULT, _move=mock.DEFAULT,
+                                 _retain=mock.DEFAULT, _real_report=mock.DEFAULT,
+                                 _unmark=mock.DEFAULT) as steps:
+            steps["_move"].return_value = ("job", {}, {})
+            result = migration.run_r10(fixture=tuple, real_root=lambda: run.real_root(copy, manifest, None))
+        return result, steps["_move"], copy
+
+    def test_r10_run_refuses_unfaithful_copy_before_migration(self):
+        result, move, copy = self._run_stubbed_real_root("copy")
+        self.assertEqual(result.outcome, "fail")
+        self.assertEqual([step.step for step in result.steps if step.exit], ["copy faithful"])
+        self.assertTrue(copy.is_dir())
+        move.assert_not_called()
+
+    def test_r10_run_fails_when_the_source_changes(self):
+        result, move, _ = self._run_stubbed_real_root("source")
+        self.assertEqual(result.outcome, "fail")
+        self.assertEqual([step.step for step in result.steps if step.exit], ["source unchanged"])
+        move.assert_called_once()
+
+    def test_r10_run_accepts_the_floor_boundary_and_stops_before_migration_below_it(self):
+        for variant, outcome in (("floor", "fail"), ("clean", "pass")):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temporary, \
+                 mock.patch.object(self, "home", Path(temporary)):
+                result, move, copy = self._run_stubbed_real_root(variant)
+                self.assertEqual(result.outcome, outcome)
+                if outcome == "fail":
+                    self.assertEqual([step.step for step in result.steps if step.exit], ["real root free space"])
+                    move.assert_not_called()
+                    self.assertTrue(copy.is_dir())
+                else:
+                    move.assert_called_once()
+
+    def test_r10_accounting_accepts_each_class_and_reports_nonledger_files(self):
+        from release_stage_r import migration
+
+        ledger = ("imported.md", "duplicated.md", "refused.md")
+        copied = ".engine/drafts/x"
+        steps = migration.accounting_checks({"imported": 1, "deduplicated": 1, "refused": 1},
+                                            ("refused.md",), ledger, (*ledger, copied), (copied,))
+        self.assertEqual([step.exit for step in steps], [0, 0])
+        self.assertEqual(steps[1].observed["copied, not imported"], [copied])
+
+    def test_r10_real_root_retained_copies_use_private_directories(self):
+        from relay_engine import store_layout
+        from release_stage_r import migration
+
+        evidence, work, reference = self._r10_staged_paths()
+        store = evidence / "store"
+        (store / "projects" / "project").mkdir(parents=True)
+        ledger = store / "projects" / "project" / "ledger.sqlite3"
+        with contextlib.closing(sqlite3.connect(ledger)) as db:
+            with db:
+                db.execute("CREATE TABLE imported_relays(id INTEGER)")
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), evidence, "head")
+        with mock.patch.object(store_layout, "ledger_path", return_value=ledger):
+            retained = run._retain(evidence, store, work, "job", {"project_id": "project"},
+                                   reference, private_copy=True)
+        for folder in (retained, *[path for path in retained.rglob("*") if path.is_dir()]):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700, folder)
+        self.assertEqual(migration.file_manifest(retained / "legacy"), reference)
+
+    def test_r10_scope_check_rejects_wrapper_writes_to_relays_and_outside_scratch(self):
+        from release_stage_r import migration
+
+        home = self.home.resolve()
+        for kind in ("relay", "seat", "key", "slip", "approval", "outside"):
+            with self.subTest(kind=kind):
+                out = home / kind
+                out.mkdir(mode=0o700)
+                run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), out, "head")
+
+                def bad_fixture():
+                    area = run._area("fixture")
+                    path = {"relay": "invented.md", "seat": "seats", "key": "fake.key",
+                            "slip": "fake.slip", "approval": "approvals"}.get(kind)
+                    destination = home / "outside.txt" if path is None else area / path
+                    destination.write_bytes(b"synthetic data")
+
+                with mock.patch.object(run, "_fixtures", side_effect=bad_fixture):
+                    steps = run.fixtures()
+                self.assertEqual([step.step for step in steps if step.exit], ["R10 write scope"])
+                self.assertEqual(list((out / "fixture").iterdir()), [])
+                self.assertFalse((home / "outside.txt").exists())
+
+    def test_r10_scope_allows_disposable_ledger_copy_and_cleanup(self):
+        from release_stage_r import migration
+
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), self.home.resolve(), "head")
+        areas = []
+
+        def fixture():
+            area = run._area("fixture")
+            areas.append(area)
+            with run._store_read_scratch(area):
+                with tempfile.TemporaryDirectory(prefix="copied-ledger-") as temporary:
+                    ledger = Path(temporary) / "ledger.db"
+                    ledger.write_bytes(b"synthetic ledger")
+                    self.assertTrue(ledger.is_relative_to(area))
+
+        with mock.patch.object(run, "_fixtures", side_effect=fixture):
+            steps = run.fixtures()
+        self.assertEqual([step.exit for step in steps], [0])
+        self.assertGreater(steps[0].observed["checked Python writes"], 0)
+        self.assertEqual(list(areas[0].iterdir()), [])
+
+    def test_r10_scope_gives_checked_child_the_step_scratch(self):
+        from release_stage_r import migration, operator_acts
+
+        out = self.home.resolve()
+        child = mock.Mock(return_value=mock.Mock(returncode=0))
+        session = operator_acts.Session(TOOLS.parent, terminal=lambda: True, run=child, scratch=out)
+        run = migration.MigrationRun(session, out, "head")
+
+        def fixture():
+            area = run._area("fixture")
+            run._act(area / "store", "store", "migrate", "undo", "job")
+
+        with mock.patch.object(run, "_fixtures", side_effect=fixture):
+            steps = run.fixtures()
+        self.assertEqual([step.exit for step in steps], [0, 0])
+        _, options = child.call_args
+        self.assertEqual(options["cwd"], out / "fixture")
+        self.assertEqual(options["env"]["TMPDIR"], str(out / "fixture"))
+        self.assertEqual(options["env"]["PYTHONDONTWRITEBYTECODE"], "1")
+
+    def test_r10_scope_refuses_an_outside_product_target_before_dispatch(self):
+        from release_stage_r import migration
+
+        home = self.home.resolve()
+        out = home / "out"
+        out.mkdir(mode=0o700)
+        session = mock.Mock(repo=TOOLS.parent)
+        run = migration.MigrationRun(session, out, "head")
+        with mock.patch.object(run, "_fixtures", side_effect=lambda: run._act(
+                home / "outside", "store", "migrate", "undo", "job")):
+            steps = run.fixtures()
+        session.act.assert_not_called()
+        self.assertEqual([step.step for step in steps if step.exit], ["R10 write scope"])
+        self.assertEqual(steps[-1].observed["denied"][0]["reason"],
+                         "product write target outside the step scratch")
+
     def test_r10_real_root_reports_incomplete_accounting(self):
         from release_stage_r import migration
 
@@ -370,7 +605,7 @@ class StageR(unittest.TestCase):
         with mock.patch.multiple(run, _service_cycle=cycle, _legacy=legacy, _move=move,
                                  _retain=retain, _unmark=unmark):
             result = run.fixtures()
-        self.assertEqual([step.step for step in result], ["checked undo", "undo returns the second legacy root unchanged"])
+        self.assertEqual([step.step for step in result], ["checked undo", "undo returns the second legacy root unchanged", "R10 write scope"])
         self.assertFalse(any(step.exit for step in result))
         self.assertEqual(events, ["initialize and stop", "start r10-fixture", "notice and stop r10fixture",
                                   "continue r10-fixture", "restart and stop", "retain", "refuse unmark",
