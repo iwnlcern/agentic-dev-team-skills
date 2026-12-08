@@ -819,6 +819,13 @@ class TestQueries(SlipStore):
             self.assertEqual(pr_merge.reason,
                              'no landing slip for this pull request is held by this seat')
         self.assertEqual(pr_merge.unblocker, ORCH.address)
+        with self.subTest(effect='pr-merge', seat='serving-orchestrator'):
+            effect = slips.Effect('pr-merge', 'repo-1', pr=1, head='a' * 40, target='v3')
+            missing = slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None)
+            self.assertEqual((missing.outcome, missing.code, missing.unblocker, missing.slip_id),
+                             ('deny', 'authority.slip-missing', ORCH.address, None))
+            self.assertEqual(missing.reason,
+                             'no landing slip for this pull request is held by this seat')
         api_ref_write = self.code('slip-missing', kind='api-ref-write')
         with self.subTest(effect='api-ref-write'):
             self.assertEqual(api_ref_write.reason,
