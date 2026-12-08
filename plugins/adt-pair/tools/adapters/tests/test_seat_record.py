@@ -27,6 +27,8 @@ SIGN_IN_STANDINS: frozenset[str] = frozenset({
     "tools/relay_engine/tests/test_adt_cli.py",
     # Read CLI fixtures sign in through the relay-reads scratch-store helper.
     "tools/relay_engine/tests/test_adt_reads_cli.py",
+    # Act lookup tests sign in to a test-owned service on a scratch store.
+    "tools/relay_engine/tests/test_api_act.py",
     # Client tests use a scratch service or a scripted mock peer.
     "tools/relay_engine/tests/test_api_client.py",
     "tools/relay_engine/tests/test_api_protocol.py",
@@ -472,6 +474,7 @@ with s.transaction("codex", "id", home=Path(sys.argv[1])):
             "tools/relay_engine/tests/relay_reads_fixtures.py",
             "tools/relay_engine/tests/test_adt_cli.py",
             "tools/relay_engine/tests/test_adt_reads_cli.py",
+            "tools/relay_engine/tests/test_api_act.py",
             "tools/relay_engine/tests/test_api_client.py",
             "tools/relay_engine/tests/test_api_protocol.py",
             "tools/relay_engine/tests/test_api_relay_inbox.py",
