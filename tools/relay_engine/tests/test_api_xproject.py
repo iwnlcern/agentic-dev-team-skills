@@ -359,13 +359,6 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
     def catalogue(self, writer, sql, args=()):
         return writer.read_catalogue(lambda conn: self.select(conn, sql, args))
 
-    def write_catalogue(self, writer, sql, args=()):
-        def write(conns):
-            conns['catalogue'].execute(sql, args).close()
-            return api_writer.JobOutcome(True, None)
-
-        self.assertTrue(writer.submit_declared(self.declared(write)).commit)
-
     def write_ledger(self, writer, fn):
         def write(conn):
             fn(conn)
@@ -687,9 +680,19 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
     def test_wrong_principal_cannot_write(self):
         writer = self.writer_pair()
         self.add_pending(writer, [Q])
-        self.assertFalse(self.project(writer, principal=ServicePrincipal('authority_service')).committed)
+        report = self.project(writer, principal=ServicePrincipal('authority_service'))
+        self.assertFalse(report.committed)
+        self.assertEqual(report.fault, 'invalid_principal')
         self.assertEqual(self.ask_rows(writer), [])
         self.assertEqual(self.replay_keys(writer), [])
+
+    def test_sweep_rejects_wrong_principal_before_reading_served_senders(self):
+        writer = self.writer_pair()
+        run = import_module('relay_engine.api_xproject').xproject_sweep_pass
+        with patch.object(writer, 'served_projects', wraps=writer.served_projects) as served:
+            with self.assertRaises(ValueError):
+                run(writer, None, 50, principal=ServicePrincipal('authority_service'), stop=Event())
+        served.assert_not_called()
 
     def test_one_refused_raise_does_not_block_other_key_or_inbox(self):
         writer = self.writer_pair()
@@ -732,6 +735,18 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
         (item,) = self.open_items(writer)
         texts = self.catalogue(writer, 'SELECT texts FROM queue_items WHERE item_id=?', (item.item_id,))
         self.assertIn('held: the receiving project is stopped', json.loads(texts[0][0])['sentence'])
+
+    def test_stop_on_other_project_does_not_change_receiver_sentence(self):
+        writer = self.writer_pair()
+        self.make_ledger(R)
+        self.add_pending(writer, [Q])
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            store_layout.record_stop(conn, 'project', R, by='operator')
+            conn.commit()
+        self.assertTrue(self.project(writer).committed)
+        (item,) = self.open_items(writer)
+        texts = self.catalogue(writer, 'SELECT texts FROM queue_items WHERE item_id=?', (item.item_id,))
+        self.assertEqual(json.loads(texts[0][0])['sentence'], 'Allow this cross-project relay?')
 
     def test_store_stop_sentence_uses_store_scope_on_projection_snapshot(self):
         writer = self.writer_pair()
@@ -849,6 +864,57 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
         self.assertEqual(self.inbox(writer), [])
         self.assertEqual(self.catalogue(writer, 'SELECT source_project_id FROM xproject_inbox'), [(Q,)])
         self.assertTrue(self.sweep(writer).projections[P].committed)
+
+    def test_sweep_uses_same_stop_faults_in_transfer_and_projection(self):
+        writer = self.writer_pair()
+        self.add_pending(writer, [Q])
+        for fault in ('stopped', 'closed', 'store_held', 'catalogue_unopenable',
+                      'stop_unwritten', 'stop_commit_unknown'):
+            for phase, method in (('transfer', 'submit_transfer'), ('projection', 'submit_declared')):
+                with self.subTest(fault=fault, phase=phase):
+                    if fault.startswith('stop_'):
+                        result = api_writer.JobOutcome(False, None, fault=fault)
+                        mocked = patch.object(writer, method, return_value=result)
+                    else:
+                        mocked = patch.object(writer, method, side_effect=api_writer.WriterUnavailable(fault))
+                    with mocked:
+                        report = self.sweep(writer)
+                    self.assertTrue(report.stopped)
+                    self.assertEqual(report.visited, [P])
+                    if phase == 'projection':
+                        self.assertEqual(list(report.projections), [P])
+                        self.assertEqual(report.projections[P].fault, fault)
+                    else:
+                        self.assertEqual(report.projections, {})
+
+    def test_restore_while_pending_clears_and_raises_at_incarnation_two(self):
+        writer = self.sealed_pair()
+        self.add_pending(writer, [Q])
+        self.assertTrue(self.project(writer).committed)
+        (original,) = self.open_items(writer)
+        queue = self.queue(component.PlatformJobPort.over_port(writer))
+        self.assertEqual(queue.clear_condition(self.principal, original.item_id, original.kind,
+                                               original.subkind, P, original.condition_key).outcome, 'cleared')
+        self.assertTrue(self.project(writer).committed)
+        (pending,) = self.open_items(writer)
+        self.assertEqual(pending.state, 'pending')
+        self.assertEqual(self.ask_rows(writer), [('relay-1', 1, pending.item_id)])
+
+        backup = self.root.parent / 'p-backup.sqlite'
+        self.backup_to(writer, backup)
+        writer = self.restore_released_p(writer, backup)
+        raised = []
+        report = self.project(writer, make_queue=lambda port: self.capture(port, raised))
+        self.assertTrue(report.committed)
+        self.assertEqual((report.cleared, report.raised), (1, 1))
+        self.assertEqual(self.catalogue(writer, 'SELECT state FROM queue_items WHERE item_id=?',
+                                         (pending.item_id,)), [('cleared',)])
+        (fresh,) = self.open_items(writer)
+        self.assertEqual(fresh.state, 'pending')
+        self.assertEqual(fresh.pins, pending.pins | {'expected_restore_job': 'restore-p'})
+        self.assertNotEqual(fresh.item_id, pending.item_id)
+        self.assertEqual(self.ask_rows(writer), [('relay-1', 2, fresh.item_id)])
+        self.assert_replays(writer, raised, fresh)
 
     def test_sweep_after_restore_reasks_for_always_and_keeps_delivery_readable(self):
         writer = self.sealed_pair()

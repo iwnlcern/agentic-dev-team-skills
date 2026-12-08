@@ -12,6 +12,10 @@ from relay_engine.operator_queue import component, records, saga
 
 _RECEIVER_PAGE = 32
 _ROW_PAGE = 256
+_SWEEP_STOP_FAULTS = frozenset({
+    'stopped', 'closed', 'store_held', 'catalogue_unopenable',
+    'stop_unwritten', 'stop_commit_unknown',
+})
 
 
 @dataclass
@@ -173,7 +177,7 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
                 if selected is None:
                     if outcome.fault is not None or outcome.value is not None:
                         report.failed_receivers.append((sender, receiver))
-                    if outcome.fault in ('stop_unwritten', 'stop_commit_unknown'):
+                    if outcome.fault in _SWEEP_STOP_FAULTS:
                         report.stopped = True
                         return
                     break
@@ -182,7 +186,7 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
                     report.indeterminate_pages.append((sender, receiver, after))
                 elif not outcome.commit:
                     report.aborted_pages.append((sender, receiver, after))
-                if outcome.fault in ('stop_unwritten', 'stop_commit_unknown'):
+                if outcome.fault in _SWEEP_STOP_FAULTS:
                     report.stopped = True
                     return
                 if final_page:
@@ -193,6 +197,8 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
                         now_ms: int, *, principal: ServicePrincipal, stop: Event,
                         make_queue=None) -> SweepReport:
     """Visit one snapshot of served senders, each at a fixed admission fence."""
+    if not isinstance(principal, ServicePrincipal) or principal.service != 'xproject_transfer':
+        raise ValueError('sweep needs the xproject_transfer principal')
     report = SweepReport()
     for sender in sorted(writer.served_projects()):
         if stop.is_set() or report.stopped:
@@ -207,7 +213,7 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
         if not (stop.is_set() or report.stopped):
             result = xproject_project_pass(writer, sender, principal, make_queue=make_queue)
             report.projections[sender] = result
-            if result.fault in ('stopped', 'closed', 'stop_unwritten', 'stop_commit_unknown'):
+            if result.fault in _SWEEP_STOP_FAULTS:
                 report.stopped = True
     report.stopped |= stop.is_set()
     return report
