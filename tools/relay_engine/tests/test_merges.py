@@ -1458,3 +1458,86 @@ class TestMergeClaims(SlipStore):
         result = records_support.StoreSteps(self).start(PROJECT)
         self.assertEqual((result.outcome, result.numbers), ('question', (number,)))
         self.assertEqual(self.events('merge-claim-closed'), [])
+
+
+class TestLiveSlipAfterLanding(SlipStore):
+    repository = 'repo-1'
+    head = 'a' * 40
+    head_branch = 'work'
+    target_branch = 'main'
+    pr = 24
+
+    merge_claim = TestMergeClaims.merge_claim
+    request_merge = TestMergeClaims.request_merge
+    record_operator_go_ahead = TestMergeClaims.record_operator_go_ahead
+
+    def setUp(self):
+        super().setUp()
+        start = self.submit(draft(kind='SITREP', to=ORCH.address, bundle='merge-work'), PLANNER)
+        self.build(bundle='merge-work', prefix=start.relay_id)
+        self.assertEqual(self.act(branch=self.head_branch).outcome, 'allow')
+        self.commit_effect = slips.Effect('commit', self.repository, ref=self.head_branch)
+        self.commit_before_slip = self.answer(self.commit_effect)
+        self.assertEqual(self.commit_before_slip.outcome, 'allow')
+        self.assertIsNone(self.commit_before_slip.slip_id)
+        claim = self.merge_claim()
+        self.request_merge(claim)
+        self.slip_id = self.record_operator_go_ahead(claim, waive=True)
+        self.assertIsNotNone(self.slip_id)
+        self.assertEqual(self.conn.execute(
+            'SELECT source, slip_id FROM merge_intents WHERE claim_id = ?', (claim,)
+        ).fetchone(), ('operator', self.slip_id))
+        # No landing report, PR close or revoke reaches the engine in this state.
+        self.landing = slips.Effect('pr-merge', self.repository, pr=self.pr, head=self.head,
+                                    target=self.target_branch)
+        self.assert_live()
+
+    def answer(self, effect, seat=ORCH):
+        return slips.act(self.conn, seat.seat_id, effect, self.clock, digest=None)
+
+    def assert_live(self):
+        self.assertEqual(self.conn.execute('SELECT state FROM slips WHERE id = ?',
+                                           (self.slip_id,)).fetchone(), ('live',))
+
+    def answer_without_writes(self, effect, seat=ORCH):
+        # This also counts any writes the call subsequently rolls back.
+        changes = self.conn.total_changes
+        answer = self.answer(effect, seat)
+        self.assertEqual(self.conn.total_changes, changes)
+        self.assert_live()
+        return answer
+
+    def assert_landing_refused(self, outcome, code, seat=ORCH, **fields):
+        answer = self.answer_without_writes(replace(self.landing, **fields), seat)
+        self.assertEqual((answer.outcome, answer.code), (outcome, 'authority.' + code))
+
+    def test_same_landing_allowed(self):
+        answer = self.answer(self.landing)
+        self.assertEqual((answer.outcome, answer.slip_id), ('allow', self.slip_id))
+        self.assert_live()
+
+    def test_other_seat_refused(self):
+        self.assert_landing_refused('deny', 'slip-missing', seat=PLANNER)
+
+    def test_other_repository_refused(self):
+        self.assert_landing_refused('deny', 'slip-missing', repository_id='repo-2')
+
+    def test_other_pr_refused(self):
+        self.assert_landing_refused('deny', 'slip-missing', pr=self.pr + 1)
+
+    def test_other_head_refused(self):
+        self.assert_landing_refused('held', 'head-moved', head='b' * 40)
+
+    def test_other_target_refused(self):
+        for target in ('other', 'refs/tags/main', 'refs/remotes/origin/main'):
+            with self.subTest(target=target):
+                self.assert_landing_refused('held', 'target-moved', target=target)
+
+    def test_other_act_refused(self):
+        with self.subTest(kind='api-ref-write'):
+            answer = self.answer_without_writes(slips.Effect('api-ref-write', self.repository, ref='main'))
+            self.assertEqual((answer.outcome, answer.code), ('deny', 'authority.slip-missing'))
+        with self.subTest(kind='commit'):
+            answer = self.answer_without_writes(self.commit_effect)
+            self.assertIsNone(answer.slip_id)
+            self.assertEqual(answer, self.commit_before_slip)
