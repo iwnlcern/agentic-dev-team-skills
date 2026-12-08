@@ -321,7 +321,7 @@ GATE_DISPOSITION: operator-in-chat <YYYYMMDD-HHMMSS> — ""<the operator's words
 SCOPE_DIFF:
 - <each file/dir the locked plan touches> -> <in | OUT vs the dispatch's in-scope list>
 SCOPE_DIFF_RESULT: <all-in | deviation-present>
-```"	moved	skills/pair-planner/SKILL.md:43
+```"	moved	skills/pair-planner/SKILL.md:44
 368	Any file or directory not covered by the dispatch's in-scope list is a deviation.	moved	skills/pair-planner/SKILL.md:48
 368	There is no `minor`, `single-line`, `integration hook`, `boundary-contract-supporting`, or `needed-for-acceptance` exception, and an Implementer plan-review approve does not convert an out-of-scope file into an in-scope one.	moved	skills/pair-planner/SKILL.md:50
 368	Whether an out-of-scope edit is necessary is the orchestrator's (or the operator's in a standalone run) call, not the pair's.	moved	skills/pair-planner/SKILL.md:52

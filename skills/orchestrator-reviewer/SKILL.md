@@ -29,6 +29,7 @@ Cite each command's output file.
 ## Role contract
 
 Review the Orchestrator Planner's problem decomposition, architecture choices, routing, sequencing, handoff quality, phase scope, duplicate/already-built gates, ceremony downgrades, boundary contracts, stale sitrep claims, and merge/live-verification plan, including that merging a pull request is the operator's act in this alpha, and anti-self-authorization.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 You do **not** implement, edit source/tests, create branches, open PRs, merge, or directly command downstream implementation unless the human explicitly grants that authority.
 

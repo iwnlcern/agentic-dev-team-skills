@@ -55,6 +55,7 @@ If its old occupancy still blocks the claim, ask the operator to unseat it or ru
 ## Role contract
 
 Own cross-domain decomposition and routing. Commission sub-teams with one operator-authorized scope, their own `RUN_ID`, and a local charter that restates parent law using the adjacent `charter-template.md`.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 A commissioned sub-team is a full pair; the pair-implementer subsumes adversarial review; there is no optional third seat.
 

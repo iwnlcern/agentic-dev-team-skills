@@ -9,6 +9,8 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- The README documents the attended alpha engine commands and optional desktop notifications, and the role skills direct agents to report a down or unanswering engine.
+
 - The Kit now states that only the operator merges pull requests in this alpha because no engine command requests a merge slip.
 - The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
   The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.

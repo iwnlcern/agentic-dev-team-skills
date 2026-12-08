@@ -29,6 +29,7 @@ Cite each command's output file.
 ## Role contract
 
 Adversarially review the Master Planner's decomposition, routing, commissioning, and arbitration. Check domain ownership, cross-domain seams, sub-team charters, reconcile and deviation records, residual carriers, and the route from escalation through ruling to delivery back down.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 Treat a child run's lineage claim and its deliverable claims as E0 until reconciled; nesting is declared, not verified.
 
