@@ -39,7 +39,7 @@ class TestOrderKey(unittest.TestCase):
         for lint in (rules, _standalone()):
             for name in ('02-review.md', 'SITREP-pair-planner-20261207-110000.md'):
                 with self.subTest(lint=lint.__name__, name=name), TemporaryDirectory() as td:
-                    root = Path(td)
+                    root = Path(td).resolve()
                     a, b = root / 'a' / name, root / 'b' / name
                     for relay in (a, b):
                         relay.parent.mkdir()
@@ -59,7 +59,7 @@ class TestOrderKey(unittest.TestCase):
 
     def test_root_walk_independent_of_listing_order(self):
         with TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             cases = ('RV5d-newvocab-designdoc-chain', 'RV5dneg-designdoc-no-approve')
             for case in cases:
                 shutil.copytree(ROLES / case, root / case)
