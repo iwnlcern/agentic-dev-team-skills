@@ -7,8 +7,8 @@ from pathlib import Path
 import sqlite3
 from unittest import mock
 
-from relay_engine import approvals, errors, held_relays, queries, schema, strings
-from relay_engine.tests import records_seal, test_schema
+from relay_engine import api_writer, api_xproject, approvals, errors, held_relays, queries, schema, store_layout, strings, submit
+from relay_engine.tests import records_seal, test_api_writer, test_api_xproject, test_records_slips, test_schema
 from relay_engine.tests.test_submit import PROJECT, PROJECT_Q
 
 
@@ -482,3 +482,143 @@ class TestPermission(test_schema.Store):
             names = {a.name.rsplit('.',1)[-1] for n in ast.walk(tree)
                      if isinstance(n,(ast.Import,ast.ImportFrom)) for a in n.names}
             self.assertEqual(name in names, expected)
+
+
+class TestTransferCustody(test_api_writer.ProjectWriterFixture):
+    def setUp(self):
+        super().setUp()
+        self.x = importlib.import_module('relay_engine.xproject')
+        with closing(store_layout.open_ledger(self.root, PROJECT)) as conn:
+            records_seal.bind_existing_ledger(self, conn)
+            with closing(conn.execute('SELECT chain_id FROM approval_chains WHERE project_id=?',
+                                      (PROJECT,))) as rows:
+                self.chain_id, = rows.fetchone()
+        self.port = self.writer_pair()
+        test_records_slips.attach_renderer(self, PROJECT, Path(self.port.ledger_file(PROJECT)))
+        test_api_xproject.SweepTests.seat(self, self.port)
+        test_api_xproject.SweepTests.add_pending(self, self.port, [PROJECT_Q])
+
+    def query(self, sql, args=()):
+        def read(conn):
+            with closing(conn.execute(sql, args)) as rows:
+                return rows.fetchall()
+        return self.port.read(PROJECT, read)
+
+    def records(self):
+        events = self.port.read(PROJECT, lambda conn: approvals.events_after(
+            conn, PROJECT, self.chain_id, 0))
+        return tuple(event for event in events if event.kind.startswith('xproject-'))
+
+    def snapshot(self):
+        tables = (*TABLES, 'xproject_transfers', 'xproject_deliveries', 'xproject_events')
+        rows = tuple(self.query('SELECT * FROM ' + table + ' ORDER BY rowid') for table in tables)
+        return rows + (self.records(),)
+
+    def guarded(self, revoke=False, *, mode='custody', **overrides):
+        holder = (None if mode == 'no-holder' else
+                  submit.HookState(ledger_path=self.port.ledger_file(PROJECT)))
+        outcome = None
+
+        def run(turn):
+            if revoke:
+                facts = held_relays.ReceiverFacts('active', False, 'not_read')
+            else:
+                present = turn.read_receiver(PROJECT_Q, 'optional', lambda conn:
+                    api_xproject._read_seats(conn, PROJECT_Q, ['receiver-seat']))
+                self.assertEqual(present, {'receiver-seat'})
+                facts = held_relays.ReceiverFacts('active', False, 'present')
+            turn.open_sender_writes()
+            args = dict(surface='page', apply_key='custody-revoke' if revoke else 'custody-answer',
+                        expected_allow_revision=int(revoke), expected_restore_job='', facts=facts)
+            args.update(overrides)
+            if holder is not None:
+                args['custody'] = holder
+            if revoke:
+                value = self.x.revoke_always(turn.sender, PROJECT_Q, 'operator', 10, **args)
+            else:
+                args.setdefault('expected_body_sha256', SHA)
+                value = self.x.answer(turn.sender, 'relay-1', PROJECT_Q, 'once',
+                                      'operator', 10, **args)
+            token = holder.token if mode == 'custody' else None
+            return api_writer.JobOutcome(True, value, records=token)
+
+        try:
+            outcome = self.port.submit_transfer(api_writer.TransferJob(PROJECT, run))
+            return outcome
+        finally:
+            if holder is not None:
+                committed = outcome is not None and outcome.commit and not outcome.indeterminate
+                approvals.end_turn(holder, 'committed' if committed else 'discarded')
+
+    def assert_controls(self, revoke):
+        baseline = self.snapshot()
+        rejected = self.guarded(revoke, mode='no-holder')
+        self.assertEqual((rejected.commit, rejected.indeterminate, rejected.fault),
+                         (False, False, 'turn_violation'))
+        self.assertEqual(self.snapshot(), baseline)
+
+        rejected = self.guarded(revoke, mode='no-token')
+        self.assertEqual((rejected.commit, rejected.indeterminate, rejected.fault),
+                         (False, False, 'commit_failed'))
+        self.assertIsInstance(rejected.value, approvals.RecordsFault)
+        self.assertEqual(rejected.value.cause, 'authority.reservation-token-required')
+        self.assertEqual(self.snapshot(), baseline)
+
+    def assert_recorded(self, outcome, *, call, kind, status='applied', pin=None, key=None):
+        self.assertEqual((outcome.commit, outcome.indeterminate, outcome.fault),
+                         (True, False, None), repr(outcome.value))
+        self.assertIsNotNone(outcome.records)
+        self.assertEqual((outcome.value.status, outcome.value.stale_pin), (status, pin))
+        self.assertIn((call, status, outcome.value.receipt_id, pin), self.query(
+            'SELECT call,status,receipt_id,stale_pin FROM cross_project_outcomes'))
+        event = self.records()[-1]
+        self.assertEqual(event.kind, kind)
+        self.assertEqual(event.payload['apply_key'], key or 'custody-' + call.split('_')[0])
+        if pin is not None:
+            self.assertEqual(event.payload['stale_pin'], pin)
+            self.assertEqual(event.payload['receipt_id'], outcome.value.receipt_id)
+
+    def test_answer_in_transfer_turn_with_custody(self):
+        self.assert_controls(False)
+        self.assert_recorded(self.guarded(), call='answer', kind='xproject-allowed')
+        self.assertEqual(self.query('SELECT relay_id,receiver_project_id,choice FROM cross_project_decisions'),
+                         [('relay-1', PROJECT_Q, 'once')])
+        self.assertEqual(self.query('SELECT relay_id,receiver_project_id FROM xproject_deliveries'),
+                         [('relay-1', PROJECT_Q)])
+
+    def test_stale_answer_in_transfer_turn(self):
+        outcome = self.guarded(expected_body_sha256='b' * 64)
+        self.assert_recorded(outcome, call='answer', kind='xproject-refused', status='stale', pin='body_changed')
+        self.assertEqual(self.query('SELECT * FROM cross_project_decisions'), [])
+        self.assertEqual(self.query('SELECT state FROM xproject_transfers'), [('held',)])
+
+    def test_revoke_in_transfer_turn_with_custody(self):
+        test_api_xproject.SweepTests.allow(self, self.port)
+        self.assert_controls(True)
+        self.assert_recorded(self.guarded(True), call='revoke_always', kind='xproject-revoked')
+        self.assertEqual(self.query('SELECT revision,revoked_at,revoked_by FROM cross_project_allows'),
+                         [(2, 10, 'operator')])
+
+    def test_stale_revoke_in_transfer_turn(self):
+        test_api_xproject.SweepTests.allow(self, self.port)
+        for index, (pin, kwargs) in enumerate((
+                ('source_restored', {'expected_restore_job': 'old-job'}),
+                ('allow_changed', {'expected_allow_revision': 0})), 1):
+            with self.subTest(pin=pin):
+                key = f'custody-revoke-{index}'
+                outcome = self.guarded(True, apply_key=key, **kwargs)
+                self.assert_recorded(outcome, call='revoke_always', kind='xproject-refused',
+                                     status='stale', pin=pin, key=key)
+                self.assertEqual(self.query('SELECT revision,revoked_at,revoked_by FROM cross_project_allows'),
+                                 [(1, None, None)])
+                self.assertEqual(len(self.records()), index)
+
+    def test_custody_outside_digest(self):
+        first = self.guarded()
+        self.assert_recorded(first, call='answer', kind='xproject-allowed')
+        baseline = self.snapshot()
+        repeated = self.guarded()
+        self.assertEqual((repeated.commit, repeated.indeterminate, repeated.fault), (True, False, None))
+        self.assertEqual(repeated.value, first.value)
+        self.assertIsNone(repeated.records)
+        self.assertEqual(self.snapshot(), baseline)
