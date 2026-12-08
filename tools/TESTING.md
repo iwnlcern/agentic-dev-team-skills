@@ -101,7 +101,7 @@ Quarantine only changes whether the recorded failure blocks the batch.
 Classify each FAIL or ERROR block in the unittest output on its own; one test can print several blocks, one for each failing subtest and one for each error in setup or cleanup.
 A block's unittest ID is the dotted name in parentheses on its header line; subtest parameters after it do not change the ID.
 A block's exception line is the first line after its Traceback (most recent call last): line that does not start with a space; every frame line, the File line, its source line and any ^ or ~ marker line, starts with a space, and later message lines and notes are not part of it.
-An entry matches a block only when the block holds exactly one line that starts with Traceback (most recent call last):, the block's unittest ID is the entry's, its exception line starts with AssertionError:, and a regular-expression search of the entry's signature finds a match in that line.
+An entry matches a block only when the block's header line starts with FAIL:, the block holds exactly one line that starts with Traceback (most recent call last):, the block's unittest ID is the entry's, its exception line starts with AssertionError:, and a regular-expression search of the entry's signature finds a match in that line.
 Every block that no entry matches is red.
 A test that runs on one host by design and skips elsewhere by its own guard is not a quarantine entry.
 Run it on its designated host at the milestone full runs, and name it as a batch witness on that host when a member's changed paths reach it.
