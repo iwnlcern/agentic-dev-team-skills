@@ -649,19 +649,13 @@ def read_child_epoch(channel: socket.socket, child, *, deadline: float,
 
 
 @contextmanager
-def _receipt_directory(root):
+def _receipt_directory(root, *, create=False):
     home = root.parent
     try:
         with ExitStack() as stack:
             home_fd = os.open(home, store_layout._DIRECTORY)
             stack.callback(os.close, home_fd)
             ids = [(None, home, home_fd, store_layout._inode(os.fstat(home_fd)))]
-            for name in ('.adt-owner', 'receipts'):
-                parent = ids[-1][2]
-                fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
-                stack.callback(os.close, fd)
-                identity = store_layout._owned_inode(os.fstat(fd), directory=True)
-                ids.append((parent, name, fd, identity))
 
             def check():
                 for parent, name, fd, expected in ids:
@@ -671,6 +665,23 @@ def _receipt_directory(root):
                             or not stat.S_ISDIR(info.st_mode)
                             or store_layout._inode(info) != expected or not os.path.samestat(opened, info)):
                         raise StartupRefused('receipt-directory-unproved')
+
+            for name in ('.adt-owner', 'receipts'):
+                parent = ids[-1][2]
+                try:
+                    fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    check()
+                    try:
+                        os.mkdir(name, mode=0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
+                stack.callback(os.close, fd)
+                identity = store_layout._owned_inode(os.fstat(fd), directory=True)
+                ids.append((parent, name, fd, identity))
 
             check()
             yield ids[-1][2], check
@@ -939,8 +950,8 @@ def _report_cut_first_birth(root, show):
             if not _no_active_birth_project(guard, frame) or not _no_birth_restart_receipt(root, frame):
                 return
             guard._current(frame)
-            # Initialization requires a pre-existing receipt directory, so the
-            # interrupted start cannot establish ownership of .adt-owner.
+            # A cut before birth returns may leave empty receipt directories.
+            # The next initialization can reuse them. Name only the Store.
             show(strings.render('engine-cut-first-birth-remedy', path=str(root)))
     except (OSError, ValueError, RuntimeError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
         # Incomplete, unreadable or changing state cannot justify removal.
@@ -1169,7 +1180,7 @@ def run_owner(root, project, *, initialize, project_name, bridge_port, authorize
     store_layout._canonical_id(project)
     with _owner_stop() as stop:
         if initialize:
-            with _receipt_directory(root):
+            with _receipt_directory(root, create=True):
                 pass
             store = str(uuid4())
         else:

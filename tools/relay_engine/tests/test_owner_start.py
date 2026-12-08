@@ -13,6 +13,7 @@ import runpy
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -593,6 +594,92 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
                 with patch.object(store_layout, 'IncumbentGuard', provider):
                     with self.assertRaisesRegex(owner_start.StartupRefused, 'birth-provider-unavailable'):
                         owner_start.production_birth(None, None)
+
+class InitializeReceiptDirectoriesTests(unittest.TestCase):
+    class BirthReached(Exception):
+        pass
+
+    def setUp(self):
+        from relay_engine import owner_start, store_layout
+
+        self.startup = owner_start
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.home / '.adt'
+        self.owner_dir = self.home / '.adt-owner'
+        self.receipts = self.owner_dir / 'receipts'
+        self.enterContext(patch.object(store_layout, 'production_root', return_value=self.root))
+        self.authorize = Mock(side_effect=lambda selection: SimpleNamespace(selection=selection))
+        self.birth = Mock(side_effect=self.BirthReached)
+        self.launch = Mock()
+
+    def run_owner(self, *, initialize=True):
+        self.startup.run_owner(self.root, PROJECT, initialize=initialize,
+                               project_name='Example' if initialize else None,
+                               bridge_port=None, authorize=self.authorize,
+                               launch=self.launch, birth_provider=self.birth, show=Mock())
+
+    def assert_refused(self, *, initialize=True):
+        with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-directory-unproved$'):
+            self.run_owner(initialize=initialize)
+        self.authorize.assert_not_called()
+        self.birth.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertFalse(self.root.exists())
+
+    def test_initialize_creates_owner_receipt_folders(self):
+        with self.assertRaises(self.BirthReached):
+            self.run_owner()
+        self.birth.assert_called_once()
+        self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+        self.launch.assert_not_called()
+
+    def test_initialize_creates_receipts_under_existing_owner_folder(self):
+        self.owner_dir.mkdir(mode=0o700)
+        before = self.owner_dir.stat()
+        with self.assertRaises(self.BirthReached):
+            self.run_owner()
+        self.birth.assert_called_once()
+        self.assertTrue(os.path.samestat(before, self.owner_dir.stat()))
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+
+    def test_initialize_refuses_symlinked_owner_folders(self):
+        target = self.home / 'target'
+        target.mkdir(mode=0o700)
+        self.owner_dir.symlink_to(target, target_is_directory=True)
+        self.assert_refused()
+        self.assertEqual(list(target.iterdir()), [])
+        self.owner_dir.unlink()
+        self.owner_dir.mkdir(mode=0o700)
+        self.receipts.symlink_to(target, target_is_directory=True)
+        self.assert_refused()
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_initialize_refuses_loose_owner_folder_modes(self):
+        self.owner_dir.mkdir(mode=0o700)
+        self.owner_dir.chmod(0o755)
+        self.assert_refused()
+        self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o755)
+        self.assertFalse(self.receipts.exists())
+        self.owner_dir.chmod(0o700)
+        self.receipts.mkdir(mode=0o700)
+        self.receipts.chmod(0o755)
+        self.assert_refused()
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o755)
+
+    def test_initialize_unsafe_home_creates_nothing(self):
+        self.home.chmod(0o770)
+        self.assert_refused()
+        self.assertFalse(self.owner_dir.exists())
+        self.assertFalse(self.receipts.exists())
+
+    def test_restart_never_creates_owner_folders(self):
+        self.assert_refused(initialize=False)
+        self.assertFalse(self.owner_dir.exists())
+        self.owner_dir.mkdir(mode=0o700)
+        self.assert_refused(initialize=False)
+        self.assertFalse(self.receipts.exists())
+
 
 class OwnerStartTests(unittest.TestCase):
     @classmethod

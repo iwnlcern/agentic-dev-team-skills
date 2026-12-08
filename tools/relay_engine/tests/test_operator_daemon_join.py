@@ -3333,6 +3333,34 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
         self.assertEqual(finished.returncode, 1, finished.stderr)
         self.assertNotIn(b'Remove only', finished.stderr)
 
+    def test_cut_first_start_on_fresh_home_names_only_the_store(self):
+        self.receipts.rmdir()
+        self.receipts.parent.rmdir()
+        cut = subprocess.run(self._command('real-birth-cut'), capture_output=True, timeout=20)
+        self.assertEqual(cut.returncode, -signal.SIGKILL, cut.stderr)
+        self.assertEqual(self._arm().phase, 'armed')
+        before = self.receipts.stat()
+        self.assertEqual(list(self.receipts.iterdir()), [])
+        refused = subprocess.run(self._command('real-birth'), capture_output=True, timeout=20)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        lines = [line for line in refused.stderr.decode().splitlines() if 'Remove only' in line]
+        self.assertEqual(len(lines), 1, refused.stderr)
+        self.assertIn(str(self.root), lines[0])
+        self.assertNotIn(str(self.receipts.parent), lines[0])
+        self.assertNotIn('birth-seal', lines[0])
+        shutil.rmtree(self.root)
+        self.assertTrue(os.path.samestat(before, self.receipts.stat()))
+        self.assertEqual(list(self.receipts.iterdir()), [])
+        with subprocess.Popen(self._command('real-birth', project=str(uuid4())),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
+            try:
+                self.assertTrue(self._ready(owner).is_file())
+                self.assertTrue(os.path.samestat(before, self.receipts.stat()))
+            finally:
+                owner.terminate()
+                _, stderr = owner.communicate(timeout=20)
+            self.assertEqual(owner.returncode, 0, stderr)
+
     def test_cut_birth_with_active_project_never_prints_remedy(self):
         cut = subprocess.run(self._command('real-birth-after-project'), capture_output=True,
                              timeout=20)
