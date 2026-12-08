@@ -22,7 +22,7 @@ import uuid
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
 from relay_engine import api_wire, api_writer, catalogue, delivery_state, errors, lifecycle_paths, owner_start
 from relay_engine import approval_seal, approvals, seal_renderer, seal_wiring
-from relay_engine import authority_row, store_layout, store_steps, strings, supervision, version
+from relay_engine import authority_row, engine_liveness_row, store_layout, store_steps, strings, supervision, version
 from relay_engine.seal_files import ExclusionKilled, ExclusionStopped
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
