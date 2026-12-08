@@ -1,6 +1,6 @@
 """Exercise signed cold startup with a test signer and native process peers."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from dataclasses import replace
 import importlib
@@ -634,9 +634,18 @@ class InitializeReceiptDirectoriesTests(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    @staticmethod
+    def remove_created_directory(path):
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+
     def test_initialize_creates_owner_receipt_folders(self):
         for mask in (0o022, 0o277):
-            with self.subTest(mask=oct(mask)), self.receipt_umask(mask):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask), ExitStack() as cleanup:
+                cleanup.callback(self.remove_created_directory, self.owner_dir)
+                cleanup.callback(self.remove_created_directory, self.receipts)
                 self.birth.reset_mock()
                 with self.assertRaises(self.BirthReached):
                     self.run_owner()
@@ -644,21 +653,31 @@ class InitializeReceiptDirectoriesTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
                 self.launch.assert_not_called()
-                self.receipts.rmdir()
-                self.owner_dir.rmdir()
 
     def test_initialize_creates_receipts_under_existing_owner_folder(self):
         self.owner_dir.mkdir(mode=0o700)
         before = self.owner_dir.stat()
         for mask in (0o022, 0o277):
-            with self.subTest(mask=oct(mask)), self.receipt_umask(mask):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask), ExitStack() as cleanup:
+                cleanup.callback(self.remove_created_directory, self.receipts)
                 self.birth.reset_mock()
                 with self.assertRaises(self.BirthReached):
                     self.run_owner()
                 self.birth.assert_called_once()
                 self.assertTrue(os.path.samestat(before, self.owner_dir.stat()))
                 self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
-                self.receipts.rmdir()
+
+    def test_initialize_keeps_existing_receipts_mode(self):
+        self.owner_dir.mkdir(mode=0o700)
+        self.receipts.mkdir(mode=0o700)
+        self.receipts.chmod(0o500)
+        before = self.receipts.stat()
+        with self.assertRaises(self.BirthReached):
+            self.run_owner()
+        self.birth.assert_called_once()
+        after = self.receipts.stat()
+        self.assertTrue(os.path.samestat(before, after))
+        self.assertEqual(stat.S_IMODE(after.st_mode), 0o500)
 
     def test_initialize_reuses_receipts_made_by_another_creator(self):
         self.owner_dir.mkdir(mode=0o700)
