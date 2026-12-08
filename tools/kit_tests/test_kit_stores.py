@@ -18,6 +18,20 @@ COMPUTED_DETAILS = (
     'If a folder changed, the refusal names its path and the reason it could not be put back.',
     'If a source cannot be set aside safely, the refusal names its path and the reason.',
 )
+ROOT_REASON = 'The original folder could not be verified.'
+SOURCE_REASONS = (
+    'It is not an ordinary file.',
+    'It is owned by another user.',
+    'A destination name is already taken.',
+    'It is on a different file system.',
+    'Permission to read or verify the file was denied.',
+    'It could not be verified.',
+)
+CANCEL_RETRY = (
+    'Run adt store migrate cancel {job} again; if it stops again the same way, '
+    'the store restore comes with the full release.'
+)
+UNMARK_PREFIX = "`adt store unmark JOB` refuses in the alpha with"
 COMMANDS = (
     'adt store migrate start PROJECT ROOT',
     'adt store migrate continue JOB',
@@ -55,7 +69,9 @@ class TestStoresAndRestores(unittest.TestCase):
             self.assertTrue(body.startswith(NEVER_BY_HAND + '\n' + ALPHA_LIMIT),
                             'The alpha restore limit must follow the shipped instruction')
         with self.subTest(pin='unmark no offer'):
-            self.assertIn(NO_OFFER, body, 'The reachable unmark no-offer refusal is required')
+            unmark = [line for line in body.splitlines() if line.startswith(UNMARK_PREFIX)]
+            self.assertEqual(unmark, [f'{UNMARK_PREFIX} “{NO_OFFER}”'],
+                             'The reachable unmark no-offer refusal must be on the unmark line')
             self.assertNotIn('Putting back legacy folders needs operator confirmation.', body)
         with self.subTest(pin='cancel refusals'):
             source = (ROOT / 'tools/relay_engine/strings.py').read_text(encoding='utf-8')
@@ -68,14 +84,26 @@ class TestStoresAndRestores(unittest.TestCase):
                         name = key.value
                         if name.startswith('store-cancel-') or name in {
                             'store-engine-running', 'store-migration-stop-restore-alpha',
+                            'store-migration-stop-cancel-retry-alpha',
                         }:
                             catalogue[name] = ast.literal_eval(value)
-            self.assertEqual(len(catalogue), 25)
+            self.assertEqual(len(catalogue), 26)
             for key, literal in catalogue.items():
                 if key not in {'store-cancel-done', 'store-cancel-root-drift', 'store-cancel-unsafe-source'}:
                     self.assertIn(literal, body, key)
             for description in COMPUTED_DETAILS:
                 self.assertIn(description, body)
+            retry_section, computed = body.split(COMPUTED_DETAILS[0], 1)
+            self.assertEqual(catalogue['store-migration-stop-cancel-retry-alpha'], CANCEL_RETRY)
+            self.assertIn(f'\n- {CANCEL_RETRY}\n', retry_section,
+                          'The partway cancel retry belongs in the retry list')
+            _, source = computed.split(COMPUTED_DETAILS[1], 1)
+            self.assertIn(f'\nThe reason can be “{ROOT_REASON}”\n', computed[:computed.index(COMPUTED_DETAILS[1])])
+            for reason in SOURCE_REASONS:
+                self.assertIn(f'\n- {reason}\n', source)
+            for reason in (ROOT_REASON, *SOURCE_REASONS):
+                self.assertNotIn(reason, retry_section)
+            self.assertIn('Nothing was changed in either case.', source)
         self.assertIn('Restoring a whole store from a backup comes with the full release', body)
         self.assertRegex(body, r'`adt store unmark(?: JOB)?` refuses in the alpha')
         self.assertNotRegex(body, r'(?i)\b(?:engine census|course[- ]B)\b')
