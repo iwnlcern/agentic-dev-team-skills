@@ -1,6 +1,6 @@
 """Merge-path and queue-apply contracts."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 import re
@@ -845,14 +845,19 @@ class TestMergeClaims(SlipStore):
             ('non-hex-oid', {'merge_commit': 'z' * 40}),
             ('same-branch', {'target': 'main', 'measured_base': 'refs/heads/main'}),
         )):
-            with self.subTest(case=case):
+            with self.subTest(case=case), ExitStack() as cleanup:
                 claim, sid = self.report_slip(pr=self.pr + offset)
                 state = self.report_state(sid)
                 result = self.stop_and_start_report(sid, 'main', kinds[1], kinds, kinds,
                                                     invalid_payload=payload)
+                if result.outcome == 'question':
+                    def resolve():
+                        self.assertEqual(
+                            records_support.StoreSteps(self).resolve_no(PROJECT).outcome, 'voided',
+                        )
+                    cleanup.callback(resolve)
                 self.assertEqual(result.outcome, 'question')
                 self.assert_report_still_open(claim, sid, state)
-                self.assertEqual(records_support.StoreSteps(self).resolve_no(PROJECT).outcome, 'voided')
 
     def test_report_ref_forms_match(self):
         for offset, (target, landed) in enumerate((
@@ -903,6 +908,33 @@ class TestMergeClaims(SlipStore):
         self.assertEqual(self.live_merge_slips(), (slip,))
         self.assertEqual(self.merge_effect_answer(target='main').code,
                          'authority.verification-pending')
+
+    def test_restore_cancel_ends_merge_go_aheads(self):
+        main = self.merge_claim(target='main')
+        self.assert_operator_pending(self.request_merge(main))
+        waived = self.record_operator_go_ahead(main, waive=True)
+        _, v3 = self.report_slip(pr=self.pr + 1, target='v3')
+        _, alarm = self.report_slip(pr=self.pr + 2, target='v3')
+        self.assertEqual(self.report_landed(alarm, 'main'), 'consumed-target-changed')
+
+        def alarm_rows():
+            return self.conn.execute('SELECT * FROM merge_alarms ORDER BY slip_id').fetchall()
+
+        before = alarm_rows()
+        self.assertEqual(len(before), 1)
+        self.assertEqual(set(self.live_merge_slips()), {waived, v3})
+        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+        restore_cancel.cancel_all(self.conn, PROJECT, 'task8-restore', self.clock)
+
+        for pr, target, sid in ((self.pr, 'main', waived), (self.pr + 1, 'v3', v3)):
+            with self.subTest(pr=pr, target=target):
+                effect = slips.Effect('pr-merge', self.repository, pr=pr, head=self.head, target=target)
+                answer = slips.act(self.conn, ORCH.seat_id, effect, self.clock, digest=None)
+                self.assertEqual((answer.outcome, answer.code, answer.slip_id),
+                                 ('deny', 'authority.slip-invalid', sid))
+                self.assertEqual(self.report_state(sid)[0], 'revoked')
+        self.assertEqual(self.live_merge_slips(), ())
+        self.assertEqual(alarm_rows(), before)
 
     def test_request_answers_from_own_claim_slip(self):
         first = self.merge_claim(target='main')

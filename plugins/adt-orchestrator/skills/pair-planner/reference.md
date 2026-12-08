@@ -195,7 +195,7 @@ E-AUTHORITY-STORE-REVERTED [command]
   explanation: approval changes stop when the current project records cannot be confirmed
 E-AUTHORITY-TARGET-MOVED [command]
   cause: the pull request's target branch is not the one claimed
-  remedy: claim again at the PR's present target
+  remedy: the pull request's target changed after its claim, and a claim at the same head keeps the target it recorded; push a new commit to the pull request and claim its new head
   explanation: a go-ahead covers one target
 E-AUTHORITY-VERIFICATION-OBJECTED [command]
   cause: the recorded reviewer answered the verification other than approve
@@ -203,7 +203,7 @@ E-AUTHORITY-VERIFICATION-OBJECTED [command]
   explanation: an unresolved human-decision-required verdict is unblocked by the operator
 E-AUTHORITY-VERIFICATION-PENDING [command]
   cause: a bound approval claim has not been independently verified or waived
-  remedy: ask the recorded reviewer to verify; if none exists, assign one and re-request review, or ask the operator to waive
+  remedy: ask the recorded reviewer to verify; with no reviewer, the operator can waive a design or plan claim's verification from the queue
   explanation: admitting an approval records its claim even when no reviewer can receive a request
 E-BODY-SIZE [integrity]
   cause: the body is {size} bytes; the limit is {limit}

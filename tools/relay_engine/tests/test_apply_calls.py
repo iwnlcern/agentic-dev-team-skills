@@ -1,5 +1,6 @@
 """Witnesses for the operator queue's recorded Authority apply turn."""
 
+import ast
 from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
@@ -15,6 +16,49 @@ from relay_engine.api_principals import ServicePrincipal
 from relay_engine.jcs import jcs_encode
 from relay_engine.tests import test_merges as merge_cases
 from relay_engine.tests.test_claims import ClaimStore, IMPL, PLANNER, REVIEWER, SECOND, draft
+
+
+class TestApplyCensus(unittest.TestCase):
+    def test_apply_calls_reached_only_from_queue(self):
+        from relay_engine.api_platform import build_platform
+
+        names = {'operator_go_ahead', 'operator_go_ahead_without_review', 'apply_waiver'}
+        tree = Path(merges.__file__).parent
+        queue = 'operator_queue/saga.py'
+        references = set()
+        for path in sorted(tree.rglob('*.py')):
+            relative = path.relative_to(tree)
+            if relative.parts[0] in {'tests', 'generated'}:
+                continue
+            parsed = ast.parse(path.read_text(encoding='utf-8'))
+            allowed_nodes = set()
+            if relative.as_posix() == queue:
+                apply_step, = [node for node in parsed.body if isinstance(node, ast.FunctionDef)
+                               and node.name == 'apply_authority']
+                allowed_nodes.update(ast.walk(apply_step))
+            for node in ast.walk(parsed):
+                if isinstance(node, ast.Attribute):
+                    name = node.attr
+                elif isinstance(node, ast.Name):
+                    name = node.id
+                elif isinstance(node, ast.alias):
+                    name = node.name.rsplit('.', 1)[-1]
+                elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                      and node.func.id == 'getattr' and len(node.args) >= 2
+                      and isinstance(node.args[1], ast.Constant)):
+                    name = node.args[1].value
+                else:
+                    continue
+                if isinstance(name, str) and name in names:
+                    self.assertIn(node, allowed_nodes, (relative.as_posix(), node.lineno, name))
+                    references.add(name)
+        self.assertTrue({'operator_go_ahead', 'apply_waiver'} <= references)
+
+        registry = build_platform().registry
+        for operation, handler in registry.handlers.items():
+            with self.subTest(operation=operation):
+                self.assertNotIn(operation.replace('-', '_').rsplit('.', 1)[-1], names)
+                self.assertNotIn(getattr(handler, '__name__', None), names)
 
 
 class ApplyCases:
@@ -396,15 +440,36 @@ class TestApplyContract(unittest.TestCase):
                                     (kind,)).fetchone()[0]
 
     def test_apply_repeat_returns_first_outcome(self):
+        apply = approvals._apply
+
         for name in self.calls:
-            with self.subTest(call=name), self.setup_call(name) as parts:
-                f, invoke, _, kind, _, _ = parts
-                result = invoke()
-                f.assert_receipt(result, kind)
-                before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
-                with mock.patch.object(approvals, 'record', side_effect=AssertionError('replayed effect')):
-                    self.assertEqual(invoke(now_ms=f.clock + 1), result)
-                self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes), before)
+            for status in ('applied', 'stale'):
+                with self.subTest(call=name, status=status), self.setup_call(name) as parts:
+                    f, invoke, _, kind, (changes, pin), _ = parts
+                    overrides = changes if status == 'stale' else {}
+                    result = invoke(**overrides)
+                    self.assertEqual((result.status, result.stale_pin),
+                                     (status, pin if status == 'stale' else None))
+                    f.assert_receipt(result, kind if status == 'applied' else 'apply-stale')
+                    before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
+                    observed = []
+
+                    def watch(label, callback):
+                        def watched():
+                            observed.append(label)
+                            return callback()
+                        return watched
+
+                    def observe_apply(*args, **kwargs):
+                        for label in ('refuse', 'pins', 'effect'):
+                            kwargs[label] = watch(label, kwargs[label])
+                        return apply(*args, **kwargs)
+
+                    with mock.patch.object(approvals, '_apply', side_effect=observe_apply):
+                        self.assertEqual(invoke(now_ms=f.clock + 1, **overrides), result)
+                    self.assertEqual(observed, [])
+                    self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes),
+                                     before)
 
     def test_apply_key_other_arguments_raise(self):
         for name in self.calls:

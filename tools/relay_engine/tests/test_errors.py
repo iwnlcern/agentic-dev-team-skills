@@ -172,7 +172,8 @@ class TestErrorRegistry(unittest.TestCase):
             ),
             "TARGET-MOVED": (
                 "the pull request's target branch is not the one claimed",
-                "claim again at the PR's present target",
+                "the pull request's target changed after its claim, and a claim at the same head "
+                "keeps the target it recorded; push a new commit to the pull request and claim its new head",
                 "a go-ahead covers one target",
             ),
             "OPERATOR-PENDING": (
@@ -959,6 +960,20 @@ class TestAuthorityCatalogueR22(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(KeyError) as raised:
                 errors.authority_remedy(code)
             self.assertEqual(raised.exception.args, (code,))
+
+    def test_target_moved_remedy_text(self):
+        self.assertEqual(
+            errors.authority_remedy("authority.target-moved"),
+            "the pull request's target changed after its claim, and a claim at the same head "
+            "keeps the target it recorded; push a new commit to the pull request and claim its new head",
+        )
+
+    def test_verification_pending_remedy_names_only_waivable_claims(self):
+        self.assertEqual(
+            errors.authority_remedy("authority.verification-pending"),
+            "ask the recorded reviewer to verify; with no reviewer, "
+            "the operator can waive a design or plan claim's verification from the queue",
+        )
 
     def test_authority_catalogue_r22(self):
         rows = [['E-AUTHORITY-PROJECT-STOPPED', 'this project is stopped', 'start the project, then commit again', 'while a project is stopped no agent of it commits, whatever its role'], ['E-AUTHORITY-CROSS-PROJECT-COMMIT', 'this session is a seat of another project', 'commit from a seat of this project', "a seat commits only in its own project's checkouts"], ['E-AUTHORITY-SESSION-NOT-CURRENT', 'this session no longer holds its seat', "sign this session in as its seat, or commit from the seat's current session", "the reason names why: a newer sign-in, the operator's unseat, a sign-in that never committed, a replaced occupant, a stood-down seat, a closed team, or a project that could not be read"], ['E-AUTHORITY-PROTECTED-REF-PUSH', 'a seat may not push to a protected branch', 'merge through the pinned PR merge', 'protected branches change only by a pinned merge'], ['E-AUTHORITY-API-MERGE-REFUSED', 'a seat may not write a protected branch through the API', 'use the pinned PR merge', 'protected branches change only by a pinned merge'], ['E-AUTHORITY-MERGE-HEAD-UNPINNED', "this merge does not pin the pull request's head", 'merge with the head your merge slip names', 'a merge slip allows one head'], ['E-AUTHORITY-MERGE-FLAG-REFUSED', '--auto and --admin merges are refused', 'merge without the flag, under your merge slip', 'a flagged merge lands at a time or head no slip checked'], ['E-AUTHORITY-HOOK-BYPASS', "a seat may not skip the kit's hooks for a command", 'run the command without the bypass', "the hooks check every seat's commit and push"], ['E-AUTHORITY-HOOK-DISABLE', "this would switch the kit's hooks off for every session that works here later", 'if you mean to, do it from your own terminal, which the hooks never check', "the hooks check every agent's commits, pushes and merges, so only the operator's terminal changes them"], ['E-AUTHORITY-KEY-FILE-READ', 'an agent session may not read this key file', "give the key's path to the command that signs, which reads the key itself; never open the file", "a key's contents never enter an agent's conversation, and no agent reads the operator's or another seat's key"], ['E-AUTHORITY-OPERATOR-ENDPOINT', "only the operator answers the kit's questions and records prompts", 'ask the operator; they answer from their own page or terminal', 'an agent cannot answer for the operator'], ['E-AUTHORITY-OPERATOR-ONLY', "this command is the operator's alone", 'ask the operator to run it from their own terminal', 'stopping, starting, updating or installing the engine, registering or unregistering a checkout, unseating a session, claiming a seat from a session that is already one, and opening the next team decide what every agent may do'], ['E-AUTHORITY-CHECKOUT-UNREGISTERED', 'this checkout is not registered with the engine', 'register the checkout, or remove its hooks', 'only the operator registers a checkout, with adt checkout register --project NAME --repository NAME from their own terminal, or removes its hooks with adt checkout unregister']]

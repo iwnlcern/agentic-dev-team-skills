@@ -379,7 +379,7 @@ def _verification_hold(conn, claim, kind, slip, planner):
 def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
     root = slips._orchestrator(conn, project)
     if not _orchestrator_serves(conn, project, seat_id):
-        return slips._answer('slip-missing', strings.render('authority-missing'), root)
+        return slips._answer('slip-missing', strings.render('authority-missing-landing'), root)
     if not effect.repository_id or effect.pr is None:
         return slips._answer('slip-invalid', strings.render('authority-context'), root)
     if not effect.head:
@@ -398,7 +398,7 @@ def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
         args.append(slip_id)
     row = _one(conn, sql + ' ORDER BY s.issued_at DESC, s.handle DESC LIMIT 1', args)
     if row is None:
-        return slips._answer('slip-missing', strings.render('authority-missing'), root)
+        return slips._answer('slip-missing', strings.render('authority-missing-landing'), root)
     n = len(slips._SLIP_FIELDS)
     slip = slips._slip(row[:n])
     ending, source, waive, head, target, team = row[n:]

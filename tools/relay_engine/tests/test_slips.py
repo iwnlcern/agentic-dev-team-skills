@@ -815,10 +815,14 @@ class TestQueries(SlipStore):
     def test_merge_kinds_have_no_slip(self):
         self.build()
         pr_merge = self.code('slip-missing', kind='pr-merge')
-        self.assertEqual(pr_merge.reason, slips.strings.render('authority-missing'))
+        with self.subTest(effect='pr-merge'):
+            self.assertEqual(pr_merge.reason,
+                             'no landing slip for this pull request is held by this seat')
         self.assertEqual(pr_merge.unblocker, ORCH.address)
         api_ref_write = self.code('slip-missing', kind='api-ref-write')
-        self.assertIn('merge', api_ref_write.reason)
+        with self.subTest(effect='api-ref-write'):
+            self.assertEqual(api_ref_write.reason,
+                             'no slip allows a ref write through the API; land the change through its pull request')
         self.assertEqual(api_ref_write.unblocker, ORCH.address)
         guarded = self.code('check-unavailable', kind='protected-push')
         self.assertIn('guardrail', guarded.reason)
@@ -1852,6 +1856,21 @@ class TestTask4PlainReview(SlipStore):
             rebuilt = runpy.run_path(__file__)
         self.assertIn('FUTURE-REVIEW', rebuilt['_REVIEW_KINDS6'])
 
+    def test_no_reviewer_reason_names_the_queue(self):
+        self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
+                          " opened_by, closed_at)"
+                          " VALUES ('closed-reviewer-team', ?, 'closed-reviewer', 'orchestrator',"
+                          " 1, 'operator', 2)", (PROJECT,))
+        self.conn.execute("UPDATE seats SET team_instance_id = 'closed-reviewer-team' WHERE id = ?",
+                          (REVIEWER.seat_id,))
+        self.conn.commit()
+        claim, _, _ = self.build(verified=False)
+        self.assertEqual(self.request(claim), (None, None))
+        answer = self.code('verification-pending')
+        self.assertEqual(answer.unblocker, 'operator')
+        self.assertEqual(answer.reason, f'the verification of {claim.relay_id} is pending with no reviewer; '
+                                       "the operator can waive it from the queue's held-verification item")
+
     def test_no_reviewer_claim_pending_for_operator(self):
         # RR-M1: no reviewer must hold the claim, never refuse admission.
         self.conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at,"
@@ -1940,7 +1959,8 @@ class TestTask4PlainReview(SlipStore):
                 pending = self.code('verification-pending', branch=state)
                 self.assertEqual(pending.unblocker, 'operator')
                 self.assertEqual(pending.outcome, 'held')
-                self.assertIn('assign a reviewer', pending.reason)
+                self.assertIn("the operator can waive it from the queue's held-verification item",
+                              pending.reason)
                 current = self.approved('plan', parent=first.relay_id)
                 self.assertEqual(self.request(current)[1], reviewer.seat_id)
                 self.verify(current, sender=reviewer)
