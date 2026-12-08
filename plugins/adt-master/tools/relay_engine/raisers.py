@@ -3,6 +3,8 @@
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from types import MappingProxyType
 from uuid import uuid4
 
 from . import api_principals, claims, merges
@@ -15,6 +17,21 @@ _KEY_FIELDS = {
     'merge_go_ahead': ('claim_id', 'head'),
     'verification_held': ('claim_relay_id', 'request_relay_id'),
 }
+
+
+_ConditionKey = tuple[str, str]
+_Wanted = tuple[Mapping[str, str | int | None], str | None, str]
+_FrozenItems = tuple[tuple[_ConditionKey, _Wanted], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RaiserWants:
+    """One project's detached snapshot of the requested conditions."""
+
+    project_id: str
+    go_aheads: _FrozenItems
+    verifications: _FrozenItems
+    retained: tuple[_ConditionKey, ...]
 
 
 @contextmanager
@@ -65,7 +82,7 @@ def _reconcile(queue, principal, project_id, kind, existing, wanted, *, retained
             continue
         result = queue.run('queue.raise', {
             'kind': kind, 'subkind': None, 'project_id': project_id,
-            'condition_key': dict(zip(key_fields, key)), 'pins': pins,
+            'condition_key': dict(zip(key_fields, key)), 'pins': dict(pins),
             'operation_key': f'authority-condition:{uuid4()}', 'actor_address': actor,
             'texts': {'sentence': sentence},
         }, principal)
@@ -98,27 +115,31 @@ def _verification_items(conn, project_id, now_ms):
     }, {(row.claim_relay_id, 'no-reviewer') for row in listed}
 
 
-def _raise_go_aheads(conn, project_id, now_ms):
+def _freeze_items(items) -> _FrozenItems:
+    return tuple((key, (MappingProxyType(dict(pins)), actor, sentence))
+                 for key, (pins, actor, sentence) in items.items())
+
+
+def read_wants(conn, project_id: str, now_ms: int) -> RaiserWants:
+    """Read the ledger without calling the queue."""
+    go_aheads = _go_ahead_items(conn, project_id)
+    verifications, retained = _verification_items(conn, project_id, now_ms)
+    return RaiserWants(project_id, _freeze_items(go_aheads), _freeze_items(verifications),
+                       tuple(sorted(retained)))
+
+
+def reconcile(wants: RaiserWants) -> None:
+    """Read and update the bound queue without a ledger connection."""
     queue, principal = _TURN.get()
+    project_id = wants.project_id
     existing = _open_conditions(queue, principal, project_id)
     _reconcile(queue, principal, project_id, 'merge_go_ahead', existing['merge_go_ahead'],
-               _go_ahead_items(conn, project_id))
-
-
-def _raise_verifications(conn, project_id, now_ms):
-    queue, principal = _TURN.get()
-    existing = _open_conditions(queue, principal, project_id)
-    wanted, retained = _verification_items(conn, project_id, now_ms)
-    _reconcile(queue, principal, project_id, 'verification_held', existing['verification_held'], wanted,
-               retained=retained)
+               dict(wants.go_aheads))
+    _reconcile(queue, principal, project_id, 'verification_held', existing['verification_held'],
+               dict(wants.verifications), retained=wants.retained)
 
 
 def poll(conn, project_id: str, now_ms: int) -> None:
-    """Read both sources before any queue write, and fail closed on an unreadable queue."""
-    queue, principal = _TURN.get()
-    existing = _open_conditions(queue, principal, project_id)
-    go_aheads = _go_ahead_items(conn, project_id)
-    verifications, retained = _verification_items(conn, project_id, now_ms)
-    _reconcile(queue, principal, project_id, 'merge_go_ahead', existing['merge_go_ahead'], go_aheads)
-    _reconcile(queue, principal, project_id, 'verification_held', existing['verification_held'], verifications,
-               retained=retained)
+    """Check the binding, read the ledger, then reconcile the bound queue."""
+    _TURN.get()
+    reconcile(read_wants(conn, project_id, now_ms))

@@ -660,6 +660,128 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
         self.assertIs(outer_queue.clear_condition.call_args.args[0], self.principal)
 
 
+
+    def test_read_wants_touches_no_queue(self):
+        from relay_engine import raisers
+
+        go_ahead = self.requested()
+        _, verification = self.claim('design', bundle='waiting-design')
+        request, reviewer = self.request(verification)
+        self.assertEqual(reviewer, REVIEWER.seat_id)
+        queue = mock.Mock()
+        for method in ('open_condition_items', 'run', 'clear_condition'):
+            getattr(queue, method).side_effect = AssertionError(f'unexpected queue call: {method}')
+        before = self.conn.total_changes
+        at = self.clock + raisers.VERIFICATION_RAISE_AFTER_MS
+        with raisers.bind_queue(queue, self.principal):
+            wants = raisers.read_wants(self.conn, self.project, at)
+        self.assertEqual(self.conn.total_changes, before)
+        self.assertEqual(queue.mock_calls, [])
+        self.assertEqual(wants.project_id, self.project)
+        go_aheads = dict(wants.go_aheads)
+        verifications = dict(wants.verifications)
+        self.assertEqual(set(go_aheads), {(go_ahead, self.head)})
+        self.assertEqual(set(verifications), {(verification.relay_id, request)})
+        self.assertEqual(wants.retained, ((verification.relay_id, 'no-reviewer'),))
+        self.assertEqual(wants, raisers.read_wants(self.conn, self.project, at))
+        with self.assertRaises(TypeError):
+            go_aheads[(go_ahead, self.head)][0]['head'] = 'b' * 40
+
+    def _split_queue(self):
+        from relay_engine.operator_queue.records import OpenCondition
+
+        stale = OpenCondition('merge_go_ahead', None,
+                              dict(claim_id='older-claim', head=self.head), 'old-item')
+        queue = mock.Mock()
+        queue.open_condition_items.return_value = [stale]
+        queue.run.return_value = {}
+        return queue, stale
+
+    def test_reconcile_needs_no_connection(self):
+        from relay_engine import raisers
+
+        claim = self.requested()
+        wants = raisers.read_wants(self.conn, self.project, self.clock)
+        self.conn.close()
+        queue, stale = self._split_queue()
+        with raisers.bind_queue(queue, self.principal):
+            raisers.reconcile(wants)
+        self.assertEqual([call[0] for call in queue.mock_calls],
+                         ['open_condition_items', 'clear_condition', 'run'])
+        queue.open_condition_items.assert_called_once_with(self.principal, self.project)
+        queue.clear_condition.assert_called_once_with(
+            self.principal, stale.item_id, stale.kind, None, self.project, stale.condition_key)
+        op, args, principal = queue.run.call_args.args
+        self.assertEqual((op, args['project_id'], args['condition_key']),
+                         ('queue.raise', self.project, dict(claim_id=claim, head=self.head)))
+        self.assertIs(principal, self.principal)
+        self.assertIs(queue.clear_condition.call_args.args[0], self.principal)
+
+    def test_reconcile_unbound_raises_first(self):
+        from relay_engine import raisers
+
+        self.requested()
+        queue, _ = self._split_queue()
+        with raisers.bind_queue(queue, self.principal):
+            wants = raisers.read_wants(self.conn, self.project, self.clock)
+        with self.assertRaises(LookupError):
+            raisers.reconcile(wants)
+        self.assertEqual(queue.mock_calls, [])
+
+    def test_bind_refuses_lookalike_principal(self):
+        from types import SimpleNamespace
+        from relay_engine import raisers
+
+        queue, _ = self._split_queue()
+        with self.assertRaisesRegex(ValueError, 'authority_service'):
+            with raisers.bind_queue(queue, SimpleNamespace(service='authority_service')):
+                self.fail('lookalike reached the bound turn')
+        with self.assertRaises(LookupError):
+            raisers.poll(self.conn, self.project, self.clock)
+        self.assertEqual(queue.mock_calls, [])
+
+    def test_poll_unbound_reads_nothing(self):
+        from relay_engine import raisers
+
+        class ReadError(Exception):
+            pass
+
+        conn = mock.Mock(spec=sqlite3.Connection)
+        conn.execute.side_effect = ReadError('ledger read')
+        with self.assertRaises(LookupError):
+            raisers.poll(conn, self.project, self.clock)
+        self.assertEqual(conn.mock_calls, [])
+        queue = mock.Mock()
+        queue.open_condition_items.return_value = []
+        with raisers.bind_queue(queue, self.principal):
+            with self.assertRaisesRegex(ReadError, 'ledger read'):
+                raisers.poll(conn, self.project, self.clock)
+        conn.execute.assert_called_once()
+
+    def test_poll_equals_the_two_steps(self):
+        from relay_engine import raisers
+
+        self.requested()
+        queue_poll, _ = self._split_queue()
+        queue_split, _ = self._split_queue()
+        with raisers.bind_queue(queue_poll, self.principal):
+            raisers.poll(self.conn, self.project, self.clock)
+        wants = raisers.read_wants(self.conn, self.project, self.clock)
+        with raisers.bind_queue(queue_split, self.principal):
+            raisers.reconcile(wants)
+
+        def trace(queue):
+            for name, args, kwargs in queue.mock_calls:
+                if name == 'run':
+                    op, args_dict, principal = args
+                    args = (op, {key: value for key, value in args_dict.items() if key != 'operation_key'},
+                            principal)
+                yield name, args, kwargs
+
+        self.assertEqual([call[0] for call in queue_poll.mock_calls],
+                         ['open_condition_items', 'clear_condition', 'run'])
+        self.assertEqual(list(trace(queue_poll)), list(trace(queue_split)))
+
 class TestMergeRaisers(RaiserFixture, TestMergeApply):
     def test_raise_go_ahead_keys_and_clears(self):
         claim = self.requested()
