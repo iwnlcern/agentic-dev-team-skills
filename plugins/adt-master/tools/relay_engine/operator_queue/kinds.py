@@ -44,7 +44,7 @@ NO_CLEAR_SUBKINDS = frozenset({'bridge_refused', 'panel_key_enrolled', 'instruct
 OPERATOR_CLOSED_SUBKINDS = frozenset({'instruction_carried'})
 STALL_WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
 SURFACES = frozenset({'page', 'frank_panel', 'terminal'})
-ENABLED_TAGS = frozenset({'pr1', 'pr2', 'pr3', 'pr3e', 'host_notice'})
+ENABLED_TAGS = frozenset({'pr1', 'pr2', 'pr3', 'pr3e', 'host_notice', 'pr8'})
 SESSION_HOSTS = frozenset({'claude-code', 'codex', 'frank', 'other'})
 UNAVAILABLE_REASONS = frozenset({'monitor-tool'})
 HOST_NOTICE_SEAT_LIMIT = 20
@@ -93,13 +93,19 @@ RAISER_MATRIX = (
     RaiserRow('notice', 'restore_command_started', 'internal', 'console_queue', 'pr3e', None),
     RaiserRow('notice', 'report_awaiting_confirmation', 'internal', 'console_queue', 'pr3e', None),
     RaiserRow('notice', 'host_unavailable', 'internal', 'console_queue', 'host_notice', None),
+    RaiserRow('notice', 'seat_record_missing', 'queue.raise', 'act_lookup', 'pr8', None),
+    RaiserRow('notice', 'seat_ambiguous', 'queue.raise', 'act_lookup', 'pr8', None),
 )
 
 RING_SET = frozenset({'question', 'cross_project_permission', 'merge_go_ahead', 'verification_held',
     'notice/doorbell_off', 'notice/instruction_carried', 'notice/worker_stalled', 'notice/bridge_refused', 'notice/answer_faulted', 'notice/backup_missed', 'notice/merge_target_changed',
     'notice/approval_seal_unusable',
     'notice/restore_command_started', 'notice/report_awaiting_confirmation', 'notice/host_unavailable',
+    'notice/seat_record_missing', 'notice/seat_ambiguous',
 })
+_SEAT_AMBIGUOUS_RING = ("An agent's session is open twice, so it is blocked from commits and merges. "
+                        "Have it sign in again: if the refusal names a seat in another project, start that "
+                        "project if stopped and unseat that seat.")
 FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({('worker_stalled', 'queue_question_ingest'): "v3 has stopped turning agents' questions into "
                                               'items, so new questions are not shown. Run adt '
                                               'engine status.',
@@ -124,7 +130,16 @@ FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({('worker_stalled'
                               'so putting the store back from a backup could lose more than a day of work. '
                               'Run adt engine status.',
  ('worker_stalled', 'store_backup_daily'): 'v3 has stopped making its daily backup, so your store may go without one. '
-                                          'Run adt engine status.'})
+                                          'Run adt engine status.',
+ ('seat_record_missing', '*'): 'Agent <seat> lost its sign-in record, so its commits and merges are checked '
+                               'only while the engine answers. Unseat it, then have its agent sign in again.',
+ ('seat_ambiguous', '*'): _SEAT_AMBIGUOUS_RING + " If it names this agent's own project or no seat, that "
+                          "project's files may be damaged: adt store restore BACKUP can put back the whole "
+                          "store from a backup made before the damage; it cancels go-aheads and approvals "
+                          "and can hold projects until you end the hold, and its report says which."})
+FIXED_RING_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({
+    ('seat_ambiguous', '*'): _SEAT_AMBIGUOUS_RING,
+})
 ALARM_TITLE = 'v3'
 ALARM_TEXT = 'v3 notifications have stopped. Run adt engine status.'
 CONTROL_LABELS: Mapping[str, str] = MappingProxyType({
@@ -141,7 +156,9 @@ ANSWER_FAULTED_TEXTS: Mapping[str, str] = MappingProxyType({
     'merge_go_ahead': _AUTHORITY_ANSWER_FAULTED,
     'verification_held': _AUTHORITY_ANSWER_FAULTED,
 })
-PIN_TOKENS: Mapping[str, tuple[str, str]] = MappingProxyType({})
+PIN_TOKENS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    'seat_record_missing': ('<seat>', 'seat_id'),
+})
 
 
 def popup_sentence(kind: str, pins: Mapping, destination_name: str | None) -> str:
@@ -222,6 +239,10 @@ def rings(kind: str, subkind: str | None) -> bool:
 
 def fixed_text(subkind: str, condition_key: str) -> str | None:
     return FIXED_TEXTS.get((subkind, condition_key), FIXED_TEXTS.get((subkind, '*')))
+
+
+def fixed_ring_text(subkind: str, condition_key: str) -> str | None:
+    return FIXED_RING_TEXTS.get((subkind, condition_key), FIXED_RING_TEXTS.get((subkind, '*')))
 
 
 def condition_key(kind: str, subkind: str | None, key: Mapping | str) -> str:

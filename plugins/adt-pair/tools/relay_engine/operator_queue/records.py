@@ -330,13 +330,19 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
                       if request.kind in {'cross_project_permission', 'merge_go_ahead', 'verification_held'}
                       else None)
         texts = dict(request.texts)
-        fixed = kinds.fixed_text(request.subkind, request.condition_key if isinstance(request.condition_key, str) else key)
+        text_key = request.condition_key if isinstance(request.condition_key, str) else key
+        fixed = kinds.fixed_text(request.subkind, text_key)
         if fixed is not None:
+            ring_text = kinds.fixed_ring_text(request.subkind, text_key)
             token = kinds.PIN_TOKENS.get(request.subkind)
             if token is not None:
                 marker, name = token
                 fixed = fixed.replace(marker, request.pins[name], 1)
+                if ring_text is not None:
+                    ring_text = ring_text.replace(marker, request.pins[name], 1)
             texts = {'sentence': fixed}
+            if ring_text is not None:
+                texts['ring_text'] = ring_text
             if not _texts_valid(request.kind, texts):
                 return invalid
         texts_text = _json(texts)
