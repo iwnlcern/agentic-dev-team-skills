@@ -617,6 +617,43 @@ const { chromium } = require(process.argv[1]);
                 with self.subTest(phase=phase):
                     self.check_installed_custody_discriminator(launcher, phase)
 
+    def test_installed_notifier_start_timeout_names_the_subtest_phase(self):
+        launcher = self.install_candidate()
+        wait_for_progress = self.wait_for_host_progress
+        note_timeout = self._note_marker_timeout
+        write_text = Path.write_text
+
+        def short_notifier(path, data, *args, **kwargs):
+            # No notifier may outlive the deliberately failed arm.
+            if path == self.base / phase / 'terminal-notifier':
+                data = '#!/bin/sh\nexit 0\n'
+            return write_text(path, data, *args, **kwargs)
+
+        def force_timeout(_observe, what):
+            with patch.object(time, 'monotonic', side_effect=(0, HOST_PROGRESS_CEILING_SECONDS)):
+                return wait_for_progress(lambda: False, what)
+
+        def capture_note(*args):
+            with patch.object(time, 'monotonic', side_effect=itertools.count(0, 31)):
+                return note_timeout(*args)
+
+        for phase in ('held', 'ordinary'):
+            with self.subTest(phase=phase):
+                with (patch.object(Path, 'write_text', short_notifier),
+                      patch.object(self, 'wait_for_host_progress', side_effect=force_timeout),
+                      patch.object(self, '_note_marker_timeout', side_effect=capture_note),
+                      self.assertRaises(self.failureException) as failed):
+                    self.check_installed_notifier_arm(launcher, phase)
+                what = f'notifier program start after submit ({phase})'
+                lines = traceback.format_exception_only(failed.exception)
+                self.assertEqual(lines[0], f'AssertionError: host delay: {what} not reached '
+                                 f'after {HOST_PROGRESS_CEILING_SECONDS:.1f} s '
+                                 f'(ceiling {HOST_PROGRESS_CEILING_SECONDS} s)\n')
+                if phase == 'held':
+                    self.assertEqual(json.loads(lines[1])['marker_timeout']['what'], what)
+                else:
+                    self.assertEqual(len(lines), 1)
+
     def verify_custodian_inventory(self, custodian, foreground, root, runtime):
         if sys.platform == 'darwin':
             files = subprocess.check_output(['/usr/sbin/lsof', '-Ffatn', '-p', str(custodian)],
@@ -788,7 +825,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     self.assertEqual(snapshot(question), before)
                     self.assertFalse(started.exists())
                 else:
-                    what = 'notifier program start after submit'
+                    what = f'notifier program start after submit ({phase})'
                     if phase == 'held':
                         self._wait_with_marker_diagnostic(
                             lambda: self.wait_for_host_progress(started.exists, what),
