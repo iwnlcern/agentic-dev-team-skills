@@ -105,3 +105,20 @@ textarea { display: block; width: 100%; min-height: 80px; margin: 4px 0 8px; }
 .status.warning { border-color: var(--warn); }
 .status button { margin-left: 8px; }
 code { background: var(--chip); padding: 1px 4px; border-radius: 4px; }
+
+.allows:not([hidden]) { margin-top: 24px; }
+.allow-row {
+  align-items: center;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+.allow-confirm {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.allow-confirm p { margin: 6px 0; }

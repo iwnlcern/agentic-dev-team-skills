@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 READS = {'queue.list', 'queue.get', 'engine.status', 'checkout.list', 'seat.list',
          'project.settings.get', 'authority.team_reviewer', 'authority.live_slips', 'authority.events'}
-ACTS = {'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss-all',
+ACTS = {'queue.allows', 'queue.revoke', 'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss-all',
         'engine.stop', 'engine.project_stop', 'engine.project_start',
         'checkout.register', 'checkout.unregister', 'seat.unseat',
         'project.settings.set', 'authority.assign_reviewer', 'slip.revoke'}
@@ -273,6 +273,10 @@ class FixtureService:
                     return refuse()
                 args[key] = value
         self._lookups.append(op)
+        if op == 'queue.allows' and op not in self._scenario and not args:
+            return self._answer(handler, 200, {'request_id': '1', 'result': {
+                'rows': [], 'unreadable': [],
+            }})
         for entry in self._scenario.get(op, []):
             if args == entry['args']:
                 self._answer(handler, entry['status'], entry['body'])

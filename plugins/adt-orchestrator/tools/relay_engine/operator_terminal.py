@@ -24,7 +24,7 @@ PURPOSES = (
     'restore', 'migrate_start', 'migrate_continue', 'migrate_undo', 'migrate_cancel', 'unmark', 'adopt_restored', 'abandonment',
     'new_folder_pass', 'answer_5d', 'report_confirmation',
     'authority.release_restore',
-    'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss_all',
+    'queue.allows', 'queue.revoke', 'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss_all',
     'checkout_register', 'checkout_unregister', 'queue.go_ahead_without_review',
     'queue.waive_verification', 'slip.revoke', 'slip.reissue', 'seat_unseat', 'seat_replace_top',
 )

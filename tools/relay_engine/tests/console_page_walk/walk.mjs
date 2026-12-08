@@ -24,7 +24,10 @@ const open = async page => {
 };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const sessions = requests => requests.filter(request => new URL(request.url()).pathname === '/api/session');
-const acts = requests => requests.filter(request => new URL(request.url()).pathname.startsWith('/api/op/'));
+const acts = requests => requests.filter(request => {
+  const path = new URL(request.url()).pathname;
+  return path.startsWith('/api/op/') && path !== '/api/op/queue.allows';
+});
 
 const timezoneId = process.env.ADT_PAGE_WALK_TZ === 'America/Los_Angeles'
   ? 'America/Los_Angeles' : 'UTC';
@@ -136,6 +139,7 @@ const oldNotice = '22222222-2222-7222-8222-000000000001';
 const newNotice = '22222222-2222-7222-8222-000000000002';
 const keys = ['00000000000040008000000000000001', '00000000000040008000000000000002'];
 const actNames = requests => acts(requests).map(r => new URL(r.url()).pathname.slice('/api/op/'.length));
+const fixtureActs = snapshot => snapshot.requests.filter(request => request.operation !== 'queue.allows');
 const actLookups = snapshot => snapshot.lookups.filter(op =>
   ['queue.open', 'queue.dismiss', 'queue.dismiss-all', 'queue.dismiss_all'].includes(op));
 async function fixOperationKeys(page) {
@@ -153,10 +157,10 @@ async function dismissAllWalk(page, requests, n) {
   await page.goto(launchUrl());
   await queueReady(page, 1);
   const before = await evidence();
-  assert.deepEqual(before.requests, []);
+  assert.deepEqual(fixtureActs(before), []);
   const dismissAll = button(page, 'Dismiss all notices');
   const [response] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname.startsWith('/api/op/')),
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/op/queue.dismiss-all'),
     dismissAll.click(),
   ]);
   if (!response.ok()) {
@@ -169,9 +173,9 @@ async function dismissAllWalk(page, requests, n) {
   const expected = Array.from({ length: n }, () => 'queue.dismiss-all');
   const result = await evidence();
   assert.deepEqual(actNames(requests), expected, 'wrong operation or unexpected third request');
-  assert.deepEqual(result.requests.map(request => request.operation), expected);
+  assert.deepEqual(fixtureActs(result).map(request => request.operation), expected);
   assert.deepEqual(actLookups(result), expected);
-  assert.deepEqual(result.requests.map(request => request.body), keys.slice(0, n).map(key => ({
+  assert.deepEqual(fixtureActs(result).map(request => request.body), keys.slice(0, n).map(key => ({
     scope: 'machine', up_to_event_position: '999999999999998', operation_key: key,
   })));
 }
@@ -213,7 +217,7 @@ const task5 = {
     await page.goto(launchUrl() + '&item=' + oldNotice);
     await heading(page, 'Old notice.').waitFor();
     assert.deepEqual(actNames(requests), [], 'a notice deep link must never post');
-    assert.deepEqual((await evidence()).requests, []);
+    assert.deepEqual(fixtureActs(await evidence()), []);
     await button(page, 'Back to the list').click();
     await queueReady(page, 2);
     assert.deepEqual(actNames(requests), [], 'a notice list must never post');
@@ -228,7 +232,7 @@ const task5 = {
     const result = await evidence();
     assert.deepEqual(actNames(requests), ['queue.open', 'queue.dismiss']);
     assert.deepEqual(actLookups(result), ['queue.open', 'queue.dismiss']);
-    assert.deepEqual(result.requests.map(request => request.body),
+    assert.deepEqual(fixtureActs(result).map(request => request.body),
       [oldNotice, newNotice].map((id, i) => ({
         expected_revision: '7', item_id: id, operation_key: keys[i],
       })));
@@ -244,6 +248,71 @@ const task5 = {
 const walks = new Map(Object.entries({
   ...task5,
   ...task3,
+  async standing_allows(page, requests) {
+    await fixOperationKeys(page);
+    const section = page.getByRole('region', { name: 'Allowed always' });
+    const confirm = section.getByRole('group', { name: 'Confirm revoke' });
+    const revokeRows = section.getByRole('button', { name: 'Revoke', exact: true });
+    const reads = () => requests.filter(request => new URL(request.url()).pathname === '/api/op/queue.allows');
+    await page.goto(launchUrl());
+    await section.getByText(/Origin → Target allowed /).waitFor();
+    await section.getByText(/Target → Origin allowed /).waitFor();
+    assert.equal(await revokeRows.count(), 2);
+    assert.equal(reads()[0].method(), 'POST');
+    assert.ok(await reads()[0].headerValue('X-ADT-CSRF'));
+    await revokeRows.first().click();
+    await confirm.getByText('Stop allowing Origin to send to Target without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    assert.deepEqual(actNames(requests), []);
+
+    const revokes = () => requests.filter(request => request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/op/queue.revoke');
+    let calls = 0;
+    await page.route('**/api/op/queue.revoke', async route => {
+      if ([1, 3].includes(++calls)) {
+        const answer = await route.fetch();
+        assert.equal(answer.status(), 200);
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    await revokeRows.first().click();
+    const screenshot = process.env.ADT_ALLOWS_SCREENSHOT;
+    if (screenshot) await section.screenshot({ path: screenshot });
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText(/^v3 did not confirm the revoke/).waitFor();
+    await confirm.getByText('Stop allowing Origin to send to Target without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText('Revoked the allow from Origin to Target. The list below shows any allow now in force.').waitFor();
+    const sent = revokes();
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].postData(), sent[1].postData());
+
+    // Lose the answer for the other direction. Reload must read, not replay.
+    await section.getByText(/Origin → Target allowed /).waitFor({ state: 'hidden' });
+    await section.getByText(/Target → Origin allowed /).waitFor();
+    await revokeRows.click();
+    await confirm.getByText('Stop allowing Target to send to Origin without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText(/^v3 did not confirm the revoke/).waitFor();
+    assert.equal(revokes().slice(sent.length).length, 1);
+    const freshAllows = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/op/queue.allows' && response.ok());
+    await page.reload();
+    await freshAllows;
+    await section.getByText('No project is allowed to send without asking.').waitFor();
+    assert.equal(await confirm.count(), 0);
+    assert.equal(await revokeRows.count(), 0);
+    assert.equal(revokes().slice(sent.length).length, 1, 'reload sent a revoke without an operator press');
+    await page.route('**/api/op/queue.allows', route => route.fulfill({
+      status: 503, json: { request_id: '1', error: { code: 'E_API_UNAVAILABLE' } },
+    }));
+    await page.reload();
+    await section.getByText('v3 could not read the allows. Try again later.').waitFor();
+    assert.equal(await revokeRows.count(), 0);
+    assert.equal(await section.getByText('No project is allowed to send without asking.').count(), 0);
+  },
   async smoke(page) {
     await page.goto(origin);
     assert.equal(await page.locator('#smoke').count(), 1);
@@ -293,7 +362,7 @@ const walks = new Map(Object.entries({
     const before = await evidence();
     assert.equal(before.seq, '1');
     assert.ok(before.lookups.includes('queue.get'));
-    assert.deepEqual(before.requests, []);
+    assert.deepEqual(fixtureActs(before), []);
     assert.notEqual(await restart(), initialLaunch, 'fixture did not rotate the launch URL');
     const refused = page.waitForResponse(response => response.url() === origin + '/api/op/queue.answer');
     await page.getByRole('button', { name: 'release first', exact: true }).click();

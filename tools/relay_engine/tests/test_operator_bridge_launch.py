@@ -559,7 +559,7 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
         with self.assertRaises((argparse.ArgumentError, ValueError)):
             adt_cli._parser((group((lambda sp: sp.add_parser('open'),)),))
 
-    def selected_store_fixture(self, *, bridge_port=0):
+    def selected_store_fixture(self, *, bridge_port=0, queue_ready=False):
         temporary = tempfile.TemporaryDirectory(prefix='co-', dir='/tmp')
         self.addCleanup(temporary.cleanup)
         workspace = Path(temporary.name).resolve()
@@ -588,6 +588,8 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
                 service = ApiService(str(root), clock=lambda: 0, bridge_port=bridge_port,
                                      notifier_mode='off', admission=admission.receipt)
                 ready = Path(service.start())
+                if queue_ready:
+                    service.operation_ports['queue.allows'].runtime.ready = True
             loop = Thread(target=service.serve_forever)
             loop.start()
             self.serving_threads.append(loop)
@@ -1141,6 +1143,57 @@ class TestOperatorBridgeLaunch(unittest.TestCase):
 
                     guards.enter_context(patch.object(store_layout, '_owned_inode', selector_lock))
                 check(store, 1, store_refusal, socket_path, *expected.get(change, ([], 0, [])))
+
+    def test_standing_allows_use_session_and_csrf(self):
+        from relay_engine import api_xproject, xproject
+        from relay_engine.tests.test_queue_terminal_acts import standing_allow_frame_over_cap
+
+        _, selected = self.selected_store_fixture(queue_ready=True)
+        origin, launch = self.urls[selected].split('/#launch=')
+        host = urlsplit(origin).netloc
+        headers = {'Host': host, 'Origin': origin, 'Sec-Fetch-Site': 'same-origin',
+                   'Content-Type': 'application/json'}
+
+        def request(method, path, payload=None, **more):
+            with ExitStack() as stack:
+                connection = HTTPConnection(host, timeout=4)
+                stack.callback(connection.close)
+                connection.request(method, path,
+                    None if payload is None else jcs.jcs_encode(payload), headers | more)
+                answer = connection.getresponse()
+                return answer.status, dict(answer.getheaders()), json.loads(answer.read())
+
+        calls = {
+            'queue.allows': {},
+            'queue.revoke': dict(sender_project_id='s', receiver_project_id='r',
+                expected_allow_revision='1', expected_restore_job='', apply_key='test'),
+        }
+        frame, producer = standing_allow_frame_over_cap()
+        with patch.object(api_xproject, 'current_allows', return_value=producer) as read, patch.object(
+                api_xproject, 'xproject_revoke',
+                return_value=xproject.ApplyOutcome('applied', 'receipt', None)) as revoke:
+            for op, args in calls.items():
+                self.assertEqual(request('POST', '/api/op/' + op, args)[0], 403)
+            status, reply_headers, reply = request('POST', '/api/session', {'launch': launch})
+            self.assertEqual(status, 200)
+            headers['Cookie'] = reply_headers['Set-Cookie'].split(';', 1)[0]
+            token = reply['csrf_token']
+            for op, args in calls.items():
+                self.assertEqual(request('POST', '/api/op/' + op, args,
+                                         **{'X-ADT-CSRF': 'wrong'})[0], 403)
+                for path in ('/api/read/', '/api/op/'):
+                    self.assertEqual(request('GET', path + op, **{'X-ADT-CSRF': token})[0], 403)
+            read.assert_not_called()
+            revoke.assert_not_called()
+            expected = {'queue.allows': frame, 'queue.revoke': {'kind': 'applied'}}
+            for op, args in calls.items():
+                status, _, body = request('POST', '/api/op/' + op, args,
+                                           **{'X-ADT-CSRF': token})
+                self.assertEqual(status, 200, body.get('error'))
+                self.assertEqual(body.get('result'), expected[op])
+            read.assert_called_once()
+            revoke.assert_called_once()
+            self.assertEqual(revoke.call_args.kwargs['surface'], 'page')
 
     def test_read_allowlist_closed(self):
         _, selected = self.selected_store_fixture()

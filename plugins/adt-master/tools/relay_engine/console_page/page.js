@@ -3,7 +3,9 @@
 const root = document.getElementById('console');
 const notice = element('div');
 const view = element('div');
-root.append(notice, view);
+const allowsPanel = element('section', undefined, 'allows');
+allowsPanel.setAttribute('aria-labelledby', 'allowed-always-heading');
+root.append(notice, view, allowsPanel);
 
 const state = {
   csrf: null,
@@ -19,6 +21,8 @@ const state = {
   message: '',
   request: 0,
 };
+const allows = { listing: null, failed: false, confirm: null, message: '', read: 0 };
+let allowsKey = '';
 let viewKey = '';
 let noticeKey = '';
 let activeRead = null;
@@ -94,9 +98,15 @@ async function session(launch) {
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
   if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
+  if (launch) clearRevoke();
 }
 
 function signOut() {
+  clearRevoke();
+  allows.listing = null;
+  allows.failed = false;
+  allows.message = '';
+  ++allows.read;
   state.csrf = null;
   state.signedOut = true;
   state.snapshot = null;
@@ -482,8 +492,164 @@ function detailView({ item, events, projectNames }) {
   return section;
 }
 
+function clearRevoke() {
+  allows.confirm = null;
+}
+
+const revokeUnknown = 'v3 did not confirm the revoke. It may have gone through. Press Revoke to send ' +
+  'the same revoke again; a revoke that went through is not done twice.';
+const revokeFault = 'v3 hit a fault and did not revoke this allow. Run adt engine status.';
+
+function revokeMessage(result, confirm) {
+  if (result?.kind === 'applied') {
+    return 'Revoked the allow from ' + confirm.sender + ' to ' + confirm.receiver +
+      '. The list below shows any allow now in force.';
+  }
+  if (result?.kind === 'stale' && result.stale_pin === 'allow_changed') {
+    return 'This allow changed after the page read it. Nothing was revoked. The list is read again.';
+  }
+  if (result?.kind === 'stale' && result.stale_pin === 'source_restored') {
+    return confirm.sender + "'s store was put back from a backup after the page read it. " +
+      'Nothing was revoked. The list is read again.';
+  }
+  if (result?.kind === 'refused') {
+    if (result.code === 'subject-unknown') {
+      return 'This allow is no longer in force. Nothing was revoked. The list is read again.';
+    }
+    return 'v3 refused the revoke: ' + result.code + '. Nothing was revoked.';
+  }
+  return revokeFault;
+}
+
+async function refreshAllows() {
+  if (!state.csrf || state.signedOut || state.itemId || state.sending) return;
+  const requestId = ++allows.read;
+  const csrf = state.csrf;
+  let listing;
+  try {
+    listing = await api.act('queue.allows', {});
+    if (!Array.isArray(listing?.rows) || !Array.isArray(listing?.unreadable)) listing = null;
+  } catch {
+    listing = null;
+  }
+  if (requestId !== allows.read || csrf !== state.csrf) return;
+  allows.listing = listing;
+  allows.failed = !listing;
+  render();
+}
+
+async function sendRevoke() {
+  const confirm = allows.confirm;
+  if (!canAct() || !confirm) return;
+  // Keep the same canonical request even if a new read no longer has this row.
+  confirm.request ??= {
+    apply_key: newOperationKey(),
+    expected_allow_revision: confirm.row.revision,
+    expected_restore_job: confirm.row.restore_job,
+    receiver_project_id: confirm.row.receiver_project_id,
+    sender_project_id: confirm.row.sender_project_id,
+  };
+  state.sending = true;
+  allows.message = '';
+  ++allows.read;
+  ++state.request;
+  render();
+  let final = false;
+  try {
+    const answer = await api.act('queue.revoke', confirm.request);
+    allows.message = revokeMessage(answer, confirm);
+    final = true;
+  } catch (failure) {
+    if (failure.kind === 'network' || failure.error?.cause?.kind === 'revoke_unavailable') {
+      allows.message = revokeUnknown;
+    } else {
+      allows.message = revokeFault;
+      final = true;
+    }
+  } finally {
+    state.sending = false;
+    if (final) clearRevoke();
+    render();
+    if (final) await refreshAllows();
+  }
+}
+
+function renderAllows() {
+  const visible = Boolean(state.snapshot && !state.signedOut && !state.itemId);
+  allowsPanel.hidden = !visible;
+  if (!visible) {
+    if (allowsKey) allowsPanel.replaceChildren();
+    allowsKey = '';
+    return;
+  }
+  const names = state.snapshot.projectNames;
+  const { listing, failed, confirm, message } = allows;
+  const key = JSON.stringify([listing, failed, confirm, message, names]);
+  if (key !== allowsKey) {
+    allowsKey = key;
+    const heading = element('h2', 'Allowed always');
+    heading.id = 'allowed-always-heading';
+    allowsPanel.replaceChildren(heading);
+    if (message) {
+      const status = element('p', message);
+      status.setAttribute('role', 'status');
+      allowsPanel.append(status);
+    }
+    if (listing) {
+      for (const row of listing.rows) {
+        const sender = projectLabel(row.sender_project_id, names);
+        const receiver = projectLabel(row.receiver_project_id, names);
+        const line = element('div', undefined, 'allow-row');
+        line.append(element('span', sender + ' → ' + receiver + ' allowed ' + formatTime(row.granted_at, 'ms')));
+        const revoke = button('Revoke', () => {
+          if (!canAct() || allows.confirm) return;
+          allows.confirm = { row, sender, receiver, request: null };
+          allows.message = '';
+          render();
+        });
+        revoke.dataset.allowControl = 'open';
+        line.append(revoke);
+        allowsPanel.append(line);
+      }
+      for (const id of listing.unreadable) {
+        allowsPanel.append(element('p', 'Could not read ' + projectLabel(id, names) + "'s allows. Try again later."));
+      }
+      if (!listing.rows.length && !listing.unreadable.length) {
+        allowsPanel.append(element('p', 'No project is allowed to send without asking.'));
+      }
+    } else if (failed) {
+      allowsPanel.append(element('p', 'v3 could not read the allows. Try again later.'));
+    }
+    if (confirm) {
+      const step = element('div', undefined, 'allow-confirm');
+      step.setAttribute('role', 'group');
+      step.setAttribute('aria-label', 'Confirm revoke');
+      step.append(
+        element('p', 'Stop allowing ' + confirm.sender + ' to send to ' + confirm.receiver + ' without asking?'),
+        element('p', 'Relays not yet delivered will wait for your answer again.'),
+        element('p', 'Relays already delivered stay delivered.'),
+      );
+      const actions = element('div', undefined, 'actions');
+      const keep = button('Keep', () => {
+        if (!canAct() || allows.confirm?.request) return;
+        clearRevoke();
+        render();
+      });
+      keep.dataset.allowControl = 'keep';
+      actions.append(button('Revoke', sendRevoke, 'primary'), keep);
+      step.append(actions);
+      allowsPanel.append(step);
+    }
+  }
+  for (const control of allowsPanel.querySelectorAll('button')) {
+    control.disabled = !canAct() || (control.dataset.allowControl === 'open' && Boolean(confirm)) ||
+      (control.dataset.allowControl === 'keep' && Boolean(confirm?.request));
+  }
+}
+
 function render() {
   renderNotice();
+  renderAllows();
   const snapshot = state.snapshot;
   const key = JSON.stringify([state.signedOut, state.scope, snapshot]);
   if (key !== viewKey) {
@@ -529,6 +695,7 @@ async function refresh() {
     const csrf = state.csrf;
     // Status supplies labels only. It must not delay or fail the queue read.
     const namesRead = api.read('engine.status').catch(() => null);
+    void refreshAllows();
     const list = await pages('queue.list', { scope, state: 'pending', page_size: '100' },
       'continuation', 'items');
     const items = list.values.filter(item => item.state === 'pending')

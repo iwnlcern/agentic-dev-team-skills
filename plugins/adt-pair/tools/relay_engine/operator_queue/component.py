@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -153,6 +153,7 @@ _INTEGER_ARGS = {
     'queue.get': 'history_page_size',
     'queue.list': 'page_size',
     'queue.open': 'expected_revision',
+    'queue.revoke': 'expected_allow_revision',
     'queue.withdraw': 'expected_revision',
 }
 
@@ -160,6 +161,8 @@ _INTEGER_ARGS = {
 def args_from_wire(operation: str, args: Mapping) -> Mapping | records.QueueRefusal:
     if operation == 'queue.raise':
         return _normalize_raise(args)
+    if operation == 'queue.allows':
+        return args
     member = _INTEGER_ARGS[operation]
     return dict(args, **{member: int(args[member])})
 
@@ -266,11 +269,51 @@ class QueueService:
             return ()
         return terminal_acts.registrations(self._dispatch_terminal)
 
+    def _run_standing_allow(self, operation, args, principal):
+        import sqlite3
+
+        from relay_engine import api_writer, api_xproject, store_layout, xproject
+        from relay_engine.api_principals import OperatorPrincipal
+        from relay_engine.operator_queue import records
+
+        if not isinstance(principal, OperatorPrincipal):
+            return records.QueueRefusal('E_API_AUTH', 'not_operator')
+        if principal.surface not in {'page', 'terminal'}:
+            return records.QueueRefusal('E_QUEUE_INVALID', 'surface_not_allowed')
+        if operation == 'queue.allows':
+            try:
+                result = api_xproject.current_allows(self.port.store_port)
+            except (api_writer.WriterUnavailable, api_writer.UndeclaredFile,
+                    store_layout.LayoutFault, sqlite3.Error):
+                return records.QueueRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+            return {'rows': [asdict(row) for row in result.rows], 'unreadable': result.unreadable}
+
+        now_ms = self.clock()
+        try:
+            outcome = api_xproject.xproject_revoke(
+                self.port.store_port, args['sender_project_id'], args['receiver_project_id'],
+                'operator', now_ms, surface=principal.surface, apply_key=args['apply_key'],
+                expected_allow_revision=args['expected_allow_revision'],
+                expected_restore_job=args['expected_restore_job'],
+            )
+        except xproject.ApplyRefused as refusal:
+            return {'kind': 'refused', 'code': refusal.code}
+        except ValueError:
+            raise
+        except Exception:
+            # The sender turn may have committed before the entry raised.
+            return records.QueueRefusal('E_API_UNAVAILABLE', 'revoke_unavailable')
+        if outcome.status == 'stale':
+            return {'kind': 'stale', 'stale_pin': outcome.stale_pin}
+        return {'kind': outcome.status}
+
     def run(self, operation: str, args: Mapping, principal) -> Mapping | records.QueueRefusal:
         from relay_engine.operator_queue import operations, records
 
         if not self.runtime.ready:
             return records.QueueRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
+        if operation in {'queue.allows', 'queue.revoke'}:
+            return self._run_standing_allow(operation, args, principal)
         if operation == 'queue.list':
             return self.port.read_catalogue(lambda conn: _read_snapshot(conn, partial(_list, args=args)))
         if operation == 'queue.get':
@@ -403,6 +446,7 @@ def _handle(operation, args, principal, port):
 
 
 _OPERATIONS = (
+    ('queue.allows', 'QueueAllowsArgs', 'QueueAllowsResult', 'operator'),
     ('queue.answer', 'QueueAnswerArgs', 'QueueAnswerResult', 'operator'),
     ('queue.dismiss', 'QueueItemActionArgs', 'QueueItemActionResult', 'operator'),
     ('queue.dismiss-all', 'QueueDismissAllArgs', 'QueueDismissAllResult', 'operator'),
@@ -410,6 +454,7 @@ _OPERATIONS = (
     ('queue.list', 'QueueListArgs', 'QueueListResult', 'unsigned'),
     ('queue.open', 'QueueItemActionArgs', 'QueueItemActionResult', 'operator'),
     ('queue.raise', 'QueueRaiseArgs', 'QueueRaiseResult', 'service'),
+    ('queue.revoke', 'QueueRevokeArgs', 'QueueRevokeResult', 'operator'),
     ('queue.withdraw', 'QueueWithdrawArgs', 'QueueItemActionResult', 'seat_session'),
 )
 
@@ -573,11 +618,35 @@ def queue_definitions() -> d.DefinitionGraph:
     record('QueueListResult', (('items', 'QueueItems'), *read))
     record('QueueGetResult', (('item', 'QueueDetailItem'), ('events', 'QueueEvents'), *read))
 
+    record('QueueAllowsArgs', ())
+    add('QueueAllowRestoreJob', d.String(r'[^\x00]*', 0, 256))
+    record('QueueAllowRow', (
+        ('sender_project_id', 'OpaqueId'), ('receiver_project_id', 'OpaqueId'),
+        ('granted_at', 'UInt64'), ('revision', 'UInt64'), ('restore_job', 'QueueAllowRestoreJob'),
+    ))
+    add('QueueAllowRows', d.Array(ref('QueueAllowRow'), d.MAX_ARRAY_ITEMS))
+    add('QueueAllowUnreadable', d.Array(ref('OpaqueId'), d.MAX_ARRAY_ITEMS))
+    record('QueueAllowsResult', (('rows', 'QueueAllowRows'), ('unreadable', 'QueueAllowUnreadable')))
+    record('QueueRevokeArgs', (
+        ('sender_project_id', 'OpaqueId'), ('receiver_project_id', 'OpaqueId'),
+        ('expected_allow_revision', 'UInt64'), ('expected_restore_job', 'QueueAllowRestoreJob'),
+        ('apply_key', 'OpaqueId'),
+    ))
+    literal('QueueRevokeStalePin', ('allow_changed', 'source_restored'))
+    literal('QueueRevokeAppliedStatus', ('applied',))
+    literal('QueueRevokeStaleStatus', ('stale',))
+    literal('QueueRevokeRefusedStatus', ('refused',))
+    record('QueueRevokeApplied', (('kind', 'QueueRevokeAppliedStatus'),))
+    record('QueueRevokeStale', (('kind', 'QueueRevokeStaleStatus'), ('stale_pin', 'QueueRevokeStalePin')))
+    record('QueueRevokeRefused', (('kind', 'QueueRevokeRefusedStatus'), ('code', 'OpaqueId')))
+    add('QueueRevokeResult', d.TaggedUnion('kind', tuple(ref(name) for name in (
+        'QueueRevokeApplied', 'QueueRevokeStale', 'QueueRevokeRefused'))))
+
     error = ref('ApiError')
     definitions = tuple(d.OperationDef(
         name, ref(request), ref(result), error, principal,
-        'pure_observation' if principal == 'unsigned' else 'catalogue_write',
-        'read_repeat' if principal == 'unsigned' else 'operation_key',
+        'pure_observation' if principal == 'unsigned' or name == 'queue.allows' else 'catalogue_write',
+        'read_repeat' if principal == 'unsigned' or name == 'queue.allows' else 'operation_key',
         name if principal == 'unsigned' else 'none',
     ) for name, request, result, principal in _OPERATIONS)
     return d.DefinitionGraph(tuple(types), definitions, error)

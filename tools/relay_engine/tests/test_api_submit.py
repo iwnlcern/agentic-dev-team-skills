@@ -1081,8 +1081,8 @@ class SubmitServiceTests(unittest.TestCase):
                     'delivery.wait', 'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema',
                     'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit', 'seat.claim', 'seat.identify', 'seat.issue', 'seat.replace', 'seat.replace-top',
                     'session.doorbell-state', 'session.end', 'session.is-open', 'session.resume', 'session.sign-in')
-        queue = ('queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
-                 'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw')
+        queue = ('queue.allows', 'queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
+                 'queue.list', 'queue.open', 'queue.raise', 'queue.revoke', 'queue.withdraw')
         terminal = ('operator.terminal-act', 'operator.terminal-challenge')
         owners = dict.fromkeys(platform, 'platform') | dict.fromkeys(queue, 'console')
         owners.update(dict.fromkeys(terminal, 'terminal'))
