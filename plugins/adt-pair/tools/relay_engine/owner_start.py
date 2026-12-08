@@ -668,6 +668,7 @@ def _receipt_directory(root, *, create=False):
 
             for name in ('.adt-owner', 'receipts'):
                 parent = ids[-1][2]
+                created = False
                 try:
                     fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
                 except FileNotFoundError:
@@ -678,9 +679,13 @@ def _receipt_directory(root, *, create=False):
                         os.mkdir(name, mode=0o700, dir_fd=parent)
                     except FileExistsError:
                         pass
+                    else:
+                        created = True
                     fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
                 stack.callback(os.close, fd)
                 identity = store_layout._owned_inode(os.fstat(fd), directory=True)
+                if created:
+                    os.fchmod(fd, 0o700)
                 ids.append((parent, name, fd, identity))
 
             check()

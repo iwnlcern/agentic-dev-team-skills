@@ -626,22 +626,59 @@ class InitializeReceiptDirectoriesTests(unittest.TestCase):
         self.launch.assert_not_called()
         self.assertFalse(self.root.exists())
 
+    @contextmanager
+    def receipt_umask(self, mask):
+        previous = os.umask(mask)
+        try:
+            yield
+        finally:
+            os.umask(previous)
+
     def test_initialize_creates_owner_receipt_folders(self):
-        with self.assertRaises(self.BirthReached):
-            self.run_owner()
-        self.birth.assert_called_once()
-        self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
-        self.launch.assert_not_called()
+        for mask in (0o022, 0o277):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask):
+                self.birth.reset_mock()
+                with self.assertRaises(self.BirthReached):
+                    self.run_owner()
+                self.birth.assert_called_once()
+                self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+                self.launch.assert_not_called()
+                self.receipts.rmdir()
+                self.owner_dir.rmdir()
 
     def test_initialize_creates_receipts_under_existing_owner_folder(self):
         self.owner_dir.mkdir(mode=0o700)
         before = self.owner_dir.stat()
-        with self.assertRaises(self.BirthReached):
+        for mask in (0o022, 0o277):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask):
+                self.birth.reset_mock()
+                with self.assertRaises(self.BirthReached):
+                    self.run_owner()
+                self.birth.assert_called_once()
+                self.assertTrue(os.path.samestat(before, self.owner_dir.stat()))
+                self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+                self.receipts.rmdir()
+
+    def test_initialize_reuses_receipts_made_by_another_creator(self):
+        self.owner_dir.mkdir(mode=0o700)
+        native_mkdir = os.mkdir
+        competitor = []
+
+        def mkdir(name, mode=0o777, *, dir_fd=None):
+            if name == 'receipts' and dir_fd is not None:
+                native_mkdir(name, 0o500, dir_fd=dir_fd)
+                competitor.append(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+            native_mkdir(name, mode, dir_fd=dir_fd)
+
+        with (self.receipt_umask(0o022),
+              patch.object(os, 'mkdir', side_effect=mkdir),
+              self.assertRaises(self.BirthReached)):
             self.run_owner()
         self.birth.assert_called_once()
-        self.assertTrue(os.path.samestat(before, self.owner_dir.stat()))
-        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+        self.assertEqual(len(competitor), 1)
+        self.assertTrue(os.path.samestat(competitor[0], self.receipts.stat()))
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o500)
 
     def test_initialize_refuses_symlinked_owner_folders(self):
         target = self.home / 'target'
