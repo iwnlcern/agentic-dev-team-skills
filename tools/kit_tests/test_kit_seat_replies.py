@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 from test_kit_stage_a import KitTreeCase, PLUGINS, ROOT
 
-REPLY_BODY: tuple[str, str, str] = (
+REPLY_BODY: tuple[str, ...] = (
     "A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.",
     "Do not list the parent in `ANSWERS` as well.",
     "The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).",
+    "A relay already answered by a reply naming it as `PARENT` or listing it in `ANSWERS` needs no new act when its arrival line comes again.",
+    "A second reply to a relay already answered is noise, not an unsafe act.",
 )
 REPLY_LEAD = "**Replies.** "
 ANSWERS_CODES: tuple[str, ...] = (
@@ -81,17 +83,17 @@ class TestSeatReplies(KitTreeCase):
 
     def _assert_placement(self, role, text):
         lines = text.splitlines()
-        b1, b2, b3 = REPLY_BODY
+        b1, *rest = REPLY_BODY
         before, after = REPLY_ANCHORS[role]
         if role in PAIR_ROLES:
             self.assertEqual(lines.count("## Replies"), 1)
             at = lines.index("## Replies")
-            block = ["## Replies", "", b1, b2, b3]
+            block = ["## Replies", "", b1, *rest]
         else:
             lead = REPLY_LEAD + b1
             self.assertEqual(lines.count(lead), 1)
             at = lines.index(lead)
-            block = [lead, b2, b3]
+            block = [lead, *rest]
         anchor = before.splitlines()
         self.assertGreaterEqual(at, len(anchor) + 1)
         self.assertEqual(lines[at - len(anchor) - 1 : at + len(block)], [*anchor, "", *block])
@@ -105,7 +107,7 @@ class TestSeatReplies(KitTreeCase):
         self.assertIn(f"(`{code}`)", b3)
         self.assertIn(code, errors)
 
-    def test_reply_paragraph(self):
+    def test_reply_and_delivery_paragraph(self):
         with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
             from relay_engine.errors import ERRORS
 
@@ -114,7 +116,7 @@ class TestSeatReplies(KitTreeCase):
                 with self.subTest(role=role, copy=copy):
                     lines = text.splitlines()
                     for line in REPLY_BODY[1:]:
-                        if lines.count(line) != 1:
+                        with self.subTest(sentence=line):
                             self.assertEqual(lines.count(line), 1)
                     self._assert_placement(role, text)
                     b3 = lines[lines.index(REPLY_BODY[2])]
@@ -126,6 +128,14 @@ class TestSeatReplies(KitTreeCase):
                     if REPLY_ANCHORS[role][1] is None:
                         with self.assertRaises(AssertionError):
                             self._assert_placement(role, text + "Trailing material.\n")
+
+        text = self.canonical_text("skills/pair-planner/SKILL.md")
+        already_answered, noise = REPLY_BODY[-2:]
+        no_already_answered = text.replace(already_answered + "\n", "")
+        self.assertNotIn(already_answered, no_already_answered)
+        self.assertIn(noise, no_already_answered)
+        with self.assertRaises(AssertionError):
+            self._assert_placement("pair-planner", no_already_answered)
 
         for path in [ROOT / "shared/protocol.md", *sorted(PLUGINS.glob("*/skills/*/protocol.md"))]:
             with self.subTest(protocol=path.relative_to(ROOT)):
