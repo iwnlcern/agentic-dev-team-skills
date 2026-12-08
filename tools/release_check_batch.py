@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -1408,7 +1409,7 @@ def classify_ordinary_step(name, code, evidence=_NO_TEST_RECEIPT):
         raise OrdinaryStop("incomplete-run", f"{name} did not complete a clean unittest run", step=name, exit=code)
 
 
-def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
+def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim_fd=None):
     out.mkdir(exist_ok=True)
     write_json(out / "argv.json", {"argv": list(map(os.fspath, argv)), "cwd": str(repo)})
     write_json(out / "start.json", now())
@@ -1420,7 +1421,8 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
                 timeline.write(json.dumps({"at": now(), "text": line.decode(errors="replace")}) + "\n")
 
             with subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
-                                  stderr=subprocess.PIPE, start_new_session=True) as child, \
+                                  stderr=subprocess.PIPE, start_new_session=True,
+                                  pass_fds=() if claim_fd is None else (claim_fd,)) as child, \
                  selectors.DefaultSelector() as selector:
                 assert child.stderr is not None
                 selector.register(child.stderr, selectors.EVENT_READ)
@@ -1486,7 +1488,7 @@ def ordinary_power(out):
 
     started = datetime.now(timezone.utc)
     with (out / "caffeinate.stderr").open("wb") as err, subprocess.Popen(
-            ["/usr/bin/caffeinate", "-i"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=err, start_new_session=True) as child:
         try:
             for _ in range(10):
@@ -1610,7 +1612,7 @@ def _without_power():
     yield None
 
 
-def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None):
+def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None, claim_fd=None):
     config = parse_ordinary(config)
     require(stage in ORDINARY_STAGES, "unknown ordinary stage")
     repo, root = repo.resolve(), root.resolve()
@@ -1661,7 +1663,7 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
                 if test:
                     argv = [*argv, str(out / "unittest.json"), *test]
                 try:
-                    code = run_ordinary_step(argv, repo, env, out, guard)
+                    code = run_ordinary_step(argv, repo, env, out, guard, claim_fd=claim_fd)
                 finally:
                     record["steps"].append(out.name)
                 evidence = _NO_TEST_RECEIPT
@@ -1687,3 +1689,102 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
         seal(stage_dir)
     print(f"release-check batch: {record['stop']['kind']}: {record['stop']['message']}", file=sys.stderr)
     return 2
+
+
+class HostClaim:
+    def __init__(self, fd):
+        self.fd = fd
+        self.exit = 2
+
+
+def _claim_snapshot(path, row):
+    # Retain the receipt even if the process stops between recording the end
+    # and appending the row. The next holder can finish that append.
+    pending = path.with_suffix(".next")
+    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(row, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.replace(path)
+
+
+def _append_claim(path, row):
+    data = (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError(f"short write to {path}")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def host_claim(folder, seat, tip, stage, *, stopped=lambda: False):
+    require(isinstance(seat, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", seat),
+            "native cadence requires a valid --seat")
+    require(isinstance(tip, str) and OID.fullmatch(tip) and stage in ORDINARY_STAGES,
+            "invalid host claim tip or stage")
+    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    active, log = folder / "active.json", folder / "claims.jsonl"
+    fd = os.open(folder / "host.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        warned = False
+        while True:
+            if stopped():
+                raise OrdinaryStop("incomplete-run", "interrupted while waiting for the host lock")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not warned:
+                    print(f"release-check batch: waiting for {folder / 'host.lock'}", file=sys.stderr)
+                    warned = True
+                time.sleep(0.2)
+        row = dict(id=uuid.uuid4().hex, seat=seat, tip=tip, stage=stage, start=now(), end=None, exit=None)
+        if active.exists():
+            old = read_json(active)
+            require(isinstance(old, dict) and isinstance(old.get("id"), str) and
+                    all(key in old for key in ("seat", "tip", "stage", "start", "end", "exit")),
+                    f"invalid active claim: {active}")
+            last = None
+            if log.exists():
+                with log.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        last = line
+            last_id = json.loads(last)["id"] if last else None
+            if old["end"] is None:
+                row["previous_missing_end"] = old["id"]
+                old["missing_end"] = True
+            if last_id != old["id"]:
+                _append_claim(log, old)
+        _claim_snapshot(active, row)
+        claim = HostClaim(fd)
+        try:
+            yield claim
+        finally:
+            row.update(end=now(), exit=claim.exit)
+            _claim_snapshot(active, row)
+            _append_claim(log, row)
+            active.unlink()
+    finally:
+        # Workers inherit the locked descriptor. If this driver dies, the OS
+        # releases the lock as soon as the last still-running worker exits.
+        os.close(fd)
+
+
+def run_claimed_ordinary(release, repo, root, config, stage, environ, *, seat, linux_evidence=None):
+    config = parse_ordinary(config)
+    if stage == "mac-witness" and sys.platform == "darwin":
+        folder = Path.home() / ".adt-evidence/v3/host-claims"
+    elif stage == "debianhome" and sys.platform.startswith("linux"):
+        folder = Path.home() / "remote-work/host-claims"
+    else:
+        # Preserve the native stage's typed refusal without writing a claim
+        # to the wrong host's ledger.
+        return run_ordinary(release, repo, root, config, stage, environ, linux_evidence=linux_evidence)
+    with host_claim(folder, seat, config["tip"], stage, stopped=release.stopped) as claim:
+        claim.exit = run_ordinary(release, repo, root, config, stage, environ,
+                                  linux_evidence=linux_evidence, claim_fd=claim.fd)
+        return claim.exit

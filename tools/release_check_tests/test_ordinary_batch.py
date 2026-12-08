@@ -5,6 +5,7 @@ from datetime import datetime
 import hashlib
 import json
 import os
+import selectors
 from pathlib import Path
 import subprocess
 import sys
@@ -209,3 +210,78 @@ class OrdinaryBatchTests(unittest.TestCase):
         start = datetime.fromisoformat("2026-12-08T05:00:00+00:00")
         end = datetime.fromisoformat("2026-12-08T05:00:05+00:00")
         self.assertEqual(batch.ordinary_power_events(raw, start, end), [raw.splitlines()[2]])
+
+
+class HostClaimTests(unittest.TestCase):
+    @contextmanager
+    def child(self, folder, seat):
+        source = (
+            "import sys; from pathlib import Path; from release_check_batch import host_claim\n"
+            "with host_claim(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'debianhome') as claim:\n"
+            "    print('entered', flush=True)\n"
+            "    claim.exit = int(sys.stdin.readline())\n"
+        )
+        tools = str(Path(batch.__file__).resolve().parent)
+        with subprocess.Popen([sys.executable, "-B", "-c", source, str(folder), seat, TIP],
+                              env=dict(os.environ, PYTHONPATH=tools), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+            try:
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
+
+    def readable(self, child, timeout):
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            return bool(selector.select(timeout=timeout))
+
+    def entered(self, child):
+        self.assertTrue(self.readable(child, 8), "claimant did not acquire its lock")
+        line = child.stdout.readline()
+        self.assertEqual(line, "entered\n", child.stderr.read() if not line else "")
+
+    def test_second_claim_waits_for_release_and_each_claim_has_one_line(self):
+        self.assertTrue(hasattr(batch, "host_claim"), "no host lock")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.child(folder / "normal", "test.first") as first:
+                self.entered(first)
+                with self.child(folder / "normal", "test.second") as second:
+                    self.assertFalse(self.readable(second, 0.3))
+                    first.stdin.write("7\n")
+                    first.stdin.flush()
+                    self.assertEqual(first.wait(timeout=5), 0)
+                    self.entered(second)
+                    second.stdin.write("0\n")
+                    second.stdin.flush()
+                    self.assertEqual(second.wait(timeout=5), 0)
+            rows = [json.loads(line) for line in (folder / "normal" / "claims.jsonl").read_text().splitlines()]
+            self.assertEqual([(row["seat"], row["exit"]) for row in rows],
+                             [("test.first", 7), ("test.second", 0)])
+            for row in rows:
+                self.assertEqual((row["tip"], row["stage"]), (TIP, "debianhome"))
+                self.assertLessEqual(row["start"], row["end"])
+
+    def test_killed_holder_releases_lock_and_next_claim_records_missing_end(self):
+        self.assertTrue(hasattr(batch, "host_claim"), "no host lock")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.child(folder, "test.first") as first:
+                self.entered(first)
+                first.kill()
+                self.assertLess(first.wait(timeout=5), 0)
+            with self.child(folder, "test.second") as second:
+                self.entered(second)
+                second.stdin.write("0\n")
+                second.stdin.flush()
+                self.assertEqual(second.wait(timeout=5), 0)
+            rows = [json.loads(line) for line in (folder / "claims.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0]["seat"], "test.first")
+            self.assertIsNone(rows[0]["end"])
+            self.assertIsNone(rows[0]["exit"])
+            self.assertEqual(rows[1]["previous_missing_end"], rows[0]["id"])
+            self.assertEqual(rows[1]["exit"], 0)
+            self.assertFalse((folder / "active.json").exists())

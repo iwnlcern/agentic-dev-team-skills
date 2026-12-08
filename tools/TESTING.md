@@ -113,8 +113,8 @@ Keep the checkout and output under `~/remote-work/` on debianHome.
 Run from the checkout on each host:
 
 ```sh
-python3 -B tools/release-check.py batch debianhome --file MANIFEST.json --out LINUX_OUT
-python3 -B tools/release-check.py batch mac-witness --file MANIFEST.json --out MAC_OUT --linux-evidence COPIED_DEBIANHOME_DIR
+python3 -B tools/release-check.py batch debianhome --seat SEAT --file MANIFEST.json --out LINUX_OUT
+python3 -B tools/release-check.py batch mac-witness --seat SEAT --file MANIFEST.json --out MAC_OUT --linux-evidence COPIED_DEBIANHOME_DIR
 ```
 
 Copy the complete sealed `LINUX_OUT/debianhome` directory to the Mac and use its local path for `--linux-evidence`.
@@ -124,6 +124,24 @@ Each step retains its command, output, exit code, and timed stderr lines.
 The Mac stage also retains the power log and flags any sleep or wake during the run.
 Inspect `stage.json` for the final result and stop kind.
 Send a verified red to the existing batch classification process.
+
+#### Host claims
+
+Keep using WIDE QUIET to request a slot.
+Use the holder's seat for `--seat`.
+The native driver waits for the host lock before it runs preflight or starts a step.
+An interrupt during that wait does not acquire a claim.
+Do not remove the lock file.
+
+The host writes `claims.jsonl` under `~/remote-work/host-claims/` on debianHome or `~/.adt-evidence/v3/host-claims/` on macOS.
+Each claim has one row with its ID, seat, tip, stage, start, end, and exit.
+If the driver dies, the operating system releases the lock when the last worker that holds it exits.
+The next holder records the prior claim with null end and exit, and adds its ID to `previous_missing_end` in the new row.
+Compare the row's tip, stage, seat, and exit with the sealed stage receipt.
+
+Keep WIDE START and WIDE END until the harness lands and a real batch uses it successfully on both hosts.
+After that, the claim log replaces WIDE START and WIDE END for native harness runs only.
+Runs outside the harness still use both relays.
 
 ## Quarantine
 
