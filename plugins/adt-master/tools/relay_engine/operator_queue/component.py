@@ -431,7 +431,9 @@ _PINS_FIELDS = {
                                  ('expected_allow_revision', 'QueueInteger'),
                                  ('expected_restore_job', 'QueueText')),
     'merge_go_ahead': (('claim_id', 'OpaqueId'), ('repository_id', 'OpaqueId'),
-                      ('pr', 'QueueInteger'), ('head', 'OpaqueId'), ('target_branch', 'OpaqueId')),
+                      ('pr', 'QueueInteger'), ('head', 'OpaqueId'), ('target_branch', 'OpaqueId'),
+                      ('verification_state', 'QueueVerificationState'),
+                      ('blocking_findings', 'QueueFindingIds'), ('reviewer', 'QueueReviewer')),
     'verification_held': (('claim_relay_id', 'OpaqueId'), ('claim_kind', 'QueueClaimKind'),
                           ('expected_request_relay_id', 'QueueNullableId')),
     'doorbell_off': _KEY_FIELDS['doorbell_off'],
@@ -486,6 +488,8 @@ def queue_definitions() -> d.DefinitionGraph:
     record('QueueHostNoticeSeat', (('project_id', 'OpaqueId'), ('seat_address', 'QueueNullableText')))
     add('QueueHostNoticeSeats', d.Array(ref('QueueHostNoticeSeat'), kinds.HOST_NOTICE_SEAT_LIMIT))
     literal('QueueState', kinds.STATES)
+    literal('QueueVerificationState', kinds.GO_AHEAD_VERIFICATION_STATES)
+    literal('QueueReviewer', kinds.GO_AHEAD_REVIEWERS)
     add('QueuePageSize', d.String(r'(?:[1-9][0-9]{0,2}|1000)', 1, 4))
     add('QueueDisplayText', d.String(r'[^\x00]+', 1, 4096))
     add('QueueText', d.String(r'[^\x00]*', 0, api_wire.MAX_API_FRAME))
@@ -501,6 +505,7 @@ def queue_definitions() -> d.DefinitionGraph:
         ('QueueStates', 'QueueState', len(kinds.STATES)), ('QueueKinds', 'QueueKind', len(kinds.KINDS)),
         ('QueueItems', 'QueueItem', 1000), ('QueueEvents', 'QueueEvent', 1000),
         ('QueueItemIds', 'ItemId', 1000),
+        ('QueueFindingIds', 'OpaqueId', d.MAX_ARRAY_ITEMS),
     ):
         add(name, d.Array(ref(inner), limit))
 

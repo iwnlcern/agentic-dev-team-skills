@@ -4,12 +4,15 @@ from dataclasses import dataclass
 import re
 from types import MappingProxyType
 
+from relay_engine.api_definitions import MAX_OPAQUE_ID_BYTES
 from relay_engine.jcs import jcs_encode
 
 
 INTEGER_PATTERN = r"(?:0|[1-9][0-9]{0,14})"
 INTEGER_MAX = 999_999_999_999_999
 _INTEGER_FIELDS = frozenset({'generation', 'pr', 'expected_allow_revision', 'count'})
+GO_AHEAD_VERIFICATION_STATES = ('pending', 'objected', 'approved')
+GO_AHEAD_REVIEWERS = ('assigned', 'absent')
 
 
 KINDS = frozenset({'question', 'cross_project_permission', 'merge_go_ahead', 'verification_held', 'notice'})
@@ -208,7 +211,7 @@ def answer_surfaces(kind: str, choice: str | None, *, frank_conformed: bool) -> 
 def fixed_choices(kind: str) -> tuple[str, ...]:
     return {
         'cross_project_permission': ('allow_always', 'allow_once', 'deny'),
-        'merge_go_ahead': ('go_ahead',),
+        'merge_go_ahead': ('go_ahead', 'go_ahead_without_review'),
         'verification_held': ('waive',),
     }.get(kind, ())
 
@@ -262,6 +265,24 @@ def key_value(kind: str, subkind: str | None, key: Mapping | str):
 
 def pins_value(kind: str, subkind: str | None, pins: Mapping):
     return _subject_value(kind, subkind, pins, key=False)
+
+
+def go_ahead_pins_valid(pins: Mapping) -> bool:
+    if not isinstance(pins, Mapping) or pins.get('verification_state') not in GO_AHEAD_VERIFICATION_STATES:
+        return False
+    if pins.get('reviewer') not in GO_AHEAD_REVIEWERS:
+        return False
+    findings = pins.get('blocking_findings')
+    if not isinstance(findings, list):
+        return False
+    previous = None
+    for finding in findings:
+        if (not isinstance(finding, str) or not finding or '\x00' in finding
+                or len(finding.encode('utf-8')) > MAX_OPAQUE_ID_BYTES
+                or (previous is not None and previous >= finding)):
+            return False
+        previous = finding
+    return True
 
 
 def parse_choices(body: bytes) -> tuple[tuple[str, ...], str | None]:

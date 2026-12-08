@@ -62,6 +62,14 @@ def answer_preflight(conn, principal, operation_key, args, *, frank_conformed):
     fixed = kinds.fixed_choices(item['kind'])
     if fixed and choice not in fixed:
         return records.QueueRefusal('E_QUEUE_INVALID', 'choice_not_allowed')
+    if item['kind'] == 'merge_go_ahead':
+        pins = json.loads(item['pins'])
+        if choice == 'go_ahead' and isinstance(pins, dict) and pins.get('reviewer') == 'absent':
+            return records.QueueRefusal('E_QUEUE_INVALID', 'choice_not_allowed')
+        if choice == 'go_ahead_without_review' and (
+                not isinstance(pins, dict)
+                or not {'verification_state', 'blocking_findings', 'reviewer'} <= pins.keys()):
+            return records.QueueRefusal('E_QUEUE_INVALID', 'choice_not_allowed')
     if item['kind'] == 'question' and item['answer_to'] is None:
         return records.QueueRefusal('E_QUEUE_STATE', 'answer_unroutable')
     return ValidatedAnswer(item)
@@ -70,15 +78,25 @@ def answer_preflight(conn, principal, operation_key, args, *, frank_conformed):
 def authority_call_args(item: records.ItemView, answer: Mapping,
                         principal: OperatorPrincipal) -> Mapping:
     pins = json.loads(item.pins)
-    if item.kind == 'merge_go_ahead' and answer['choice'] == 'go_ahead':
+    choice = answer['choice']
+    if item.kind == 'merge_go_ahead':
+        pins.pop('reviewer', None)
+    if item.kind == 'merge_go_ahead' and choice == 'go_ahead':
         call = 'operator_go_ahead'
-    elif item.kind == 'verification_held' and answer['choice'] == 'waive':
+        pins.pop('verification_state', None)
+        pins.pop('blocking_findings', None)
+    elif item.kind == 'merge_go_ahead' and choice == 'go_ahead_without_review':
+        call = 'operator_go_ahead_without_review'
+        pins['shown_state'] = pins.pop('verification_state')
+        pins['shown_findings'] = pins.pop('blocking_findings')
+    elif item.kind == 'verification_held' and choice == 'waive':
         call = 'apply_waiver'
         pins['kind'] = pins.pop('claim_kind')
-        text = answer.get('text', '')
-        pins['words'] = kinds.CONTROL_LABELS['waive'] + ('\n' + text if text else '')
     else:
         raise ValueError('not an enabled Authority answer')
+    if choice in ('go_ahead_without_review', 'waive'):
+        text = answer.get('text', '')
+        pins['words'] = kinds.CONTROL_LABELS[choice] + ('\n' + text if text else '')
     return dict(pins, call=call, by_principal='operator', surface=principal.surface)
 
 
@@ -204,6 +222,9 @@ def apply_authority(ledger_conn, job: ApplyJob, now_ms: int) -> ApplyResult:
         name = kwargs.pop('call', None)
         if job.kind == 'merge_go_ahead' and name == 'operator_go_ahead':
             call = merges.operator_go_ahead
+        elif job.kind == 'merge_go_ahead' and name == 'operator_go_ahead_without_review':
+            call = merges.operator_go_ahead_without_review
+            kwargs['shown_findings'] = tuple(kwargs['shown_findings'])
         elif job.kind == 'verification_held' and name == 'apply_waiver':
             call = claims.apply_waiver
         else:

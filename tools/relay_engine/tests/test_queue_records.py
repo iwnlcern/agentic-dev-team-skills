@@ -106,7 +106,8 @@ class TestQueueRecords(unittest.TestCase):
                       pins={}, condition_key=key, operation_key='op-' + str(self.counter))
         if kind == 'merge_go_ahead':
             values['pins'] = dict(claim_id='claim', repository_id='repo', pr=1,
-                                  head='head', target_branch='main')
+                                  head='head', target_branch='main', verification_state='pending',
+                                  blocking_findings=[], reviewer='assigned')
         elif kind == 'cross_project_permission':
             values['pins'] = dict(relay_id='relay', expected_body_sha256='a' * 64,
                                   expected_allow_revision=0)

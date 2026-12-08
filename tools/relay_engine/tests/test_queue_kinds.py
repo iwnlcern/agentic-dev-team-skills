@@ -158,7 +158,7 @@ class TestQueueKinds(unittest.TestCase):
         with mock.patch.object(kinds, 'SURFACES', frozenset({'page', 'frank_panel'})):
             check(frozenset({'page', 'frank_panel'}))
         self.assertEqual(kinds.fixed_choices('cross_project_permission'),('allow_always','allow_once','deny'))
-        self.assertEqual(kinds.fixed_choices('merge_go_ahead'),('go_ahead',))
+        self.assertEqual(kinds.fixed_choices('merge_go_ahead'), ('go_ahead', 'go_ahead_without_review'))
         self.assertEqual(kinds.fixed_choices('verification_held'),('waive',))
         self.assertEqual(kinds.fixed_choices('question'),())
 

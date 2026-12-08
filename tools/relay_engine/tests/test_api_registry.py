@@ -116,6 +116,29 @@ class TestSliceBRules(unittest.TestCase):
         return r.compile_registry(graph, {op.name: lambda *a: None for op in graph.operations},
                                   (errors.api_error_catalog(),))
 
+    def test_array_items_bound(self):
+        from dataclasses import replace
+        import json
+        from relay_engine import api_registry as r, api_schema, api_wire
+
+        graph = d.discovery_definitions()
+        bound = api_wire.MAX_API_FRAME
+        ref = d.TypeRef('FrameSizedArray')
+        items = d.TypeDef(ref.name, d.Array(d.TypeRef('Capability'), bound))
+        compiled = self.compile(replace(graph, types=graph.types + (items,)))
+        self.assertEqual(d.MAX_ARRAY_ITEMS, bound)
+        self.assertEqual(compiled.types[ref.name].shape.max_items, bound)
+        too_large = replace(items, shape=replace(items.shape, max_items=bound + 1))
+        with self.assertRaises(r.RegistryCompileError) as caught:
+            self.compile(replace(graph, types=graph.types + (too_large,)))
+        self.assertEqual(caught.exception.reason, 'invalid_definition')
+
+        caps = d.TypeRef('Capabilities')
+        schema = json.loads(api_schema.export_schema(compiled, d.PROTOCOL).canonical_bytes)
+        self.assertEqual(schema['$defs'][caps.name]['maxItems'], 4096)
+        extra = r.validate_type(compiled, caps, [{'operation': 'protocol.connect'}] * 4097)
+        self.assertEqual(extra, r.ValidationFailure('array', ()))
+
     def test_draft_base64_rule_bounds(self):
         import base64
         from relay_engine import api_registry as r

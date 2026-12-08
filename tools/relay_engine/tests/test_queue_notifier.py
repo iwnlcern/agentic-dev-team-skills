@@ -60,7 +60,8 @@ class TestQueueNotifier(unittest.TestCase):
             principal = ServicePrincipal('engine_liveness')
         texts = texts or ({'subject': 'Question ' + str(self.sequence), 'body': 'Body'}
                           if kind == 'question' else {'sentence': 'Notice.'})
-        pins = (dict(claim_id='claim', repository_id='repo', pr=1, head='head', target_branch='main')
+        pins = (dict(claim_id='claim', repository_id='repo', pr=1, head='head', target_branch='main',
+                     verification_state='pending', blocking_findings=[], reviewer='assigned')
                 if kind == 'merge_go_ahead' else {})
         request = records.RaiseRequest(kind, subkind, project, texts, pins, key,
                                        'op-' + str(self.sequence), actor)
@@ -594,6 +595,9 @@ class TestQueueNotifier(unittest.TestCase):
     def authority_raise(self, kind, pins, *, enabled=kinds.ENABLED_TAGS):
         self.sequence += 1
         service = 'xproject_transfer' if kind == 'cross_project_permission' else 'authority_service'
+        if kind == 'merge_go_ahead':
+            pins = dict(pins, claim_id='claim', repository_id='repo', head='head',
+                        verification_state='pending', blocking_findings=[], reviewer='assigned')
         key = {'receiver_project_id': Q, 'relay_id': f'relay-{self.sequence}', 'body_sha256': 'a' * 64}
         return records.raise_item(self.conn, ServicePrincipal(service),
             records.RaiseRequest(kind, None, P, {'sentence': 'Not the delivered text'}, pins,

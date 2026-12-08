@@ -321,6 +321,8 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
     if not _texts_valid(request.kind, request.texts):
         return invalid
     try:
+        if request.kind == 'merge_go_ahead' and not kinds.go_ahead_pins_valid(request.pins):
+            return invalid
         key = kinds.condition_key(request.kind, request.subkind, request.condition_key)
         pins = _json(request.pins)
         fields_text = None if fields is None else _json(fields)
