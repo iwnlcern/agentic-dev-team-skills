@@ -20,7 +20,7 @@ import time
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from relay_engine import approval_seal, jcs, lifecycle_paths, operator_terminal, store_layout, strings
+from relay_engine import approval_seal, errors, jcs, lifecycle_paths, operator_terminal, store_layout, strings
 
 
 _WINDOW_NS = 120_000_000_000
@@ -942,7 +942,7 @@ def _report_cut_first_birth(root, show):
             # Initialization requires a pre-existing receipt directory, so the
             # interrupted start cannot establish ownership of .adt-owner.
             show(strings.render('engine-cut-first-birth-remedy', path=str(root)))
-    except (OSError, ValueError, RuntimeError, sqlite3.Error, store_layout.LayoutFault):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
         # Incomplete, unreadable or changing state cannot justify removal.
         return
 
@@ -951,23 +951,24 @@ def production_birth(selection, consume):
     """Use the separately reviewed Store provider when the joined package contains it."""
     if getattr(store_layout.IncumbentGuard, 'ACCEPTS_PRODUCTION_BIRTH', False) is not True:
         raise StartupRefused('birth-provider-unavailable')
+    def clock_ms():
+        return time.time_ns() // 1_000_000
+
+    def discard_report(_report):
+        # Only the serving service has a report consumer.
+        pass
+
     create = store_layout.IncumbentGuard._create_new
-    guard, enrollment = create(selection.root, selection.store, selection.project, kind='production',
-                               consume_production_birth=consume)
-    with guard:
-        idle, _ = guard.enroll_new(enrollment)
-        native = NativeIdentity.current()
-        owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
-        def clock_ms():
-            return time.time_ns() // 1_000_000
-
-        def discard_report(_report):
-            # Only the serving service has a report consumer.
-            pass
-
+    with ExitStack() as guard_lifetime:
         try:
             with approval_seal.install_for_root(approval_seal.production_root(),
                                                 clock_ms=clock_ms, report=discard_report):
+                guard, enrollment = create(selection.root, selection.store, selection.project, kind='production',
+                                           consume_production_birth=consume)
+                guard_lifetime.enter_context(guard)
+                idle, _ = guard.enroll_new(enrollment)
+                native = NativeIdentity.current()
+                owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
                 _retain_first_birth(guard, idle, owner)
                 armed = guard.arm(idle, owner)
                 guard._materialize_birth(armed, project_name=selection.project_name, now_ms=clock_ms())

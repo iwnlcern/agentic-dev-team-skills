@@ -132,6 +132,8 @@ def resolve_seal_root(store_root, seal_root=None) -> Path:
         seal = Path(raw)
         if (raw == str(seal) and seal.is_absolute() and seal.resolve() == seal
                 and not _same_root(seal, store)
+                and not any(_same_root(parent, store) for parent in seal.parents)
+                and not any(_same_root(parent, seal) for parent in store.parents)
                 and not _same_root(seal, production_seal.resolve())):
             return seal
     except (OSError, RuntimeError, ValueError, TypeError) as error:

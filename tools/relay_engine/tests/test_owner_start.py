@@ -1243,11 +1243,14 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                     selection = self.startup.StartSelection.checked(
                         root, STORE, PROJECT, initialize=True, project_name='Example')
                     outcome = RuntimeError if expected == 'unrelated' else self.startup.StartupRefused
+                    consume = Mock()
                     with self.assertRaisesRegex(outcome, '^' + expected + '$') as raised:
-                        self.startup.production_birth(selection, lambda *_: None)
+                        self.startup.production_birth(selection, consume)
                     if outcome is RuntimeError:
                         self.assertIs(raised.exception, failure)
                     materialize.assert_not_called()
+                    consume.assert_not_called()
+                    self.assertFalse(root.exists())
 
     def test_seal_root_rule_refuses_without_writing(self):
         from relay_engine import approval_seal, store_layout
@@ -1263,6 +1266,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 self.assertEqual(resolve(production), prod_seal)
                 self.assertEqual(resolve(isolated, seal), seal)
                 for requested in (None, 'relative', isolated, prod_seal, alias,
+                                  isolated / 'nested-seal', isolated.parent,
                                   home / 'absent' / '..' / 'bad'):
                     with self.subTest(requested=requested):
                         with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
