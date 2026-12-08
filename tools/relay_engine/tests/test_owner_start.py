@@ -269,6 +269,31 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
                 selection.seal_root,
             )
 
+    def test_serving_refuses_seal_root_nested_with_production(self):
+        _, seal, _, selection, default_production = self._isolated_seal_fixture()
+        production = default_production.parent / 'production-area' / 'seal'
+        production.mkdir(parents=True)
+        self.enterContext(patch.object(seal, 'production_root', return_value=production))
+        base_entries = set(production.parent.iterdir())
+        for candidate in (production.parent, production / 'isolated'):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
+                    seal.resolve_seal_root(selection.root, candidate)
+        self.assertEqual(seal.resolve_seal_root(selection.root, selection.seal_root),
+                         selection.seal_root)
+        self.assertEqual(set(production.parent.iterdir()), base_entries)
+        self.assertEqual(list(production.iterdir()), [])
+        self.assertEqual(list(selection.root.parent.iterdir()), [])
+
+    def test_serving_refuses_missing_normalization_variant_of_store_name(self):
+        _, seal, _, selection, _ = self._isolated_seal_fixture()
+        store = selection.root.with_name('caf\u00e9')
+        candidate = store.with_name('cafe\u0301')
+        self.assertNotEqual(store.name, candidate.name)
+        with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
+            seal.resolve_seal_root(store, candidate)
+        self.assertEqual(list(store.parent.iterdir()), [])
+
     def test_isolated_seal_root_refuses_production_sibling(self):
         startup, seal, _, selection, production = self._isolated_seal_fixture()
         workspace = selection.root.parent

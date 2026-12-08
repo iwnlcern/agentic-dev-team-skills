@@ -11,6 +11,7 @@ import pwd
 import secrets
 import sys
 import threading
+import unicodedata
 from uuid import uuid4
 
 from . import seal_slots as slots, strings
@@ -114,8 +115,15 @@ def _same_root(first: Path, second: Path) -> bool:
 
 def _case_variant_leaf(first: Path, second: Path) -> bool:
     return (first.name != second.name
-            and first.name.casefold() == second.name.casefold()
+            and unicodedata.normalize('NFD', first.name).casefold()
+            == unicodedata.normalize('NFD', second.name).casefold()
             and _same_root(first.parent, second.parent))
+
+
+def _roots_overlap(first: Path, second: Path) -> bool:
+    return (_same_root(first, second)
+            or any(_same_root(parent, second) for parent in first.parents)
+            or any(_same_root(parent, first) for parent in second.parents))
 
 
 def resolve_seal_root(store_root, seal_root=None) -> Path:
@@ -136,16 +144,17 @@ def resolve_seal_root(store_root, seal_root=None) -> Path:
     try:
         raw = os.fspath(seal_root)
         seal = Path(raw)
+        production_paths = (production_seal, production_seal.resolve())
         if (raw == str(seal) and seal.is_absolute() and seal.resolve() == seal
                 and not _same_root(seal, store)
                 and not any(_same_root(parent, store) for parent in seal.parents)
                 and not any(_same_root(parent, seal) for parent in store.parents)
-                and not _same_root(seal, production_seal.resolve())):
+                and not any(_roots_overlap(seal, prod) for prod in production_paths)):
             try:
                 seal.lstat()
             except FileNotFoundError:
                 if any(_case_variant_leaf(seal, other)
-                       for other in (store, production_seal, production_seal.resolve())):
+                       for other in (store, *production_paths)):
                     raise ValueError('seal_root_required') from None
             return seal
     except (OSError, RuntimeError, ValueError, TypeError) as error:
