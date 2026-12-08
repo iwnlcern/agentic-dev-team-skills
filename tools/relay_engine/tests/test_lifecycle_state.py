@@ -456,7 +456,7 @@ class EngineStateTests(unittest.TestCase):
             stack.enter_context(patch.object(state, '_probe_held_diagnostic',
                                             return_value=state.HeldProbeOutcome('stale_safe')))
             identity = stack.enter_context(patch.object(store_layout, 'read_store_id'))
-            stops = stack.enter_context(patch.object(state, '_read_stops'))
+            stops = stack.enter_context(patch.object(state, '_read_offline_status'))
             guard = stack.enter_context(patch.object(store_backup, 'unfinished_restore', wraps=store_backup.unfinished_restore))
             result = state.engine_state(root, probe=self.fail, lock=store_cli.held_store, clock=time.monotonic)
         self.assertEqual((result.state, result.down_reason), ('down', 'identity_unavailable'))

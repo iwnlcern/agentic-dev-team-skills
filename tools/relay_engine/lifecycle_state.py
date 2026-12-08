@@ -1,9 +1,10 @@
 """Closed lifecycle observations, ordinary status values, and held discovery."""
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import sqlite3
 import time
 from typing import Literal
@@ -517,21 +518,41 @@ def _identity_line(root, fault):
     return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
-def _read_stops(root):
+def cold_start_lines(root, routes, project_id=None):
+    from relay_engine import store_layout
+
+    if Path(root) != store_layout.production_root().resolve():
+        return ("This alpha has no command that starts an engine for a store outside your home's .adt folder.",)
+    active = tuple(route for route in routes if route.state == 'active')
+    choices = ()
+    if project_id is None:
+        if len(active) == 1:
+            project_id = active[0].project_id
+        else:
+            project_id = 'PROJECT_ID'
+            choices = ('Projects in this store: ' + ', '.join(
+                f'{route.name} ({route.project_id})' for route in active),)
+    return (f'To start it in this terminal: adt engine run --store-root {quote(root)} '
+            f'--project-id {quote(project_id)}', *choices)
+
+
+def _read_offline_status(root):
     from uuid import uuid4
     from relay_engine import api_writer, store_layout, store_steps
     writer = api_writer.StoreWriter(root, runtime_instance_id=uuid4().hex)
     try:
         writer.start()
-        return writer.read_declared(store_steps.Declared(catalogue='read', ledgers={}),
-                                    lambda conns: store_layout.open_stops(conns['catalogue']))
+        def read(conns):
+            db = conns['catalogue']
+            return store_layout.open_stops(db), store_layout.project_routes(db)
+
+        return writer.read_declared(store_steps.Declared(catalogue='read', ledgers={}), read)
     finally:
         if not writer.settle_private_io(time.monotonic() + 2.0):
             os._exit(75)
 
 
 def _locked_observation(root, path, identity_ok, identity_fault):
-    from shlex import quote
     from relay_engine import api_writer, errors, store_backup, store_layout
 
     try:
@@ -559,7 +580,7 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         return _unavailable(path=path, why='identity_unavailable', restore=clear,
                             line=_identity_line(root, identity_fault) if identity_fault is not None else None)
     try:
-        rows = _read_stops(root)
+        rows, routes = _read_offline_status(root)
     except (api_writer.WriterUnavailable, api_writer.UndeclaredFile, store_layout.LayoutFault,
             sqlite3.DatabaseError, errors.EngineError, OSError) as error:
         return _unavailable(path=path, why='identity_unavailable', restore=clear,
@@ -571,8 +592,8 @@ def _locked_observation(root, path, identity_ok, identity_fault):
             since = since[:-6] + 'Z'
         return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: adt engine start',
                          path=path, since=since, by=row.stopped_by, restore=clear)
-    return _ordinary('down', 'The engine is not running. Start it with: adt engine start',
-                     path=path, why='ordinary', restore=clear)
+    observation = _ordinary('down', 'The engine is not running.', path=path, why='ordinary', restore=clear)
+    return replace(observation, lines=observation.lines + cold_start_lines(root, routes))
 
 
 def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> EngineObservation:

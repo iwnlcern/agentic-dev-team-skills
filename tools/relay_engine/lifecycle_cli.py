@@ -156,7 +156,7 @@ def _guard_lines(root):
 
 def _project_snapshot(db, argument):
     if argument is None:
-        return None, ()
+        return None, tuple(store_layout.project_routes(db))
     try:
         by_id = str(UUID(argument)) == argument
     except ValueError:
@@ -343,6 +343,13 @@ def _catalogue_unavailable(act):
     return 1
 
 
+@dataclass(frozen=True)
+class _ColdStart:
+    manager_store_id: str | None
+    project_id: str | None
+    routes: tuple[store_layout.ProjectRoute, ...]
+
+
 def _offline_act(act, root, argument, prove, mark_write_possible):
     try:
         refused = _guard_lines(root)
@@ -374,9 +381,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     if act == 'stop' and row is not None:
         return _outcome(act, name, 'already_stopped', row), None
     if act == 'start' and row is None:
-        if route is None:
-            return 0, store_id
-        return _outcome(act, name, 'not_stopped'), None
+        return 0, _ColdStart(store_id if route is None else None, project_id, routes)
     scope, purpose = ('store', f'engine_{act}') if route is None else ('project', f'project_{act}')
     args = {} if route is None else {'project_id': project_id}
     try:
@@ -397,8 +402,9 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     except (OSError, sqlite3.Error, api_writer.WriterUnavailable, store_layout.LayoutFault):
         return _catalogue_unavailable(act), None
     code = _outcome(act, name, answer, row)
-    if act == 'start' and route is None and answer in ('started', 'not_stopped', 'not_known'):
-        return code, store_id
+    if act == 'start' and (answer in ('started', 'not_stopped')
+                           or (route is None and answer == 'not_known')):
+        return code, _ColdStart(store_id if route is None else None, project_id, routes)
     return code, None
 
 
@@ -558,7 +564,7 @@ def _run_act(act, store_root, project, io, mark_write_possible):
                 _act_lines(state._identity_line(root, error))
                 return 1
             else:
-                code, manager = _offline_act(act, root, project, io.prove, mark_write_possible)
+                code, cold_start = _offline_act(act, root, project, io.prove, mark_write_possible)
                 break
         if first:
             initial = last
@@ -588,12 +594,12 @@ def _run_act(act, store_root, project, io, mark_write_possible):
         if live is not None:
             return live
         time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
-    if manager is not None:
-        if io.manager_start is not None:
+    if cold_start is not None:
+        if cold_start.manager_store_id is not None and io.manager_start is not None:
             mark_write_possible()
-            if io.manager_start(manager):
+            if io.manager_start(cold_start.manager_store_id):
                 return code
-        _act_lines('The engine could not be started by its service manager. Run this command again.',
-                   f'To run it in this terminal: adt engine serve --store-root {quote(root)}')
+        _act_lines('The engine is not running.',
+                   *state.cold_start_lines(root, cold_start.routes, cold_start.project_id))
         return code or 1
     return code

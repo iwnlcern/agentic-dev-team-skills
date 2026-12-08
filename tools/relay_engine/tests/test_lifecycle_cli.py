@@ -129,7 +129,7 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
                   patch.object(state, 'probe_ready_status') as probe,
                   patch.object(store_cli, 'held_store', side_effect=lambda *_: nullcontext()) as lock,
                   patch.object(store_backup, 'unfinished_restore', return_value=None) as restore,
-                  patch.object(state, '_read_stops', return_value=()) as stops):
+                  patch.object(state, '_read_offline_status', return_value=((), ())) as offline):
                 if name in ('answered', 'malformed'):
                     probe.return_value = state.ProbeResult('answered', status if name == 'answered' else {}, BUILD)
                 elif name in ('refused', 'timeout'):
@@ -137,7 +137,8 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
                 else:
                     ready_reader.side_effect = api_client.LocalRefusal('ready_file_invalid')
                 if name == 'stopped':
-                    stops.return_value = (SimpleNamespace(scope='store', stopped_at=STAMP, stopped_by='operator'),)
+                    offline.return_value = ((SimpleNamespace(scope='store', stopped_at=STAMP,
+                                                             stopped_by='operator'),), ())
                 elif name == 'identity_missing':
                     identity.side_effect = store_layout.LayoutFault('missing')
                 elif name == 'ready_path_error':
@@ -366,7 +367,7 @@ class LifecycleStatusSocketTests(_StatusCLI, unittest.TestCase):
         ))
 
 
-class LifecycleActTests(unittest.TestCase):
+class LifecycleActTests(_StatusCLI, unittest.TestCase):
     setUp = page.LifecyclePageTests.setUp
 
     def run_act(self, act, project=None, *, manager_start=None):
@@ -388,6 +389,66 @@ class LifecycleActTests(unittest.TestCase):
             return [(row.scope, row.project_id, row.stopped_by)
                     for row in store_layout.open_stops(db)]
 
+    def cold_start_output(self, project_id):
+        return ('The engine is not running.\n'
+                f'To start it in this terminal: adt engine run --store-root '
+                f'{quote(os.path.realpath(self.root))} --project-id {quote(project_id)}\n')
+
+    def test_cold_status_production_single_active_project(self):
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.reserve_project(db, page.Q, 'pending', 2)
+        with patch.object(store_layout, 'production_root', return_value=self.root):
+            self.assertEqual(self.run_status(), (75, self.cold_start_output(page.P)))
+
+    def test_cold_status_production_multiple_active_projects(self):
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.reserve_project(db, page.Q, 'beta', 2)
+            store_layout.activate_project(db, page.Q)
+        with patch.object(store_layout, 'production_root', return_value=self.root):
+            self.assertEqual(self.run_status(), (
+                75, self.cold_start_output('PROJECT_ID')
+                + f'Projects in this store: alpha ({page.P}), beta ({page.Q})\n'))
+
+    def test_cold_status_isolated_store(self):
+        self.assertEqual(self.run_status(), (
+            75, 'The engine is not running.\n'
+            "This alpha has no command that starts an engine for a store outside your home's .adt folder.\n"))
+
+    def test_cold_start_production_uses_store_or_named_project(self):
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            db.execute("UPDATE catalogue_identity SET kind='production' WHERE id=1").close()
+            store_layout.reserve_project(db, page.Q, 'beta', 2)
+            store_layout.activate_project(db, page.Q)
+        with patch.object(store_layout, 'production_root', return_value=self.root):
+            for project, project_id, listing in (
+                    (None, 'PROJECT_ID', f'Projects in this store: alpha ({page.P}), beta ({page.Q})\n'),
+                    ('beta', page.Q, '')):
+                with self.subTest(project=project, stopped=False):
+                    self.assertEqual(self.run_act('start', project),
+                                     (1, self.cold_start_output(project_id) + listing, ''))
+                with self.subTest(project=project, stopped=True), self.confirm():
+                    self.assertEqual(self.run_act('stop', project)[0], 0)
+                    prefix = 'The engine is started.' if project is None else 'Project beta is started.'
+                    self.assertEqual(self.run_act('start', project),
+                                     (1, prefix + '\n' + self.cold_start_output(project_id) + listing, ''))
+                    self.assertEqual(self.stops(), [])
+
+    def test_cold_start_isolated_store_and_project(self):
+        remedy = ('The engine is not running.\n'
+                  "This alpha has no command that starts an engine for a store outside your home's .adt folder.\n")
+        for project, prefix in ((None, 'The engine is started.'), ('alpha', 'Project alpha is started.')):
+            with self.subTest(project=project, stopped=False):
+                self.assertEqual(self.run_act('start', project), (1, remedy, ''))
+            with self.subTest(project=project, stopped=True), self.confirm():
+                self.assertEqual(self.run_act('stop', project)[0], 0)
+                self.assertEqual(self.run_act('start', project), (1, prefix + '\n' + remedy, ''))
+                self.assertEqual(self.stops(), [])
+
+    def test_lifecycle_source_never_names_serve_as_start_remedy(self):
+        for module in (lifecycle_cli, state):
+            with self.subTest(module=module.__name__):
+                self.assertNotIn('adt engine serve', Path(module.__file__).read_text(encoding='utf-8'))
+
     def test_project_argument_by_name(self):
         with self.confirm() as confirm:
             code, out, err = self.run_act('stop', 'alpha')
@@ -396,7 +457,7 @@ class LifecycleActTests(unittest.TestCase):
             self.assertEqual(confirm.call_args.args[:2], ('project_stop', {'project_id': page.P}))
             self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
             code, out, err = self.run_act('start', page.P)
-            self.assertEqual((code, out, err), (0, 'Project alpha is started.\n', ''))
+            self.assertEqual((code, out.splitlines()[0], err), (1, 'Project alpha is started.', ''))
             self.assertEqual(confirm.call_args.args[:2], ('project_start', {'project_id': page.P}))
             self.assertEqual(self.stops(), [])
 
@@ -725,7 +786,8 @@ class LifecycleActTests(unittest.TestCase):
                 with (self.confirm(), patch.object(api_writer, 'record_lifecycle_act', side_effect=record),
                       patch.object(lifecycle_cli, 'store_layout', layout)):
                     self.assertEqual(self.run_act('stop', project)[0], 0)
-                    self.assertEqual(self.run_act('start', project, manager_start=lambda _: True)[0], 0)
+                    self.assertEqual(self.run_act('start', project, manager_start=lambda _: True)[0],
+                                     int(project is not None))
                 project_id = None if project is None else page.P
                 prefix = 'engine' if project is None else 'project'
                 self.assertEqual(calls, [
@@ -857,7 +919,7 @@ raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '-
         self.assertEqual(result.stderr, '')
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
 
-    def test_start_manager_failure_names_the_foreground_command(self):
+    def test_start_manager_failure_reports_cold_isolated_store(self):
         with self.confirm():
             self.assertEqual(self.run_act('stop')[0], 0)
             start = Mock(return_value=False)
@@ -865,8 +927,8 @@ raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '-
         self.assertEqual((code, err), (1, ''))
         self.assertEqual(out.splitlines(), [
             'The engine is started.',
-            'The engine could not be started by its service manager. Run this command again.',
-            f'To run it in this terminal: adt engine serve --store-root {os.path.realpath(self.root)}',
+            'The engine is not running.',
+            "This alpha has no command that starts an engine for a store outside your home's .adt folder.",
         ])
         self.assertEqual(self.stops(), [])
         start.assert_called_once_with(store_layout.read_store_id(self.root))
