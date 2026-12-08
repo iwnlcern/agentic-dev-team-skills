@@ -214,6 +214,14 @@ class StoreUnreadable(Exception):
         self.line = line
 
 
+class DamagedStoreIdentity(StoreUnreadable):
+    """The catalogue identity cannot identify a store."""
+
+
+class UnsupportedLifecyclePlatform(ValueError):
+    line = 'adt engine start and adt engine stop run only on macOS and Linux.'
+
+
 class RuntimeFolderUnavailable(ValueError):
     """The ready path cannot use this runtime folder."""
 
@@ -273,6 +281,13 @@ def store_target(store_root, *, read_store_id=None) -> StoreTarget:
         ) from error
     except ValueError as error:
         cause = str(error) if type(error) is ValueError and str(error) else type(error).__name__
+        if cause == 'invalid_store_id':
+            raise DamagedStoreIdentity(
+                f'The engine store at {quote(root)} has an identity record that is not a store id, '
+                'so the store is damaged.',
+            ) from error
+        if cause == 'unsupported_platform':
+            raise UnsupportedLifecyclePlatform(cause) from error
         raise RuntimeFolderUnavailable(
             f'The runtime folder for this store cannot be used ({cause}). Run this command again.',
         ) from error

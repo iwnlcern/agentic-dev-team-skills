@@ -32,6 +32,17 @@ RESTART = (' Run adt engine stop, then adt engine start; if this line repeats, '
            'the store needs the operator.')
 
 
+def _non_folder_ready_fault(reason, root):
+    if reason == 'invalid_store_id':
+        return (patch.object(store_layout, 'read_store_id', return_value='damaged-store-id'),
+                f'The engine store at {quote(os.path.realpath(root))} has an identity record '
+                'that is not a store id, so the store is damaged.\n')
+    if reason == 'unsupported_platform':
+        return (patch.object(lifecycle_paths, 'sys', SimpleNamespace(platform='win32')),
+                'adt engine start and adt engine stop run only on macOS and Linux.\n')
+    raise AssertionError(reason)
+
+
 class _StatusCLI:
     def run_status(self, *opts, root=None):
         out, err = io.StringIO(), io.StringIO()
@@ -415,8 +426,14 @@ class LifecycleActTests(unittest.TestCase):
                 self.assertEqual(self.stops(), [])
 
     def test_ctrl_c_during_offline_record_reports_possible_send(self):
+        lock = self.root / store_layout._INCUMBENT_LOCK
+
+        def interrupt_record(*args, **kwargs):
+            self.assertIsNotNone(lifecycle_lock.read_record(lock))
+            raise KeyboardInterrupt
+
         with (self.confirm(), patch.object(api_writer, 'record_lifecycle_act',
-                                           side_effect=KeyboardInterrupt) as record):
+                                           side_effect=interrupt_record) as record):
             try:
                 result = self.run_act('stop', 'alpha')
             except KeyboardInterrupt:
@@ -425,7 +442,7 @@ class LifecycleActTests(unittest.TestCase):
                 130, "Cancelled, but the request may already have been sent.\n"
                      "adt engine status shows the project's state.\n", ''))
         record.assert_called_once()
-        self.assertIsNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
+        self.assertIsNone(lifecycle_lock.read_record(lock))
         self.assertEqual(self.stops(), [])
 
     def test_ctrl_c_during_manager_launch_reports_possible_send(self):
@@ -488,6 +505,40 @@ class LifecycleActTests(unittest.TestCase):
         with (patch.object(lifecycle_paths, 'store_target', mislabel),
               self.assertRaisesRegex(AssertionError, 'not private.*found')):
             self._check_other_ready_path_fault()
+
+    def _check_non_folder_ready_fault(self, reason):
+        fault, expected = _non_folder_ready_fault(reason, self.root)
+        with fault, self.confirm() as confirm:
+            for act in ('stop', 'start'):
+                result = self.run_act(act)
+                self.assertNotIn('runtime folder', result[1])
+                self.assertEqual(result, (1, expected, ''))
+        confirm.assert_not_called()
+        self.assertEqual(self.stops(), [])
+
+    def test_offline_invalid_store_id_reports_damaged_identity(self):
+        self.root = self.root.rename(self.root.with_name("other store's name"))
+        self._check_non_folder_ready_fault('invalid_store_id')
+
+    def test_offline_unsupported_platform_reports_supported_systems(self):
+        self._check_non_folder_ready_fault('unsupported_platform')
+
+    def test_non_folder_ready_fault_rejects_runtime_folder_control(self):
+        store_target = lifecycle_paths.store_target
+
+        def mislabel(*args, **kwargs):
+            try:
+                return store_target(*args, **kwargs)
+            except (lifecycle_paths.StoreUnreadable, ValueError) as error:
+                raise lifecycle_paths.RuntimeFolderUnavailable(
+                    'The runtime folder for this store cannot be used. Run this command again.',
+                ) from error
+
+        with patch.object(lifecycle_paths, 'store_target', mislabel):
+            for reason in ('invalid_store_id', 'unsupported_platform'):
+                with (self.subTest(reason=reason),
+                      self.assertRaisesRegex(AssertionError, 'runtime folder.*found')):
+                    self._check_non_folder_ready_fault(reason)
 
     def test_offline_confirmation_shows_one_act_line(self):
         prove = Mock(return_value=b'synthetic-signature')
@@ -870,6 +921,20 @@ class LifecycleLiveActTests(unittest.TestCase):
                     clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 61]), sleep=Mock())
                     with patch.object(lifecycle_cli, 'time', clock):
                         self.assertEqual(self.run_live_act(act, confirm, None), (1, expected, ''))
+        confirm.assert_not_called()
+        self.assertEqual(self.stops(), [])
+
+    def test_live_non_folder_ready_faults_have_defined_refusals(self):
+        self.start()
+        confirm = Mock(side_effect=AssertionError('asked for proof'))
+        for reason in ('invalid_store_id', 'unsupported_platform'):
+            fault, expected = _non_folder_ready_fault(reason, self.root)
+            with fault:
+                for act in ('stop', 'start'):
+                    with self.subTest(reason=reason, act=act):
+                        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 0, 61]), sleep=Mock())
+                        with patch.object(lifecycle_cli, 'time', clock):
+                            self.assertEqual(self.run_live_act(act, confirm, None), (1, expected, ''))
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [])
 

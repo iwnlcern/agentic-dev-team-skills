@@ -352,7 +352,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
         run_id = uuid4().hex
         store_id = lifecycle_paths.store_target(root).store_id
-    except lifecycle_paths.StoreUnreadable as error:
+    except (lifecycle_paths.StoreUnreadable, lifecycle_paths.UnsupportedLifecyclePlatform) as error:
         _act_lines(error.line)
         return 1, None
     except lifecycle_paths.RuntimeFolderUnavailable as error:
@@ -410,6 +410,9 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
         if ready.store_id != store_id:
             return None
         client = api_client.ApiClient.open(ready, deadline=deadline)
+    except (lifecycle_paths.DamagedStoreIdentity, lifecycle_paths.UnsupportedLifecyclePlatform) as error:
+        _act_lines(error.line)
+        return 1
     except lifecycle_paths.RuntimeFolderUnavailable as error:
         _act_lines(*error.lines)
         return 1

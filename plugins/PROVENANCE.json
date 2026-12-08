@@ -11240,7 +11240,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/lifecycle_cli.py",
-    "sha256": "544e8af7e88dbeb412a3dd9621561197f887c77c9d881c7229fa890878ce2c6d",
+    "sha256": "5877e9809d27e50f6503576a02b2376e792dd5ff1bcd129afd4f2fa876daf4a8",
     "source": "tools/relay_engine/lifecycle_cli.py"
   },
   {
@@ -11258,7 +11258,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "9f3871278e41df5d83b31ef29a6bf86b223cefb05f8fc09bd32ffabc489bf82e",
+    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
@@ -22736,7 +22736,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/lifecycle_cli.py",
-    "sha256": "544e8af7e88dbeb412a3dd9621561197f887c77c9d881c7229fa890878ce2c6d",
+    "sha256": "5877e9809d27e50f6503576a02b2376e792dd5ff1bcd129afd4f2fa876daf4a8",
     "source": "tools/relay_engine/lifecycle_cli.py"
   },
   {
@@ -22754,7 +22754,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "9f3871278e41df5d83b31ef29a6bf86b223cefb05f8fc09bd32ffabc489bf82e",
+    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
@@ -34136,7 +34136,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/lifecycle_cli.py",
-    "sha256": "544e8af7e88dbeb412a3dd9621561197f887c77c9d881c7229fa890878ce2c6d",
+    "sha256": "5877e9809d27e50f6503576a02b2376e792dd5ff1bcd129afd4f2fa876daf4a8",
     "source": "tools/relay_engine/lifecycle_cli.py"
   },
   {
@@ -34154,7 +34154,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "9f3871278e41df5d83b31ef29a6bf86b223cefb05f8fc09bd32ffabc489bf82e",
+    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
