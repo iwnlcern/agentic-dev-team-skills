@@ -93,6 +93,8 @@ A batch report is ordinary integration evidence, not a release verdict.
 
 Use the native stages for a batch note that names `debianhome` and `mac-witness`.
 Use a clean Git checkout of the exact tip and set umask 022 before making the checkout.
+Do not mark files assume-unchanged or skip-worktree.
+Use a checkout with no untracked or ignored modules under `tools/`.
 The manifest uses this shape:
 
 ```json
@@ -121,7 +123,9 @@ Copy the complete sealed `LINUX_OUT/debianhome` directory to the Mac and use its
 The Mac stage checks the seal and manifest and reads the upstream stage status.
 It does not interpret another stage's step logs.
 Each step retains its command, output, exit code, and timed stderr lines.
-The Mac stage also retains the power log and flags any sleep or wake during the run.
+The Mac stage records sleep and wake in the power log.
+If a step raised a stop, a later power fault does not change the stop.
+The power receipt records the separate fault.
 Inspect `stage.json` for the final result and stop kind.
 Send a verified red to the existing batch classification process.
 
@@ -134,10 +138,27 @@ An interrupt during that wait does not acquire a claim.
 Do not remove the lock file.
 
 The host writes `claims.jsonl` under `~/remote-work/host-claims/` on debianHome or `~/.adt-evidence/v3/host-claims/` on macOS.
-Each claim has one row with its ID, seat, tip, stage, start, end, and exit.
-If the driver dies, the operating system releases the lock when the last worker that holds it exits.
-The next holder records the prior claim with null end and exit, and adds its ID to `previous_missing_end` in the new row.
-Compare the row's tip, stage, seat, and exit with the sealed stage receipt.
+Each claim has one row with its ID, seat, tip, stage, plan hash, output path, start, end, and exit.
+The driver appends the complete row with a newline and syncs it to disk.
+Steps do not inherit the lock.
+The driver stops each step group and checks that no live member remains before it continues.
+Compare the row's tip, stage, and plan hash with the sealed `stage.json` under the recorded output path.
+The stage receipt has its own start and end, plus its status and any stop.
+The claim row separately records the seat and the process exit.
+
+If the driver dies, the operating system releases its lock.
+Check that the prior workload stopped before using the host again.
+Leave a valid `active.json` for the next driver to reconcile under the lock.
+If it lacks an end, the driver records the prior row with null end and exit.
+The driver adds the prior ID to the new row's `previous_missing_end` field.
+If the log already contains the active row at its tail, the driver does not append it again.
+
+If the last log row is damaged, stop new claims on the host.
+Acquire the existing lock before repairing the ledger.
+Save copies of `claims.jsonl` and `active.json` before changing either file.
+Remove only the damaged last row if a valid `active.json` can supply it.
+Leave `active.json` for the driver to recover the row on its next claim.
+If there is no valid recovery record, report the missing evidence before resuming claims.
 
 Keep WIDE START and WIDE END until the harness lands and a real batch uses it successfully on both hosts.
 After that, the claim log replaces WIDE START and WIDE END for native harness runs only.

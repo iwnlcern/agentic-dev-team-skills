@@ -217,12 +217,12 @@ class HostClaimTests(unittest.TestCase):
     def child(self, folder, seat):
         source = (
             "import sys; from pathlib import Path; from release_check_batch import host_claim\n"
-            "with host_claim(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'debianhome') as claim:\n"
+            "with host_claim(Path(sys.argv[1]), sys.argv[2], sys.argv[3], 'debianhome', plan=sys.argv[4], out=Path(sys.argv[1])) as claim:\n"
             "    print('entered', flush=True)\n"
             "    claim.exit = int(sys.stdin.readline())\n"
         )
         tools = str(Path(batch.__file__).resolve().parent)
-        with subprocess.Popen([sys.executable, "-B", "-c", source, str(folder), seat, TIP],
+        with subprocess.Popen([sys.executable, "-B", "-c", source, str(folder), seat, TIP, PLAN],
                               env=dict(os.environ, PYTHONPATH=tools), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
             try:
@@ -285,3 +285,283 @@ class HostClaimTests(unittest.TestCase):
             self.assertEqual(rows[1]["previous_missing_end"], rows[0]["id"])
             self.assertEqual(rows[1]["exit"], 0)
             self.assertFalse((folder / "active.json").exists())
+
+
+class FoldContracts(unittest.TestCase):
+    """End-to-end controls for the six review items."""
+
+    setUp = OrdinaryBatchTests.setUp
+    git = OrdinaryBatchTests.git
+    make_checkout = OrdinaryBatchTests.make_checkout
+    assert_stop = OrdinaryBatchTests.assert_stop
+
+    def test_hidden_index_flags_refuse_tampered_tracked_files(self):
+        path, tip = self.make_checkout()
+        with mask(0o022):
+            for flag in ("assume-unchanged", "skip-worktree"):
+                with self.subTest(flag=flag):
+                    self.git("update-index", "--" + flag, path.name)
+                    try:
+                        path.write_text("tampered\n")
+                        stop = self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+                        self.assertIn(path.name, str(stop))
+                    finally:
+                        path.write_text("tracked\n")
+                        self.git("update-index", "--no-" + flag, path.name)
+
+    def test_checkout_refuses_importable_ignored_or_untracked_tools(self):
+        _, tip = self.make_checkout()
+        with mask(0o022):
+            (self.repo / "tools").mkdir()
+            (self.repo / ".git" / "info" / "exclude").write_text("tools/shadow.py\n")
+            for name in ("shadow.py", "other.py"):
+                with self.subTest(name=name):
+                    path = self.repo / "tools" / name
+                    path.write_text("pass\n")
+                    try:
+                        self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+                    finally:
+                        path.unlink()
+
+    def test_checkout_refuses_dirty_content_with_ordinary_git_flags(self):
+        path, tip = self.make_checkout()
+        path.write_text("changed content in place\n")
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_leftover_step_group_is_gone_before_guard(self):
+        out = self.root / "step"
+        seen = []
+        def guard():
+            group = int((out / "stdout").read_text().strip())
+            rows = subprocess.check_output(["ps", "-axo", "pgid=,stat="], text=True).splitlines()
+            live = [state for raw in rows if len(parts := raw.split()) == 2
+                    for pgid, state in [parts] if int(pgid) == group and not state.startswith("Z")]
+            self.assertEqual(live, [])
+            seen.append(group)
+        self.assertEqual(batch.run_ordinary_step(
+            ["/bin/bash", "-c", 'echo "$$"; sleep 4 & exit 0'],
+            self.repo, os.environ, out, guard), 0)
+        self.assertEqual(len(seen), 1)
+
+    def test_quiet_select_followed_by_child_exit_preserves_stderr(self):
+        real_selector, real_spawn = selectors.DefaultSelector, subprocess.Popen
+        children = []
+
+        def spawn(*args, **kwargs):
+            child = real_spawn(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def quiet_first():
+            selector = real_selector()
+            wait = selector.select
+            def select(timeout=None):
+                if not have_quiet:
+                    have_quiet.append(True)
+                    children[0].wait(timeout=5)
+                    return []
+                return wait(timeout)
+            have_quiet = []
+            selector.select = select
+            return selector
+        out = self.root / "step"
+        with patch.object(batch.subprocess, "Popen", side_effect=spawn), \
+             patch.object(batch.selectors, "DefaultSelector", side_effect=quiet_first):
+            self.assertEqual(batch.run_ordinary_step(
+                [sys.executable, "-B", "-c", 'import sys; print("last", file=sys.stderr)'],
+                self.repo, os.environ, out), 0)
+        self.assertEqual((out / "stderr").read_text(), "last\n")
+
+    def test_post_step_guard_can_stop_zero_exit(self):
+        def guard():
+            raise batch.OrdinaryStop("incomplete-run", "lost post-step guard")
+        out = self.root / "step"
+        self.assert_stop("incomplete-run", batch.run_ordinary_step,
+                         [sys.executable, "-B", "-c", "pass"], self.repo, os.environ, out, guard)
+        self.assertEqual((out / "exit").read_text().strip(), "0")
+
+    def test_power_fault_or_sleep_does_not_replace_test_failure(self):
+        for fault in (None, OSError("pmset failed")):
+            with self.subTest(history_fault=fault):
+                out = self.root / ("fault" if fault else "sleep")
+                out.mkdir()
+                child = SimpleNamespace(pid=123, poll=lambda: None)
+                @contextmanager
+                def spawn(*args, **kwargs):
+                    yield child
+                answer = "pid 123(caffeinate): PreventUserIdleSystemSleep"
+                raw = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z") + " Sleep example"
+                with patch.object(batch.subprocess, "Popen", side_effect=spawn), \
+                     patch.object(batch.subprocess, "check_output", side_effect=[answer, fault or raw]), \
+                     patch.object(batch, "terminate"):
+                    with self.assertRaises(batch.OrdinaryStop) as raised:
+                        with batch.ordinary_power(out):
+                            raise batch.OrdinaryStop("verified-red", "test red", failing_tests=["test.id"])
+                self.assertEqual(raised.exception.kind, "verified-red")
+                self.assertEqual(raised.exception.details["failing_tests"], ["test.id"])
+                power = batch.read_json(out / "power.json")
+                if fault:
+                    self.assertEqual(power["fault"]["kind"], "custody-fault")
+                else:
+                    self.assertEqual(power["events"], [raw])
+
+    def check_incomplete_test_receipt(self, **overrides):
+        receipt = dict(tests=1, skipped=0, expected_failures=0, failures=[], errors=[],
+                       unexpected_successes=[])
+        receipt.update(overrides)
+        self.assert_stop("incomplete-run", batch.classify_ordinary_step, "fixture", 0, receipt)
+
+    def test_classifier_rejects_skips(self):
+        self.check_incomplete_test_receipt(skipped=1)
+
+    def test_classifier_rejects_expected_failures(self):
+        self.check_incomplete_test_receipt(expected_failures=1)
+
+    def test_classifier_rejects_zero_tests(self):
+        self.check_incomplete_test_receipt(tests=0)
+
+    def test_empty_unittest_child_is_nonzero_and_keeps_receipt(self):
+        (self.repo / "test_empty.py").write_text("# nothing to run\n")
+        out = self.root / "step"
+        receipt = out / "unittest.json"
+        code = batch.run_ordinary_step(
+            [sys.executable, "-B", "-c", batch._ORDINARY_UNITTEST, str(receipt), "discover", ".", "test_empty.py"],
+            self.repo, os.environ, out)
+        self.assertEqual(code, 1)
+        self.assertEqual(batch.read_json(receipt)["tests"], 0)
+
+    def check_invalid_sealed_dependency(self, **overrides):
+        rec = dict(stage="debianhome", tip=TIP, plan=PLAN, status="pass")
+        rec.update(overrides)
+        batch.write_json(self.root / "stage.json", rec)
+        batch.seal(self.root)
+        self.assert_stop("custody-fault", batch.check_ordinary_dependency, self.root, TIP, PLAN)
+
+    def test_sealed_dependency_rejects_wrong_tip(self):
+        self.check_invalid_sealed_dependency(tip="c" * 40)
+
+    def test_sealed_dependency_rejects_pass_with_stop(self):
+        self.check_invalid_sealed_dependency(stop={"kind": "custody-fault"})
+
+    def run_fixture_stage(self, tip, source, stage, output, *, claimed=False):
+        plan = {"tip": tip, "linux": ["fixture"], "mac": ["fixture"]}
+        release = SimpleNamespace(stopped=lambda: False)
+        scratch = batch.ordinary_scratch
+        argv = [sys.executable, "-B", "-c", source]
+        with mask(0o022), patch.object(batch.sys, "platform", "darwin" if stage == "mac-witness" else "linux"), \
+             patch.object(batch.Path, "home", return_value=self.root), \
+             patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
+             patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"), \
+             patch.object(batch, "ordinary_power", side_effect=lambda _: batch._without_power()), \
+             patch.object(batch, "ordinary_roster", return_value=[("fixture", argv, None)]):
+            args = (release, self.repo, output, plan, stage, os.environ)
+            code = (batch.run_claimed_ordinary(*args, seat="test.fixture") if claimed
+                    else batch.run_ordinary(*args))
+        dst = output / stage
+        batch.verify_seal(dst)
+        return code, batch.read_json(dst / "stage.json")
+
+    def check_passed_fixture_stage(self, tip, stage, out):
+        code, record = self.run_fixture_stage(tip, 'print("own witness")', stage, out)
+        self.assertEqual((code, record["status"], record["steps"]), (0, "pass", ["001-fixture"]))
+        self.assertNotIn("stop", record)
+        self.assertEqual((out / stage / "001-fixture" / "stdout").read_text(), "own witness\n")
+
+    def test_fake_linux_stage_seals_pass(self):
+        _, tip = self.make_checkout()
+        self.check_passed_fixture_stage(tip, "debianhome", self.root / "out")
+
+    def test_fake_mac_stage_reads_passed_linux_stage_and_seals_pass(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        self.check_passed_fixture_stage(tip, "debianhome", out)
+        self.check_passed_fixture_stage(tip, "mac-witness", out)
+
+    def test_final_checkout_check_prevents_dirty_stage_pass(self):
+        _, tip = self.make_checkout()
+        code, record = self.run_fixture_stage(
+            tip, 'from pathlib import Path; Path("tracked").write_text("dirty\\n")',
+            "debianhome", self.root / "out")
+        self.assertEqual(code, 2)
+        self.assertEqual(record["stop"]["kind"], "custody-fault")
+        self.assertEqual(record["steps"], ["001-fixture"])
+
+    def test_driver_holds_lock_and_worker_does_not_inherit_it(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        log_path = self.root / "remote-work/host-claims"
+        lock = log_path / "host.lock"
+        source = f"""
+import os, fcntl
+path = {str(lock)!r}
+target = os.stat(path)
+for name in os.listdir("/dev/fd"):
+    try:
+        fd = os.fstat(int(name))
+    except OSError:
+        continue
+    assert (fd.st_dev, fd.st_ino) != (target.st_dev, target.st_ino), "step inherited the host lock"
+with open(path, "rb") as contender:
+    try:
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("driver held no host lock")
+"""
+        code, _ = self.run_fixture_stage(tip, source, "debianhome", out, claimed=True)
+        self.assertEqual(code, 0, (out / "debianhome/001-fixture/stderr").read_text())
+
+    def test_closed_claim_names_canonical_plan_and_output(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        code, record = self.run_fixture_stage(tip, "pass", "debianhome", out, claimed=True)
+        self.assertEqual(code, 0)
+        data = (self.root / "remote-work/host-claims/claims.jsonl").read_bytes()
+        self.assertEqual(data.count(b"\n"), 1)
+        self.assertTrue(data.endswith(b"\n"))
+        row = json.loads(data)
+        self.assertEqual((row["plan"], row["out"], row["exit"]), (record["plan"], str(out.resolve()), 0))
+
+    def test_claim_recovery_never_appends_the_same_row_twice(self):
+        folder = self.root / "claims"
+        with batch.host_claim(folder, "first", TIP, "debianhome", plan=PLAN, out=folder) as claim:
+            claim.exit = 0
+        log = folder / "claims.jsonl"
+        seen = json.loads(log.read_text())
+        batch.write_json(folder / "active.json", seen)
+        with batch.host_claim(folder, "second", TIP, "debianhome", plan=PLAN, out=folder) as claim:
+            claim.exit = 0
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([row["seat"] for row in rows], ["first", "second"])
+        self.assertFalse((folder / "active.json").exists())
+
+    def test_damaged_last_claim_line_refuses_new_claim_without_modifying_ledger(self):
+        folder = self.root / "claims"
+        folder.mkdir()
+        log = folder / "claims.jsonl"
+        old = b'{"id":"lost-newline"}'
+        log.write_bytes(old)
+        with self.assertRaisesRegex(batch.Refusal, "claims.jsonl"):
+            with batch.host_claim(folder, "test.fixture", TIP, "debianhome", plan=PLAN, out=folder):
+                self.fail("damaged claim log admitted a new claim")
+        self.assertEqual(log.read_bytes(), old)
+        self.assertFalse((folder / "active.json").exists())
+
+    def test_claim_append_writes_one_line_then_fsyncs_before_return(self):
+        log = self.root / "claims.jsonl"
+        events = []
+        write, fsync = os.write, os.fsync
+        def capture_write(fd, data):
+            events.append(("write", data))
+            return write(fd, data)
+        def capture_sync(fd):
+            events.append(("fsync", fd))
+            return fsync(fd)
+        with patch.object(batch.os, "write", side_effect=capture_write), \
+             patch.object(batch.os, "fsync", side_effect=capture_sync):
+            batch._append_claim(log, {"id": "first"})
+        self.assertEqual([kind for kind, _ in events], ["write", "fsync"])
+        self.assertEqual(events[0][1], b'{"id":"first"}\n')
+        self.assertEqual(log.read_bytes(), events[0][1])

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from importlib.machinery import all_suffixes
 import json
 import os
 from pathlib import Path
@@ -1283,6 +1284,15 @@ def check_checkout(repo, tip):
                 expected = {b"100644": 0o644, b"100755": 0o755}.get(mode)
                 matches = stat.S_ISREG(actual) and stat.S_IMODE(actual) == expected
             check(matches, f"tracked file mode differs from Git: {os.fsdecode(name)}")
+        for entry in git("ls-files", "-v", "-z").split(b"\0"):
+            tag, _, name = entry.partition(b" ")
+            check(tag != b"S" and not tag.islower(),
+                  f"tracked file has an assume-unchanged or skip-worktree flag: {os.fsdecode(name)}")
+        # Do not use --exclude-standard. An ignored module can shadow a tracked import.
+        suffixes = (*all_suffixes(), ".zip")
+        for name in git("ls-files", "--others", "-z", "--", "tools/").split(b"\0"):
+            path = os.fsdecode(name)
+            check(not path.endswith(suffixes), f"untracked importable file under tools: {path}")
         check(not git("--no-optional-locks", "-c", "core.filemode=true",
                       "status", "--porcelain", "--untracked-files=no"),
               "tracked checkout contents differ from the pinned tip")
@@ -1409,7 +1419,45 @@ def classify_ordinary_step(name, code, evidence=_NO_TEST_RECEIPT):
         raise OrdinaryStop("incomplete-run", f"{name} did not complete a clean unittest run", step=name, exit=code)
 
 
-def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim_fd=None):
+def _ordinary_group_live(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Darwin can report EPERM while init has an orphan zombie to reap.
+        pass
+    listing = subprocess.check_output(["ps", "-axo", "pgid=,stat="], timeout=2)
+    group = str(pgid).encode()
+    return any(fields[0] == group and not fields[1].startswith(b"Z")
+               for line in listing.splitlines() if len(fields := line.split()) == 2)
+
+
+def _stop_ordinary_group(child):
+    # The child starts a new session and owns this process group. Reap that
+    # child while checking the group so an exited leader cannot look live.
+    for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 3)):
+        child.poll()
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # Check whether the group has live members before escalating.
+            pass
+        deadline = time.monotonic() + grace
+        while True:
+            child.poll()
+            if not _ordinary_group_live(child.pid):
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.025)
+    raise OrdinaryStop("incomplete-run", "step process group did not become empty",
+                       process_group=child.pid, exit=child.returncode)
+
+
+def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
     out.mkdir(exist_ok=True)
     write_json(out / "argv.json", {"argv": list(map(os.fspath, argv)), "cwd": str(repo)})
     write_json(out / "start.json", now())
@@ -1421,42 +1469,56 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim_fd=None
                 timeline.write(json.dumps({"at": now(), "text": line.decode(errors="replace")}) + "\n")
 
             with subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
-                                  stderr=subprocess.PIPE, start_new_session=True,
-                                  pass_fds=() if claim_fd is None else (claim_fd,)) as child, \
+                                  stderr=subprocess.PIPE, start_new_session=True) as child, \
                  selectors.DefaultSelector() as selector:
                 assert child.stderr is not None
+                fd = child.stderr.fileno()
+                os.set_blocking(fd, False)
                 selector.register(child.stderr, selectors.EVENT_READ)
                 remaining, eof = b"", False
                 last_guard = time.monotonic()
+
+                def drain():
+                    nonlocal remaining, eof
+                    try:
+                        data = os.read(fd, 65_536)
+                    except BlockingIOError:
+                        return False
+                    if data:
+                        stderr.write(data)
+                        lines = (remaining + data).split(b"\n")
+                        remaining = lines.pop()
+                        for line in lines:
+                            record(line + b"\n")
+                    else:
+                        eof = True
+                    return True
+
                 try:
-                    while not eof or child.poll() is None:
-                        if eof:
-                            try:
-                                child.wait(timeout=0.5)
-                            except subprocess.TimeoutExpired:
-                                pass
-                        elif selector.select(timeout=0.5):
-                            data = os.read(child.stderr.fileno(), 65_536)
-                            if data:
-                                stderr.write(data)
-                                lines = (remaining + data).split(b"\n")
-                                remaining = lines.pop()
-                                for line in lines:
-                                    record(line + b"\n")
-                            else:
-                                eof = True
-                        elif child.poll() is not None:
-                            raise OrdinaryStop("incomplete-run", "child exited with stderr still open",
-                                               exit=child.returncode)
-                        if time.monotonic() - last_guard >= 2:
-                            guard()
-                            last_guard = time.monotonic()
-                    code = child.wait()
+                    try:
+                        while child.poll() is None:
+                            if eof:
+                                try:
+                                    child.wait(timeout=0.5)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                            elif selector.select(timeout=0.5):
+                                drain()
+                            if time.monotonic() - last_guard >= 2:
+                                guard()
+                                last_guard = time.monotonic()
+                    finally:
+                        try:
+                            _stop_ordinary_group(child)
+                        finally:
+                            code = child.poll()
+                    # A quiet select does not establish open stderr. After the
+                    # group is gone, read its final buffered bytes and EOF.
+                    while not eof:
+                        if not drain():
+                            raise OrdinaryStop("incomplete-run", "stderr remained open outside the step group",
+                                               exit=code)
                     guard()
-                except BaseException:
-                    terminate(child)
-                    code = child.returncode
-                    raise
                 finally:
                     if remaining:
                         record(remaining)
@@ -1490,6 +1552,7 @@ def ordinary_power(out):
     with (out / "caffeinate.stderr").open("wb") as err, subprocess.Popen(
             ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=err, start_new_session=True) as child:
+        primary_stop = False
         try:
             for _ in range(10):
                 if assertion(child):
@@ -1500,21 +1563,29 @@ def ordinary_power(out):
             yield child
             if not assertion(child):
                 raise OrdinaryStop("incomplete-run", "owned caffeinate assertion was lost")
+        except BaseException:
+            primary_stop = True
+            raise
         finally:
             ended = datetime.now(timezone.utc)
             terminate(child)
+            report = {"start": started.isoformat(), "end": ended.isoformat(), "events": []}
+            fault = None
             try:
                 history = subprocess.check_output(["/usr/bin/pmset", "-g", "log"],
                                                   timeout=30, text=True)
-                events = ordinary_power_events(history, started, ended)
+                report["events"] = ordinary_power_events(history, started, ended)
                 (out / "pmset.log").write_text(history, encoding="utf-8")
-                write_json(out / "power.json", {"start": started.isoformat(), "end": ended.isoformat(),
-                                               "events": events})
-                if events:
-                    raise OrdinaryStop("incomplete-run", "suspend transition inside witness window",
-                                       transition_count=len(events))
-            except (OSError, subprocess.SubprocessError) as error:
-                raise OrdinaryStop("custody-fault", f"cannot read independent power history: {error}") from error
+                if report["events"]:
+                    fault = OrdinaryStop("incomplete-run", "suspend transition inside witness window",
+                                         transition_count=len(report["events"]))
+            except (OSError, subprocess.SubprocessError, ValueError) as error:
+                fault = OrdinaryStop("custody-fault", f"cannot read independent power history: {error}")
+            if fault is not None:
+                report["fault"] = fault.record()
+            write_json(out / "power.json", report)
+            if fault is not None and not primary_stop:
+                raise fault
 
 
 def parse_ordinary(config):
@@ -1612,14 +1683,18 @@ def _without_power():
     yield None
 
 
-def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None, claim_fd=None):
+def _ordinary_plan_hash(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None):
     config = parse_ordinary(config)
     require(stage in ORDINARY_STAGES, "unknown ordinary stage")
     repo, root = repo.resolve(), root.resolve()
     require(not root.is_relative_to(repo), "ordinary stage evidence must be outside the checkout")
     stage_dir = root / stage
     stage_dir.mkdir(parents=True)
-    stage_plan = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    stage_plan = _ordinary_plan_hash(config)
     record = {"stage": stage, "tip": config["tip"], "plan": stage_plan, "start": now(), "steps": []}
     stopped = release.stopped
     opening, running = ORDINARY_FLOORS[stage]
@@ -1663,7 +1738,7 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
                 if test:
                     argv = [*argv, str(out / "unittest.json"), *test]
                 try:
-                    code = run_ordinary_step(argv, repo, env, out, guard, claim_fd=claim_fd)
+                    code = run_ordinary_step(argv, repo, env, out, guard)
                 finally:
                     record["steps"].append(out.name)
                 evidence = _NO_TEST_RECEIPT
@@ -1692,8 +1767,7 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
 
 
 class HostClaim:
-    def __init__(self, fd):
-        self.fd = fd
+    def __init__(self):
         self.exit = 2
 
 
@@ -1720,12 +1794,32 @@ def _append_claim(path, row):
         os.close(fd)
 
 
+def _claim_last_id(log):
+    if not log.exists():
+        return None
+    tail = None
+    with log.open("rb") as stream:
+        for line in stream:
+            tail = line
+    if tail is None:
+        return None
+    try:
+        row = json.loads(tail)
+        require(tail.endswith(b"\n") and isinstance(row, dict) and isinstance(row.get("id"), str),
+                "incomplete claim row")
+    except (ValueError, TypeError) as error:
+        raise Refusal(f"damaged last row of {log}: {error}") from error
+    return row["id"]
+
+
 @contextmanager
-def host_claim(folder, seat, tip, stage, *, stopped=lambda: False):
+def host_claim(folder, seat, tip, stage, *, plan, out, stopped=lambda: False):
     require(isinstance(seat, str) and re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", seat),
             "native cadence requires a valid --seat")
     require(isinstance(tip, str) and OID.fullmatch(tip) and stage in ORDINARY_STAGES,
             "invalid host claim tip or stage")
+    require(isinstance(plan, str) and HASH.fullmatch(plan), "invalid host claim plan hash")
+    require(Path(out).is_absolute(), "host claim output must be absolute")
     folder.mkdir(mode=0o700, exist_ok=True, parents=True)
     active, log = folder / "active.json", folder / "claims.jsonl"
     fd = os.open(folder / "host.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -1742,25 +1836,21 @@ def host_claim(folder, seat, tip, stage, *, stopped=lambda: False):
                     print(f"release-check batch: waiting for {folder / 'host.lock'}", file=sys.stderr)
                     warned = True
                 time.sleep(0.2)
-        row = dict(id=uuid.uuid4().hex, seat=seat, tip=tip, stage=stage, start=now(), end=None, exit=None)
+        last_id = _claim_last_id(log)
+        row = dict(id=uuid.uuid4().hex, seat=seat, tip=tip, stage=stage, plan=plan, out=os.fspath(out),
+                   start=now(), end=None, exit=None)
         if active.exists():
             old = read_json(active)
             require(isinstance(old, dict) and isinstance(old.get("id"), str) and
                     all(key in old for key in ("seat", "tip", "stage", "start", "end", "exit")),
                     f"invalid active claim: {active}")
-            last = None
-            if log.exists():
-                with log.open(encoding="utf-8") as stream:
-                    for line in stream:
-                        last = line
-            last_id = json.loads(last)["id"] if last else None
             if old["end"] is None:
                 row["previous_missing_end"] = old["id"]
                 old["missing_end"] = True
             if last_id != old["id"]:
                 _append_claim(log, old)
         _claim_snapshot(active, row)
-        claim = HostClaim(fd)
+        claim = HostClaim()
         try:
             yield claim
         finally:
@@ -1769,8 +1859,6 @@ def host_claim(folder, seat, tip, stage, *, stopped=lambda: False):
             _append_claim(log, row)
             active.unlink()
     finally:
-        # Workers inherit the locked descriptor. If this driver dies, the OS
-        # releases the lock as soon as the last still-running worker exits.
         os.close(fd)
 
 
@@ -1784,7 +1872,8 @@ def run_claimed_ordinary(release, repo, root, config, stage, environ, *, seat, l
         # Preserve the native stage's typed refusal without writing a claim
         # to the wrong host's ledger.
         return run_ordinary(release, repo, root, config, stage, environ, linux_evidence=linux_evidence)
-    with host_claim(folder, seat, config["tip"], stage, stopped=release.stopped) as claim:
+    with host_claim(folder, seat, config["tip"], stage, plan=_ordinary_plan_hash(config),
+                    out=root.resolve(), stopped=release.stopped) as claim:
         claim.exit = run_ordinary(release, repo, root, config, stage, environ,
-                                  linux_evidence=linux_evidence, claim_fd=claim.fd)
+                                  linux_evidence=linux_evidence)
         return claim.exit
