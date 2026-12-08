@@ -404,7 +404,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "2fb2fa826e816a1b0c7f2c08bed3d570128584750fc8d62aa022d5b7a1945eda",
+    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -604,6 +604,12 @@
     "path": "adt-master/tools/adapters/tests/scope_proof.sh",
     "sha256": "db467d28d264efe795d243eb6096b316e779562f344ac0dad7a0304f702d92d8",
     "source": "tools/adapters/tests/scope_proof.sh"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-master/tools/adapters/tests/test_act_contract.py",
+    "sha256": "08606d63dd83551fb1423e5790d1ba69168ca2b113de524be73535fb0b62d0b7",
+    "source": "tools/adapters/tests/test_act_contract.py"
   },
   {
     "kit_version": "3.0.0-alpha.1",
@@ -11942,7 +11948,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "2fb2fa826e816a1b0c7f2c08bed3d570128584750fc8d62aa022d5b7a1945eda",
+    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -12142,6 +12148,12 @@
     "path": "adt-orchestrator/tools/adapters/tests/scope_proof.sh",
     "sha256": "db467d28d264efe795d243eb6096b316e779562f344ac0dad7a0304f702d92d8",
     "source": "tools/adapters/tests/scope_proof.sh"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-orchestrator/tools/adapters/tests/test_act_contract.py",
+    "sha256": "08606d63dd83551fb1423e5790d1ba69168ca2b113de524be73535fb0b62d0b7",
+    "source": "tools/adapters/tests/test_act_contract.py"
   },
   {
     "kit_version": "3.0.0-alpha.1",
@@ -23384,7 +23396,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "2fb2fa826e816a1b0c7f2c08bed3d570128584750fc8d62aa022d5b7a1945eda",
+    "sha256": "f15240fd8fe5c7ba34cdaa3d6aa9ae20e9bafccb1ef83e87813309adb85b1f92",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -23584,6 +23596,12 @@
     "path": "adt-pair/tools/adapters/tests/scope_proof.sh",
     "sha256": "db467d28d264efe795d243eb6096b316e779562f344ac0dad7a0304f702d92d8",
     "source": "tools/adapters/tests/scope_proof.sh"
+  },
+  {
+    "kit_version": "3.0.0-alpha.1",
+    "path": "adt-pair/tools/adapters/tests/test_act_contract.py",
+    "sha256": "08606d63dd83551fb1423e5790d1ba69168ca2b113de524be73535fb0b62d0b7",
+    "source": "tools/adapters/tests/test_act_contract.py"
   },
   {
     "kit_version": "3.0.0-alpha.1",
