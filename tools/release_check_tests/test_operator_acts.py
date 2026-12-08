@@ -101,6 +101,29 @@ class OperatorActsTests(TestCase):
         operator.assert_not_called()
         session.assert_not_called()
 
+    def test_timeout_reaps_child_if_group_kill_is_denied(self):
+        from release_stage_r import operator_acts
+        child = mock.Mock(pid=2001)
+        child.wait.side_effect = [subprocess.TimeoutExpired(('stub',), 1), -signal.SIGTERM]
+        original_open = os.open
+
+        def fake_terminal(path, flags, *args, **kwargs):
+            return original_open(os.devnull if path == '/dev/tty' else path, flags, *args, **kwargs)
+
+        with mock.patch.object(operator_acts.os, 'open', side_effect=fake_terminal), \
+             mock.patch.object(operator_acts.os, 'tcgetpgrp', return_value=os.getpgrp()), \
+             mock.patch.object(operator_acts, '_foreground') as foreground, \
+             mock.patch.object(operator_acts.subprocess, 'Popen', return_value=child), \
+             mock.patch.object(operator_acts.os, 'killpg', side_effect=[None, PermissionError()]) as kill:
+            step = operator_acts.Session(self.home, terminal=lambda: True).act(
+                'store', 'migrate', 'continue', 'fixture')
+        self.assertEqual(step.exit, 124)
+        self.assertIn('timed out', step.observed)
+        self.assertEqual(kill.call_args_list, [mock.call(child.pid, signal.SIGTERM),
+                                              mock.call(child.pid, signal.SIGKILL)])
+        self.assertEqual(child.wait.call_count, 2)
+        self.assertEqual(foreground.call_args.args[-1], os.getpgrp())
+
     def test_timeout_reaps_the_foreground_act_and_its_grandchild(self):
         from release_stage_r import operator_acts
         tools = self.home / 'tools'
@@ -132,7 +155,9 @@ class OperatorActsTests(TestCase):
                 with mock.patch.object(operator_acts, 'ACT_TIMEOUT', 1):
                     step = operator_acts.Session(self.home).act('store', 'migrate', 'continue', 'fixture')
                 restored = os.tcgetpgrp(0) == os.getpgrp()
-                result.write_text(f'{step.exit} {int(restored)}')
+                pending = result.with_suffix('.pending')
+                pending.write_text(f'{step.exit} {int(restored)}')
+                pending.replace(result)
                 while not checked.exists():
                     time.sleep(0.02)
             finally:

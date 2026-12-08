@@ -54,18 +54,22 @@ def _foreground(tty, group):
 def _signal_group(group, sig):
     try:
         os.killpg(group, sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # A privileged descendant can remain after our direct child exits.
+        # A denied signal must not replace the act's timeout result.
         return False
     return True
 
 
 def _stop_group(proc):
-    if _signal_group(proc.pid, signal.SIGTERM):
-        # Give the CLI and sudo monitor a short chance to close their own
-        # children. Escalate even if the CLI already exited.
-        time.sleep(0.2)
-        _signal_group(proc.pid, signal.SIGKILL)
-    proc.wait()
+    try:
+        if _signal_group(proc.pid, signal.SIGTERM):
+            # Give the CLI and sudo monitor a short chance to close their own
+            # children. Escalate even if the CLI already exited.
+            time.sleep(0.2)
+            _signal_group(proc.pid, signal.SIGKILL)
+    finally:
+        proc.wait()
 
 
 def _run_foreground(command, *, cwd, timeout):
