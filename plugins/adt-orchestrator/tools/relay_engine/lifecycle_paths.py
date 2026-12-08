@@ -10,7 +10,6 @@ from pathlib import Path
 import re
 from shlex import quote
 import socket
-import sqlite3
 import stat
 import struct
 import sys
@@ -249,6 +248,7 @@ def identity_line(root, fault):
 def store_target(store_root, *, read_store_id=None) -> StoreTarget:
     """Resolve an ordinary Store identity through Store's reader."""
     from relay_engine import errors, store_layout
+    import sqlite3
 
     selected = str(store_layout.production_root()) if store_root is None else store_root
     try:

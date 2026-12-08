@@ -11264,7 +11264,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
+    "sha256": "a2cc5594126ac423f7a55bd4fe903049ee30affae4b4324fed514e4540db6225",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
@@ -22766,7 +22766,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
+    "sha256": "a2cc5594126ac423f7a55bd4fe903049ee30affae4b4324fed514e4540db6225",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
@@ -34172,7 +34172,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/lifecycle_paths.py",
-    "sha256": "513ccbcccf06ae6e38942e2af521f6b029fd083a541c8d01e6f152c53b1c7e9b",
+    "sha256": "a2cc5594126ac423f7a55bd4fe903049ee30affae4b4324fed514e4540db6225",
     "source": "tools/relay_engine/lifecycle_paths.py"
   },
   {
