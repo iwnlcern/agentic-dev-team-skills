@@ -1,5 +1,6 @@
 """Witnesses for the operator queue's recorded Authority apply turn."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import inspect
@@ -56,73 +57,23 @@ class TestMergeApply(ApplyCases, merge_cases.TestMergeClaims):
         self.assert_operator_pending(self.request_merge(claim))
         return claim
 
-    def test_apply_repeat_returns_first_outcome(self):
-        claim = self.requested()
-        args = dict(by_principal='operator', surface='page')
-        for key, stale in (('stale', 'head_moved'), ('applied', None)):
-            with self.subTest(key=key):
-                if stale:
-                    outcome = self.queued(claim, apply_key=key, head='b' * 40)
-                    self.assertEqual(outcome.stale_pin, stale)
-                else:
-                    outcome = self.queued(claim, apply_key=key)
-                    self.assertEqual(outcome.status, 'applied')
-                before = self.conn.total_changes
-                row, = [r for r in self.outcomes() if r[0] == key]
-                with mock.patch.object(approvals, 'record', side_effect=AssertionError('record')):
-                    self.assertEqual(approvals._apply(
-                        self.conn, 'operator_go_ahead', self.project, key,
-                        dict(claim_id=claim, repository_id=self.repository, pr=self.pr,
-                             head='b' * 40 if stale else self.head, target_branch='main', apply_key=key),
-                        refuse=mock.Mock(side_effect=AssertionError('refuse')),
-                        pins=mock.Mock(side_effect=AssertionError('pins')),
-                        effect=mock.Mock(side_effect=AssertionError('effect')), **args), outcome)
-                self.assertEqual(self.conn.total_changes, before)
-                self.assertEqual(row[2], outcome.receipt_id)
-
     def test_shared_authority_result_types(self):
         self.assertIs(approvals.ApplyOutcome, xproject.ApplyOutcome)
         self.assertIs(approvals.ApplyRefused, xproject.ApplyRefused)
 
-    def test_apply_key_other_arguments_raise(self):
-        claim = self.requested()
-        self.queued(claim)
-        before = self.outcomes()
-        with self.assertRaises(ValueError):
-            self.queued(claim, surface='terminal')
-        self.assertEqual(self.outcomes(), before)
-
-    def test_apply_refuses_open_transaction(self):
-        claim = self.requested()
-        self.conn.execute('BEGIN').close()
-        try:
-            with self.assertRaises(ValueError):
-                self.queued(claim)
-            self.assertTrue(self.conn.in_transaction)
-        finally:
-            self.conn.rollback()
-        self.assertEqual(self.outcomes(), [])
-
-    def test_apply_key_shape(self):
-        claim = self.requested()
-        for key in ('', 'bad\x00key', 'é' * 129):
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                self.queued(claim, apply_key=key)
-        self.assertEqual(self.outcomes(), [])
-        self.assertEqual(self.queued(claim, apply_key='é' * 128).status, 'applied')
-
-    def test_refusals_write_nothing(self):
-        claim = self.merge_claim(target='main')
-        call = lambda **kwargs: self.queued(claim, **kwargs)
-        self.assert_refusal('not-operator', call, by_principal=merge_cases.ORCH.seat_id)
-        self.assert_refusal('surface-not-allowed', call, surface='frank_panel')
-        self.assert_refusal('subject-unknown', call)
-        self.assertEqual(self.outcomes(), [])
-        self.assert_operator_pending(self.request_merge(claim))
-        self.assertEqual(call().status, 'applied')
-
     def test_go_ahead_stale_pins(self):
         claim = self.requested()
+        effects = ('merge_intents', 'slips', 'waivers')
+        def snapshot():
+            return tuple(self.conn.execute(f'SELECT * FROM {table}').fetchall() for table in effects)
+
+        def assert_stale(claim, key, pin, before, **changes):
+            result = self.queued(claim, apply_key=key, **changes)
+            self.assertEqual((result.status, result.stale_pin), ('stale', pin))
+            self.assertEqual(self.assert_receipt(result, 'apply-stale').payload['stale_pin'], pin)
+            self.assertEqual(snapshot(), before)
+
+        before = snapshot()
         for key, changes, pin in (
             ('repository', {'repository_id': 'moved'}, 'claim_closed'),
             ('pr', {'pr': self.pr + 1}, 'claim_closed'),
@@ -130,27 +81,17 @@ class TestMergeApply(ApplyCases, merge_cases.TestMergeClaims):
             ('target', {'target_branch': 'other'}, 'target_changed'),
         ):
             with self.subTest(key=key):
-                outcome = self.queued(claim, apply_key=key, **changes)
-                self.assertEqual((outcome.status, outcome.stale_pin), ('stale', pin))
-                self.assertEqual(self.assert_receipt(outcome, 'apply-stale').payload['stale_pin'], pin)
+                assert_stale(claim, key, pin, before, **changes)
         self.assertEqual(self.queued(claim).status, 'applied')
-        self.assertEqual(self.queued(claim, apply_key='new').stale_pin, 'already_given')
+        assert_stale(claim, 'already', 'already_given', snapshot())
 
-    def test_stale_stored_and_replayed(self):
-        claim = self.requested()
-        first = self.queued(claim, head='b' * 40)
-        self.assertEqual(self.queued(claim, apply_key='real').status, 'applied')
-        self.assertEqual(self.queued(claim, head='b' * 40, now_ms=self.clock + 1), first)
-        self.assertEqual(first.stale_pin, 'head_moved')
-
-    def test_receipt_names_event(self):
-        claim = self.requested()
-        result = self.queued(claim)
-        event = self.assert_receipt(result, 'merge-go-ahead')
-        args = dict(claim_id=claim, repository_id=self.repository, pr=self.pr, head=self.head,
-                    target_branch='main', by_principal='operator', surface='page', apply_key='apply-1')
-        self.assertEqual(event.payload['apply_key'], 'apply-1')
-        self.assertEqual(event.payload['arguments_sha256'], sha256(jcs_encode(args)).hexdigest())
+        pr = self.pr + 1
+        closed = self.merge_claim(target='main', pr=pr)
+        self.assert_operator_pending(self.request_merge(closed))
+        merges.pr_closed(self.conn, merge_cases.ORCH.seat_id, closed, self.clock)
+        self.assertEqual(self.conn.execute('SELECT state,close_reason FROM merge_claims WHERE id=?',
+                                          (closed,)).fetchone(), ('closed', 'pr-closed'))
+        assert_stale(closed, 'closed', 'claim_closed', snapshot(), pr=pr)
 
     def test_operator_events_carry_surface(self):
         claim = self.requested()
@@ -167,34 +108,76 @@ class TestMergeApply(ApplyCases, merge_cases.TestMergeClaims):
         self.assertEqual(self.queued(claim, without=True, shown_state='objected',
                                      apply_key='moved').status, 'applied')
 
+        # There is no same-claim reset: the latest verdict persists across requests.
+        # Use the pending-claim input control from Authority ruling
+        # v3-authority-gau-t9-item4-ruling-2-20261207-1.
+        pr = self.pr + 1
+        pending = self.merge_claim(pr=pr, target='main')
+        self.assert_operator_pending(self.request_merge(pending))
+        self.assertEqual(claims.verification_state(self.conn, pending), 'pending')
+        tables = ('merge_intents', 'slips', 'waivers')
+        before = [self.conn.execute(f'SELECT * FROM {table}').fetchall() for table in tables]
+        result = self.queued(pending, pr=pr, without=True, shown_state='objected',
+                             apply_key='objected-input-on-pending-claim')
+        self.assertEqual((result.status, result.stale_pin), ('stale', 'verification_changed'))
+        self.assertEqual(self.assert_receipt(result, 'apply-stale').payload['stale_pin'],
+                         'verification_changed')
+        self.assertEqual([self.conn.execute(f'SELECT * FROM {table}').fetchall() for table in tables],
+                         before)
+
     def test_without_review_approved_claim_unverified_report(self):
         self.assign_merge_reviewer()
-        claim = self.requested()
-        self.verify_merge_claim(claim)
-        self.assertEqual(self.queued(claim, without=True, shown_state='approved').status, 'applied')
-        self.assertEqual(self.merge_effect_answer(target='main').outcome, 'allow')
+        for offset, state in enumerate(('absent', 'pending', 'refused', 'approved')):
+            with self.subTest(report=state):
+                pr = self.pr + offset
+                self.clock += 1
+                if state != 'absent':
+                    report = self.merge_report()
+                    if state == 'refused':
+                        self.verify_merge_claim(report, verdict='must-revise')
+                    elif state == 'approved':
+                        self.verify_merge_claim(report)
+                    with submit.read_guard(self.conn):
+                        self.assertEqual(claims.verification_state(self.conn, report),
+                                         'objected' if state == 'refused' else state)
+                claim = self.merge_claim(pr=pr, target='main')
+                self.assert_operator_pending(self.request_merge(claim))
+                self.verify_merge_claim(claim)
+                result = self.queued(claim, pr=pr, without=True, shown_state='approved',
+                                     apply_key=f'report-{state}')
+                if state == 'approved':
+                    self.assertEqual((result.status, result.stale_pin), ('stale', 'verification_changed'))
+                    result = self.queued(claim, pr=pr, apply_key='approved-plain')
+                self.assertEqual(result.status, 'applied')
+                effect = merge_cases.slips.Effect('pr-merge', self.repository, pr=pr,
+                                                 head=self.head, target='main')
+                self.assertEqual(merge_cases.slips.act(self.conn, merge_cases.ORCH.seat_id, effect,
+                                                     self.clock, digest=None).outcome, 'allow')
 
     def test_without_review_longer_list_is_stale(self):
         self.assign_merge_reviewer()
         claim = self.requested()
-        self.verify_merge_claim(claim, 'must-revise', refs=('file:' + str(self.plan),),
-                                findings=('blocking 1 not shown before waiver',))
-        finding, = merge_cases.queries.blocking_findings(self.conn, self.bundle_id)
-        answer = self.queued(claim, without=True, shown_state='objected')
-        self.assertEqual(answer.stale_pin, 'findings_changed')
-        self.assertEqual(self.queued(claim, without=True, shown_state='objected',
-                                     shown_findings=(finding.id,), apply_key='shown').status, 'applied')
-
-    def test_folder_fault_is_transient(self):
-        from relay_engine.seal_types import SealUnusable
-        claim = self.requested()
-        fault = SealUnusable('folder_unwritable', approval_seal.current_chain(self.project))
-        with mock.patch.object(approval_seal, 'reserve', side_effect=fault):
-            with self.assertRaises(SealUnusable):
-                self.queued(claim)
-        self.assertEqual(self.outcomes(), [])
-        self.assertFalse(self.conn.in_transaction)
-        self.assertEqual(self.queued(claim).status, 'applied')
+        review = self.verify_merge_claim(claim, 'must-revise', refs=('file:' + str(self.plan),),
+                                         findings=('blocking 1 not shown before waiver', 'blocking 1 still visible on the item'))
+        found = merge_cases.queries.blocking_findings(self.conn, self.bundle_id)
+        shown = tuple(sorted(f.id for f in found))
+        self.assertEqual(len(shown), 2)
+        result = self.queued(claim, without=True, shown_state='objected', shown_findings=shown[:1])
+        self.assertEqual(result.stale_pin, 'findings_changed')
+        withdrawn = next(f for f in found if f.id == shown[-1])
+        self.submit(draft(parent=review.relay_id, to=PLANNER.address,
+                          resolves=(f'F{withdrawn.handle} withdrawn no longer blocking',)), SECOND)
+        current = [f.id for f in merge_cases.queries.blocking_findings(self.conn, self.bundle_id)]
+        self.assertEqual(current, list(shown[:1]))
+        result = self.queued(claim, without=True, shown_state='objected',
+                             shown_findings=shown, apply_key='shown-before-withdrawal')
+        self.assertEqual(result.status, 'applied')
+        payload = self.assert_receipt(result, 'merge-go-ahead').payload
+        self.assertEqual((payload['shown_findings'], payload['unresolved_findings']),
+                         (list(shown), current))
+        self.assertEqual(set(self.conn.execute(
+            'SELECT finding_set,finding_id FROM waiver_findings WHERE claim_relay_id=?', (claim,))),
+            {('shown', shown[0]), ('shown', shown[1]), ('unresolved-at-apply', shown[0])})
 
     def test_surface_table(self):
         for offset, surface in enumerate(('page', 'frank_panel', 'terminal')):
@@ -259,51 +242,6 @@ class TestMergeApply(ApplyCases, merge_cases.TestMergeClaims):
         applied = self.queued(claim)
         self.assertEqual(applied.status, 'applied')
         self.assertEqual(self.merge_effect_answer(target='main').code, 'authority.verification-pending')
-
-    def test_one_transaction_per_call(self):
-        claim = self.requested()
-        traces = []
-        execute = approvals._execute
-
-        def traced(conn, sql, arguments=()):
-            traces.append(sql)
-            return execute(conn, sql, arguments)
-
-        with mock.patch.object(approvals, '_execute', side_effect=traced):
-            self.queued(claim)
-        self.assertEqual([sql for sql in traces if sql in ('BEGIN IMMEDIATE', 'COMMIT')],
-                         ['BEGIN IMMEDIATE', 'COMMIT'])
-
-    def test_raised_commit_both_branches(self):
-        path = Path(self.conn.execute('PRAGMA database_list').fetchone()[2])
-        merge_cases.attach_renderer(self, self.project, path)
-        for pr, committed in ((self.pr, False), (self.pr + 1, True)):
-            with self.subTest(committed=committed):
-                claim = self.merge_claim(pr=pr, target='main')
-                self.assert_operator_pending(self.request_merge(claim))
-                real = approvals._execute
-                injected = False
-
-                def commit_fault(conn, sql, arguments=()):
-                    nonlocal injected
-                    if sql == 'COMMIT' and not injected:
-                        injected = True
-                        if committed:
-                            real(conn, sql, arguments)
-                        raise sqlite3.OperationalError('apply COMMIT acknowledgement missing')
-                    return real(conn, sql, arguments)
-
-                key = f'commit-fault-{pr}'
-                with mock.patch.object(approvals, '_execute', side_effect=commit_fault):
-                    with self.assertRaises((approvals.OutcomeUnknown, sqlite3.OperationalError)) as raised:
-                        self.queued(claim, pr=pr, apply_key=key)
-                self.assertEqual(isinstance(raised.exception, approvals.OutcomeUnknown), committed,
-                                 repr(raised.exception.__cause__))
-                self.assertEqual(any(row[0] == key for row in self.outcomes()), committed)
-                self.assertFalse(self.conn.in_transaction)
-                answer = self.queued(claim, pr=pr, apply_key=key)
-                self.assertEqual(answer.status, 'applied')
-                self.assert_receipt(answer, 'merge-go-ahead')
 
 
 class TestWaiverApply(ApplyCases, ClaimStore):
@@ -397,6 +335,227 @@ class TestWaiverApply(ApplyCases, ClaimStore):
         self.assertEqual((stale.status, stale.stale_pin, self.state(changed)),
                          ('stale', 'request_changed', 'pending'))
         self.assertEqual(self.apply_waiver(changed, apply_key='shown-request').status, 'applied')
+
+
+class TestApplyContract(unittest.TestCase):
+    calls = ('operator_go_ahead', 'operator_go_ahead_without_review', 'apply_waiver')
+    tables = ('merge_intents', 'slips', 'waivers', 'waiver_findings', 'apply_outcomes')
+
+    @contextmanager
+    def setup_call(self, name, *, renderer=False):
+        fixture = TestWaiverApply() if name == 'apply_waiver' else TestMergeApply()
+        try:
+            fixture.setUp()
+            if renderer:
+                path = Path(fixture.conn.execute('PRAGMA database_list').fetchone()[2])
+                merge_cases.attach_renderer(fixture, fixture.project, path)
+            yield self.call_fixture(name, fixture)
+        finally:
+            fixture.doCleanups()
+
+    def call_fixture(self, name, fixture):
+        if name == 'apply_waiver':
+            _, claim = fixture.claim()
+            args = dict(claim_relay_id=claim.relay_id, kind='plan', words='Waive this one verification',
+                        expected_request_relay_id=fixture.request(claim)[0])
+            call = claims.apply_waiver
+            kind = 'waiver'
+            stale = {'expected_request_relay_id': None}, 'request_changed'
+            unknown = {'claim_relay_id': 'missing'}
+        else:
+            args = dict(claim_id=fixture.requested(), repository_id=fixture.repository, pr=fixture.pr,
+                        head=fixture.head, target_branch='main')
+            call = merges.operator_go_ahead
+            if name == 'operator_go_ahead_without_review':
+                call = merges.operator_go_ahead_without_review
+                args.update(shown_state='pending', shown_findings=[], words='Proceed before verification')
+            kind = 'merge-go-ahead'
+            stale = {'head': 'b' * 40}, 'head_moved'
+            unknown = {'claim_id': 'missing'}
+        args.update(by_principal='operator', surface='page', apply_key='apply-contract')
+
+        def invoke(**overrides):
+            values = dict(args, now_ms=fixture.clock)
+            values.update(overrides)
+            return call(fixture.conn, **values)
+
+        return fixture, invoke, args, kind, stale, unknown
+
+    def snapshot(self, fixture):
+        return tuple(fixture.conn.execute(f'SELECT * FROM {table}').fetchall()
+                     for table in self.tables)
+
+    def event_bytes(self, fixture):
+        return fixture.conn.execute(
+            "SELECT * FROM authority_events WHERE kind != 'void' ORDER BY chain_id, number"
+        ).fetchall()
+
+    def event_count(self, fixture, kind):
+        return fixture.conn.execute('SELECT count(*) FROM authority_events WHERE kind=?',
+                                    (kind,)).fetchone()[0]
+
+    def test_apply_repeat_returns_first_outcome(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, kind, _, _ = parts
+                result = invoke()
+                f.assert_receipt(result, kind)
+                before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
+                with mock.patch.object(approvals, 'record', side_effect=AssertionError('replayed effect')):
+                    self.assertEqual(invoke(now_ms=f.clock + 1), result)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes), before)
+
+    def test_apply_key_other_arguments_raise(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, _, _, _ = parts
+                first = invoke()
+                before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
+                with self.assertRaises(ValueError):
+                    invoke(surface='terminal')
+                self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes), before)
+                self.assertEqual(invoke(), first)
+
+    def test_apply_refuses_open_transaction(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, _, _, _ = parts
+                before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
+                f.conn.execute('BEGIN').close()
+                try:
+                    with self.assertRaises(ValueError):
+                        invoke()
+                    self.assertTrue(f.conn.in_transaction)
+                    self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes), before)
+                finally:
+                    f.conn.rollback()
+
+    def test_apply_key_shape(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, _, _, _ = parts
+                before = self.snapshot(f), self.event_bytes(f), f.conn.total_changes
+                for key in ('', 'bad\x00key', 'é' * 128 + 'a'):
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        invoke(apply_key=key)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f), f.conn.total_changes), before)
+                self.assertEqual(invoke(apply_key='é' * 128).status, 'applied')
+
+    def test_refusals_write_nothing(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, kind, _, unknown = parts
+                before = self.snapshot(f), self.event_bytes(f)
+                surface = 'unknown-surface' if name == 'apply_waiver' else 'frank_panel'
+                f.assert_refusal('not-operator', invoke, by_principal=merge_cases.ORCH.seat_id)
+                f.assert_refusal('surface-not-allowed', invoke, surface=surface)
+                f.assert_refusal('subject-unknown', invoke, **unknown)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
+                result = invoke()
+                f.assert_receipt(result, kind)
+                after = self.snapshot(f), self.event_bytes(f)
+                self.assertEqual(invoke(), result)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f)), after)
+
+    def test_folder_fault_is_transient(self):
+        from relay_engine.seal_types import SealUnusable
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, kind, _, _ = parts
+                before = self.snapshot(f), self.event_bytes(f)
+                fault = SealUnusable('folder_unwritable', approval_seal.current_chain(f.project))
+                with mock.patch.object(approval_seal, 'reserve', side_effect=fault):
+                    with self.assertRaises(SealUnusable):
+                        invoke()
+                self.assertFalse(f.conn.in_transaction)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
+                f.assert_receipt(invoke(), kind)
+
+    def test_stale_stored_and_replayed(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, _, kind, (changes, pin), _ = parts
+                before = self.snapshot(f)
+                first = invoke(**changes)
+                self.assertEqual((first.status, first.stale_pin), ('stale', pin))
+                self.assertEqual(self.snapshot(f)[:-1], before[:-1])
+                event = f.assert_receipt(first, 'apply-stale')
+                self.assertEqual(event.payload['stale_pin'], pin)
+                f.assert_receipt(invoke(apply_key='current-pin'), kind)
+                after = self.snapshot(f), self.event_bytes(f)
+                self.assertEqual(invoke(now_ms=f.clock + 1, **changes), first)
+                self.assertEqual((self.snapshot(f), self.event_bytes(f)), after)
+                self.assertEqual(self.event_count(f, 'apply-stale'), 1)
+
+    def test_one_transaction_per_call(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name, renderer=True) as parts:
+                f, invoke, _, kind, _, _ = parts
+                before = self.snapshot(f), self.event_bytes(f)
+                counts = []
+                def before_commit(conn):
+                    if not counts:
+                        counts.append((self.snapshot(f), self.event_bytes(f)))
+                        raise RuntimeError('stop before COMMIT')
+                    return commit(conn)
+                commit = approvals.commit
+                with mock.patch.object(approvals, 'commit', side_effect=before_commit):
+                    with self.assertRaisesRegex(RuntimeError, 'stop before COMMIT'):
+                        invoke()
+                self.assertEqual(len(counts), 1)
+                staged_effects, staged_events = counts[0]
+                self.assertNotEqual(staged_effects[:-1], before[0][:-1])
+                self.assertEqual(len(staged_effects[-1]), len(before[0][-1]) + 1)
+                self.assertEqual(len(staged_events), len(before[1]) + 1)
+                self.assertFalse(f.conn.in_transaction)
+                # Prompt cleanup may record a void, but cannot retain the rolled-back effect event.
+                self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
+                with mock.patch.object(approvals, '_execute', wraps=approvals._execute) as traced:
+                    f.assert_receipt(invoke(), kind)
+                self.assertEqual([call.args[1] for call in traced.call_args_list
+                                  if call.args[1] in ('BEGIN IMMEDIATE', 'COMMIT')],
+                                 ['BEGIN IMMEDIATE', 'COMMIT'])
+
+    def test_raised_commit_both_branches(self):
+        for name in self.calls:
+            for committed in (False, True):
+                with self.subTest(call=name, committed=committed), self.setup_call(name, renderer=True) as parts:
+                    f, invoke, _, kind, _, _ = parts
+                    before = self.snapshot(f), self.event_bytes(f)
+                    real = approvals._execute
+                    calls = []
+                    def commit_fault(conn, sql, arguments=()):
+                        if sql == 'COMMIT' and not calls:
+                            calls.append(sql)
+                            if committed:
+                                real(conn, sql, arguments)
+                            raise sqlite3.OperationalError('apply COMMIT acknowledgement missing')
+                        return real(conn, sql, arguments)
+                    with mock.patch.object(approvals, '_execute', side_effect=commit_fault):
+                        with self.assertRaises((approvals.OutcomeUnknown, sqlite3.OperationalError)) as raised:
+                            invoke()
+                    self.assertEqual(calls, ['COMMIT'])
+                    self.assertEqual(isinstance(raised.exception, approvals.OutcomeUnknown), committed)
+                    self.assertFalse(f.conn.in_transaction)
+                    self.assertEqual(bool(f.outcomes()), committed)
+                    if not committed:
+                        self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
+                    result = invoke()
+                    self.assertEqual(result.status, 'applied')
+                    f.assert_receipt(result, kind)
+                    self.assertEqual(self.event_count(f, kind), 1)
+                    after = self.snapshot(f), self.event_bytes(f)
+                    self.assertEqual(invoke(), result)
+                    self.assertEqual((self.snapshot(f), self.event_bytes(f)), after)
+
+    def test_receipt_names_event(self):
+        for name in self.calls:
+            with self.subTest(call=name), self.setup_call(name) as parts:
+                f, invoke, args, kind, _, _ = parts
+                result = invoke()
+                event = f.assert_receipt(result, kind)
+                self.assertEqual(event.payload['apply_key'], args['apply_key'])
+                self.assertEqual(event.payload['arguments_sha256'], sha256(jcs_encode(args)).hexdigest())
 
 
 class RaiserFixture:
@@ -604,7 +763,7 @@ def load_tests(loader, tests, pattern):
     from relay_engine.operator_queue.kinds import ENABLED_TAGS
     # Authority's apply tests run on Task 9. The raiser integration needs the
     # actual PR2 enablement, never an injected enablement set.
-    classes = [TestMergeApply, TestWaiverApply]
+    classes = [TestMergeApply, TestWaiverApply, TestApplyContract]
     if 'pr2' in ENABLED_TAGS:
         classes.extend((TestMergeRaisers, TestVerificationRaisers))
     return unittest.TestSuite(
