@@ -1,15 +1,18 @@
 """Durable operator answers before any owning-ledger apply."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
+from pathlib import Path
 import sqlite3
 import unittest
 from unittest import mock
 
-from relay_engine import header
+from relay_engine import approval_seal, approvals, claims, header, merges
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.operator_queue import ingest, kinds, operations, records, saga
-from relay_engine.tests.test_queue_ingest import QueueFixture, Port, P
+from relay_engine.seal_types import SealUnusable
+from relay_engine.tests import test_apply_calls as authority_cases
+from relay_engine.tests.test_queue_ingest import QueueFixture, Port, P, Q
 
 
 class TestQueueRecordAnswer(unittest.TestCase):
@@ -37,7 +40,8 @@ class TestQueueRecordAnswer(unittest.TestCase):
     def authority_item(self):
         result = records.raise_item(self.c, ServicePrincipal('authority_service'),
             records.RaiseRequest('merge_go_ahead', None, P, {'sentence': 'Allow merge'},
-                {'proposal_id': 'proposal'}, {'proposal_id': 'proposal'}, 'raise-merge'),
+                dict(claim_id='proposal', repository_id='repo', pr=1, head='head', target_branch='main'),
+                {'proposal_id': 'proposal'}, 'raise-merge'),
             self.f.clock, enabled=frozenset({'pr1', 'pr2'}))
         self.assertNotIsInstance(result, records.QueueRefusal)
         return self.view(result.item_id)
@@ -139,7 +143,11 @@ class TestQueueRecordAnswer(unittest.TestCase):
         self.refused(item, 'surface_not_allowed', principal=self.panel, value={'choice': 'go_ahead'})
         result = self.answer(item, value={'choice': 'go_ahead'})
         self.assertEqual(result['state'], 'applying')
-        self.assertEqual(records._one(self.c, 'SELECT draft,call_args,phase FROM queue_answers'), (None, None, 'recorded'))
+        job = saga.load_apply_job(self.c, item.item_id)
+        self.assertIsNone(job.draft)
+        self.assertEqual(job.call_args, dict(claim_id='proposal', repository_id='repo', pr=1, head='head',
+            target_branch='main', call='operator_go_ahead', by_principal='operator', surface='page',
+            apply_key=job.apply_key))
 
     def test_terminal_answers(self):
         item = self.question()
@@ -221,7 +229,36 @@ class TestQueueRecordAnswer(unittest.TestCase):
     def test_fixed_choices_only(self):
         item = self.authority_item()
         self.refused(item, 'choice_not_allowed', value={'choice': 'Allow merge'})
-        self.assertEqual(self.answer(item, value={'choice': 'go_ahead_without_review'})['state'], 'applying')
+        self.assertEqual(self.answer(item, value={'choice': 'go_ahead'})['state'], 'applying')
+
+    def test_without_review_not_offered(self):
+        item = self.authority_item()
+        self.refused(item, 'choice_not_allowed', value={'choice': 'go_ahead_without_review'})
+        self.assertEqual(self.c.execute('SELECT COUNT(*) FROM queue_answers').fetchone(), (0,))
+
+    def test_pr2_rows_enabled(self):
+        transfer = ServicePrincipal('xproject_transfer')
+        request = records.RaiseRequest('cross_project_permission', None, P, {'sentence': 'Transfer'},
+            {'relay_id': 'relay', 'expected_body_sha256': 'a' * 64, 'expected_allow_revision': 0},
+            {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': Q}, 'raise-transfer')
+        before = self.f.snapshot()
+        refusal = records.raise_item(self.c, transfer, request, 1, enabled=kinds.ENABLED_TAGS)
+        self.assertEqual(refusal.cause_kind, 'kind_not_raisable')
+        self.assertEqual(self.f.snapshot(), before)
+        authority = ServicePrincipal('authority_service')
+        for kind, pins in (
+            ('merge_go_ahead', dict(claim_id='claim', repository_id='repo', pr=2,
+                                   head='head', target_branch='main')),
+            ('verification_held', dict(claim_relay_id='claim', claim_kind='plan',
+                                       expected_request_relay_id='request')),
+        ):
+            with self.subTest(kind=kind):
+                raised = records.raise_item(self.c, authority, records.RaiseRequest(kind, None, P,
+                    {'sentence': 'Authority'}, pins, {'claim_id': 'claim'}, kind), 1,
+                    enabled=kinds.ENABLED_TAGS)
+                self.assertIsInstance(raised, records.RaiseResult)
+        self.assertIsInstance(records.raise_item(self.c, transfer, request, 1,
+            enabled=kinds.ENABLED_TAGS | {'pr2x'}), records.RaiseResult)
 
     def test_record_answer_unroutable(self):
         item = self.question(unroutable=True)
@@ -283,6 +320,388 @@ class ApplyPort:
             conn.close()
 
 
+
+class TestAuthoritySaga(unittest.TestCase):
+    def setUp(self):
+        TestQueueRecordAnswer.setUp(self)
+        self.port = ApplyPort(self)
+
+    def ledger(self, fixture):
+        engine = fixture()
+        self.addCleanup(engine.doCleanups)
+        engine.setUp()
+        self.port.callee_ledger = lambda project, fn: fn(engine.conn)
+        return engine
+
+    def record(self, kind, pins, **answer):
+        choice = 'go_ahead' if kind == 'merge_go_ahead' else 'waive'
+        authority = ServicePrincipal('authority_service')
+        raised = records.raise_item(self.c, authority, records.RaiseRequest(kind, None, P,
+            {'sentence': 'Operator action'}, pins, pins, f'raise-{kind}-{len(self.f.items())}'),
+            self.f.clock, enabled=kinds.ENABLED_TAGS)
+        self.assertIsInstance(raised, records.RaiseResult)
+        result = saga.record_answer(self.c, self.page, raised.item_id, raised.revision,
+            dict(choice=choice, **answer), f'answer-{raised.item_id}', self.f.clock,
+            frank_conformed=False, top_seat_address=None)
+        self.assertEqual(result['state'], 'applying')
+        self.c.commit()
+        return raised.item_id
+
+    def merge_item(self, engine):
+        claim = engine.requested()
+        return claim, self.record('merge_go_ahead', dict(claim_id=claim,
+            repository_id=engine.repository, pr=engine.pr, head=engine.head, target_branch='main'))
+
+    def waive_item(self, claim, kind, request, **answer):
+        return self.record('verification_held', dict(claim_relay_id=claim, claim_kind=kind,
+            expected_request_relay_id=request), **answer)
+
+    def reconcile(self):
+        return saga.reconcile_pass(self.port, saga.QueueRuntime(), lambda: self.f.clock)
+
+    def job(self, item):
+        return saga.load_apply_job(self.c, item)
+
+    def phase(self, item):
+        return self.c.execute(
+            'SELECT i.state,a.phase,a.last_reason FROM queue_items i JOIN queue_answers a USING(item_id)'
+            ' WHERE i.item_id=?', (item,)).fetchone()
+
+    def test_go_ahead_reconciles_through_store_callee(self):
+        from relay_engine import api_submit, api_writer, store_layout
+        from relay_engine.operator_queue.component import PlatformJobPort
+        from relay_engine.tests import records_seal
+        from relay_engine.tests.writer_support import serve_for_test
+
+        engine = authority_cases.TestMergeApply()
+        self.addCleanup(engine.doCleanups)
+        engine.setUp()
+        root = self.f.root / 'store'
+        with closing(store_layout.open_ledger(root, P, create=True)) as ledger:
+            engine.conn.backup(ledger)
+            # The Authority fixture has two projects. Store serves one per ledger.
+            with ledger:
+                # Remove Q's chain start from the fixture copy and restore the guard.
+                guard, = records._one(ledger,
+                    "SELECT sql FROM sqlite_master WHERE name='authority_events_kept'")
+                ledger.execute('DROP TRIGGER authority_events_kept').close()
+                ledger.execute('DELETE FROM authority_events WHERE project_id=?', (Q,)).close()
+                ledger.execute(guard).close()
+                for table in ('approval_chains', 'repositories'):
+                    ledger.execute(f'DELETE FROM {table} WHERE project_id=?', (Q,)).close()
+                seats = 'SELECT s.id FROM seats s JOIN team_instances t ON t.id=s.team_instance_id WHERE t.project_id=?'
+                ledger.execute(f'DELETE FROM seat_occupants WHERE seat_id IN ({seats})', (Q,)).close()
+                ledger.execute(f'DELETE FROM seats WHERE id IN ({seats})', (Q,)).close()
+                ledger.execute('DELETE FROM team_instances WHERE project_id=?', (Q,)).close()
+                ledger.execute('DELETE FROM projects WHERE id=?', (Q,)).close()
+            self.assertEqual(records._rows(ledger, 'PRAGMA foreign_key_check'), [])
+            engine.conn = records_seal.bind_existing_ledger(engine, ledger)
+            claim, item = self.merge_item(engine)
+
+        writer = api_writer.StoreWriter(root, runtime_instance_id='queue-authority-callee')
+        writer.start()
+        self.addCleanup(writer.close)
+        serve_for_test(writer, P)
+        now = lambda: self.f.clock
+        port = PlatformJobPort(api_submit.ServiceContext(writer, now, str(root)))
+        job = port.read_catalogue(lambda conn: saga.load_apply_job(conn, item))
+        report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual((report.visited, report.confirmed, report.transient), (1, 1, 0))
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+        outcome, = records._one(self.c, 'SELECT outcome FROM queue_answers WHERE item_id=?', (item,))
+        receipt = json.loads(outcome)['receipt']
+        stored = port.read_ledger(P, lambda conn: records._one(conn,
+            'SELECT status,receipt_id FROM apply_outcomes WHERE apply_key=?', (job.apply_key,)))
+        self.assertEqual(stored, ('applied', receipt))
+        chain = approval_seal.current_chain(P)
+        events = port.read_ledger(P, lambda conn: approvals.events_after(conn, P, chain, -1))
+        event, = (e for e in events if f'{chain}:{e.number}' == receipt)
+        self.assertEqual((event.kind, event.payload['claim_id'], event.payload['apply_key']),
+                         ('merge-go-ahead', claim, job.apply_key))
+
+    def test_stale_head_supersedes(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        claim, item = self.merge_item(engine)
+        with engine.conn:
+            engine.conn.execute('UPDATE merge_claims SET head=? WHERE id=?', ('b' * 40, claim)).close()
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item), ('superseded', 'confirmed', None))
+        events = self.c.execute("SELECT detail FROM queue_events WHERE item_id=? AND state='superseded' AND detail IS NOT NULL",
+                                (item,)).fetchall()
+        self.assertIn({'stale_pin': 'head_moved'}, [json.loads(row[0]) for row in events])
+        self.assertEqual(engine.conn.execute('SELECT count(*) FROM merge_intents WHERE claim_id=?',
+                                             (claim,)).fetchone(), (0,))
+        before = self.f.snapshot()
+        self.port.catalogue(lambda c: saga.confirm(c, item,
+            saga.ApplyResult('stale', None, 'head_moved', None, None), self.f.clock))
+        self.assertEqual(self.f.snapshot(), before)
+        with engine.conn:
+            engine.conn.execute('UPDATE merge_claims SET head=? WHERE id=?', (engine.head, claim)).close()
+        fresh = self.record('merge_go_ahead', dict(claim_id=claim,
+            repository_id=engine.repository, pr=engine.pr, head=engine.head, target_branch='main'))
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(fresh), ('resolved', 'confirmed', None))
+
+    def test_merge_pins_target_and_verification(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        claim, item = self.merge_item(engine)
+        with engine.conn:
+            engine.conn.execute('UPDATE merge_claims SET target_branch=? WHERE id=?',
+                                ('moved-target', claim)).close()
+        outcome = saga.apply_authority(engine.conn, self.job(item), self.f.clock)
+        self.assertEqual((outcome.status, outcome.stale_pin), ('stale', 'target_changed'))
+        self.port.catalogue(lambda c: saga.confirm(c, item, outcome, self.f.clock))
+        self.assertEqual(self.phase(item), ('superseded', 'confirmed', None))
+        fresh = self.record('merge_go_ahead', dict(claim_id=claim,
+            repository_id=engine.repository, pr=engine.pr, head=engine.head, target_branch='moved-target'))
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(fresh), ('resolved', 'confirmed', None))
+
+    def test_outcome_first_replay(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        claim, item = self.merge_item(engine)
+        job = self.job(item)
+        first = saga.apply_authority(engine.conn, job, self.f.clock)
+        self.assertEqual(first.status, 'applied')
+        self.assertEqual(saga.apply_authority(engine.conn, job, self.f.clock + 1), first)
+        with engine.conn:
+            engine.conn.execute('UPDATE merge_claims SET head=? WHERE id=?', ('b' * 40, claim)).close()
+        self.assertEqual(saga.apply_authority(engine.conn, job, self.f.clock + 2), first)
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+
+    def test_authority_call_owns_transaction(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        _, item = self.merge_item(engine)
+        before = engine.conn.total_changes
+        engine.conn.execute('BEGIN IMMEDIATE').close()
+        try:
+            self.assertEqual(self.reconcile().confirmed, 1)
+            self.assertTrue(engine.conn.in_transaction)
+            self.assertEqual(engine.conn.total_changes, before)
+        finally:
+            engine.conn.rollback()
+        self.assertEqual(self.phase(item), ('faulted', 'faulted', 'ValueError'))
+
+    def test_authority_records_unusable_then_retries(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        _, item = self.merge_item(engine)
+        job = self.job(item)
+        fault = SealUnusable('folder_unwritable', approval_seal.current_chain(engine.project))
+        with mock.patch.object(approval_seal, 'reserve', side_effect=fault):
+            self.assertEqual(self.reconcile().transient, 1)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'SealUnusable'))
+        self.assertEqual(engine.outcomes(), [])
+        self.assertFalse(engine.conn.in_transaction)
+        self.assertEqual(self.job(item), job)
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+
+    def test_without_review_not_offered(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        claim = engine.requested()
+        pins = dict(claim_id=claim, repository_id=engine.repository, pr=engine.pr,
+                    head=engine.head, target_branch='main')
+        raised = records.raise_item(self.c, ServicePrincipal('authority_service'),
+            records.RaiseRequest('merge_go_ahead', None, P, {'sentence': 'Go ahead'},
+                                 pins, pins, 'merge-pending'), self.f.clock,
+            enabled=kinds.ENABLED_TAGS)
+        before = self.f.snapshot()
+        with mock.patch.object(merges, 'operator_go_ahead', wraps=merges.operator_go_ahead) as plain, \
+                mock.patch.object(merges, 'operator_go_ahead_without_review') as without:
+            result = saga.record_answer(self.c, self.page, raised.item_id, raised.revision,
+                {'choice': 'go_ahead_without_review'}, 'without-review', self.f.clock,
+                frank_conformed=False, top_seat_address=None)
+            self.assertEqual(result.cause_kind, 'choice_not_allowed')
+            self.assertEqual(self.f.snapshot(), before)
+            with self.assertRaises(KeyError):
+                self.job(raised.item_id)
+            self.assertEqual(self.reconcile().visited, 0)
+            plain.assert_not_called()
+            without.assert_not_called()
+            result = saga.record_answer(self.c, self.page, raised.item_id, raised.revision,
+                {'choice': 'go_ahead'}, 'plain-review', self.f.clock,
+                frank_conformed=False, top_seat_address=None)
+            self.assertEqual(result['state'], 'applying')
+            self.c.commit()
+            self.assertEqual(self.reconcile().confirmed, 1)
+            plain.assert_called_once()
+            without.assert_not_called()
+        self.assertEqual(self.phase(raised.item_id), ('resolved', 'confirmed', None))
+
+    def test_authority_commit_unknown_then_replays(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        engine_path = engine.conn.execute('PRAGMA database_list').fetchone()[2]
+        authority_cases.merge_cases.attach_renderer(engine, engine.project, Path(engine_path))
+        _, item = self.merge_item(engine)
+        job = self.job(item)
+        execute = approvals._execute
+        calls = []
+
+        def commit_fault(conn, sql, args=()):
+            result = execute(conn, sql, args)
+            if sql == 'COMMIT':
+                calls.append(sql)
+                raise sqlite3.OperationalError('apply COMMIT acknowledgement missing')
+            return result
+
+        with mock.patch.object(approvals, '_execute', side_effect=commit_fault):
+            self.assertEqual(self.reconcile().transient, 1)
+        self.assertEqual(calls, ['COMMIT'])
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'OutcomeUnknown'))
+        self.assertEqual(self.job(item), job)
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+
+    def test_authority_stop_after_record(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        _, claim = engine.claim()
+        item = self.waive_item(claim.relay_id, 'plan', engine.request(claim)[0], text='retained')
+        job = self.job(item)
+        with self.c:
+            self.c.execute('UPDATE queue_items SET texts=? WHERE item_id=?',
+                           ('{"sentence":"changed"}', item)).close()
+            self.c.execute('UPDATE queue_answers SET answer=? WHERE item_id=?',
+                           ('{"choice":"waive","text":"different"}', item)).close()
+        with mock.patch.object(claims, 'apply_waiver', wraps=claims.apply_waiver) as apply:
+            self.assertEqual(self.reconcile().confirmed, 1)
+            apply.assert_called_once_with(engine.conn, now_ms=self.f.clock,
+                **{k: v for k, v in job.call_args.items() if k != 'call'})
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+        self.assertTrue(job.call_args['words'].endswith('\nretained'))
+
+    def test_authority_refusal_lost_before_confirm(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        for fix in (False, True):
+            _, claim = engine.claim(bundle='claim-fixed' if fix else 'claim-lost')
+            rows = engine.conn.execute(
+                'SELECT * FROM verification_requests WHERE claim_relay_id=?', (claim.relay_id,)).fetchall()
+            request, _ = engine.request(claim)
+            with engine.conn:
+                engine.conn.execute('DELETE FROM verification_requests WHERE claim_relay_id=?',
+                                    (claim.relay_id,)).close()
+            item = self.waive_item(claim.relay_id, 'plan', request)
+            job = self.job(item)
+            with mock.patch.object(saga, 'confirm', side_effect=InterruptedError) as confirm:
+                with self.assertRaises(InterruptedError):
+                    self.reconcile()
+                self.assertEqual(confirm.call_args.args[2].code, 'subject-unknown')
+            self.assertEqual(self.phase(item), ('applying', 'recorded', None))
+            if fix:
+                with engine.conn:
+                    engine.conn.executemany(
+                        'INSERT INTO verification_requests VALUES (?,?,?,?,?,?,?,?,?)', rows).close()
+            self.assertEqual(self.job(item), job)
+            self.assertEqual(self.reconcile().confirmed, 1)
+            self.assertEqual(self.phase(item)[0], 'resolved' if fix else 'refused')
+
+    def test_no_reviewer_sentence_and_waiver(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        reviewer = authority_cases.REVIEWER
+        for request_expected in (False, True):
+            state = 'occupied' if request_expected else 'stood-down'
+            with engine.conn:
+                engine.conn.execute('UPDATE seats SET state=? WHERE id=?',
+                                    (state, reviewer.seat_id)).close()
+            _, claim = engine.claim(bundle='with-reviewer' if request_expected else 'no-reviewer')
+            request, _ = engine.request(claim)
+            self.assertEqual(bool(request), request_expected)
+            item = self.waive_item(claim.relay_id, 'plan', request)
+            self.assertEqual(self.job(item).call_args['expected_request_relay_id'], request)
+            self.assertEqual(self.reconcile().confirmed, 1)
+            self.assertEqual((self.phase(item)[0], engine.state(claim)), ('resolved', 'waived'))
+
+    def test_waiver_claim_kind_maps_to_kind(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        for kind in ('plan', 'design'):
+            _, claim = engine.claim(kind, bundle=kind)
+            item = self.waive_item(claim.relay_id, kind, engine.request(claim)[0])
+            with mock.patch.object(claims, 'apply_waiver', wraps=claims.apply_waiver) as apply:
+                self.assertEqual(self.reconcile().confirmed, 1)
+                self.assertEqual(apply.call_args.kwargs['kind'], kind)
+                self.assertNotIn('claim_kind', apply.call_args.kwargs)
+            self.assertEqual(engine.state(claim), 'waived')
+
+    def test_principal_at_authority_calls(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        _, claim = engine.claim()
+        item = self.waive_item(claim.relay_id, 'plan', engine.request(claim)[0])
+        args = dict(self.job(item).call_args)
+        args.pop('call')
+        self.assertEqual((args['kind'], args['by_principal'], args['surface']), ('plan', 'operator', 'page'))
+        with self.assertRaises(approvals.ApplyRefused) as caught:
+            claims.apply_waiver(engine.conn, now_ms=self.f.clock, **dict(args, by_principal=self.page))
+        self.assertEqual(caught.exception.code, 'not-operator')
+        self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item)[0], 'resolved')
+
+    def test_waiver_words_are_the_label(self):
+        engine = self.ledger(authority_cases.TestWaiverApply)
+        for kind, text in (('plan', ''), ('design', 'typed by operator')):
+            _, claim = engine.claim(kind, bundle=kind)
+            with mock.patch.object(kinds, 'CONTROL_LABELS', {'waive': 'Waive this check'}):
+                item = self.waive_item(claim.relay_id, kind, engine.request(claim)[0], text=text)
+            expected = 'Waive this check' + ('\n' + text if text else '')
+            args = dict(self.job(item).call_args)
+            self.assertEqual(args['words'], expected)
+            self.assertEqual(args['kind'], kind)
+            self.assertNotIn('claim_kind', args)
+            with mock.patch.object(claims, 'apply_waiver', wraps=claims.apply_waiver) as apply:
+                self.assertEqual(self.reconcile().confirmed, 1)
+            self.assertEqual(apply.call_args.kwargs['words'], expected)
+            self.assertEqual(self.phase(item)[0], 'resolved')
+
+    def test_authority_value_error_is_faulted(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        _, item = self.merge_item(engine)
+        job = self.job(item)
+        applied = saga.apply_authority(engine.conn, job, self.f.clock)
+        self.assertEqual(applied.status, 'applied')
+        with mock.patch.object(merges, 'operator_go_ahead', side_effect=approvals.OutcomeUnknown('unknown')):
+            self.assertEqual(self.reconcile().transient, 1)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'OutcomeUnknown'))
+        self.assertEqual(saga.apply_authority(engine.conn, job, self.f.clock), applied)
+        with self.c:
+            self.c.execute('UPDATE queue_answers SET call_args=? WHERE item_id=?',
+                           (records._json(dict(job.call_args, target_branch='other')), item)).close()
+        with mock.patch.object(kinds, 'ANSWER_FAULTED_TEXTS', {'merge_go_ahead': 'A', 'question': 'Q'}):
+            self.assertEqual(self.reconcile().confirmed, 1)
+        self.assertEqual(self.phase(item), ('faulted', 'faulted', 'ValueError'))
+        self.assertEqual(self.c.execute(
+            "SELECT count(*) FROM queue_events WHERE item_id=? AND event_kind='faulted'", (item,)).fetchone(),
+            (1,))
+        texts, = self.c.execute("SELECT texts FROM queue_items WHERE subkind='answer_faulted'").fetchone()
+        self.assertEqual(json.loads(texts), {'sentence': 'A'})
+        with mock.patch.object(merges, 'operator_go_ahead') as apply:
+            self.assertEqual(self.reconcile().visited, 0)
+            apply.assert_not_called()
+
+    def test_authority_faulted_text_by_kind(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        _, item = self.merge_item(engine)
+        question = TestQueueApply()
+        self.addCleanup(question.doCleanups)
+        question.setUp()
+        other = question.recorded()
+        question.apply(other)
+        question.change_draft(other, question.job(other).draft + b'changed')
+        with mock.patch.object(kinds, 'ANSWER_FAULTED_TEXTS', {'merge_go_ahead': 'A', 'question': 'Q'}):
+            with mock.patch.object(merges, 'operator_go_ahead', side_effect=ValueError):
+                self.assertEqual(self.reconcile().confirmed, 1)
+            question.reconcile()
+        for conn, expected in ((self.c, 'A'), (question.c, 'Q')):
+            text, = conn.execute("SELECT texts FROM queue_items WHERE subkind='answer_faulted'").fetchone()
+            self.assertEqual(json.loads(text), {'sentence': expected})
+
+    def test_other_kind_is_not_applied(self):
+        engine = self.ledger(authority_cases.TestMergeApply)
+        _, item = self.merge_item(engine)
+        with mock.patch.object(merges, 'operator_go_ahead') as apply:
+            other = replace(self.job(item), kind='cross_project_permission')
+            self.assertEqual(saga.apply_authority(engine.conn, other, self.f.clock).code, 'ValueError')
+            apply.assert_not_called()
+
+
 class TestSupersededCondition(unittest.TestCase):
     setUp = TestQueueRecordAnswer.setUp
     view = TestQueueRecordAnswer.view
@@ -293,14 +712,15 @@ class TestSupersededCondition(unittest.TestCase):
     def raise_merge(self, key, *, proposal='proposal', verification='old'):
         result = records.raise_item(self.c, self.raiser,
             records.RaiseRequest('merge_go_ahead', None, P, {'sentence': 'Allow merge'},
-                {'proposal_id': proposal, 'verification': verification}, {'proposal_id': proposal}, key),
+                dict(claim_id=proposal, repository_id='repo', pr=1, head='head', target_branch=verification),
+                {'proposal_id': proposal}, key),
             20, enabled=frozenset({'pr1', 'pr2'}))
         return result
 
     def applying_merge(self, *, proposal='proposal'):
         raised = self.raise_merge('raise-' + proposal, proposal=proposal)
         answered = self.answer(self.view(raised.item_id), key='answer-' + proposal,
-                               value={'choice': 'go_ahead_without_review'})
+                               value={'choice': 'go_ahead'})
         self.assertEqual(answered['state'], 'applying')
         self.c.commit()
         return raised
@@ -329,7 +749,7 @@ class TestSupersededCondition(unittest.TestCase):
             self.assertEqual(records._one(self.c,
                 'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (original.item_id,)), (30,))
             self.assertEqual(json.loads(self.view(renewed.item_id).pins),
-                             {'proposal_id': 'proposal', 'verification': 'new'})
+                             dict(claim_id='proposal', repository_id='repo', pr=1, head='head', target_branch='new'))
             self.assertEqual(records._rows(self.c,
                 'SELECT revision,state FROM queue_notifications WHERE item_id=? ORDER BY revision',
                 (original.item_id,)), [(1, 'pending'), (3, 'pending')])

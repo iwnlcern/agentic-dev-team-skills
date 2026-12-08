@@ -41,7 +41,7 @@ NO_CLEAR_SUBKINDS = frozenset({'bridge_refused', 'panel_key_enrolled', 'instruct
 OPERATOR_CLOSED_SUBKINDS = frozenset({'instruction_carried'})
 STALL_WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
 SURFACES = frozenset({'page', 'frank_panel', 'terminal'})
-ENABLED_TAGS = frozenset({'pr1', 'pr3', 'pr3e', 'host_notice'})
+ENABLED_TAGS = frozenset({'pr1', 'pr2', 'pr3', 'pr3e', 'host_notice'})
 SESSION_HOSTS = frozenset({'claude-code', 'codex', 'frank', 'other'})
 UNAVAILABLE_REASONS = frozenset({'monitor-tool'})
 HOST_NOTICE_SEAT_LIMIT = 20
@@ -59,7 +59,7 @@ class RaiserRow:
 
 RAISER_MATRIX = (
     RaiserRow('question', None, 'internal', 'console_queue', 'pr1', None),
-    RaiserRow('cross_project_permission', None, 'queue.raise', 'xproject_transfer', 'pr2', None),
+    RaiserRow('cross_project_permission', None, 'queue.raise', 'xproject_transfer', 'pr2x', None),
     RaiserRow('merge_go_ahead', None, 'queue.raise', 'authority_service', 'pr2', None),
     RaiserRow('verification_held', None, 'queue.raise', 'authority_service', 'pr2', None),
     RaiserRow('notice', 'doorbell_off', 'queue.raise', 'engine_liveness', 'pr5', None),
@@ -124,10 +124,36 @@ FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({('worker_stalled'
                                           'Run adt engine status.'})
 ALARM_TITLE = 'v3'
 ALARM_TEXT = 'v3 notifications have stopped. Run adt engine status.'
+CONTROL_LABELS: Mapping[str, str] = MappingProxyType({
+    'go_ahead_without_review': 'go ahead without review',
+    'waive': 'waive this one verification',
+})
+_AUTHORITY_ANSWER_FAULTED = (
+    "v3 stopped an answer you gave: it could not be applied as v3 recorded it, which only"
+    " a fault in v3 can cause. Open the item on v3's page to check it."
+)
 ANSWER_FAULTED_TEXTS: Mapping[str, str] = MappingProxyType({
     'question': "v3 stopped an answer you gave: a different version had already been sent to this agent, which only a fault in v3 can cause. Open the question on v3's page to check it.",
+    'cross_project_permission': _AUTHORITY_ANSWER_FAULTED,
+    'merge_go_ahead': _AUTHORITY_ANSWER_FAULTED,
+    'verification_held': _AUTHORITY_ANSWER_FAULTED,
 })
 PIN_TOKENS: Mapping[str, tuple[str, str]] = MappingProxyType({})
+
+
+def popup_sentence(kind: str, pins: Mapping, destination_name: str | None) -> str:
+    if kind == 'cross_project_permission' and destination_name is not None:
+        return (f"An agent asks to send a relay to {destination_name}. "
+                "Allow it always, once, or deny it on v3's page.")
+    if kind == 'merge_go_ahead':
+        return (f"PR {pins['pr']} into {pins['target_branch']} waits for your go-ahead. "
+                "Answer on v3's page.")
+    if kind == 'verification_held':
+        wait = ('with no reviewer assigned' if pins['expected_request_relay_id'] is None
+                else 'for its reviewer')
+        return (f"A {pins['claim_kind']} claim has waited 15 minutes {wait}. "
+                "You can waive this one verification on v3's page.")
+    raise ValueError('no Authority popup for this kind')
 
 
 def host_unavailable_args_valid(key: Mapping | str, pins: Mapping) -> bool:
@@ -182,7 +208,7 @@ def answer_surfaces(kind: str, choice: str | None, *, frank_conformed: bool) -> 
 def fixed_choices(kind: str) -> tuple[str, ...]:
     return {
         'cross_project_permission': ('allow_always', 'allow_once', 'deny'),
-        'merge_go_ahead': ('go_ahead', 'go_ahead_without_review'),
+        'merge_go_ahead': ('go_ahead',),
         'verification_held': ('waive',),
     }.get(kind, ())
 

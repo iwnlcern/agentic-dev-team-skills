@@ -302,6 +302,7 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
             return invalid
     if not _actor_valid(request.actor_address):
         return invalid
+    destination_name = None
     if request.project_id is not None:
         if not route_active(conn, request.project_id):
             return QueueRefusal('E_QUEUE_STATE', 'project_not_active')
@@ -311,14 +312,21 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
             destination = request.condition_key.get('receiver_project_id')
             if not isinstance(destination, str):
                 return invalid
-            if not route_active(conn, destination):
+            try:
+                destination_name = store_layout.route(conn, project_id=destination).name
+            except store_layout.RouteUnavailable:
                 return QueueRefusal('E_QUEUE_STATE', 'project_not_active')
+            except ValueError:
+                return invalid
     if not _texts_valid(request.kind, request.texts):
         return invalid
     try:
         key = kinds.condition_key(request.kind, request.subkind, request.condition_key)
         pins = _json(request.pins)
         fields_text = None if fields is None else _json(fields)
+        popup_text = (kinds.popup_sentence(request.kind, request.pins, destination_name)
+                      if request.kind in {'cross_project_permission', 'merge_go_ahead', 'verification_held'}
+                      else None)
         texts = dict(request.texts)
         fixed = kinds.fixed_text(request.subkind, request.condition_key if isinstance(request.condition_key, str) else key)
         if fixed is not None:
@@ -351,9 +359,9 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
     position = next_position(conn)
     _write(conn, 'INSERT INTO queue_items '
            '(item_id,kind,subkind,project_id,raiser,actor_address,fields,revision,state,texts,pins,'
-           'condition_key,raised_position,raised_at_ms) VALUES (?,?,?,?,?,?,?,1,?,?,?,?,?,?)',
+           'condition_key,raised_position,raised_at_ms,popup_text) VALUES (?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)',
            (item_id, request.kind, request.subkind, request.project_id, service,
-            request.actor_address, fields_text, 'pending', texts_text, pins, key, position, now_ms))
+            request.actor_address, fields_text, 'pending', texts_text, pins, key, position, now_ms, popup_text))
     _write(conn, 'INSERT INTO queue_conditions '
            '(item_id,kind,subkind,project_id,condition_key,raiser,raised_at_ms) VALUES (?,?,?,?,?,?,?)',
            (item_id, request.kind, request.subkind, request.project_id, key, service, now_ms))

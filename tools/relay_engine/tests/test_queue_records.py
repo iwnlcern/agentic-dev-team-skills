@@ -16,7 +16,7 @@ from relay_engine.operator_queue import kinds, records, saga
 from relay_engine.tests.test_catalogue import P, Q, QUEUE_TABLES
 
 
-ALL = frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'})
+ALL = frozenset({'pr1', 'pr2', 'pr2x', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'})
 
 
 def principal_constructions(package):
@@ -104,6 +104,12 @@ class TestQueueRecords(unittest.TestCase):
                       texts=({'subject': 'Question', 'body': 'Body'} if kind == 'question'
                              else {'sentence': 'Something happened.'}),
                       pins={}, condition_key=key, operation_key='op-' + str(self.counter))
+        if kind == 'merge_go_ahead':
+            values['pins'] = dict(claim_id='claim', repository_id='repo', pr=1,
+                                  head='head', target_branch='main')
+        elif kind == 'cross_project_permission':
+            values['pins'] = dict(relay_id='relay', expected_body_sha256='a' * 64,
+                                  expected_allow_revision=0)
         values.update(changes)
         return records.RaiseRequest(**values)
 

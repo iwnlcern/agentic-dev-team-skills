@@ -682,31 +682,32 @@ class TestMergeRaisers(RaiserFixture, TestMergeApply):
     def test_raise_after_superseded_item_is_fresh(self):
         from relay_engine.api_principals import OperatorPrincipal
         from relay_engine.operator_queue import saga
-        self.assign_merge_reviewer()
         claim = self.requested()
         self.poll(self.clock)
         original, = self.open_items()
         recorded = self.queue.run('queue.answer', {
             'item_id': original.item_id, 'expected_revision': 1,
-            'answer': {'choice': 'go_ahead_without_review', 'shown_state': 'pending',
-                       'shown_findings': []},
+            'answer': {'choice': 'go_ahead'},
             'operation_key': 'supersede-fixture',
         }, OperatorPrincipal('page'))
         self.assertEqual(recorded['state'], 'applying')
-        self.verify_merge_claim(claim, verdict='must-revise')
+        with self.conn:
+            self.conn.execute('UPDATE merge_claims SET target_branch=? WHERE id=?',
+                              ('moved-target', claim)).close()
         job = saga.load_apply_job(self.catalogue, original.item_id)
         outcome = saga.apply_authority(self.conn, job, self.clock + 1)
-        self.assertEqual((outcome.status, outcome.stale_pin), ('stale', 'verification_changed'))
+        self.assertEqual((outcome.status, outcome.stale_pin), ('stale', 'target_changed'))
         with self.catalogue:
             saga.confirm(self.catalogue, original.item_id, outcome, self.clock + 1)
         self.assertEqual(self.open_items(), [])
         self.poll(self.clock + 2)
         current, = self.open_items()
         self.assertNotEqual(current.item_id, original.item_id)
+        self.assertEqual(current.condition_key, original.condition_key)
         pins, = self.catalogue.execute('SELECT pins FROM queue_items WHERE item_id=?',
                                       (current.item_id,)).fetchone()
         self.assertEqual(json.loads(pins), dict(claim_id=claim, repository_id=self.repository,
-                                               pr=self.pr, head=self.head, target_branch='main'))
+                                               pr=self.pr, head=self.head, target_branch='moved-target'))
 
     def test_unavailable_condition_read_raises_nothing(self):
         from relay_engine.operator_queue.records import QueueRefusal

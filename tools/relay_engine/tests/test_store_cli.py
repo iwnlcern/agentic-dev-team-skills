@@ -1171,7 +1171,7 @@ class TestMigrationCommands(unittest.TestCase):
                     'cross_project_permission', None, origin, {'sentence': 'Permission requested.'}, {},
                     {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': project},
                     'wanted-permission'), 100,
-                enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
+                enabled=frozenset({'pr1', 'pr2', 'pr2x', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
             )
             self.assertIsInstance(item, records.RaiseResult)
         before = self.fixtures._undo_files(legacy)

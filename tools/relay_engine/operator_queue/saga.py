@@ -4,7 +4,7 @@ import json
 import sqlite3
 from dataclasses import asdict, dataclass
 
-from relay_engine import errors, header, queries, submit
+from relay_engine import approvals, claims, errors, header, merges, queries, submit
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.operator_queue import kinds, operations, records
 from relay_engine.submit import new_uuid7
@@ -67,6 +67,21 @@ def answer_preflight(conn, principal, operation_key, args, *, frank_conformed):
     return ValidatedAnswer(item)
 
 
+def authority_call_args(item: records.ItemView, answer: Mapping,
+                        principal: OperatorPrincipal) -> Mapping:
+    pins = json.loads(item.pins)
+    if item.kind == 'merge_go_ahead' and answer['choice'] == 'go_ahead':
+        call = 'operator_go_ahead'
+    elif item.kind == 'verification_held' and answer['choice'] == 'waive':
+        call = 'apply_waiver'
+        pins['kind'] = pins.pop('claim_kind')
+        text = answer.get('text', '')
+        pins['words'] = kinds.CONTROL_LABELS['waive'] + ('\n' + text if text else '')
+    else:
+        raise ValueError('not an enabled Authority answer')
+    return dict(pins, call=call, by_principal='operator', surface=principal.surface)
+
+
 def record_answer(conn, principal: OperatorPrincipal, item_id, expected_revision,
                   answer: Mapping, operation_key, now_ms, *, frank_conformed: bool,
                   top_seat_address: str | None, resolve_top_seat=None):
@@ -91,11 +106,15 @@ def record_answer(conn, principal: OperatorPrincipal, item_id, expected_revision
             return records.QueueRefusal('E_QUEUE_INVALID', 'text_too_long')
     answer_id = new_uuid7(now_ms)
     apply_key = 'adt-queue-v1:' + records.store_id(conn) + ':' + item_id + ':' + answer_id
+    call_args = None
+    if item['kind'] in ('merge_go_ahead', 'verification_held'):
+        view = records.ItemView(**item, events_position=item['raised_position'])
+        call_args = records._json(dict(authority_call_args(view, answer, principal), apply_key=apply_key))
     revision = item['revision'] + 1
     records._write(conn, 'INSERT INTO queue_answers '
-        '(item_id,answer_id,answer,answered_at_ms,apply_key,draft,project_id,phase) '
-        'VALUES (?,?,?,?,?,?,?,?)',
-        (item_id, answer_id, records._json(answer), now_ms, apply_key, draft, item['project_id'], 'recorded'))
+        '(item_id,answer_id,answer,answered_at_ms,apply_key,draft,call_args,project_id,phase) '
+        'VALUES (?,?,?,?,?,?,?,?,?)',
+        (item_id, answer_id, records._json(answer), now_ms, apply_key, draft, call_args, item['project_id'], 'recorded'))
     records._write(conn, "UPDATE queue_items SET state='applying',revision=? WHERE item_id=?", (revision, item_id))
     result = dict(item_id=item_id, revision=revision, state='applying', answer_id=answer_id)
     completed = operations._complete(conn, principal, 'queue.answer', operation_key, args, result, now_ms)
@@ -117,6 +136,7 @@ class ApplyJob:
     source_relay_id: str | None
     source_handle: int | None
     answer_to: str | None
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -144,7 +164,7 @@ class ReconcileReport:
 def load_apply_job(catalogue_conn, item_id) -> ApplyJob:
     row = records._one(catalogue_conn,
         'SELECT a.item_id,a.answer_id,a.project_id,a.apply_key,a.draft,a.call_args,'
-        'i.source_relay_id,i.source_handle,i.answer_to FROM queue_answers a '
+        'i.source_relay_id,i.source_handle,i.answer_to,i.kind FROM queue_answers a '
         'JOIN queue_items i ON i.item_id=a.item_id WHERE a.item_id=?', (item_id,))
     if row is None:
         raise KeyError(item_id)
@@ -174,6 +194,32 @@ def apply_question(ledger_conn, job: ApplyJob, make_context) -> ApplyResult:
         if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
             raise
         return ApplyResult('transient', None, None, None, str(exc))
+
+
+def apply_authority(ledger_conn, job: ApplyJob, now_ms: int) -> ApplyResult:
+    try:
+        if job.call_args is None:
+            raise ValueError('missing Authority call arguments')
+        kwargs = dict(job.call_args)
+        name = kwargs.pop('call', None)
+        if job.kind == 'merge_go_ahead' and name == 'operator_go_ahead':
+            call = merges.operator_go_ahead
+        elif job.kind == 'verification_held' and name == 'apply_waiver':
+            call = claims.apply_waiver
+        else:
+            raise ValueError('unknown Authority call')
+        outcome = call(ledger_conn, now_ms=now_ms, **kwargs)
+        if outcome.status == 'applied':
+            return ApplyResult('applied', outcome.receipt_id, None, None, None)
+        if outcome.status == 'stale':
+            return ApplyResult('stale', None, outcome.stale_pin, None, None)
+        raise ValueError('unknown Authority outcome')
+    except approvals.ApplyRefused as exc:
+        return ApplyResult('refused', None, None, exc.code, None)
+    except ValueError:
+        return ApplyResult('faulted', None, None, 'ValueError', None)
+    except Exception as exc:
+        return ApplyResult('transient', None, None, None, type(exc).__name__)
 
 
 def confirm(catalogue_conn, item_id, result: ApplyResult, now_ms) -> None:
@@ -226,7 +272,8 @@ def reconcile_pass(port: records.JobPort, runtime: QueueRuntime, now_ms,
         job = port.read_catalogue(lambda conn: load_apply_job(conn, item_id))
         try:
             result = port.callee_ledger(job.project_id,
-                lambda conn: apply_question(conn, job, runtime.make_context))
+                lambda conn: (apply_question(conn, job, runtime.make_context) if job.kind == 'question'
+                              else apply_authority(conn, job, now_ms())))
         except records.JobUnavailable as exc:
             result = ApplyResult('transient', None, None, None, exc.reason)
         except sqlite3.OperationalError as exc:

@@ -67,9 +67,16 @@ class TestQueueTexts(unittest.TestCase):
                          ['terminal-notifier', '-title', '\\' + ALARM_TITLE, '-message', '\\' + ALARM_TEXT])
 
 
-    def test_answer_faulted_text(self):
+    def test_authority_texts_byte_for_byte(self):
         expected = "v3 stopped an answer you gave: a different version had already been sent to this agent, which only a fault in v3 can cause. Open the question on v3's page to check it."
-        self.assertEqual(dict(kinds.ANSWER_FAULTED_TEXTS), {'question': expected})
+        authority = ("v3 stopped an answer you gave: it could not be applied as v3 recorded it, which only"
+                     " a fault in v3 can cause. Open the item on v3's page to check it.")
+        self.assertEqual(dict(kinds.CONTROL_LABELS), {'go_ahead_without_review': 'go ahead without review',
+                                                       'waive': 'waive this one verification'})
+        self.assertEqual([len(text.encode('utf-8')) for text in kinds.CONTROL_LABELS.values()], [23, 27])
+        self.assertEqual(dict(kinds.ANSWER_FAULTED_TEXTS), dict(question=expected,
+            cross_project_permission=authority, merge_go_ahead=authority, verification_held=authority))
+        self.assertEqual(len(authority.encode('utf-8')), 149)
         self.assertEqual(len(kinds.ANSWER_FAULTED_TEXTS['question'].encode('utf-8')), 167)
         with self.assertRaises(TypeError):
             kinds.ANSWER_FAULTED_TEXTS['question'] = 'Changed'
