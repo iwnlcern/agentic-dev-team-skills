@@ -51,17 +51,17 @@ Attribute a red to the code site its failure names, not the failing test's file.
 When the site is in one member's code, remove that member and have the Tests Planner reissue the note and rerun the rest from the top under the rerun grant.
 A red that names no member's code, or a listed test failing at its recorded signature, goes to Quarantine and does not stop the batch once classified.
 When the site cannot be named, stop and report to the Tests Planner and root.
-Do not run past a red.
+Nothing is rerun past a red.
 
 For a stage specified by an admitted batch, invoke `python3 -B tools/release-check.py batch STAGE --file MANIFEST.json --out OUT` from its dedicated linked worktree.
 Use the same manifest and evidence path for every stage, and keep `OUT` under the operator's home and outside the worktree.
 The staged driver orders `assembly`, `admission`, `mac`, `entry` and `full`, but the ordinary cadence does not call for a Docker entry pass or the full legs.
 Admission finds Claude Code using the caller's `CLAUDE_BIN` or `PATH` and records the resolved executable for subsequent stages.
-The macOS discovery and single-module entry runs require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
+For macOS discovery witnesses and for single-module entry runs when the stage is invoked, require a clean final unittest status on stderr, with at least one test and no skips or expected failures.
 Reuse a debianHome result in place of repeating the whole engine roster on debianHome before the Mac claim only when its tree is exactly the batch tip's tree and its environment, image, selector and outcome all match.
 If an interrupt or low disk space stops `full`, the driver gives the full runner time to stop its own steps and labelled container before escalating.
 The separate `native` stage needs the sealed assembly and a grant for the configured host.
-Run `report` after all six stage receipts pass.
+Run staged `report` only when all six stage receipts exist and pass, not for ordinary batches that omit stages.
 The operator claims and releases test hosts through the existing relay process, outside this command.
 A failed stage is sealed as stopped and is never overwritten or accepted as input.
 
@@ -98,12 +98,13 @@ A sixth finding that would enter Quarantine stops the batch for the Tests Planne
 Remove an entry in the commit that lands its fix and run the whole test module in that commit's verification.
 A quarantined test still runs and its result is reported alongside the batch's other results.
 Quarantine only changes whether the recorded failure blocks the batch.
+Match the seed's regular expression against the first assertion line.
 A test that runs on one host by design and skips elsewhere by its own guard is not a quarantine entry.
 Run it on its designated host at the milestone full runs, and name it as a batch witness on that host when a member's changed paths reach it.
 
 | Unittest ID | Failure signature | Date added | Owner item |
 | --- | --- | --- | --- |
-| `relay_engine.tests.test_parity.TestParity.test_native_blocked_script_leg_matches_frozen_golden` | `AssertionError: {'single': {'tools/relay-engine-fixtures/co[819147 chars] 1}}} != {'file_root': {'tools/relay-lint-fixtures/p[819380 chars][]}}}` | 2026-12-07 | Platform stage 4 step 5, named in `v3-platform/SITREP-pair-planner-20261207-045512.md` |
+| `relay_engine.tests.test_parity.TestParity.test_native_blocked_script_leg_matches_frozen_golden` | `^AssertionError: \{'single': \{'tools/relay-engine-fixtures/.* != \{'file_root': \{'tools/relay-lint-fixtures/` | 2026-12-07 | Platform stage 4 step 5, named in `v3-platform/SITREP-pair-planner-20261207-045512.md` |
 
 ## The release check
 
@@ -118,7 +119,7 @@ Verify the tag's absence on the live image store before using the flag.
 The command refuses a resolving tag and keeps the verification statement and lookup in `before.json` before it starts the write, then records the outcome in `after.json`.
 If an idle Docker client hides an existing image and the caller confirms absence, the build can replace the image behind that tag.
 
-The full run happens once, at the release head, through the release check:
+Use the release check at the first combined integration of the remaining stages and at the alpha release candidate:
 
     python3 tools/release-check.py full --out <a directory under $HOME>
 
