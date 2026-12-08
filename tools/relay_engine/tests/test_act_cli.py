@@ -222,6 +222,32 @@ class ActCommandTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'Lists differ'):
             check_no_binding(mutant)
 
+    def test_lookup_accepts_empty_checkout_and_ref(self):
+        for empty in (('--ref',), ('--checkout',), ('--ref', '--checkout')):
+            with self.subTest(empty=empty):
+                argv = ARGS.copy()
+                argv[1] = 'lookup'
+                for flag in empty:
+                    argv[argv.index(flag) + 1] = ''
+                stub = Stub(dict(kind='no-seat'))
+                self.assert_reply(*self.cli(argv, stub), 3, line('no-seat'))
+                self.assertEqual([op for op, _, _ in stub.calls], ['seat.find'])
+
+    def test_non_lookup_empty_arguments_and_zero_lookup_deadline_remain_usage(self):
+        for effect, flag in itertools.product(('commit', 'pr-merge'), ('--checkout', '--ref')):
+            with self.subTest(effect=effect, flag=flag):
+                argv = ARGS.copy()
+                argv[1] = effect
+                argv[argv.index(flag) + 1] = ''
+                stub = Stub()
+                self.assert_reply(*self.cli(argv, stub), 5, line('usage'))
+                self.assertEqual(stub.calls, [])
+        argv = ARGS.copy()
+        argv[1] = 'lookup'
+        stub = Stub()
+        self.assert_reply(*self.cli([*argv, '--deadline-ms', '0'], stub), 5, line('usage'))
+        self.assertEqual(stub.calls, [])
+
     def test_no_seat_needs_no_checkout(self):
         def no_resolution(path):
             self.fail('the checkout resolver ran for a no-seat reply')

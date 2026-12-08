@@ -125,7 +125,7 @@ def _arguments(args, clock_ms):
                                   or len(args.seat.encode('utf-8')) > 256):
         raise ValueError('invalid_seat')
     duration = _uint64(args.deadline_ms)
-    if not args.checkout or not args.ref or not duration:
+    if not duration or (args.effect != 'lookup' and (not args.checkout or not args.ref)):
         raise ValueError('empty_argument')
     pr = None if args.pr is None else str(_uint64(args.pr))
     return pr, _uint64(clock_ms() + duration)
