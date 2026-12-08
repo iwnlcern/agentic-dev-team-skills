@@ -49,6 +49,7 @@ ROSTER = (
     "relay_engine/approval_seal.py",
     "relay_engine/approvals.py",
     "relay_engine/authority.py",
+    "relay_engine/authority_row.py",
     "relay_engine/authority_cli.py",
     "relay_engine/authority_bench.py",
     "relay_engine/catalogue.py",

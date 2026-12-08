@@ -8,6 +8,7 @@ import unittest
 PACKAGE = Path(__file__).parents[1]
 CONSTRUCTION_SITES = {'ServicePrincipal': {'act_lookup': 'api_act.py',
                                            'approval_seal': 'seal_worker.py',
+                                           'authority_service': 'authority_row.py',
                                            'supervision': 'supervision.py'},
                       'OperatorPrincipal': {'page': 'api_operator_bridge.py',
                                             'terminal': 'operator_terminal.py'}}

@@ -22,7 +22,7 @@ import uuid
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
 from relay_engine import api_wire, api_writer, catalogue, delivery_state, errors, lifecycle_paths, owner_start
 from relay_engine import approval_seal, approvals, seal_renderer, seal_wiring
-from relay_engine import store_layout, store_steps, strings, supervision, version
+from relay_engine import authority_row, store_layout, store_steps, strings, supervision, version
 from relay_engine.seal_files import ExclusionKilled, ExclusionStopped
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
@@ -37,7 +37,7 @@ REQUEST_BUDGET_UNBOUND = 16384
 REQUEST_BUDGET_BOUND = 262144
 MAX_CONNECTIONS = 128
 QUEUE_INTERVAL = 1.0
-_ALPHA_SUPERVISION_ROWS = ('engine_liveness',)
+_ALPHA_SUPERVISION_ROWS = (('engine_liveness', 'platform'), ('authority', 'authority'))
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
 
@@ -1101,7 +1101,7 @@ class ApiService:
                 self.operation_ports[operation] = port
             if set(self.operation_ports) != operations:
                 raise ServiceStartRefused('port_unrouted')
-            if not self._start_supervisor(delivery_store_id, owner_ports):
+            if not self._start_supervisor(delivery_store_id, owner_ports, result.port):
                 return None
             artifact = api_schema.export_schema(self.registry, '3.0')
             self.runtime = api_protocol.RuntimeContext(store_id, kind, instance_id, version.KIT_VERSION,
@@ -1199,14 +1199,16 @@ class ApiService:
             if startup_channel is not None:
                 startup_channel.close()
 
-    def _start_supervisor(self, store_id, owner_ports):
+    def _start_supervisor(self, store_id, owner_ports, store):
         with self._stop_lock:
             if self.is_stopping():
                 return False
             try:
-                context = supervision.RowContext(self.operation_ports, None, self._notifier_mode)
+                context = supervision.RowContext(self.operation_ports, None, self._notifier_mode,
+                                                 store=store, queue=self._queue)
                 outputs = tuple(supervision.ROW_BUILDERS[name](context)
-                                for name in _ALPHA_SUPERVISION_ROWS if name in supervision.ROW_BUILDERS)
+                                for name, owner in _ALPHA_SUPERVISION_ROWS
+                                if owner in owner_ports and name in supervision.ROW_BUILDERS)
                 if any(row.queue is not None or row.alarm_argv is not None for row in outputs):
                     raise ValueError('alpha_supervision_has_queue_or_alarm')
                 supervisor = supervision.Supervisor(
