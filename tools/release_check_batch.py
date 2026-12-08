@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -1291,15 +1292,15 @@ def check_checkout(repo, tip):
         # Do not use --exclude-standard. An ignored module can shadow a tracked import.
         suffixes = (*all_suffixes(), ".zip")
         entries = git("ls-files", "--others", "-z", "--",
-                      ":(top,glob)*", ":(top,glob)*/__init__.*", "tools/")
+                      ":(top,glob)*", ":(top,glob)*/__init__.*", ":(top,glob)**/*.pyc", "tools/")
         for name in entries.split(b"\0"):
             path = os.fsdecode(name)
-            if path.endswith(".pyc") and Path(path).parent.name == "__pycache__":
-                continue
             kind = "under tools" if path.startswith("tools/") else "at the checkout root"
             target = repo / path
-            linked_package = bool(path and "/" not in path and target.is_symlink() and any(
-                (target / ("__init__" + suffix)).is_file() for suffix in suffixes if suffix != ".zip"))
+            linked_package = target.is_symlink() and (
+                (path.startswith("tools/") and target.is_dir()) or
+                ("/" not in path and any((target / ("__init__" + suffix)).is_file()
+                                         for suffix in suffixes if suffix != ".zip")))
             check(not (path.endswith(suffixes) or linked_package), f"untracked importable file {kind}: {path}")
         check(not git("--no-optional-locks", "-c", "core.filemode=true",
                       "status", "--porcelain", "--untracked-files=no"),
@@ -1429,7 +1430,8 @@ def classify_ordinary_step(name, code, evidence=_NO_TEST_RECEIPT):
 
 def _ordinary_group_members(pgid):
     listing = subprocess.check_output(
-        ["/bin/ps", "-axww", "-o", "pid=,pgid=,stat=,lstart=,command="], timeout=2)
+        ["/bin/ps", "-axww", "-o", "pid=,pgid=,stat=,lstart=,command="], timeout=2,
+        env=dict(os.environ, LC_ALL="C", TZ="UTC0"))
     group = str(pgid).encode()
     return [
         (int(fields[0]), fields[2], b" ".join(fields[3:8]).decode(),
@@ -1439,7 +1441,7 @@ def _ordinary_group_members(pgid):
     ]
 
 
-def _ordinary_group_live(pgid):
+def _ordinary_group_live(pgid, *, ignore=None):
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -1447,17 +1449,32 @@ def _ordinary_group_live(pgid):
     except PermissionError:
         # Darwin can report EPERM while init has an orphan zombie to reap.
         pass
-    return any(not state.startswith(b"Z") for _, state, _, _ in _ordinary_group_members(pgid))
+    return any(pid != ignore and not state.startswith(b"Z")
+               for pid, state, _, _ in _ordinary_group_members(pgid))
 
 
-def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None):
+def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None, anchor_token=None):
+    anchored = anchor_token is not None or isinstance(child, _OrdinaryAnchor)
+
     def reap():
-        if child is not None:
+        if isinstance(child, _OrdinaryAnchor):
+            child.process.poll()
+        elif child is not None:
             child.poll()
 
     def ps_fault(error):
         return OrdinaryStop("custody-fault", f"cannot inspect step process group: {error}",
                             process_group=pgid)
+
+    def identify(members):
+        live = [member for member in members if not member[1].startswith(b"Z")]
+        if live and leader_start is not None and not any(
+                pid == pgid and start == leader_start
+                and (not anchored or (not state.startswith(b"Z") and anchor_token in command.split()))
+                for pid, state, start, command in members):
+            raise OrdinaryStop("custody-fault", "cannot identify the recorded step group leader",
+                               process_group=pgid)
+        return live
 
     reap()
     fault = None
@@ -1470,18 +1487,23 @@ def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None):
         if child is None:
             raise fault from error
     else:
-        live = [member for member in members if not member[1].startswith(b"Z")]
-        if live and leader_start is not None and not any(
-                pid == pgid and start == leader_start for pid, _, start, _ in members):
-            raise OrdinaryStop("custody-fault", "cannot identify the recorded step group leader",
-                               process_group=pgid)
-        if child is None or child.returncode is not None:
-            report["leftovers"] = [{"pid": pid, "command": command} for pid, _, _, command in live]
+        live = identify(members)
+        if child is None or child.poll() is not None:
+            report["leftovers"] = [{"pid": pid, "command": command} for pid, _, _, command in live
+                                   if not anchored or pid != pgid]
         if not live:
             report["empty"] = True
             return
 
     for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 3)):
+        if child is None and sig == signal.SIGKILL:
+            try:
+                live = identify(_ordinary_group_members(pgid))
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ps_fault(error) from error
+            if not live:
+                report["empty"] = True
+                break
         try:
             os.killpg(pgid, sig)
         except ProcessLookupError:
@@ -1496,14 +1518,17 @@ def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None):
         while True:
             reap()
             try:
-                live = _ordinary_group_live(pgid)
+                # The anchor ignores TERM and keeps the group identifiable.
+                # Once only the anchor remains, KILL closes the group.
+                live = _ordinary_group_live(pgid, ignore=pgid if anchored and sig == signal.SIGTERM else None)
             except (OSError, subprocess.SubprocessError) as error:
                 fault = fault or ps_fault(error)
-                # Escalate even if ps fails. Do not admit a new step based
-                # on a failed read.
+                if child is None:
+                    raise fault from error
                 break
             if not live:
-                report["empty"] = True
+                if not anchored or sig == signal.SIGKILL:
+                    report["empty"] = True
                 break
             if time.monotonic() >= deadline:
                 break
@@ -1517,31 +1542,89 @@ def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None):
                            process_group=pgid)
 
 
+_ORDINARY_ANCHOR = """
+import os, signal, subprocess, sys
+status = int(sys.argv[1])
+if sys.stdin.buffer.read(1) != b'g':
+    raise SystemExit(0)
+# Keep the group leader alive after the workload exits. This pins the
+# group identity until the current or recovery driver stops the group.
+signal.signal(signal.SIGTERM, lambda *_: None)
+try:
+    code = subprocess.call(sys.argv[3:], stdin=subprocess.DEVNULL)
+except OSError as error:
+    print(error, file=sys.stderr)
+    code = 127
+try:
+    os.write(status, str(code).encode())
+except BrokenPipeError:
+    pass
+finally:
+    os.close(status)
+os.close(1)
+os.close(2)
+while True:
+    signal.pause()
+"""
+
+
+class _OrdinaryAnchor:
+    def __init__(self, process, status):
+        self.process, self.status = process, status
+        self.pid, self.stderr = process.pid, process.stderr
+        self.code = None
+
+    def poll(self):
+        if self.code is None:
+            try:
+                raw = os.read(self.status, 32)
+            except BlockingIOError:
+                raw = b""
+            if raw:
+                self.code = int(raw)
+            else:
+                self.code = self.process.poll()
+        return self.code
+
+    def wait(self, timeout):
+        select.select([self.status], [], [], timeout)
+        code = self.poll()
+        if code is None:
+            raise subprocess.TimeoutExpired(self.process.args, timeout)
+        return code
+
+
 @contextmanager
 def _ordinary_child(argv, repo, env, stdout, claim):
-    # Do not let the workload run before its group is recorded. If the
-    # driver dies before that write, the pipe closes and the shell exits.
-    launch = argv
-    if claim is not None:
-        launch = ["/bin/sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@" </dev/null',
-                  "ordinary-step", *argv]
-    with subprocess.Popen(launch, cwd=repo, env=env,
-                          stdin=subprocess.PIPE if claim is not None else subprocess.DEVNULL,
-                          stdout=stdout, stderr=subprocess.PIPE, start_new_session=True) as child:
-        try:
-            if claim is not None:
-                assert child.stdin is not None
-                try:
-                    claim.step_started(child.pid)
-                    child.stdin.write(b"go\n")
-                finally:
-                    child.stdin.close()
+    if claim is None:
+        with subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+                              stdout=stdout, stderr=subprocess.PIPE, start_new_session=True) as child:
             yield child
-        finally:
-            # The caller handles the launched group. A failed registration
-            # left only the gated shell, which cannot start the workload.
-            if child.stdin is not None and not child.stdin.closed:
-                child.stdin.close()
+        return
+
+    status, writer = os.pipe()
+    try:
+        os.set_blocking(status, False)
+        token = uuid.uuid4().hex
+        launch = [sys.executable, "-I", "-B", "-S", "-c", "exec(" + repr(_ORDINARY_ANCHOR) + ")",
+                  str(writer), token, *argv]
+        with subprocess.Popen(launch, cwd=repo, env=env, stdin=subprocess.PIPE, pass_fds=(writer,),
+                              stdout=stdout, stderr=subprocess.PIPE, start_new_session=True) as process:
+            os.close(writer)
+            writer = None
+            assert process.stdin is not None
+            try:
+                # The workload cannot start before its anchor is recorded.
+                # A driver that dies sooner closes the pipe without releasing it.
+                claim.step_started(process.pid, token)
+                process.stdin.write(b"g")
+            finally:
+                process.stdin.close()
+            yield _OrdinaryAnchor(process, status)
+    finally:
+        os.close(status)
+        if writer is not None:
+            os.close(writer)
 
 
 def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim=None, classify=None):
@@ -1581,6 +1664,16 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim=None, c
                     return True
 
                 group = {"pgid": child.pid, "leftovers": []}
+
+                def stop_after_classification(fault):
+                    if classify is not None:
+                        try:
+                            classify(code)
+                        except OrdinaryStop as classified:
+                            if classified.kind == "verified-red":
+                                raise
+                    raise fault
+
                 group_fault = None
                 try:
                     try:
@@ -1607,19 +1700,16 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim=None, c
                                 claim.step_finished()
                             write_json(out / "group.json", group)
                     if group_fault is not None:
-                        if classify is not None:
-                            try:
-                                classify(code)
-                            except OrdinaryStop as classified:
-                                if classified.kind == "verified-red":
-                                    raise
-                        raise group_fault
+                        stop_after_classification(group_fault)
                     # A quiet select does not establish open stderr. After the
                     # group is gone, read its final buffered bytes and EOF.
                     while not eof:
                         if not drain():
-                            raise OrdinaryStop("incomplete-run", "stderr remained open outside the step group",
-                                               exit=code)
+                            fault = OrdinaryStop("incomplete-run", "stderr remained open outside the step group",
+                                                 exit=code)
+                            group["stderr_fault"] = fault.record()
+                            write_json(out / "group.json", group)
+                            stop_after_classification(fault)
                     guard()
                 finally:
                     if remaining:
@@ -1880,13 +1970,14 @@ class HostClaim:
         self.exit = 2
         self.active, self.row = active, row
 
-    def step_started(self, pgid):
+    def step_started(self, pgid, token):
         members = _ordinary_group_members(pgid)
-        leader = next((start for pid, state, start, _ in members
-                       if pid == pgid and not state.startswith(b"Z")), None)
+
+        leader = next((start for pid, state, start, command in members
+                       if pid == pgid and not state.startswith(b"Z") and token in command.split()), None)
         if leader is None:
             raise OrdinaryStop("custody-fault", "cannot identify gated step process group", process_group=pgid)
-        self.row["step_group"] = {"pgid": pgid, "leader_start": leader}
+        self.row["step_group"] = {"pgid": pgid, "leader_start": leader, "anchor_token": token}
         _claim_snapshot(self.active, self.row)
 
     def step_finished(self):
@@ -1973,7 +2064,10 @@ def host_claim(folder, seat, tip, stage, *, plan, out, stopped=lambda: False):
                         and isinstance(group.get("leader_start"), str) and group["leader_start"],
                         f"invalid active step group: {active}")
                 recovery = {"pgid": group["pgid"], "leftovers": []}
-                _stop_ordinary_group(group["pgid"], recovery, leader_start=group["leader_start"])
+                token = group.get("anchor_token")
+                require(token is None or isinstance(token, str) and re.fullmatch(r"[0-9a-f]{32}", token),
+                        f"invalid active step anchor: {active}")
+                _stop_ordinary_group(group["pgid"], recovery, leader_start=group["leader_start"], anchor_token=token)
                 old["group_recovery"] = recovery
                 _claim_snapshot(active, old)
             if old["end"] is None:

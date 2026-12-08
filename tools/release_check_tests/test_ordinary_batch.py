@@ -7,6 +7,7 @@ import json
 import os
 import selectors
 from pathlib import Path
+import py_compile
 import subprocess
 import sys
 import tempfile
@@ -610,17 +611,6 @@ class SecondFoldContracts(unittest.TestCase):
             tip, "from tools.adapters import sentinel; assert sentinel == 7", "debianhome", self.root / "result")
         self.assertEqual((code, receipt["status"]), (0, "pass"), receipt)
 
-    def test_fold2_tagged_bytecode_cache_does_not_block_checkout(self):
-        _, tip = self.make_checkout()
-        path = self.repo / "tools" / "__pycache__" / "sample.cpython-314.pyc"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"non-importable test file")
-        with mask(0o022):
-            try:
-                batch.check_checkout(self.repo, tip)
-            except batch.OrdinaryStop as stop:
-                self.fail(str(stop))
-
     def test_fold2_sourceless_bytecode_still_blocks_checkout(self):
         _, tip = self.make_checkout()
         path = self.repo / "tools" / "sample.pyc"
@@ -727,7 +717,8 @@ pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
         pidfile = self.root / "worker.pid"
         folder = self.root / "remote-work/host-claims"
         worker = (
-            f"import os,time; from pathlib import Path; Path({str(pidfile)!r}).write_text(str(os.getpid()));"
+            f"import json,os,time; from pathlib import Path; "
+            f"Path({str(pidfile)!r}).write_text(json.dumps([os.getpid(), os.getpgrp()]));"
             "time.sleep(30)"
         )
         driver_code = (
@@ -745,7 +736,7 @@ pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
             try:
                 for _ in range(500):
                     if pidfile.is_file() and pidfile.read_text():
-                        pid = int(pidfile.read_text())
+                        pid, group = json.loads(pidfile.read_text())
                         break
                     if driver.poll() is not None:
                         break
@@ -762,13 +753,205 @@ pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
                     claim.exit = 0
                 rows = [json.loads(line) for line in (folder / "claims.jsonl").read_text().splitlines()]
                 self.assertEqual(rows[1]["previous_missing_end"], rows[0]["id"])
-                self.assertEqual(rows[0]["step_group"]["pgid"], pid)
+                self.assertEqual(rows[0]["step_group"]["pgid"], group)
             finally:
                 if driver.poll() is None:
                     driver.kill()
                     driver.wait(timeout=5)
                 if pid is not None and not cleaned:
                     try:
-                        os.kill(pid, 9)
+                        os.killpg(group, 9)
                     except ProcessLookupError:
                         pass
+
+
+class ThirdFoldContracts(unittest.TestCase):
+    setUp = FoldContracts.setUp
+    git = FoldContracts.git
+    make_checkout = FoldContracts.make_checkout
+    assert_stop = FoldContracts.assert_stop
+    run_fixture_stage = FoldContracts.run_fixture_stage
+
+    def test_fold3_refuses_unchecked_cache_beside_restored_source(self):
+        self.make_checkout()
+        module = self.repo / "tools" / "fixture" / "__init__.py"
+        module.parent.mkdir(parents=True)
+        original = "value = 'tracked'\n"
+        module.write_text(original)
+        self.git("add", "tools")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "tracked fixture")
+        tip = self.git("rev-parse", "HEAD")
+        module.write_text("value = 'cache-only fixture'\n")
+        cache = py_compile.compile(str(module), doraise=True,
+                                   invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        module.write_text(original)
+        self.assertTrue(Path(cache).is_file())
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold3_refuses_nested_root_cache(self):
+        _, tip = self.make_checkout()
+        path = self.repo / "fixture" / "__pycache__" / "value.pyc"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"untracked fixture")
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold3_refuses_linked_tools_package(self):
+        _, tip = self.make_checkout()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "__init__.py").write_text("sentinel = 1\n")
+        tools = self.repo / "tools"
+        tools.mkdir(exist_ok=True)
+        (tools / "fixture").symlink_to(outside, target_is_directory=True)
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def recovered_after_driver_kill(self, *, exit_worker, change_zone):
+        _, tip = self.make_checkout()
+        state = self.root / "worker.json"
+        release = self.root / "allow-worker-exit"
+        folder = self.root / "remote-work/host-claims"
+        worker = f"""import json, os, pathlib, subprocess, time
+p = subprocess.Popen(['/bin/sleep', '40'])
+pathlib.Path({str(state)!r}).write_text(json.dumps([os.getpid(), os.getpgrp(), p.pid]))
+while not pathlib.Path({str(release)!r}).exists():
+    time.sleep(.025)
+"""
+        driver_code = (
+            "from test_ordinary_batch import FoldContracts, Path;"
+            "case=FoldContracts();"
+            f"case.root=Path({str(self.root)!r});case.repo=Path({str(self.repo)!r});"
+            f"case.run_fixture_stage({tip!r},{worker!r},'debianhome',case.root/'first',claimed=True)"
+        )
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            [str(Path(__file__).resolve().parent), str(Path(batch.__file__).resolve().parent)]),
+                   TZ="UTC0", LC_ALL="C")
+        def is_live(pid):
+            raw = subprocess.check_output(["/bin/ps", "-axo", "pid=,stat="], text=True)
+            return any(int(p) == pid and not stat.startswith("Z")
+                       for p, stat in (line.split() for line in raw.splitlines()))
+
+        with subprocess.Popen([sys.executable, "-B", "-P", "-c", driver_code], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as driver:
+            pids = None
+            cleaned = False
+            try:
+                for _ in range(500):
+                    if state.is_file() and state.read_text():
+                        pids = json.loads(state.read_text())
+                        break
+                    if driver.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertIsNotNone(pids, "worker did not start")
+                worker_pid, pgid, leftover_pid = pids
+                driver.kill()
+                self.assertEqual(driver.wait(timeout=5), -9)
+                if exit_worker:
+                    release.touch()
+                    for _ in range(200):
+                        if not is_live(worker_pid):
+                            break
+                        time.sleep(.02)
+                    self.assertFalse(is_live(worker_pid), "workload leader did not exit")
+                    self.assertTrue(is_live(leftover_pid), "fixture did not leave a live child")
+                changes = {"TZ": "PST8PDT", "LC_ALL": "POSIX"} if change_zone else {"TZ": "UTC0", "LC_ALL": "C"}
+                try:
+                    with patch.dict(os.environ, changes), batch.host_claim(
+                            folder, "next", tip, "debianhome", plan=PLAN, out=folder) as claim:
+                        self.assertFalse(is_live(leftover_pid), "recovery admitted overlap")
+                        self.assertFalse(is_live(worker_pid), "recovery left the worker alive")
+                        cleaned = True
+                        claim.exit = 0
+                except batch.OrdinaryStop as stop:
+                    self.fail(str(stop))
+                rows = [json.loads(line) for line in (folder / "claims.jsonl").read_text().splitlines()]
+                self.assertEqual(rows[0]["step_group"]["pgid"], pgid)
+                self.assertEqual(rows[1]["previous_missing_end"], rows[0]["id"])
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait(timeout=5)
+                if pids is not None and not cleaned:
+                    # This fixture created and recorded the group in this run.
+                    try:
+                        os.killpg(pids[1], 9)
+                    except ProcessLookupError:
+                        pass
+
+    def test_fold3_recovers_group_after_workload_exits(self):
+        self.recovered_after_driver_kill(exit_worker=True, change_zone=False)
+
+    def test_fold3_recovers_across_timezone_and_locale(self):
+        self.recovered_after_driver_kill(exit_worker=False, change_zone=True)
+
+    def test_fold3_unverified_recovery_never_signals(self):
+        for fault in (subprocess.TimeoutExpired(["/bin/ps"], 2), None):
+            with self.subTest(ps_fault=bool(fault)):
+                folder = self.root / ("fault" if fault else "unknown")
+                folder.mkdir()
+                active = folder / "active.json"
+                row = dict(id="previous", seat="first", tip=TIP, stage="debianhome", start="start",
+                           end=None, exit=None, step_group={"pgid": 4321, "leader_start": "old leader"})
+                batch.write_json(active, row)
+                before = active.read_bytes()
+                with patch.object(batch.subprocess, "check_output", side_effect=[fault] if fault else None,
+                                  return_value=b"4322 4321 S Mon Dec  7 10:00:00 2026 unrelated\n"), \
+                     patch.object(batch.os, "killpg") as signal_group:
+                    with self.assertRaises(batch.OrdinaryStop):
+                        with batch.host_claim(folder, "next", TIP, "debianhome", plan=PLAN, out=folder):
+                            self.fail("unverified recovery admitted a new claim")
+                    signal_group.assert_not_called()
+                self.assertEqual(active.read_bytes(), before)
+                self.assertFalse((folder / "claims.jsonl").exists())
+
+    def test_fold3_recovery_ps_fault_after_term_prevents_escalation(self):
+        token = "e" * 32
+        started = "Mon Dec 7 10:00:00 2026"
+        members = f"4321 4321 S {started} anchor {token}\n".encode()
+        with patch.object(batch.subprocess, "check_output",
+                          side_effect=[members, subprocess.TimeoutExpired(["/bin/ps"], 2)]), \
+             patch.object(batch.os, "killpg") as signal_group:
+            self.assert_stop("custody-fault", batch._stop_ordinary_group, 4321, {"leftovers": []},
+                             leader_start=started, anchor_token=token)
+        self.assertEqual([c.args[1] for c in signal_group.call_args_list], [15, 0])
+
+    def test_fold3_reused_leader_with_a_different_token_is_not_signaled(self):
+        started = "Mon Dec 7 10:00:00 2026"
+        members = f"4321 4321 S {started} unrelated\n".encode()
+        with patch.object(batch.subprocess, "check_output", return_value=members), \
+             patch.object(batch.os, "killpg") as signal_group:
+            self.assert_stop("custody-fault", batch._stop_ordinary_group, 4321, {"leftovers": []},
+                             leader_start=started, anchor_token="e" * 32)
+        signal_group.assert_not_called()
+
+    def test_fold3_held_stderr_is_secondary_to_verified_red(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        receipt = out / "debianhome/001-fixture/unittest.json"
+        pidfile = self.root / "outside.pid"
+        source = f"""import json, pathlib, subprocess, sys
+p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'],
+                     start_new_session=True, stdout=subprocess.DEVNULL)
+pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
+pathlib.Path({str(receipt)!r}).write_text(json.dumps(dict(
+    tests=1, skipped=0, expected_failures=0, failures=['fixture.Case.test_red'],
+    errors=[], unexpected_successes=[])))
+raise SystemExit(1)
+"""
+        try:
+            code, record = self.run_fixture_stage(tip, source, "debianhome", out, test_args=["fixture"])
+            self.assertEqual(code, 2)
+            self.assertEqual(record["stop"]["kind"], "verified-red", record)
+            self.assertEqual(record["stop"]["failing_tests"], ["fixture.Case.test_red"])
+            group = batch.read_json(receipt.parent / "group.json")
+            self.assertIn("stderr remained open", group["stderr_fault"]["message"])
+        finally:
+            if pidfile.is_file():
+                try:
+                    os.kill(int(pidfile.read_text()), 9)
+                except ProcessLookupError:
+                    pass
