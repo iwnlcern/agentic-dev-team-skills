@@ -496,6 +496,7 @@ class TestQueueRecords(unittest.TestCase):
         service = self.act_lookup_service()
         request = self.act_lookup_request()
         missing = self.act_lookup_raise(service, request)
+        self.assertEqual(len(self.rows('queue_items')), 1)
         item_id = missing['item_id']
         self.assertEqual(self.conn.execute('SELECT project_id FROM queue_items WHERE item_id=?',
                                            (item_id,)).fetchone(), (None,))
@@ -563,7 +564,7 @@ class TestQueueRecords(unittest.TestCase):
                 refusal = records.clear_condition(self.conn, actor, valid['item_id'], request.kind,
                     subkind, None, key, 200)
                 self.assertIsInstance(refusal, records.QueueRefusal)
-                self.assertEqual(refusal.cause_kind, 'subject_unresolved')
+                self.assertEqual((refusal.code, refusal.cause_kind), ('E_QUEUE_INVALID', 'subject_unresolved'))
                 self.assertEqual(self.snapshot(), before)
                 self.assertEqual(self.conn.execute('SELECT state FROM queue_items WHERE item_id=?',
                                                    (valid['item_id'],)).fetchone(), ('pending',))
