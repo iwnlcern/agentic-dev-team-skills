@@ -24,7 +24,8 @@ BEFORE_GUARD = "Until Authority's guard is built, an agent already working as an
 LIMITATIONS = (
     "After a top planner's window dies without signing out, a new session cannot take its seat until you unseat the dead one, on the page or at the terminal, or replace its key with `adt seat replace-top`.",
     "A project whose creation was finished by a restore, with no claim, has no team and no top planner until a session claims one.",
-    "A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to assign one or waive its claims. In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.",
+    "A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to assign one or waive its claims."
+    "\n   In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.",
     BEFORE_GUARD,
     "Any program running as your account can read a seat's key file, an agent included.",
 )
@@ -53,7 +54,7 @@ class TestFirstProject(KitTreeCase):
         self.assertEqual(headings[headings.index("Usage") + 1], "Start your first project")
         section = _section(text, "## Start your first project")
         _, _, limits = section.partition("\n### Limits\n")
-        numbered = re.findall(r"^\d+\. (.+)$", limits, re.MULTILINE)
+        numbered = re.findall(r"^\d+\. (.+(?:\n {3}\S[^\n]*)*)$", limits, re.MULTILINE)
         self.assertEqual(numbered, list(LIMITATIONS), "First-project limits differ")
         requirements = _section(text, "## Requirements")
         python_item = next(line for line in requirements.splitlines() if "Python 3.11" in line)
