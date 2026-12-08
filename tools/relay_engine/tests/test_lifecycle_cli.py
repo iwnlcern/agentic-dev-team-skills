@@ -518,7 +518,7 @@ class LifecycleLiveActTests(unittest.TestCase):
                           side_effect=AssertionError('polled before resolving the project')) as poll:
             code, out, err = self.run_unknown_project()
         self.assertEqual((code, err), (1, ''))
-        self.assertIn(f'No project named absent in store {self.root}. Nothing changed.', out)
+        self.assertIn(f'No project named absent in store {os.path.realpath(self.root)}. Nothing changed.', out)
         self.assertNotIn('Waiting for the engine', out)
         poll.assert_not_called()
 
@@ -631,7 +631,7 @@ class LifecycleLiveActTests(unittest.TestCase):
         self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
         self.assertEqual(out.getvalue().splitlines()[0], 'Project alpha is stopped.')
         message, line = signed[0]
-        self.assertIn(f'Stop project alpha ({page.P}) in store {self.root}', line)
+        self.assertIn(f'Stop project alpha ({page.P}) in store {os.path.realpath(self.root)}', line)
         self.assertIn(b'\x00project_stop\x00', message)
         self.assertEqual(verify.call_args.args[:2], (message, b'synthetic-signature'))
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
