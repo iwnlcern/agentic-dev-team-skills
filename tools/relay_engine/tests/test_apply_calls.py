@@ -445,11 +445,18 @@ class TestApplyContract(unittest.TestCase):
         for name in self.calls:
             with self.subTest(call=name), self.setup_call(name) as parts:
                 f, invoke, _, kind, _, unknown = parts
+                unrequested = None
+                if name != 'apply_waiver':
+                    pr = f.pr + 1
+                    claim = f.merge_claim(pr=pr, target='main')
+                    unrequested = dict(claim_id=claim, pr=pr)
                 before = self.snapshot(f), self.event_bytes(f)
                 surface = 'unknown-surface' if name == 'apply_waiver' else 'frank_panel'
                 f.assert_refusal('not-operator', invoke, by_principal=merge_cases.ORCH.seat_id)
                 f.assert_refusal('surface-not-allowed', invoke, surface=surface)
                 f.assert_refusal('subject-unknown', invoke, **unknown)
+                if unrequested is not None:
+                    f.assert_refusal('subject-unknown', invoke, **unrequested)
                 self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
                 result = invoke()
                 f.assert_receipt(result, kind)
@@ -520,26 +527,35 @@ class TestApplyContract(unittest.TestCase):
         for name in self.calls:
             for committed in (False, True):
                 with self.subTest(call=name, committed=committed), self.setup_call(name, renderer=True) as parts:
-                    f, invoke, _, kind, _, _ = parts
+                    f, invoke, args, kind, _, _ = parts
                     before = self.snapshot(f), self.event_bytes(f)
                     real = approvals._execute
-                    calls = []
+                    reserved = []
+
                     def commit_fault(conn, sql, arguments=()):
-                        if sql == 'COMMIT' and not calls:
-                            calls.append(sql)
+                        if sql == 'COMMIT' and not reserved:
+                            identity, = conn.execute(
+                                'SELECT project_id,chain_id,number FROM authority_events'
+                                " WHERE kind=? AND json_extract(payload, '$.apply_key')=?",
+                                (kind, args['apply_key'])).fetchall()
+                            reserved.append(identity)
                             if committed:
                                 real(conn, sql, arguments)
                             raise sqlite3.OperationalError('apply COMMIT acknowledgement missing')
                         return real(conn, sql, arguments)
+
                     with mock.patch.object(approvals, '_execute', side_effect=commit_fault):
                         with self.assertRaises((approvals.OutcomeUnknown, sqlite3.OperationalError)) as raised:
                             invoke()
-                    self.assertEqual(calls, ['COMMIT'])
                     self.assertEqual(isinstance(raised.exception, approvals.OutcomeUnknown), committed)
                     self.assertFalse(f.conn.in_transaction)
                     self.assertEqual(bool(f.outcomes()), committed)
+                    identity, = reserved
                     if not committed:
                         self.assertEqual((self.snapshot(f), self.event_bytes(f)), before)
+                        self.assertEqual(f.conn.execute(
+                            'SELECT kind FROM authority_events WHERE project_id=? AND chain_id=? AND number=?',
+                            identity).fetchall(), [('void',)])
                     result = invoke()
                     self.assertEqual(result.status, 'applied')
                     f.assert_receipt(result, kind)
