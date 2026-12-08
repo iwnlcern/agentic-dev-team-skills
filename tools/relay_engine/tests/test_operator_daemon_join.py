@@ -563,7 +563,7 @@ const { chromium } = require(process.argv[1]);
         program.chmod(0o700)
         with service_fixture.private_idle(self.admitted) as (idle_fd, environment), subprocess.Popen(
             [str(cli), 'engine', 'serve', '--store-root', str(self.root),
-             '--bridge-port', '0', '--terminal-notifier', str(program)],
+             '--seal-root', str(self.root.with_name(self.root.name + '-seal')), '--bridge-port', '0', '--terminal-notifier', str(program)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, pass_fds=(idle_fd,),
         ) as daemon:
             try:
@@ -749,7 +749,8 @@ if {phase!r} == 'held':
             finally:
                 catalogue.close()
 
-        args = ['engine', 'serve', '--store-root', str(root), '--bridge-port', '0',
+        args = ['engine', 'serve', '--store-root', str(root),
+                '--seal-root', str(root.with_name(root.name + '-seal')), '--bridge-port', '0',
                 '--terminal-notifier', str(program)]
         environment = {'HOME': str(home), 'TMPDIR': str(self.temp), 'PYTHONDONTWRITEBYTECODE': '1'}
         command = [sys.executable, str(launcher), *args]
@@ -1199,7 +1200,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         env = {'HOME': str(home), 'TMPDIR': str(self.temp), 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': str(arm)}
         command = [sys.executable, str(launcher), 'engine', 'serve', '--store-root', str(root),
-                   '--bridge-port', '0', '--terminal-notifier', str(program)]
+                   '--seal-root', str(root.with_name(root.name + '-seal')), '--bridge-port', '0', '--terminal-notifier', str(program)]
         with (_planted_sitecustomize(arm, plant_source),
               service_fixture.private_idle(admission, env) as (idle_fd, child_env),
               subprocess.Popen(command, cwd=arm, env=child_env, pass_fds=(idle_fd,), start_new_session=True,
@@ -1385,7 +1386,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         from contextlib import nullcontext
 
         command = [sys.executable, str(launcher), 'engine', 'serve',
-                   '--store-root', str(root)]
+                   '--store-root', str(root), '--seal-root', str(root.with_name(root.name + '-seal'))]
         if bridge:
             program = directory / 'terminal-notifier'
             program.write_text(notifier_source)
@@ -2647,7 +2648,8 @@ class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
         self.ready = []
 
     def launch(self, argv, **kwargs):
-        self.assertEqual(argv, ['engine', 'serve', '--store-root', str(self.root)])
+        self.assertEqual(argv, ['engine', 'serve', '--store-root', str(self.root),
+                                '--seal-root', str(self.base / 'seal')])
         self.assertNotIn('ADT_PRIVATE_START_SOCKET', kwargs['env'])
         self.assertEqual(len(kwargs['pass_fds']), 2)
         self.assertIs(type(kwargs['stdout']), int)
@@ -2686,7 +2688,7 @@ class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
 
     def run_parent(self, *, initialize=True, launch=None, show=None):
         return self.parent.run_isolated(
-            self.root, P, initialize=initialize, project_name='Selected' if initialize else None,
+            self.root, P, seal_root=self.base / 'seal', initialize=initialize, project_name='Selected' if initialize else None,
             launch=self.launch if launch is None else launch,
             show=self.stop_when_ready if show is None else show)
 
@@ -2759,7 +2761,8 @@ from relay_engine import owner_start
 root, project, adt = sys.argv[1:]
 def launch(command, **options):
     return subprocess.Popen([sys.executable, adt, *command], **options)
-sys.exit(owner_start.run_isolated(Path(root), project, initialize=True, project_name='Other',
+sys.exit(owner_start.run_isolated(Path(root), project, seal_root=Path(root).with_name('other-seal'),
+                                 initialize=True, project_name='Other',
                                  launch=launch, show=lambda line: print(line, flush=True)))
 """
         env = dict(os.environ, PYTHONPATH=str(tools))

@@ -1033,7 +1033,8 @@ class ApiServiceTests(QuietStderrTestCase):
         expected_diagnostics = []
         self.addCleanup(self._assert_expected_stderr, diagnostic, expected_diagnostics)
 
-        argv = ['engine', 'serve', '--store-root', str(self.root)]
+        argv = ['engine', 'serve', '--store-root', str(self.root),
+                '--seal-root', str(self.root.with_name('seal'))]
         with redirect_stderr(StringIO()) as error:
             with self.assertRaises(SystemExit) as outcome:
                 adt_cli._parser(()).parse_args(argv + ['--project-id', P])
@@ -3509,6 +3510,7 @@ else:
 
     def test_foreground_stale_handler_and_cli_cleanup(self):
         self.check_watchdog_child(f"CHILD_START_S = {CHILD_START_S}\n" """
+import tempfile
 from relay_engine import adt_cli
 from unittest.mock import Mock, patch
 old = signal.getsignal(signal.SIGTERM)
@@ -3535,10 +3537,13 @@ assert not svc._signals_orphaned and signal.getsignal(signal.SIGTERM) == old
 blocker = service()
 blocker.arm_foreground()
 idle, retired = os.pipe()
-with patch.object(adt_cli, '_private_store_channels', return_value=(idle, retired)):
+with (tempfile.TemporaryDirectory() as scratch,
+      patch.object(adt_cli, '_private_store_channels', return_value=(idle, retired))):
+    scratch = os.path.realpath(scratch)
     errors = []
     with patch.object(adt_cli.strings, 'report_diagnostic', side_effect=errors.append):
-        rc = adt_cli.main(['engine', 'serve', '--store-root', '/unused'])
+        rc = adt_cli.main(['engine', 'serve', '--store-root', os.path.join(scratch, 'unused'),
+                           '--seal-root', os.path.join(scratch, 'seal')])
     assert rc == 1 and len(errors) == 1
     assert str(errors[0]) == 'foreground arm conflict: live_epoch'
 assert not fd_open(idle) and not fd_open(retired)
@@ -5330,7 +5335,8 @@ def settle(writer, attempt):
 api_writer.StoreWriter.wait_started = wait
 api_writer.StoreWriter.settle_service_stop = settle
 ingest.startup_callback = lambda _log_path: hook
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
+                              '--seal-root', sys.argv[1] + '-seal']))
 """
                 try:
                     with private_idle(admission) as (fd, env), subprocess.Popen(

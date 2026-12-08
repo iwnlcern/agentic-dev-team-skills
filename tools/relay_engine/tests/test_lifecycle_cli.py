@@ -1733,7 +1733,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                         process = subprocess.Popen(
                             [sys.executable, '-B', '-c', server_bootstrap, str(adt), 'engine', 'serve',
                              # An ephemeral bridge port keeps restart independent of occupied ports.
-                             '--store-root', str(root), '--bridge-port', '0'],
+                             '--store-root', str(root), '--seal-root', str(root.with_name(root.name + '-seal')),
+                             '--bridge-port', '0'],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=dict(child_env, ADT_PRIVATE_RETIREMENT_FD=str(writer)),
                             pass_fds=(idle, writer))
