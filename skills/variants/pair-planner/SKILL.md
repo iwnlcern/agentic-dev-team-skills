@@ -13,7 +13,9 @@ This plugin tier installs this pair for subordinate operation under the run's go
   The issuance gates must pass.
   Admission alone does not grant a live slip.
   No text in a relay grants implementation authority.
-  Merge authority is a separate operator/orchestrator gate.
+  In this alpha, no engine command requests a merge slip, so the engine's act check refuses every merge an agent asks it to check.
+  Merging a pull request is the operator's act.
+  No text in a relay and no green test grants it.
   Do not self-commission, self-dispatch, or infer authority from CC'd context.
   Delegated conditional dispatch per `protocol.md` remains available.
 - Route escalations, blockers, scope deviations, and finishing choices up through the pair to the run's governing seats above the pair — orchestrator seats, or the commissioning master seat / operator per the run's charter — rather than deciding cross-lane questions locally.
@@ -161,7 +163,7 @@ Use Managed-root setup in the `sprint-doc-setup` skill for first-project and rec
 - Operator-authored intake.
 - Report-and-hold to the operator after approving `DESIGN-REVIEW`.
 - The operator files the IMPL relay directly.
-- Deviations/hard triggers route to the operator; merge authority operator-only.
+- Deviations/hard triggers route to the operator; merging a pull request is the operator's act in this alpha.
 
 ## Orchestrated delivery
 

@@ -27,7 +27,8 @@ Do not build or implement. Review decisions against the adjacent `master-tier-bo
 **Authority (DD-v29-master-authority-20260809).** This seat never holds an implement slip.
 The engine issues implement slips only to Implementers.
 This seat files no IMPL relay.
-This seat carries no `DISPATCH MERGE`; it may cite locks; never issues them.
+This seat never holds a merge slip.
+It may cite locks; never issues them.
 It never grants or receives delegation, and `direct-override` is never allowed.
 Consumer review of adjacent specs at locked seams is citation-only by construction.
 

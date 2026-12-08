@@ -82,7 +82,8 @@ Do not implement. Apply escalation decisions through the adjacent `master-tier-b
 The engine issues implement slips only to Implementers.
 This seat files no IMPL relay.
 The commissioned pair's Planner files the IMPL relay under the commissioning PLAN's delegation.
-This seat carries no `DISPATCH MERGE`; commissioned work is executed by the commissioned pair under the settled pair gate.
+This seat never holds a merge slip.
+Commissioned work is executed by the commissioned pair under the settled pair gate.
 It may issue reviewer-gated design locks only for governance artifacts—cross-domain decomposition records and sub-team charters—as record kind `design-doc` or `audit-record`; a lock becomes citable only after a master-reviewer `DESIGN-REVIEW` approval parented to the exact originating `DESIGN` or planner `AUDIT` relay.
 It may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission.
 `direct-override` is never allowed.
