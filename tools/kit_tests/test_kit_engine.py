@@ -36,15 +36,25 @@ class TestAlphaEngine(unittest.TestCase):
         run = '`adt engine run --store-root ROOT --project-id ID`'
         self.assertTrue(install in engine and engine.index(install) < engine.index(run),
                         'one-time check must precede the first engine run')
+        self.assertIn("Use your own password if the installation asks for one.", engine)
+        self.assertIn("Your account must be an administrator.", engine)
         self.assertIn("Use your home folder's `.adt` directory for `ROOT`.", engine)
         for kind, reason in (
             ('passwordless', "sudo does not ask for a password"),
             ('not_permitted', "Your account is not allowed to run the kit's password check with sudo."),
-            ('interpreter_unsafe', "An account other than root can change the Python that the check uses."),
+            ('interpreter_unsafe', "Another account can change the Python that the check uses."),
             ('database unavailable', "The store's machine database could not be opened."),
         ):
             with self.subTest(refusal=kind):
                 self.assertIn(reason, engine)
+        self.assertNotIn('Use a Python installation', engine)
+        self.assertIn(
+            "Another account can change the Python that the check uses.\n"
+            "  The `adt operator install-check` command selects that Python.\n"
+            "  Correct the ownership or permissions of the reported path, or update that Python.\n"
+            "  Then run `adt operator install-check` again.",
+            engine, 'unsafe interpreter must point to the reported path, correction, and reinstall',
+        )
         for line in readme.splitlines():
             if 'E-VERSION-MISMATCH' in line:
                 self.assertNotRegex(line, r'\bengine\b', 'legacy-only error must not name the engine')
@@ -58,6 +68,11 @@ class TestAlphaEngine(unittest.TestCase):
                 self.assertEqual(len(paragraphs), 1)
                 self.assertIn(L5, paragraphs[0], f'L5 missing at {command}')
         upgrade = section(readme, 'Upgrade')
+        self.assertIn(
+            "restart a root's seat sessions before restarting that root's daemon; "
+            "a daemon on the newer kit refuses older seats with `E-VERSION-MISMATCH`",
+            upgrade, 'the Upgrade line must name the daemon on the newer kit',
+        )
         self.assertIn('`adt engine stop`', upgrade)
         self.assertIn('`adt engine run --store-root ROOT --project-id ID`', upgrade)
         self.assertTrue(all(L5 in p for p in upgrade.split('\n\n') if '`adt engine stop`' in p))
