@@ -89,20 +89,29 @@ class SupervisionServiceTests(unittest.TestCase):
 
     def test_service_start_fault_after_supervisor_started(self):
         acquired = []
+        ran = threading.Event()
+
+        def build(_):
+            return supervision.RowOutput((self.row('engine_liveness', lambda _: ran.set()),))
 
         def export(*_args, **_kwargs):
             view = self.view()
             self.assertIsInstance(view, supervision.Supervisor)
             self.assertTrue(view._watchdog_thread.is_alive())
-            acquired.append(view)
+            self.assertTrue(ran.wait(2))
+            worker = view._workers['engine_liveness'].thread
+            self.assertTrue(worker.is_alive())
+            acquired.append((view, worker))
             raise self.m.ServiceStartRefused('start_fault')
 
-        with (patch.object(supervision, 'ROW_BUILDERS', {}),
+        with (patch.object(supervision, 'ROW_BUILDERS', {'engine_liveness': build}),
               patch.object(api_schema, 'export_schema', side_effect=export)):
             with self.assertRaisesRegex(self.m.ServiceStartRefused, '^start_fault$'):
                 self.service.start()
         self.assertEqual(len(acquired), 1)
-        self.assertFalse(acquired[0]._watchdog_thread.is_alive())
+        view, worker = acquired[0]
+        self.assertFalse(view._watchdog_thread.is_alive())
+        self.assertFalse(worker.is_alive())
         self.assertIsNone(self.view())
 
     def test_engine_status_keys_unchanged_with_supervision(self):

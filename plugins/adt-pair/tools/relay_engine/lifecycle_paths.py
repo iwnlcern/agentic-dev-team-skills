@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -189,6 +190,60 @@ def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], hom
 
 def ready_file_path(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
     return str(Path(runtime_dir(store_id, platform=platform, environ=environ, home=home)) / 'ready.json')
+
+
+
+@dataclass(frozen=True)
+class StoreTarget:
+    root: str
+    store_id: str
+    ready_path: str
+
+
+class StoreUnreadable(Exception):
+    def __init__(self, line: str):
+        super().__init__(line)
+        self.line = line
+
+
+def identity_line(root, fault):
+    reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
+    if reason == 'missing':
+        return f'No engine store at {root}.'
+    if reason == 'no-identity':
+        return (f'The engine store at {root} has no identity record, or an engine was starting while it '
+                'was read. Run this command again; if it says this again, the store is incomplete.')
+    if reason == 'E-SCHEMA-MISMATCH':
+        return (f'The engine store at {root} was made by a different version of the kit than this command, '
+                'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
+                'if it says this again, the store and this kit are different versions.')
+    if reason == 'E-SQLITE-VERSION':
+        return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
+    return f'The engine store at {root} could not be read ({reason}). Run this command again.'
+
+
+def store_target(store_root, *, read_store_id=None) -> StoreTarget:
+    """Resolve an ordinary Store identity through Store's reader."""
+    from relay_engine import errors, store_layout
+
+    selected = str(store_layout.production_root()) if store_root is None else store_root
+    try:
+        root = canonical_locator_root(selected)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise StoreUnreadable(f'No engine store at {selected}.') from error
+    except (OSError, ValueError) as error:
+        raise StoreUnreadable(identity_line(selected, error)) from error
+    reader = store_layout.read_store_id if read_store_id is None else read_store_id
+    try:
+        identity = reader(root)
+    except (store_layout.LayoutFault, sqlite3.DatabaseError) as error:
+        raise StoreUnreadable(identity_line(root, error)) from error
+    except errors.EngineError as error:
+        if error.code not in ('E-SCHEMA-MISMATCH', 'E-SQLITE-VERSION'):
+            raise
+        raise StoreUnreadable(identity_line(root, error)) from error
+    path = ready_file_path(identity, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
+    return StoreTarget(root, identity, path)
 
 
 def _socket_bound(path, platform):

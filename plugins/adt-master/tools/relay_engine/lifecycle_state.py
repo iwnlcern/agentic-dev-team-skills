@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import sys
 import time
 from typing import Literal
 
@@ -513,19 +512,9 @@ def _unavailable(*, path=None, why='unavailable', restore=None, line=None):
 
 
 def _identity_line(root, fault):
-    reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
-    if reason == 'missing':
-        return f'No engine store at {root}.'
-    if reason == 'no-identity':
-        return (f'The engine store at {root} has no identity record, or an engine was starting while it '
-                'was read. Run this command again; if it says this again, the store is incomplete.')
-    if reason == 'E-SCHEMA-MISMATCH':
-        return (f'The engine store at {root} was made by a different version of the kit than this command, '
-                'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
-                'if it says this again, the store and this kit are different versions.')
-    if reason == 'E-SQLITE-VERSION':
-        return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
-    return f'The engine store at {root} could not be read ({reason}). Run this command again.'
+    from relay_engine import lifecycle_paths
+
+    return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
 def _read_stops(root):
@@ -625,16 +614,14 @@ def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> Engin
         identity_fault = None
         if lookup:
             try:
-                store_id = store_layout.read_store_id(root)
-            except (store_layout.LayoutFault, sqlite3.DatabaseError, errors.EngineError) as error:
+                target = lifecycle_paths.store_target(root)
+            except (lifecycle_paths.StoreUnreadable, errors.EngineError) as error:
                 identity_fault = error
+            except (ValueError, OSError):
+                return _unavailable()
             else:
                 identity_ok = True
-                try:
-                    path = lifecycle_paths.ready_file_path(store_id, platform=sys.platform,
-                                                           environ=os.environ, home=os.path.expanduser('~'))
-                except (ValueError, OSError):
-                    return _unavailable()
+                store_id, path = target.store_id, target.ready_path
                 try:
                     ready = api_client.read_ready_file(path)
                 except api_client.LocalRefusal:

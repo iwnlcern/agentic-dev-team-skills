@@ -4,6 +4,7 @@ from datetime import datetime
 import io
 import json
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +16,8 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from relay_engine import adt_cli, api_client, api_service, api_wire, api_writer, jcs, lifecycle_paths
-from relay_engine import lifecycle_cli, lifecycle_state as state
+from relay_engine import lifecycle_cli, lifecycle_lock, lifecycle_state as state
+from relay_engine import addresses, operator_terminal
 from relay_engine import store_backup, store_cli, store_layout, supervision
 from relay_engine.tests import test_api_lifecycle_page as page, test_api_service as service
 
@@ -395,6 +397,238 @@ class LifecycleActTests(unittest.TestCase):
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|page')])
 
+    def test_ctrl_c_during_lock_taken_read_clears_holder(self):
+        for boundary in ('_guard_lines', '_offline_snapshot'):
+            with (self.subTest(boundary=boundary),
+                  patch.object(lifecycle_cli, boundary, side_effect=KeyboardInterrupt)):
+                try:
+                    result = self.run_act('stop', 'alpha')
+                except KeyboardInterrupt:
+                    self.fail('CLI did not render cancellation')
+                self.assertEqual(result, (130, 'Not stopped: you cancelled. Nothing changed.\n', ''))
+                self.assertIsNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
+                with store_cli.held_store(self.root, 'adt engine stop'):
+                    self.assertIsNotNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
+                self.assertEqual(self.stops(), [])
+
+    def test_store_target_reports_torn_identity_read(self):
+        with patch.object(store_layout, 'read_store_id', side_effect=sqlite3.DatabaseError):
+            code, out, err = self.run_act('stop')
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(out, f'The engine store at {os.path.realpath(self.root)} could not be read '
+                              '(DatabaseError). Run this command again.\n')
+
+    def test_stop_statement_is_one_text(self):
+        expected = (
+            "The engine now refuses every request from its agents, so none can send a relay, "
+            "get an approval, or make a commit or merge that needs the engine's permission, "
+            "until you start it again.",
+            "Agents already running are not ended, and what they do without the engine still "
+            "works, such as editing files, pushing to branches the kit does not protect, and "
+            "opening pull requests.",
+        )
+        with self.confirm():
+            code, out, err = self.run_act('stop', 'alpha')
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(tuple(out.splitlines()[1:3]), expected)
+        self.assertTrue(all(out.splitlines().count(line) == 1 for line in expected))
+
+    def test_project_stop_words(self):
+        with self.confirm():
+            code, out, err = self.run_act('stop', 'alpha')
+        self.assertEqual((code, err), (0, ''))
+        lines = out.splitlines()
+        self.assertEqual(lines[0], 'Project alpha is stopped.')
+        self.assertEqual(lines[3:], [
+            'The other projects in this store keep running.',
+            'To start it again: adt engine start --project alpha',
+        ])
+
+    def test_project_name_rule_excludes_ids(self):
+        addresses.validate_name('project', 'a' + '9-' * 15 + 'z')
+        for invalid in (page.P, 'a' * 33):
+            with self.subTest(invalid=invalid), self.assertRaises(addresses.AddressRefused):
+                addresses.validate_name('project', invalid)
+
+    def test_lock_held_during_check(self):
+        def confirm(*_args, **_kwargs):
+            with self.assertRaises(store_cli.StoreBusy):
+                with store_cli.held_store(self.root, 'adt engine start'):
+                    self.fail('confirmation ran without store lock')
+            record = lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK)
+            self.assertEqual((record.pid, record.holder), (os.getpid(), 'adt engine stop'))
+            return operator_terminal.OperatorPrincipal('terminal')
+
+        with patch.object(lifecycle_cli, '_confirm_local', side_effect=confirm):
+            self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+        self.assertIsNone(lifecycle_lock.read_record(self.root / store_layout._INCUMBENT_LOCK))
+
+    def test_ctrl_c_at_password_writes_nothing(self):
+        for act in ('stop', 'start'):
+            with self.subTest(act=act):
+                if act == 'start':
+                    with self.confirm():
+                        self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+                before = self.stops()
+                with (patch.object(lifecycle_cli, '_tty_prove', return_value=Mock(side_effect=KeyboardInterrupt)),
+                      patch.object(api_writer, 'record_lifecycle_act') as write):
+                    code, out, _err = self.run_act(act, 'alpha')
+                past = 'stopped' if act == 'stop' else 'started'
+                self.assertEqual((code, out), (130, f'Not {past}: you cancelled. Nothing changed.\n'))
+                write.assert_not_called()
+                self.assertEqual(self.stops(), before)
+
+    def test_no_prove_without_tty(self):
+        prove = Mock(side_effect=AssertionError('prompt requested without a tty'))
+        argv = ['engine', 'stop', '--store-root', str(self.root), '--project', 'alpha']
+        real_open = os.open
+
+        def open_without_tty(path, *args, **kwargs):
+            if path == '/dev/tty':
+                raise OSError('no controlling tty')
+            return real_open(path, *args, **kwargs)
+
+        with (patch.object(lifecycle_cli.os, 'open', side_effect=open_without_tty),
+              redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err):
+            code = adt_cli.main(argv, lifecycle_hooks={'prove': prove})
+        self.assertEqual(code, 1)
+        self.assertIn('only be confirmed from a terminal', out.getvalue())
+        self.assertEqual(err.getvalue(), '')
+        self.assertEqual(self.stops(), [])
+        prove.assert_not_called()
+
+    def test_start_after_stop_requires_check(self):
+        with self.confirm():
+            self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+        with patch.object(lifecycle_cli, '_confirm_local',
+                          side_effect=operator_terminal.OperatorCheckRefused('prove_failed')) as confirm:
+            code, out, _err = self.run_act('start', 'alpha')
+        self.assertEqual(code, 1)
+        self.assertIn('your password was not confirmed', out)
+        self.assertEqual(confirm.call_args.args[:2], ('project_start', {'project_id': page.P}))
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+    def test_stop_beside_kill_takes_the_gap(self):
+        hold = store_cli.held_store(self.root, 'engine')
+        hold.__enter__()
+        released = False
+        stable = time.monotonic()
+
+        def sleep(delay):
+            nonlocal released
+            self.assertAlmostEqual(delay, 0.25)
+            self.assertFalse(released)
+            hold.__exit__(None, None, None)
+            released = True
+
+        clock = SimpleNamespace(monotonic=lambda: stable, sleep=sleep)
+        try:
+            with (patch.object(lifecycle_cli, '_live_act', return_value=None),
+                  patch.object(lifecycle_cli, 'time', clock), self.confirm()):
+                self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+        finally:
+            if not released:
+                hold.__exit__(None, None, None)
+        self.assertTrue(released)
+        self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+    def test_holder_record_lines(self):
+        cases = (
+            ('adt store restore', 'Check the restore job.', True),
+            ('adt store abandon', 'Check the abandon job.', True),
+            ('adt engine stop', None, True),
+            ('engine', None, False),
+            (None, None, False),
+        )
+        for holder, hint, calls_store in cases:
+            with self.subTest(holder=holder):
+                record = None if holder is None else lifecycle_lock.HolderRecord(os.getpid(), holder)
+                clock = SimpleNamespace(monotonic=Mock(side_effect=(0.0, 60.0)), sleep=Mock())
+                with (patch.object(store_cli, 'held_store', side_effect=store_cli.StoreBusy(record)),
+                      patch.object(lifecycle_cli, 'time', clock),
+                      patch.object(store_backup, 'kill_line', return_value=hint) as guide):
+                    code, out, err = self.run_act('stop')
+                self.assertEqual((code, err), (1, ''))
+                if calls_store:
+                    guide.assert_called_once_with(holder, os.getpid())
+                    self.assertEqual(out.splitlines(), [
+                        f'Not stopped: {holder} (process {os.getpid()}) has held the store for 60 seconds. '
+                        'Nothing changed.', 'Run this command again when it has finished.',
+                    ] + ([] if hint is None else [hint]))
+                else:
+                    guide.assert_not_called()
+                    self.assertIn('Nothing changed.', out)
+
+    def test_engine_down_act_through_store(self):
+        for scope, project in (('project', 'alpha'), ('store', None)):
+            with self.subTest(scope=scope):
+                calls = []
+                original = api_writer.record_lifecycle_act
+
+                def record(root, **kwargs):
+                    with self.assertRaises(store_cli.StoreBusy):
+                        with store_cli.held_store(root, 'adt engine stop'):
+                            self.fail('record made without store lock')
+                    calls.append((kwargs['act'], kwargs['scope'], kwargs['project_id'], kwargs['by']))
+                    return original(root, **kwargs)
+
+                layout = Mock(wraps=store_layout)
+                layout.open_catalogue.side_effect = AssertionError('CLI opened raw catalogue')
+                with (self.confirm(), patch.object(api_writer, 'record_lifecycle_act', side_effect=record),
+                      patch.object(lifecycle_cli, 'store_layout', layout)):
+                    self.assertEqual(self.run_act('stop', project)[0], 0)
+                    self.assertEqual(self.run_act('start', project, manager_start=lambda _: True)[0], 0)
+                project_id = None if project is None else page.P
+                prefix = 'engine' if project is None else 'project'
+                self.assertEqual(calls, [
+                    ('stop', scope, project_id, f'{prefix}_stop|terminal'),
+                    ('start', scope, project_id, f'{prefix}_start|terminal'),
+                ])
+                self.assertEqual(self.stops(), [])
+
+    def test_engine_down_act_answers(self):
+        for answer, status, line in (
+            ('stopped', 0, 'Project alpha is stopped.'),
+            ('already_stopped', 1, 'Project alpha is already stopped.'),
+            ('not_recorded', 1, 'Not stopped: the engine could not record the stop. Nothing changed.'),
+            ('not_known', 75, 'The stop was sent, but the engine could not yet confirm that it was recorded.'),
+        ):
+            with self.subTest(answer=answer), self.confirm(), patch.object(
+                    api_writer, 'record_lifecycle_act', return_value=answer):
+                code, out, err = self.run_act('stop', 'alpha')
+                self.assertEqual((code, err, out.splitlines()[0]), (status, '', line))
+                if answer == 'not_known':
+                    self.assertNotIn('not recorded', out)
+
+        with (closing(store_layout.open_catalogue(self.root)) as db, db):
+            store_layout.record_stop(db, 'store', None, 'engine_stop|page')
+        for answer, status, starts in (('started', 0, True), ('not_stopped', 1, True),
+                                       ('not_known', 75, True), ('still_stopped', 1, False)):
+            with self.subTest(answer=answer), self.confirm(), patch.object(
+                    api_writer, 'record_lifecycle_act', return_value=answer):
+                manager = Mock(return_value=True)
+                self.assertEqual(self.run_act('start', manager_start=manager)[0], status)
+                self.assertEqual(manager.call_count, int(starts))
+
+    def test_stop_file_removal_does_not_start(self):
+        import shutil
+
+        with self.confirm():
+            self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+            self.assertEqual(self.run_act('stop')[0], 0)
+        run = self.root / 'run'
+        if run.exists():
+            for entry in run.iterdir():
+                shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+        with redirect_stdout(io.StringIO()) as status:
+            self.assertEqual(adt_cli.main(['engine', 'status', '--json', '--store-root', str(self.root)]), 0)
+        value = json.loads(status.getvalue())
+        self.assertEqual(value['state'], 'stopped')
+        self.assertEqual(value['projects'], [])
+        self.assertCountEqual(self.stops(), [
+            ('project', page.P, 'project_stop|terminal'), ('store', None, 'engine_stop|terminal'),
+        ])
+
     def test_guard_precedes_each_no_service_act(self):
         with (patch.object(store_backup, 'unfinished_restore',
                            return_value=store_backup.UnfinishedRestore('restore-job', '/saved/backup')) as guard,
@@ -474,6 +708,20 @@ raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '-
         self.assertIn('To start it again: adt engine start --project alpha', result.stdout)
         self.assertEqual(result.stderr, '')
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
+
+    def test_start_manager_failure_names_the_foreground_command(self):
+        with self.confirm():
+            self.assertEqual(self.run_act('stop')[0], 0)
+            start = Mock(return_value=False)
+            code, out, err = self.run_act('start', manager_start=start)
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(out.splitlines(), [
+            'The engine is started.',
+            'The engine could not be started by its service manager. Run this command again.',
+            f'To run it in this terminal: adt engine serve --store-root {os.path.realpath(self.root)}',
+        ])
+        self.assertEqual(self.stops(), [])
+        start.assert_called_once_with(store_layout.read_store_id(self.root))
 
     def test_store_start_calls_manager_only_after_release(self):
         from relay_engine import lifecycle_lock
@@ -556,15 +804,79 @@ class LifecycleLiveActTests(unittest.TestCase):
                 self.assertNotIn('was sent', out)
         self.assertEqual(self.stops(), [])
 
-    def test_live_internal_terminal_failure_still_reports_uncertain(self):
+    def test_live_refusal_reports_its_own_line(self):
         self.start()
-
-        def confirm(*args, **kwargs):
-            return api_client.ApiErrorValue('E_API_INTERNAL', 'internal', {'kind': 'internal'}, '')
-
+        confirm = Mock(return_value=api_client.ApiErrorValue(
+            'E_API_INTERNAL', 'internal', {'kind': 'internal'}, ''))
         status, out, err = self.run_live_act('stop', confirm, None)
-        self.assertEqual((status, err), (75, ''))
-        self.assertIn('The stop was sent, but the engine could not yet confirm that it was recorded.', out)
+        self.assertEqual((status, out, err), (1, 'E_API_INTERNAL internal\n', ''))
+        self.assertEqual(self.stops(), [])
+
+    def test_live_not_sent_uses_its_line_or_cancelled(self):
+        self.start()
+        for line, expected, status in (
+            ('The engine refused the challenge.', 'The engine refused the challenge.\n', 1),
+            (None, 'Not stopped: you cancelled. Nothing changed.\n', 130),
+        ):
+            with self.subTest(line=line):
+                confirm = Mock(side_effect=operator_terminal.ActNotSent(line))
+                self.assertEqual(self.run_live_act('stop', confirm, None), (status, expected, ''))
+        self.assertEqual(self.stops(), [])
+
+    def test_live_answer_lost_uses_its_line_and_status_hint(self):
+        self.start()
+        for project, state_of in (('alpha', 'the project'), (None, 'the engine')):
+            with self.subTest(project=project):
+                args = ['engine', 'stop', '--store-root', str(self.root)]
+                if project is not None:
+                    args += ['--project', project]
+                confirm = Mock(side_effect=operator_terminal.ActAnswerLost('The connection closed.'))
+                with redirect_stdout(io.StringIO()) as out:
+                    code = adt_cli.main(args, lifecycle_hooks={'confirm_live': confirm})
+                self.assertEqual(code, 75)
+                self.assertEqual(out.getvalue(),
+                                 f"The connection closed.\nadt engine status shows {state_of}'s state.\n")
+
+    def test_ctrl_c_in_loop_writes_nothing(self):
+        self.start()
+        for act in ('stop', 'start'):
+            with self.subTest(act=act):
+                confirm = Mock(side_effect=AssertionError('asked for proof'))
+                clock = SimpleNamespace(monotonic=time.monotonic, sleep=Mock(side_effect=KeyboardInterrupt))
+                with (patch.object(lifecycle_cli, '_live_act', return_value=None),
+                      patch.object(lifecycle_cli, 'time', clock)):
+                    try:
+                        result = self.run_live_act(act, confirm, None)
+                    except KeyboardInterrupt:
+                        self.fail('CLI did not render cancellation')
+                self.assertEqual(result, (130, 'Not stopped: you cancelled. Nothing changed.\n'
+                                          if act == 'stop' else
+                                          'Not started: you cancelled. Nothing changed.\n', ''))
+                confirm.assert_not_called()
+                self.assertEqual(self.stops(), [])
+
+    def test_already_stopped_project_refuses_before_wait_or_discovery(self):
+        self.start()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.record_stop(db, 'project', page.P, 'project_stop|page')
+        with patch.object(lifecycle_cli, '_live_act', return_value=75) as poll:
+            result = self.run_live_act('stop', Mock(), None)
+        self.assertEqual(result[0], 1)
+        self.assertIn('Project alpha is already stopped', result[1])
+        poll.assert_not_called()
+
+    def test_unknown_project_lists_active_routes_in_store_order(self):
+        self.start()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            db.execute("UPDATE project_routes SET name='Gamma' WHERE project_id=?", (page.P,)).close()
+            store_layout.reserve_project(db, page.Q, 'alpha', 2)
+            other = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+            store_layout.reserve_project(db, other, 'beta', 3)
+            store_layout.activate_project(db, other)
+            store_layout.record_stop(db, 'project', other, 'project_stop|page')
+        code, out, err = self.run_unknown_project()
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(out.splitlines()[-1], 'Projects in this store: Gamma, beta')
 
     def test_stop_failure_removes_supervisor_before_replacement(self):
         self.start()
@@ -610,7 +922,70 @@ class LifecycleLiveActTests(unittest.TestCase):
         self.assertEqual([(worker['name'], worker['started']) for worker in observed],
                          [('engine_liveness', False)])
 
-    def test_live_project_stop_uses_confirmed_terminal_act(self):
+    def test_project_stop_service_answers(self):
+        self.start()
+        for answer, code, line in (
+            ('stopped', 0, 'Project alpha is stopped.'),
+            ('already_stopped', 1, 'Project alpha is already stopped.'),
+            ('not_recorded', 1, 'Not stopped: the engine could not record the stop. Nothing changed.'),
+            ('not_known', 75, 'The stop was sent, but the engine could not yet confirm that it was recorded.'),
+        ):
+            with self.subTest(answer=answer):
+                status, out, err = self.run_live_act('stop', Mock(return_value={'result': answer}), None)
+                self.assertEqual((status, err, out.splitlines()[0]), (code, '', line))
+                if answer == 'not_known':
+                    self.assertNotIn('not recorded', out)
+                    self.assertNotIn('running', out)
+
+    def test_project_start_service_answers(self):
+        self.start()
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            store_layout.record_stop(db, 'project', page.P, 'project_stop|page')
+        for answer, code, line in (
+            ('started', 0, 'Project alpha is started.'),
+            ('not_stopped', 1, 'Project alpha is not stopped. Nothing changed.'),
+            ('started_not_served', 1, 'Project alpha is started, but the engine could not confirm '
+                                    'its start notice, so it is not served yet.'),
+            ('still_stopped', 1, 'Not started: project alpha is still stopped. Nothing changed.'),
+            ('not_known', 75, 'The start was sent, but the engine could not yet confirm that it was recorded.'),
+        ):
+            with self.subTest(answer=answer):
+                status, out, err = self.run_live_act('start', Mock(return_value={'result': answer}), None)
+                self.assertEqual((status, err, out.splitlines()[0]), (code, '', line))
+
+    def test_stop_and_start_items_order(self):
+        import runpy
+
+        other, _key = service.ApiServiceTests._second_routed_project(self)
+        self.start()
+        service.wait_for_served(self.service, other)
+        tools = Path(__file__).resolve().parents[2]
+        confirm = runpy.run_path(str(tools / 'adt'))['confirm_with_service']
+
+        def prove(_message, _line):
+            return b'synthetic-signature'
+
+        with (patch.object(lifecycle_cli, '_tty_prove', return_value=prove),
+              patch.object(operator_terminal, '_verify_signature')):
+            for act, project in (('stop', 'alpha'), ('stop', 'z-second'), ('start', 'alpha')):
+                with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    code = adt_cli.main(
+                        ['engine', act, '--store-root', str(self.root), '--project', project],
+                        lifecycle_hooks={'prove': prove, 'confirm_live': confirm})
+                self.assertEqual(code, 0, (out.getvalue(), err.getvalue()))
+
+        def notices(conn):
+            with closing(conn.execute(
+                "SELECT subkind, project_id FROM queue_items "
+                "WHERE subkind IN ('project_stopped','project_started') ORDER BY raised_position"
+            )) as cursor:
+                return cursor.fetchall()
+
+        self.assertEqual(self.service.writer.read_catalogue(notices), [
+            ('project_stopped', page.P), ('project_stopped', other), ('project_started', page.P),
+        ])
+
+    def test_service_up_through_confirm_with_service(self):
         import runpy
         from relay_engine import operator_terminal
 
@@ -713,6 +1088,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     with service.private_idle(receipt, env) as (idle, child_env):
                         process = subprocess.Popen(
                             [sys.executable, '-B', '-c', server_bootstrap, str(adt), 'engine', 'serve',
+                             # An ephemeral bridge port keeps restart independent of occupied ports.
                              '--store-root', str(root), '--bridge-port', '0'],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=dict(child_env, ADT_PRIVATE_RETIREMENT_FD=str(writer)),

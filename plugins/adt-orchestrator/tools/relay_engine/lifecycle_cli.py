@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 from shlex import quote
 import sqlite3
-import sys
 import time
 from uuid import UUID, uuid4
 
@@ -210,7 +209,7 @@ def _unknown_project(act, root, argument, routes):
                     if item.state == 'creating' and argument in (item.name, item.project_id)), None)
     if pending is None:
         _act_lines(f'No project named {argument} in store {root}. Nothing changed.',
-                   'Projects in this store: ' + ', '.join(item.name for item in routes))
+                   'Projects in this store: ' + ', '.join(item.name for item in routes if item.state == 'active'))
     else:
         _act_lines(f'Not {_past(act)}: project {pending.name} is still being created. Nothing changed.',
                    'Run this command again when it has been created.')
@@ -345,15 +344,23 @@ def _catalogue_unavailable(act):
 
 
 def _offline_act(act, root, argument, prove):
-    refused = _guard_lines(root)
-    if refused is not None:
-        _act_lines(refused)
-        return 1, None
-    kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
-    run_id = uuid4().hex
     try:
-        store_id = store_layout.read_store_id(root)
+        refused = _guard_lines(root)
+        if refused is not None:
+            _act_lines(refused)
+            return 1, None
+        kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
+        run_id = uuid4().hex
+        store_id = lifecycle_paths.store_target(root).store_id
+    except lifecycle_paths.StoreUnreadable as error:
+        _act_lines(error.line)
+        return 1, None
+    except KeyboardInterrupt:
+        return _cancelled(act), None
+    try:
         route, routes, row = _offline_snapshot(root, argument, kind, run_id)
+    except KeyboardInterrupt:
+        return _cancelled(act), None
     except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
         return _jobs_refusal(error), None
     except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError,
@@ -396,14 +403,15 @@ def _offline_act(act, root, argument, prove):
 
 def _live_act(act, root, argument, prove, confirm_live, deadline):
     try:
-        store_id = store_layout.read_store_id(root)
-        path = lifecycle_paths.ready_file_path(store_id, platform=sys.platform, environ=os.environ,
-                                               home=os.path.expanduser('~'))
-        ready = api_client.read_ready_file(path)
+        target = lifecycle_paths.store_target(root)
+        store_id = target.store_id
+        ready = api_client.read_ready_file(target.ready_path)
         if ready.store_id != store_id:
             return None
         client = api_client.ApiClient.open(ready, deadline=deadline)
-    except (api_client.LocalRefusal, api_client.EndpointUnavailable, errors.EngineError,
+    except KeyboardInterrupt:
+        return _cancelled(act)
+    except (api_client.LocalRefusal, api_client.EndpointUnavailable, lifecycle_paths.StoreUnreadable, errors.EngineError,
             OSError, sqlite3.Error, store_layout.LayoutFault, ValueError):
         return None
     with closing(client):
@@ -413,6 +421,8 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             return 0
         try:
             route, routes, row = _snapshot(root, argument)
+        except KeyboardInterrupt:
+            return _cancelled(act)
         except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
             return _catalogue_unavailable(act)
         if argument is not None and route is None:
@@ -422,7 +432,10 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             return _outcome(act, name, 'already_stopped', row)
         if act == 'start' and route is not None and row is None:
             return _outcome(act, name, 'not_stopped')
-        proof = _tty_prove(prove)
+        try:
+            proof = _tty_prove(prove)
+        except KeyboardInterrupt:
+            return _cancelled(act)
         if confirm_live is None:
             return _password_refusal(act, operator_terminal.OperatorCheckRefused('no_prove'))
         purpose = f'engine_{act}' if route is None else f'project_{act}'
@@ -440,12 +453,15 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             return _password_refusal(act, error)
         except KeyboardInterrupt:
             return _cancelled(act)
-        except operator_terminal.ActNotSent:
-            _act_lines(f'Not {_past(act)}: the engine did not answer. Nothing changed.',
-                       'Run this command again.')
+        except operator_terminal.ActNotSent as error:
+            if error.line is None:
+                return _cancelled(act)
+            _act_lines(error.line)
             return 1
-        except operator_terminal.ActAnswerLost:
-            return _outcome(act, name, 'not_known')
+        except operator_terminal.ActAnswerLost as error:
+            subject = 'the engine' if name is None else 'the project'
+            _act_lines(error.line, f"adt engine status shows {subject}'s state.")
+            return 75
         if isinstance(result, api_client.ApiErrorValue):
             if result.cause.get('kind') == 'project_unknown':
                 return _unknown_project(act, root, argument, routes)
@@ -453,7 +469,8 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
                 _act_lines(f'Not {_past(act)}: the engine refused this terminal confirmation. Nothing changed.',
                            'Run this command again.')
                 return 1
-            return _outcome(act, name, 'not_known')
+            _act_lines(f"{result.code} {result.cause['kind']}")
+            return 75 if result.code == 'E_API_UNAVAILABLE' else 1
         answer = result.get('result')
         if route is None:
             allowed = ('stopping',)
@@ -500,13 +517,18 @@ def run_act(act, store_root, project, *, io: CommandIO):
     selected = str(store_layout.production_root()) if store_root is None else store_root
     try:
         root = lifecycle_paths.canonical_locator_root(selected)
+    except KeyboardInterrupt:
+        return _cancelled(act)
     except (FileNotFoundError, NotADirectoryError):
         _act_lines(f'No engine store at {selected}.')
         return 1
     except (OSError, ValueError) as error:
         _act_lines(state._identity_line(selected, error))
         return 1
-    began = time.monotonic()
+    try:
+        began = time.monotonic()
+    except KeyboardInterrupt:
+        return _cancelled(act)
     deadline = began + 60
     waited = False
     first = True
@@ -515,6 +537,8 @@ def run_act(act, store_root, project, *, io: CommandIO):
         with ExitStack() as hold:
             try:
                 hold.enter_context(store_cli.held_store(root, f'adt engine {act}'))
+            except KeyboardInterrupt:
+                return _cancelled(act)
             except store_cli.StoreBusy as busy:
                 last = busy.record
             except (OSError, store_layout.LayoutFault) as error:
@@ -530,7 +554,9 @@ def run_act(act, store_root, project, *, io: CommandIO):
                 # Resolve before polling a busy holder. The no-service path above
                 # instead applies the restore guard under the acquired lock.
                 try:
-                    route, routes, _ = _snapshot(root, project)
+                    route, routes, row = _snapshot(root, project)
+                except KeyboardInterrupt:
+                    return _cancelled(act)
                 except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
                     # A command can own the lock without an open catalogue. Keep
                     # waiting rather than interpreting an unavailable read as absence.
@@ -538,17 +564,26 @@ def run_act(act, store_root, project, *, io: CommandIO):
                 else:
                     if route is None:
                         return _unknown_project(act, root, project, routes)
-        now = time.monotonic()
-        if now >= deadline:
-            return _wait_exhausted(act, initial, last)
-        if not waited and now >= began + 1:
-            _act_lines('Waiting for the engine (up to 60 seconds)...')
-            waited = True
+                    if act == 'stop' and row is not None:
+                        return _outcome(act, route.name, 'already_stopped', row)
+        try:
+            now = time.monotonic()
+            if now >= deadline:
+                return _wait_exhausted(act, initial, last)
+            if not waited and now >= began + 1:
+                _act_lines('Waiting for the engine (up to 60 seconds)...')
+                waited = True
+        except KeyboardInterrupt:
+            return _cancelled(act)
         live = _live_act(act, root, project, io.prove, io.confirm_live, min(deadline, now + 0.25))
         if live is not None:
             return live
-        time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
+        try:
+            time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
+        except KeyboardInterrupt:
+            return _cancelled(act)
     if manager is not None and (io.manager_start is None or not io.manager_start(manager)):
-        _act_lines('The engine could not be started by its service manager. Run this command again.')
+        _act_lines('The engine could not be started by its service manager. Run this command again.',
+                   f'To run it in this terminal: adt engine serve --store-root {quote(root)}')
         return code or 1
     return code
