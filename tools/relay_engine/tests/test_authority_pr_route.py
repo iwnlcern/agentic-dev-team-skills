@@ -235,42 +235,97 @@ class TestAuthorityPrRoute(unittest.TestCase):
         self.assertEqual((held['decision'], held['code']), ('held', 'authority.operator-pending'))
         self.assertNotIn('slip_id', held)
 
-        with self.subTest(case='recorded reviewer stands down before request'):
-            waiting = self.claimed(pr='26', target_branch='v3')
-            reviewer_sql = ('SELECT reviewer_seat_id, request_relay_id FROM verification_requests '
-                            'WHERE claim_relay_id=?')
-            self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
-            self.change("UPDATE seats SET state='stood-down' WHERE id='reviewer'")
-            waiting_answer = self.request(waiting)
-            self.assertEqual(waiting_answer, {
-                'decision': 'held', 'code': 'authority.operator-pending',
-                'remedy': errors.authority_remedy('authority.operator-pending'),
-            })
-            self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
-            self.assertEqual(self.rows('SELECT claim_id FROM merge_requests WHERE claim_id=?',
-                                       (waiting,)), [(waiting,)])
-            self.assertEqual(self.rows('SELECT claim_id FROM merge_intents WHERE claim_id=?',
-                                       (waiting,)), [])
-            self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (waiting,)), [])
-            with self.ledger() as conn:
-                self.assertIn(waiting, [item.claim_id for item in merges.operator_pending(conn, P)])
+        for pr, case in (('26', 'recorded reviewer stands down before request'),
+                         ('27', 'recorded reviewer team closes before request')):
+            with self.subTest(case=case):
+                if pr == '27':
+                    # Keep the issuer's team open while closing the reviewer's team.
+                    with self.ledger() as conn, conn:
+                        conn.execute(
+                            'INSERT INTO team_instances (id,project_id,name,level,parent_instance_id,'
+                            " opened_at,opened_by) VALUES ('review-team', ?, 'review',"
+                            " 'orchestrator', NULL, 1, 'operator')", (P,)).close()
+                        conn.execute(
+                            "UPDATE seats SET team_instance_id='review-team', state='occupied'"
+                            " WHERE id='reviewer'").close()
+                        conn.execute(
+                            "INSERT INTO reviewer_assignments VALUES (?, 'pair', 'reviewer', 1)",
+                            (P,)).close()
+                waiting = self.claimed(pr=pr, target_branch='v3')
+                reviewer_sql = ('SELECT reviewer_seat_id, request_relay_id FROM verification_requests '
+                                'WHERE claim_relay_id=?')
+                self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
+                if pr == '26':
+                    self.change("UPDATE seats SET state='stood-down' WHERE id='reviewer'")
+                else:
+                    self.change("UPDATE team_instances SET closed_at=2 WHERE id='review-team'")
+                    self.assertEqual(self.rows("SELECT state FROM seats WHERE id='reviewer'"),
+                                     [('occupied',)])
+                waiting_answer = self.request(waiting)
+                self.assertEqual(waiting_answer, {
+                    'decision': 'held', 'code': 'authority.operator-pending',
+                    'remedy': errors.authority_remedy('authority.operator-pending'),
+                })
+                self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
+                self.assertEqual(self.rows('SELECT claim_id FROM merge_requests WHERE claim_id=?',
+                                           (waiting,)), [(waiting,)])
+                self.assertEqual(self.rows('SELECT claim_id FROM merge_intents WHERE claim_id=?',
+                                           (waiting,)), [])
+                self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (waiting,)), [])
+                with self.ledger() as conn:
+                    self.assertIn(waiting, [item.claim_id for item in merges.operator_pending(conn, P)])
 
     def test_pr_route_in_writer_turn(self):
-        original = approvals._new_turn
+        new_turn = approvals._new_turn
+        original_trace = approvals._Transaction.observe
         observations = []
+        traced = []
+        probe = 'SELECT 1 /* writer records trace probe */'
+
+        def trace(turn, sql):
+            if sql == probe:
+                traced.append(turn)
+            original_trace(turn, sql)
 
         def observe(conn, *args, **kwargs):
-            turn = original(conn, *args, **kwargs)
+            turn = new_turn(conn, *args, **kwargs)
+            conn.execute(probe).close()
             observations.append((conn.in_transaction, kwargs.get('custody') is not None,
-                                 approvals._current_turn(conn) is turn))
+                                 approvals._current_turn(conn) is turn,
+                                 any(observed is turn for observed in traced)))
             return turn
 
-        with mock.patch.object(approvals, '_new_turn', side_effect=observe):
-            cid = self.claimed()
-            answer = self.request(cid)
+        def assert_no_trace():
+            self.assertFalse(any(registered for _, _, _, registered in observations),
+                             'records trace callback registered on the writer connection')
+
+        with mock.patch.object(approvals._Transaction, 'observe', trace), \
+                mock.patch.object(approvals, '_new_turn', side_effect=observe):
+            claim = self.claim()
+            assert_no_trace()
+            self.assertIn('result', claim, claim)
+            self.assertEqual(claim['result']['outcome'], 'claimed')
+            cid = claim['result']['claim_id']
+            response = self.call(REQUEST, {'claim_id': cid}, 'issuer')
+            assert_no_trace()
+            self.assertIn('result', response, response)
+            answer = response['result']
             self.assertEqual((answer['decision'], answer['code']),
                              ('held', 'authority.verification-pending'))
             self.assertIn('slip_id', answer)
-        self.assertEqual(observations, [(True, True, False), (True, True, False)])
-        self.assertTrue(self.rows('SELECT 1 FROM merge_claims WHERE id=?', (cid,)))
-        self.assertTrue(self.rows('SELECT 1 FROM merge_requests WHERE claim_id=?', (cid,)))
+            self.assertEqual(observations, [(True, True, False, False), (True, True, False, False)])
+            self.assertTrue(self.rows('SELECT 1 FROM merge_claims WHERE id=?', (cid,)))
+            self.assertTrue(self.rows('SELECT 1 FROM merge_requests WHERE claim_id=?', (cid,)))
+
+            # Exercise the no-holder path last on the same Store writer.
+            observations.clear()
+            record = approvals.record
+
+            def record_without_holder(conn, project_id, kind, payload, **kwargs):
+                if kind == 'claim-recorded':
+                    kwargs.pop('custody', None)
+                return record(conn, project_id, kind, payload, **kwargs)
+
+            with mock.patch.object(approvals, 'record', side_effect=record_without_holder):
+                self.claim(pr='28')
+            self.assertEqual(observations, [(True, False, True, True)])
