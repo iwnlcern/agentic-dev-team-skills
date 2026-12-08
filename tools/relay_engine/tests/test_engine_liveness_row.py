@@ -195,6 +195,32 @@ class LivenessTests(test_submit.Store):
             clear.assert_not_called()
         self.assertEqual(self.items(), [item])
 
+    def test_store_wide_read_refusal_ends_pass(self):
+        self.arrival()
+        self.store.projects.add(Q)
+        before = self.fixture.snapshot()
+        real_read = self.store.read
+        for reason in ('stopped', 'closed', 'store_held'):
+            with self.subTest(reason=reason):
+                fault = api_writer.WriterUnavailable(reason)
+
+                def read(project, fn):
+                    if project == P:
+                        raise fault
+                    return real_read(project, fn)
+
+                with (patch.object(self.store, 'read', side_effect=read) as store_read,
+                      patch.object(self.queue, 'open_condition_items',
+                                   wraps=self.queue.open_condition_items) as queue_read,
+                      patch.object(strings, 'report_diagnostic') as report):
+                    with self.assertRaises(api_writer.WriterUnavailable) as raised:
+                        self.run_pass()
+                self.assertIs(raised.exception, fault)
+                self.assertEqual([call.args[0] for call in store_read.call_args_list], [P])
+                queue_read.assert_called_once_with(PRINCIPAL, P)
+                report.assert_not_called()
+                self.assertEqual(self.fixture.snapshot(), before)
+
     def test_default_queue_refuses_without_writing(self):
         self.arrival()
         default = component.QueueService(self.job_port, SimpleNamespace(ready=True), self.now)

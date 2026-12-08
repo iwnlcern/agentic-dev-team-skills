@@ -41,9 +41,15 @@ def build(context: supervision.RowContext) -> supervision.RowOutput:
                 if isinstance(opened, QueueRefusal):
                     _report_refusal(opened)
                     continue
+            except JobUnavailable as error:
+                strings.report_diagnostic(JobUnavailable(error.reason))
+                continue
+            try:
                 wanted = store.read(project, lambda conn: _wanted(conn, project, now_ms))
-            except (JobUnavailable, WriterUnavailable) as error:
-                strings.report_diagnostic(type(error)(error.reason))
+            except WriterUnavailable as error:
+                if error.reason != 'project_not_served':
+                    raise
+                strings.report_diagnostic(WriterUnavailable(error.reason))
                 continue
 
             active = {(item.condition_key['seat_id'], item.condition_key['generation']): item
