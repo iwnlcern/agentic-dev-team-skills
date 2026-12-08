@@ -1035,7 +1035,8 @@ class RegisteredWriterTests(unittest.TestCase):
         request = records.RaiseRequest(
             kind='cross_project_permission', subkind=None, project_id=P,
             texts={'sentence': 'Allow transfer'},
-            pins=dict(relay_id='relay', expected_body_sha256='a' * 64, expected_allow_revision=0),
+            pins=dict(relay_id='relay', expected_body_sha256='a' * 64, expected_allow_revision=0,
+                      expected_restore_job=''),
             condition_key={'relay_id': 'relay', 'body_sha256': 'a' * 64,
                            'receiver_project_id': Q}, operation_key='raise-permission')
         item = self.service.port.catalogue(lambda conn: records.raise_item(

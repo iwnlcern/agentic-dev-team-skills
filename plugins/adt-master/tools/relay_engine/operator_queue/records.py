@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
 from sqlite3 import Connection
-from typing import Protocol, TypeVar
+from typing import Protocol, TYPE_CHECKING, TypeVar
 
 from relay_engine import addresses, store_layout
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
@@ -12,6 +12,9 @@ from relay_engine.api_sessions import request_digest
 from relay_engine.jcs import jcs_encode
 from relay_engine.submit import new_uuid7
 from relay_engine.operator_queue import kinds
+
+if TYPE_CHECKING:
+    from relay_engine.api_writer import StorePort
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,11 @@ class JobPort(Protocol):
     def callee_ledger(self, project_id: str, fn: Callable[[Connection], T]) -> T: ...
     def read_ledger(self, project_id: str, fn: Callable[[Connection], T]) -> T: ...
     def read_catalogue(self, fn: Callable[[Connection], T]) -> T: ...
+
+
+class ReconcileJobPort(JobPort, Protocol):
+    @property
+    def store_port(self) -> 'StorePort': ...
 
 
 def _rows(conn, sql, params=()):
