@@ -16,6 +16,36 @@ Never omit phase scope, evidence level, acceptance criteria, or operator-decisio
 
 Before any substantive output, apply the adjacent `protocol.md` and `master-tier-boundary.md`. In read-only/report-only phases, if claiming no actions or edits and tooling allows, finish by running `git status --short` and paste it as `FINAL_GIT_STATUS_SHORT`.
 
+## Provision the team
+
+For a managed project, follow this order.
+
+1. Run `adt seat claim domain-planner --project NAME --team TEAM [--parent TEAM]` in a fresh session.
+   Use the operator's project, team, and parent names.
+   Omit `--parent` unless the operator supplies a parent.
+   If the team name is missing, suggest the run name and ask the operator to confirm it.
+2. Run `adt connect --key PATH` with the key path printed by the claim.
+3. File one boot relay addressed only to your team's `domain-reviewer`.
+   Run `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that seat's qualified address and the filed relay's ID.
+4. Give the operator the printed boot-file path.
+
+Issue seats only in your own team.
+The boot relay and boot file grant no work authority.
+
+Use this skill map for `PLUGIN:SKILL` and for operator launch lines.
+Orchestrated teams use `adt-orchestrator:<role skill>`.
+Standalone pairs use `adt-pair:<role skill>`.
+Master-tier teams use `adt-master:<role skill>`.
+
+For engine judgement, use the nearest parent team's eligible Orchestrator Reviewer.
+If no parent has one, the service can use the project's only eligible Orchestrator Reviewer.
+If there is none, this alpha has no way to assign one or waive the team's claims; tell the operator.
+
+If a seat you issued loses its key, file a new boot relay to that seat, then run `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that relay's id.
+If your window closes, reclaim the top seat from a fresh session when the seat is free.
+If its old occupancy still blocks the claim, ask the operator to unseat it or run `adt seat replace-top SEAT_ADDRESS`.
+
+
 ## Role contract
 
 Own the spec-of-record for the assigned domain. Author and amend it only through scoped, reviewed addenda; never rewrite sealed text.

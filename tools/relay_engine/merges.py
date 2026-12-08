@@ -468,7 +468,8 @@ def _record_go_ahead(conn, claim_id: str, *, waive: bool, shown_findings: tuple[
     after_handle = _one(conn, 'SELECT coalesce(max(handle),0) FROM relays WHERE project_id=?', (project,))[0]
     sid = submit.new_uuid7(now_ms)
     approvals.record(conn, project, 'merge-go-ahead',
-                     {'claim_id': claim_id, 'slip_id': sid, 'waive': waive, 'words': words if waive else None,
+                     {'claim_id': claim_id, 'repository_id': repository, 'pr': pr, 'head': head,
+                      'target_branch': target, 'slip_id': sid, 'waive': waive, 'words': words if waive else None,
                       'shown_findings': list(shown), 'unresolved_findings': list(unresolved),
                       'seat_id': holder[0], 'apply_key': apply_key, 'arguments_sha256': arguments_sha256,
                       'recorded_at': now_ms, **principal})
@@ -483,6 +484,81 @@ def _record_go_ahead(conn, claim_id: str, *, waive: bool, shown_findings: tuple[
                          [(claim_id, fid, label) for label, findings in
                           (('shown', shown), ('unresolved-at-apply', unresolved)) for fid in findings]).close()
     return sid
+
+
+def operator_go_ahead(conn, claim_id, repository_id, pr, head, target_branch, by_principal,
+                      now_ms, *, surface, apply_key) -> approvals.ApplyOutcome:
+    arguments = dict(claim_id=claim_id, repository_id=repository_id, pr=pr, head=head,
+                     target_branch=target_branch, apply_key=apply_key)
+    return _operator_apply(conn, 'operator_go_ahead', arguments, by_principal, surface, now_ms)
+
+
+def operator_go_ahead_without_review(conn, claim_id, repository_id, pr, head, target_branch,
+                                     shown_state, shown_findings, words, by_principal, now_ms,
+                                     *, surface, apply_key) -> approvals.ApplyOutcome:
+    arguments = dict(claim_id=claim_id, repository_id=repository_id, pr=pr, head=head,
+                     target_branch=target_branch, shown_state=shown_state,
+                     shown_findings=list(shown_findings), words=words, apply_key=apply_key)
+    return _operator_apply(conn, 'operator_go_ahead_without_review', arguments, by_principal, surface, now_ms)
+
+
+def _operator_apply(conn, call, args, by_principal, surface, now_ms):
+    claim_id, key = args['claim_id'], args['apply_key']
+    waive = call == 'operator_go_ahead_without_review'
+    if conn.in_transaction:
+        raise ValueError('apply requires a clean connection')
+    owner = _one(conn, 'SELECT project_id FROM merge_claims WHERE id=?', (claim_id,))
+    project_id = None if owner is None else owner[0]
+    claim = None
+
+    def refuse():
+        nonlocal claim
+        claim = _one(conn, 'SELECT c.project_id, c.bundle_id, c.repository_id, c.pr, c.head,'
+                     ' c.target_branch, c.state, r.handle, req.claim_id, i.slip_id, s.state'
+                     ' FROM merge_claims c JOIN relays r ON r.id=c.id'
+                     ' LEFT JOIN merge_requests req ON req.claim_id=c.id'
+                     ' LEFT JOIN merge_intents i ON i.claim_id=c.id'
+                     ' LEFT JOIN slips s ON s.id=i.slip_id WHERE c.id=?', (claim_id,))
+        if claim is None or claim[0] != project_id or claim[8] is None:
+            raise approvals.ApplyRefused('subject-unknown')
+        if claim[9] is not None and claim[10] == 'revoked' and restore_cancel.claim_is_cut(
+                restore_cancel.cut_of(conn, project_id), claim[7]):
+            raise approvals.ApplyRefused('subject-unknown')
+        if waive and (args['shown_state'] not in ('pending', 'objected', 'approved') or not args['words']):
+            raise ValueError('without-review go-ahead needs a shown state and recorded words')
+
+    def pins():
+        _, bundle, repository, pr, head, target, state, *_ = claim
+        if state != 'open' or (repository, pr) != (args['repository_id'], args['pr']):
+            return 'claim_closed'
+        if head != args['head']:
+            return 'head_moved'
+        if not guardrail.same_branch(target, args['target_branch']):
+            return 'target_changed'
+        if claim[9] is not None:
+            return 'already_given'
+        if waive:
+            shown_state = args['shown_state']
+            if shown_state != claims.verification_state(conn, claim_id):
+                return 'verification_changed'
+            if shown_state == 'approved':
+                report = _one(conn, "SELECT r.id FROM relays r JOIN verification_requests v ON v.claim_relay_id=r.id"
+                              " WHERE r.bundle_id=? AND v.kind='implementation'"
+                              " ORDER BY r.created_at DESC, r.id DESC LIMIT 1", (bundle,))
+                if report is not None and claims.verification_state(conn, report[0]) == 'approved':
+                    return 'verification_changed'
+            if any(row.id not in args['shown_findings'] for row in queries.blocking_findings(conn, bundle)):
+                return 'findings_changed'
+        return None
+
+    def effect():
+        _record_go_ahead(conn, claim_id, waive=waive, shown_findings=tuple(args.get('shown_findings', ())),
+                         words=args.get('words'), surface=surface, apply_key=key,
+                         arguments_sha256=approvals._apply_digest(args, by_principal, surface), now_ms=now_ms)
+        return approvals._current_turn(conn).numbers[-1]
+
+    return approvals._apply(conn, call, project_id, key, args, by_principal=by_principal,
+                            surface=surface, refuse=refuse, pins=pins, effect=effect)
 
 
 def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answer:

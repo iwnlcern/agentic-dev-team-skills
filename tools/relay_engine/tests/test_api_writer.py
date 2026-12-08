@@ -8,6 +8,7 @@ import fcntl
 import os
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -5855,7 +5856,7 @@ class GuardedTransferModeTests(GuardedWriterFixture):
                 self.stopped_receiver_refusal(interleave, 'ledger_unproved')
 
     def test_stopped_receiver_rejects_ledger_mode_or_link_count(self):
-        for case in ('mode', 'link_count'):
+        for case in ('mode', 'link_count', 'owner'):
             with self.subTest(case=case):
                 if case != 'mode':
                     self.doCleanups()
@@ -5866,9 +5867,35 @@ class GuardedTransferModeTests(GuardedWriterFixture):
                     path = store_layout.ledger_path(self.root, Q)
                     if case == 'mode':
                         path.chmod(0o640)
-                    else:
+                    elif case == 'link_count':
                         os.link(path, path.with_suffix('.link'))
-                    yield
+                    if case != 'owner':
+                        yield
+                        return
+
+                    before = path.read_bytes()
+                    target = path.stat()
+                    foreign_uid = os.geteuid() + 1
+
+                    def with_foreign_owner(read_stat):
+                        def read(*args, **kwargs):
+                            info = read_stat(*args, **kwargs)
+                            if (info.st_dev, info.st_ino) != (target.st_dev, target.st_ino):
+                                return info
+                            # Keep the platform-specific stat fields as well as the tuple.
+                            values, extra = info.__reduce__()[1]
+                            fields = list(values)
+                            fields[stat.ST_UID] = foreign_uid
+                            return os.stat_result(fields, extra)
+                        return read
+
+                    try:
+                        with (mock.patch.object(os, 'stat', with_foreign_owner(os.stat)),
+                              mock.patch.object(os, 'lstat', with_foreign_owner(os.lstat)),
+                              mock.patch.object(os, 'fstat', with_foreign_owner(os.fstat))):
+                            yield
+                    finally:
+                        self.assertEqual(path.read_bytes(), before)
 
                 self.stopped_receiver_refusal(interleave, 'ledger_unproved')
 

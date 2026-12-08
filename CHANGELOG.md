@@ -9,6 +9,8 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
+  The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.
 - README and AGENTS.md state the Git 2.47 minimum, and README lists what each operating system needs for optional desktop notifications.
 - The v3 rulebook is under 15 KB, backed by a sentence census; edit one working design or plan and retain evidence on disk.
 - v3 delivery uses `adt connect` with an existing seat key; only `TO` rings, at most 20 on connect, then `adt connect --list` shows the remainder.

@@ -133,10 +133,10 @@ Recovery from a version mismatch, hook trust and the watcher are covered in [the
 
 ## Usage
 
-Operator quickstart: open one session per seat and load its role skill. For a standalone pair, boot the
-Planner and Implementer sessions directly. For a multi-pair run, boot the Orchestrator Planner and
-trigger `init`; then carry each returned file-first hand-off pointer to its exact `TO` seat and treat
-`CC` as context only.
+For a managed run, start the top Planner's session as described in [Start your first project](#start-your-first-project).
+For a hand-authored run, open each session with its role skill.
+Carry a file-first handoff to its exact `TO` seat when automatic delivery is unavailable.
+Treat `CC` as context only.
 
 The smallest unit is one pair-tier team: two agent sessions, one loaded with `pair-planner` and the
 other with `pair-implementer`. The Pair Planner audits, designs, writes the locked plan, and reviews
@@ -172,11 +172,35 @@ the orchestrator itself — its decomposition, routing, and relays. The domain a
 spec-of-record ownership, commissioned sub-teams, and cross-domain arbitration without moving
 implementation into governance seats.
 
+## Start your first project
+
+1. Open a fresh session with the team's top Planner skill.
+   Give it the project and team names.
+   For a child team, also give it the parent's team name.
+2. The top Planner runs `adt seat claim ROLE --project NAME --team TEAM [--parent TEAM]` before running `adt connect --key PATH` with the printed key path.
+   One claim can create a project and its first team.
+3. The top Planner files one boot relay to each seat it issues in its own team.
+   It runs `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` after filing the relay.
+   Open the next session with the printed boot file.
+   The boot file gives the role skill, address, connect command, and read command.
+   It grants no work authority.
+4. To open another team, use a fresh session and the launch line from its parent Planner.
+   The new team's Planner must claim before you can send it a work relay.
+
+### Limits
+
+1. After a top planner's window dies without signing out, a new session cannot take its seat until you unseat the dead one, on the page or at the terminal, or replace its key with `adt seat replace-top`.
+2. A project whose creation was finished by a restore, with no claim, has no team and no top planner until a session claims one.
+3. A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to assign one or waive its claims.
+   In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.
+4. Until Authority's guard is built, an agent already working as another seat is not stopped from running `adt seat claim`.
+5. Any program running as your account can read a seat's key file, an agent included.
+
 ## Requirements
 
 - **Superpowers is not needed.** Each role skill states the practices it relies on, and the Planner skills read a trimmed brainstorming reference vendored with the kit.
   Keeping Superpowers enabled still adds its `using-superpowers` start-of-session text (3,192 bytes in Superpowers 7.0.0) to every session.
-- **Python 3.11 or newer** — required as the first `python3` on `PATH` by the engine entry point `tools/relay` and the Python host-adapter entry points in `tools/adapters/`.
+- **Python 3.11 or newer** — required as the first `python3` on `PATH` by the engine entry points `tools/adt` and `tools/relay` and the Python host-adapter entry points in `tools/adapters/`.
   The skills can report that optional linting is unavailable; those Python entry points still require the interpreter.
   Install the generated `tools/` directory under your skills root, or point at it however your host resolves skills.
 - **Git 2.47 or newer** — required for the engine's repository and worktree operations.

@@ -43,6 +43,7 @@ class TerminalRegistrationContext(ServiceContext):
     """Supply the running service's dispatcher to its trusted port factories."""
     dispatch: Callable
     arm_lifecycle_stop: Callable[[], None] | None = None
+    post: Callable = lambda _entry: False  # Alpha stand-in until supervision installs its post.
 
     def dispatch_terminal(self, operation: str, principal: OperatorPrincipal,
                           args: Mapping) -> Mapping | ComponentRefusal:

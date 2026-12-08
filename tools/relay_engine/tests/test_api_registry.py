@@ -333,7 +333,7 @@ class TestErrorCatalog(unittest.TestCase):
             ('schema_digest', 'Digest', False),
         ])
         registry = p.discovery_registry()
-        self.assertEqual(len(registry.error_arms()), 76)
+        self.assertEqual(len(registry.error_arms()), 78)
         expected = {
             'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
             'cause': {'kind': 'held_identity_unavailable', 'runtime_instance_id': 'held-runtime',
@@ -378,6 +378,7 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_AUTH', 'auth', 'not_signed_in', 'sign_in_first'),
                 ('E_API_AUTH', 'auth', 'already_bound', 'open_new_connection'),
                 ('E_API_CONFLICT', 'conflict', 'operation_key_reused', 'use_new_operation_key'),
+                ('E_API_CONFLICT', 'conflict', 'session_open_on_other_seat', 'end_other_session_first'),
                 ('E_API_ADMISSION', 'admission', 'client', 'correct_draft'),
                 ('E_API_ADMISSION', 'admission', 'policy', 'change_request'),
                 ('E_API_ADMISSION', 'admission', 'registration', 'check_registration'),
@@ -418,6 +419,7 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_INCOMPATIBLE', 'version', 'protocol_window', 'update_client'),
                 ('E_API_INCOMPATIBLE', 'version', 'pin_mismatch', 'select_matching_candidate'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'runtime_not_ready', 'restore_expected_runtime'),
+                ('E_API_UNAVAILABLE', 'unavailable', 'project_unreadable', 'restore_expected_runtime'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'schema_unavailable', 'restore_expected_runtime'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'held_identity_unavailable', 'inspect_held_store'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'receiver_unavailable', 'ask_top_seat'),
@@ -506,6 +508,7 @@ class TestErrorCatalog(unittest.TestCase):
             ('E_API_AUTH', 'auth', 'not_operator', 'use_operator_surface'),
             ('E_API_AUTH', 'auth', 'not_asking_seat', 'withdraw_own_item'),
             ('E_API_CONFLICT', 'conflict', 'operation_key_reused', 'use_new_operation_key'),
+            ('E_API_CONFLICT', 'conflict', 'session_open_on_other_seat', 'end_other_session_first'),
             ('E_API_CONFLICT', 'conflict', 'submission_key_reused', 'use_new_submission_key'),
             ('E_API_CONFLICT', 'conflict', 'settings_revision_stale', 'reload_settings'),
             ('E_API_AUTH', 'auth', 'session_replaced', 'sign_in_again'),
@@ -532,10 +535,12 @@ class TestErrorCatalog(unittest.TestCase):
             if arm.code not in ('E_API_AUTH', 'E_API_CONFLICT'):
                 continue
             cause = registry.types[arm.cause_type.name].shape
-            self.assertEqual(tuple(f.name for f in cause.fields), ('kind',))
             kind = registry.types[cause.fields[0].type_ref.name].shape.values[0]
+            payload = ({'other_seat': 'v3-platform.planner', 'other_project': 'p-2'}
+                       if kind == 'session_open_on_other_seat' else {})
+            self.assertEqual(tuple(f.name for f in cause.fields), ('kind', *payload))
             observed.add((arm.code, arm.wire_class, kind, arm.remedy))
-            error = p.api_error(registry, kind)
+            error = p.api_error(registry, kind, **payload)
             self.assertIsInstance(r.validate_type(registry, d.TypeRef('ApiError'), error),
                                   r.ValidatedValue)
             wrong = dict(error, remedy='unknown_remedy')
@@ -622,6 +627,10 @@ class TestErrorCatalog(unittest.TestCase):
                 payload = {f.name: f.type_ref.name for f in record.fields[1:]}
                 if kind == 'protocol_window':
                     self.assertEqual(payload, {'requested': 'ProtocolWindow', 'supported': 'ProtocolWindow'})
+                elif kind == 'session_open_on_other_seat':
+                    self.assertEqual(payload, {'other_seat': 'OpaqueId', 'other_project': 'OpaqueId'})
+                elif kind == 'project_unreadable':
+                    self.assertEqual(payload, {'project_id': 'OpaqueId'})
                 elif kind == 'pin_mismatch':
                     self.assertEqual(set(payload), {'field', 'required', 'actual'})
                     self.assertEqual(payload['required'], 'Digest')
@@ -638,6 +647,18 @@ class TestErrorCatalog(unittest.TestCase):
                 else:
                     self.assertEqual(payload, {})
             self.assertEqual(sorted(kinds), [b.cause_kind for b in variant.branches])
+
+    def test_project_unreadable_cause_fields(self):
+        from relay_engine import api_protocol as p, api_registry as r, errors
+        registry = r.compile_registry(d.discovery_definitions(), p.discovery_handlers(),
+                                      (errors.api_error_catalog(),))
+        expected = {'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+                    'cause': {'kind': 'project_unreadable', 'project_id': 'p-2'},
+                    'remedy': 'restore_expected_runtime'}
+        self.assertEqual(p.api_error(registry, 'project_unreadable', project_id='p-2'), expected)
+        for fields in ({}, {'project_id': 'p-2', 'other': 'x'}):
+            with self.assertRaisesRegex(ValueError, 'invalid_api_error'):
+                p.api_error(registry, 'project_unreadable', **fields)
 
     def test_catalog_is_stable_and_types_unique(self):
         from relay_engine import errors
@@ -835,7 +856,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 76)
+        self.assertEqual(len(self.compile().error_arms()), 78)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -918,7 +939,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 76)
+        self.assertEqual(len(registry.error_arms()), 78)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]

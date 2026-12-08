@@ -9,7 +9,7 @@ from unittest import mock
 from relay_engine import api_principals, store_layout
 from relay_engine.api_principals import ServicePrincipal
 import relay_engine.operator_queue.notifier as notifier
-from relay_engine.operator_queue import kinds, records
+from relay_engine.operator_queue import kinds, operations, records
 from relay_engine.tests.test_catalogue import P, Q
 from relay_engine.tests.test_queue_records import ALL, FileJobPort
 
@@ -60,7 +60,9 @@ class TestQueueNotifier(unittest.TestCase):
             principal = ServicePrincipal('engine_liveness')
         texts = texts or ({'subject': 'Question ' + str(self.sequence), 'body': 'Body'}
                           if kind == 'question' else {'sentence': 'Notice.'})
-        request = records.RaiseRequest(kind, subkind, project, texts, {}, key,
+        pins = (dict(claim_id='claim', repository_id='repo', pr=1, head='head', target_branch='main')
+                if kind == 'merge_go_ahead' else {})
+        request = records.RaiseRequest(kind, subkind, project, texts, pins, key,
                                        'op-' + str(self.sequence), actor)
         result = records.raise_item(self.conn, principal, request, 100 + self.sequence,
                                     enabled=ALL)
@@ -588,6 +590,83 @@ class TestQueueNotifier(unittest.TestCase):
         deliver.assert_not_called()
         self.assertEqual(self.row(item), before)
         self.assertIsNone(self.conn.execute('SELECT 1 FROM queue_notifier_health').fetchone())
+
+    def authority_raise(self, kind, pins, *, enabled=kinds.ENABLED_TAGS):
+        self.sequence += 1
+        service = 'xproject_transfer' if kind == 'cross_project_permission' else 'authority_service'
+        key = {'receiver_project_id': Q, 'relay_id': f'relay-{self.sequence}', 'body_sha256': 'a' * 64}
+        return records.raise_item(self.conn, ServicePrincipal(service),
+            records.RaiseRequest(kind, None, P, {'sentence': 'Not the delivered text'}, pins,
+                                 key, f'authority-{self.sequence}'), 100, enabled=enabled)
+
+    def test_authority_popup_sentences(self):
+        self.conn.execute('UPDATE project_routes SET name=? WHERE project_id=?',
+                          ('payments-gateway', Q)).close()
+        cases = (
+            ('merge_go_ahead', dict(pr=214, target_branch='release/3.0'),
+             "PR 214 into release/3.0 waits for your go-ahead. Answer on v3's page."),
+            ('cross_project_permission', {},
+             "An agent asks to send a relay to payments-gateway. Allow it always, once, or deny it on v3's page."),
+            ('verification_held', dict(claim_kind='plan', expected_request_relay_id='request'),
+             "A plan claim has waited 15 minutes for its reviewer. You can waive this one verification on v3's page."),
+            ('verification_held', dict(claim_kind='design', expected_request_relay_id='request'),
+             "A design claim has waited 15 minutes for its reviewer. You can waive this one verification on v3's page."),
+        )
+        expected = {}
+        for kind, pins, phrase in cases:
+            result = self.authority_raise(kind, pins, enabled=(
+                kinds.ENABLED_TAGS | {'pr2x'} if kind == 'cross_project_permission' else kinds.ENABLED_TAGS))
+            self.assertIsInstance(result, records.RaiseResult)
+            expected[result.item_id] = phrase
+        question, _, _ = self.raise_it(texts={'subject': 'Question subject', 'body': 'Body'})
+        expected[question.item_id] = 'Question subject'
+        self.assertEqual({n.item_id: n.text for n in notifier.due_notifications(self.conn, 1000, 10)}, expected)
+        self.assertEqual(sorted(len(phrase.encode()) for _, _, phrase in cases), [69, 98, 102, 104])
+
+    def test_popup_text_fixed_at_raise(self):
+        self.conn.execute('UPDATE project_routes SET name=? WHERE project_id=?',
+                          ('payments-gateway', Q)).close()
+        enabled = kinds.ENABLED_TAGS | {'pr2x'}
+        old = self.authority_raise('cross_project_permission', {}, enabled=enabled)
+        self.conn.execute('UPDATE project_routes SET name=? WHERE project_id=?',
+                          ('payments-core', Q)).close()
+        new = self.authority_raise('cross_project_permission', {}, enabled=enabled)
+        long = self.authority_raise('merge_go_ahead', dict(pr=214, target_branch='x' * 200))
+        self.conn.commit()
+        for item, name in ((old, 'payments-gateway'), (new, 'payments-core')):
+            stored = operations.get_item(self.conn, item.item_id, 10, None)['item']['popup_text']
+            self.assertIn(name, stored)
+        found = {n.item_id: n.text for n in notifier.due_notifications(self.conn, 1000, 10)}
+        self.assertIn('payments-gateway', found[old.item_id])
+        self.assertIn('payments-core', found[new.item_id])
+        sent = []
+        self.run_pass(lambda argv: sent.append(argv[-1]))
+        self.assertTrue(any('payments-gateway' in text for text in sent))
+        self.assertTrue(any('payments-core' in text for text in sent))
+        cut, = [text for text in sent if text.startswith('PR 214')]
+        self.assertEqual(len(cut.encode()), 200)
+        self.assertTrue(cut.endswith(MARK))
+        self.assertIn('x' * 200, operations.get_item(self.conn, long.item_id, 10, None)['item']['popup_text'])
+        for sql in ("UPDATE project_routes SET state='creating' WHERE project_id=?",
+                    'DELETE FROM project_routes WHERE project_id=?'):
+            self.conn.execute(sql, (Q,)).close()
+            before = self.conn.total_changes
+            refused = self.authority_raise('cross_project_permission', {}, enabled=enabled)
+            self.assertEqual(refused.cause_kind, 'project_not_active')
+            self.assertEqual(self.conn.total_changes, before)
+
+    def test_no_reviewer_sentence_and_waiver(self):
+        expected = {}
+        for kind, length in [('plan', 111), ('design', 113)]:
+            result = self.authority_raise('verification_held', dict(
+                claim_kind=kind, expected_request_relay_id=None))
+            sentence = (f"A {kind} claim has waited 15 minutes with no reviewer assigned. "
+                        "You can waive this one verification on v3's page.")
+            self.assertEqual(len(sentence.encode()), length)
+            expected[result.item_id] = sentence
+        found = {n.item_id: (n.title, n.text) for n in notifier.due_notifications(self.conn, 1000, 10)}
+        self.assertEqual(found, {item: ('billing-service: authority_service', text)
+                                 for item, text in expected.items()})
 
     def test_popup_text_choice(self):
         question, _, _ = self.raise_it(texts={'subject': 'Subject', 'body': 'Body'})

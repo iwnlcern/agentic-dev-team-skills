@@ -10,7 +10,7 @@ from relay_engine.operator_queue import kinds
 WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
 EXPECTED_MATRIX = (
     ('question', None, 'internal', 'console_queue', 'pr1', None),
-    ('cross_project_permission', None, 'queue.raise', 'xproject_transfer', 'pr2', None),
+    ('cross_project_permission', None, 'queue.raise', 'xproject_transfer', 'pr2x', None),
     ('merge_go_ahead', None, 'queue.raise', 'authority_service', 'pr2', None),
     ('verification_held', None, 'queue.raise', 'authority_service', 'pr2', None),
     ('notice', 'doorbell_off', 'queue.raise', 'engine_liveness', 'pr5', None),
@@ -43,7 +43,7 @@ EXPECTED_MATRIX = (
     ('notice', 'report_awaiting_confirmation', 'internal', 'console_queue', 'pr3e', None),
     ('notice', 'host_unavailable', 'internal', 'console_queue', 'host_notice', None),
 )
-ALL_TAGS = frozenset({'pr1','pr2','pr3','pr3c','pr3e','pr4','pr5','pr6','host_notice'})
+ALL_TAGS = frozenset({'pr1','pr2','pr2x','pr3','pr3c','pr3e','pr4','pr5','pr6','host_notice'})
 NOTICE_NAMES = frozenset({'seat_registered','seat_replaced','seat_stood_down','seat_unseated',
     'engine_restart_requested','engine_updated','engine_update_failed','doorbell_off',
     'notifier_unhealthy','operator_act_carried','worker_stalled','bridge_refused',
@@ -84,10 +84,13 @@ class TestQueueKinds(unittest.TestCase):
         self.assertEqual(kinds.STALL_WORKERS,WORKERS)
 
     def test_rows_enabled_by_pr(self):
-        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr3','pr3e','host_notice'}))
+        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr2','pr3','pr3e','host_notice'}))
         for expected in EXPECTED_MATRIX:
             row = kinds.raiser_row(expected[0],expected[1],expected[3],enabled=frozenset({'pr1'}))
             self.assertEqual(row is not None,expected[4]=='pr1')
+            for tag in ('pr2', 'pr2x'):
+                self.assertEqual(kinds.raiser_row(expected[0],expected[1],expected[3],
+                    enabled=frozenset({tag})) is not None, expected[4] == tag)
             row = kinds.raiser_row(expected[0],expected[1],expected[3],enabled=ALL_TAGS)
             self.assertEqual(astuple(row),expected)
             self.assertIsNone(kinds.raiser_row(expected[0],expected[1],expected[3],enabled=frozenset()))
@@ -155,7 +158,7 @@ class TestQueueKinds(unittest.TestCase):
         with mock.patch.object(kinds, 'SURFACES', frozenset({'page', 'frank_panel'})):
             check(frozenset({'page', 'frank_panel'}))
         self.assertEqual(kinds.fixed_choices('cross_project_permission'),('allow_always','allow_once','deny'))
-        self.assertEqual(kinds.fixed_choices('merge_go_ahead'),('go_ahead','go_ahead_without_review'))
+        self.assertEqual(kinds.fixed_choices('merge_go_ahead'),('go_ahead',))
         self.assertEqual(kinds.fixed_choices('verification_held'),('waive',))
         self.assertEqual(kinds.fixed_choices('question'),())
 

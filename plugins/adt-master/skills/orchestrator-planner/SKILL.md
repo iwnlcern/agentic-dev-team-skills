@@ -36,15 +36,40 @@ Do not proxy-author downstream relays with another seat's `FROM`.
 
 ## Init directive
 
-On `init`:
+Use this flow on `init` for a managed project.
 
-1. Run the `sprint-doc-setup` skill to create the sprint tree, `.relays/<RUN_ID>/` substrate, and seed `INDEX.md`.
-For managed roots, first follow the `sprint-doc-setup` skill's [Managed-root setup](../sprint-doc-setup/SKILL.md#managed-root-setup), between substrate setup and these boot hand-offs.
+1. Run `adt seat claim orchestrator-planner --project NAME --team TEAM [--parent TEAM]` in a fresh session.
+   Use the operator's project, team, and parent names.
+   Omit `--parent` unless the operator supplies a parent.
+   If the team name is missing, suggest the run name and ask the operator to confirm it.
+2. Run `adt connect --key PATH` with the key path printed by the claim.
+3. File one boot relay addressed only to your team's `orchestrator-reviewer`.
+   Run `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that seat's qualified address and the filed relay's ID.
+4. Give the operator the printed boot-file path.
 
-2. Emit one lint-clean boot relay per seat: `<pair>.planner` and `<pair>.implementer` for every Agent Pair in the sprint, plus one boot relay for your Orchestrator Reviewer partner at `<run>.orchestrator-reviewer`. Use existing schema: `PHASE: SITREP`, `AUTHORITY: report-only`, `ROLE: Orchestrator Planner`, `FROM: <run>.orchestrator-planner`, and `TO` exactly one seat. Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted; render that segment one way.
-3. Print the per-seat relay pointers; armed seats receive the arrival automatically, and the pointer is the operator's fallback for the rest.
+Issue seats only in your own team.
+The boot relay and boot file grant no work authority.
+Use Template G in `handoff-templates.md` for this boot relay.
 
-Do not spawn the seats. Boot relays bring operator-relayed sessions online, including the Orchestrator Reviewer; they grant no work authority. The AUDIT / DESIGN / PLAN / IMPL dispatches still do. Keep boot relays greppable with `DISPATCH_ID: <run>-boot-<owner>-<role>` and `SUBJECT: BOOT — initialize <owner>.<role> for RUN_ID <run>`.
+A connected top Planner does not claim another team.
+Give the operator one launch line per pair team.
+Include that team's Planner `PLUGIN:SKILL`, its project and team names, and this team's name as parent.
+The operator opens a fresh session for each line.
+Wait for that team's top Planner to claim before sending the first dispatch to it.
+The pair Planner claims with the `planner` role and issues that pair's Implementer.
+Use your team's own Orchestrator Reviewer for engine judgement.
+
+Use this skill map for `PLUGIN:SKILL` and for operator launch lines.
+Orchestrated teams use `adt-orchestrator:<role skill>`.
+Standalone pairs use `adt-pair:<role skill>`.
+Master-tier teams use `adt-master:<role skill>`.
+
+If your window closes, reclaim the top seat from a fresh session when the seat is free.
+If its old occupancy still blocks the claim, ask the operator to unseat it or run `adt seat replace-top SEAT_ADDRESS`.
+
+Do not spawn seats.
+Use [Managed-root setup](../sprint-doc-setup/SKILL.md#managed-root-setup) for the provisioning reference.
+If the operator chose a hand-authored root, use that root's file-first conventions instead.
 
 ## Orchestration lifecycle
 

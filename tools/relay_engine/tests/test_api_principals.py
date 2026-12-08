@@ -122,11 +122,11 @@ class TestServicePrincipal(unittest.TestCase):
 
     def test_service_principal_accepts_approval_seal(self):
         self.assertEqual(p.ServicePrincipal("approval_seal").service, "approval_seal")
-        self.assertEqual(p.SERVICE_NAMES, ("approval_seal", "authority_service", "console_queue",
+        self.assertEqual(p.SERVICE_NAMES, ("act_lookup", "approval_seal", "authority_service", "console_queue",
                                            "engine_liveness", "supervision", "xproject_transfer"))
 
     def test_service_principal_accepts_each_service(self):
-        expected = ("approval_seal", "authority_service", "console_queue", "engine_liveness", "supervision", "xproject_transfer")
+        expected = ("act_lookup", "approval_seal", "authority_service", "console_queue", "engine_liveness", "supervision", "xproject_transfer")
         self.assertEqual(p.SERVICE_NAMES, expected)
         for service in expected:
             principal = p.ServicePrincipal(service)

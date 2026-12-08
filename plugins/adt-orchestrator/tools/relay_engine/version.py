@@ -56,6 +56,7 @@ ROSTER = (
     "relay_engine/checkout_store.py",
     "relay_engine/claims.py",
     "relay_engine/merges.py",
+    "relay_engine/raisers.py",
     "relay_engine/cli.py",
     "relay_engine/client.py",
     "relay_engine/commission.py",

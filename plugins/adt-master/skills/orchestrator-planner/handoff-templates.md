@@ -700,15 +700,17 @@ This bare own-line token grants merge authority only to the named `TO` Implement
 
 ## Template G — BOOT relay for `init`
 
-Managed-root precondition: roster declared and recipient registered under the `sprint-doc-setup` skill's [Managed-root setup](../sprint-doc-setup/SKILL.md#managed-root-setup).
-
-Use this only during the orchestrator-planner `init` directive, after `sprint-doc-setup` has prepared the sprint tree and `.relays/<RUN_ID>/` substrate.
-Emit one relay per downstream seat and print its pointer as fallback; rely on the state reported by `readiness` in `tools/adapters/relay-monitor.py` through the status command before trusting automatic delivery.
+Use this template after the Orchestrator Planner claims and connects to its own team.
+File one boot relay only to that team's Orchestrator Reviewer before running `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID`.
+Use the reviewer seat's qualified address, its skill from the Init directive's map, and this filed relay's ID.
+Give the operator the printed boot-file path.
+Do not use this template to issue another team's seat.
 This is an onboarding relay, not work authorization.
 
 Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the target address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Render the segment one way in the id, `TO`, heading, and `SUBJECT`.
 
-For the reviewer variant only, the optional `GATE_REVIEW: on` line below follows `protocol.md` § Reviewer checkpoints; omit it from other boots or when not adopting.
+The optional `GATE_REVIEW: on` line below follows `protocol.md` § Reviewer checkpoints.
+Omit it when not adopting.
 
 ```text
 ## BOOT — initialize <owner>.<role> for RUN_ID <run>
@@ -723,13 +725,14 @@ CEREMONY_TIER: <tiny | small | medium | large | production-risk>
 EVIDENCE_TARGET: E1
 HUMAN_GATE_REQUIRED: no
 FROM: <run>.orchestrator-planner
-TO: <pair>.<planner|implementer> | <run>.orchestrator-reviewer
+TO: <run>.orchestrator-reviewer
 CC: operator
 SUBJECT: BOOT — initialize <owner>.<role> for RUN_ID <run>
-GATE_REVIEW: <on for the reviewer boot when adopting; otherwise omit this line>
+GATE_REVIEW: <on when adopting; otherwise omit this line>
 
-You are <pair>.<role> or <run>.orchestrator-reviewer for RUN_ID <run>.
-Load <pair-planner | pair-implementer | orchestrator-reviewer>.
+You are <run>.orchestrator-reviewer for RUN_ID <run>.
+Load the `PLUGIN:SKILL` named in your boot file.
+Use that file's `adt connect` and `adt read` lines in order.
 Sprint root: <repo-relative sprint doc root>
 Relay root: .relays/<RUN_ID>/
 INDEX: .relays/<RUN_ID>/INDEX.md

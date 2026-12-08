@@ -185,6 +185,139 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
                           f'(ceiling {HOST_PROGRESS_CEILING_SECONDS} s)')
             time.sleep(0.05)
 
+    def _wait_with_marker_diagnostic(self, wait, observe, what, daemon, child_arg, drained):
+        try:
+            return wait()
+        except self.failureException as failure:
+            try:
+                self._note_marker_timeout(failure, observe, what, daemon, child_arg, drained)
+            except Exception as error:
+                failure.add_note(f'marker timeout diagnostic unavailable: {error!r}')
+            raise
+
+    @staticmethod
+    def _note_marker_timeout(failure, observe, what, daemon, child_arg, drained):
+        started = time.monotonic()
+        deadline = started + 30
+        arrived = None
+        known = {}
+        custodian_arg = '--private-notifier-custodian'
+        role = 'custodian' if child_arg == custodian_arg else 'notifier'
+
+        def snapshot():
+            result = {'daemon': {'pid': daemon.pid, 'alive': daemon.poll() is None}}
+            try:
+                rows = subprocess.run(
+                    ['ps', '-axww', '-o', 'pid=,ppid=,stat=,command='],
+                    capture_output=True, text=True, errors='replace', timeout=1, check=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                return result | {'children': None, 'process_error': str(error)}
+            processes = {}
+            for line in rows.stdout.splitlines():
+                fields = line.split(None, 3)
+                if len(fields) == 4 and all(value.isdigit() for value in fields[:2]):
+                    pid, ppid, state, command = fields
+                    processes[int(pid)] = int(ppid), state, command
+            family = {daemon.pid}
+            while True:
+                added = {pid for pid, (ppid, _, _) in processes.items() if ppid in family} - family
+                if not added:
+                    break
+                family.update(added)
+            for pid in family - {daemon.pid}:
+                _, _, command = processes[pid]
+                custodian = custodian_arg in command.split()
+                if ((role == 'custodian' and custodian) or
+                        (role == 'notifier' and not custodian and f' {child_arg} ' in f' {command} ')):
+                    known[pid] = command
+            result['children'] = [
+                {'pid': pid, 'role': role, 'alive': pid in processes and processes[pid][2] == command
+                 and not processes[pid][1].startswith('Z')}
+                for pid, command in sorted(known.items())
+            ]
+            return result
+
+        opening = None
+        stderr_open = daemon.stderr is not None
+        stderr_error = None
+        while True:
+            try:
+                if arrived is None and observe():
+                    arrived = round(time.monotonic() - started, 3)
+            except OSError:
+                pass
+            try:
+                if stderr_open and select.select([daemon.stderr], [], [], 0)[0]:
+                    chunk = os.read(daemon.stderr.fileno(), 8192)
+                    stderr_open = bool(chunk)
+                    drained.extend(chunk)
+            except (OSError, ValueError) as error:
+                stderr_error = str(error)
+                stderr_open = False
+            if opening is None:
+                opening = snapshot()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.05, left))
+        failure.add_note(json.dumps({'marker_timeout': {
+            'what': what, 'marker_after_timeout_seconds': arrived,
+            'opening': opening, 'closing': snapshot(),
+            'stderr_tail': bytes(drained[-4096:]).decode(errors='replace'),
+            'stderr_error': stderr_error,
+        }}))
+
+    def test_timeout_diagnostic_keeps_the_original_failure(self):
+        what = 'notifier program start after submit'
+        original = None
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed = round(elapsed + seconds, 8)
+
+        def wait():
+            nonlocal original
+            try:
+                return self.wait_for_host_progress(observe, what)
+            except self.failureException as failure:
+                original = failure
+                raise
+
+        def observe():
+            return elapsed >= HOST_PROGRESS_CEILING_SECONDS + 3
+
+        def processes(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args, 0, '42 1 S daemon\n43 42 S adt --private-notifier-custodian test-notifier\n'
+                         '44 43 S python3 test-notifier\n', '')
+
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb') as stderr, os.fdopen(writer, 'wb') as source:
+            source.write(b'earlier line\ndaemon tail\n')
+            source.flush()
+            daemon = type('DaemonStub', (), {'pid': 42, 'poll': lambda self: None})()
+            daemon.stderr = stderr
+            drained = bytearray()
+            helper = getattr(self, '_wait_with_marker_diagnostic', None)
+            self.assertIsNotNone(helper, 'The timeout diagnostic helper is missing.')
+            with (patch.object(time, 'monotonic', lambda: elapsed),
+                  patch.object(time, 'sleep', advance),
+                  patch.object(subprocess, 'run', processes),
+                  self.assertRaises(self.failureException) as failed):
+                helper(wait, observe, what, daemon, 'test-notifier', drained)
+        self.assertIs(failed.exception, original)
+        self.assertEqual(str(failed.exception),
+                         f'host delay: {what} not reached after 20.0 s (ceiling 20 s)')
+        self.assertEqual(elapsed, 50.0)
+        note = json.loads(original.__notes__[0])['marker_timeout']
+        self.assertEqual(note['marker_after_timeout_seconds'], 3.0)
+        self.assertEqual(note['opening']['daemon'], {'pid': 42, 'alive': True})
+        self.assertEqual(note['closing']['children'],
+                         [{'pid': 44, 'role': 'notifier', 'alive': True}])
+        self.assertIn('daemon tail', note['stderr_tail'])
+        self.assertEqual(drained, b'earlier line\ndaemon tail\n')
+
     def test_host_progress_wait_reports_host_delay_at_ceiling(self):
         what = 'never observed'
         ticks = 0
@@ -653,7 +786,13 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     self.assertEqual(snapshot(question), before)
                     self.assertFalse(started.exists())
                 else:
-                    self.wait_for_host_progress(started.exists, 'notifier program start after submit')
+                    what = 'notifier program start after submit'
+                    if phase == 'held':
+                        self._wait_with_marker_diagnostic(
+                            lambda: self.wait_for_host_progress(started.exists, what),
+                            started.exists, what, daemon, str(program), bytearray())
+                    else:
+                        self.wait_for_host_progress(started.exists, what)
                     pid, custodian, argv, inherited = json.loads(started.read_bytes())
                     self.assertNotEqual(custodian, daemon.pid)
                     self.assertEqual(inherited, [])
@@ -1029,6 +1168,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
             parked_entry_pid = None
             observed_stop = None
             stderr = None
+            drained = bytearray()
             try:
                 ready = Path(lifecycle_paths.ready_file_path(admission.idle.store,
                              platform=sys.platform, environ=env, home=str(home)))
@@ -1042,7 +1182,16 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     reply = peer.call('relay.submit', {'draft_base64': base64.b64encode(raw).decode(),
                                                        'submission_key': 'question'})
                     self.assertIn('result', reply)
-                self.wait_until(lambda: parked.exists() and parked.stat().st_size)
+                def observed_park():
+                    return parked.exists() and parked.stat().st_size
+
+                if phase in ('before_final', 'first_read'):
+                    what = 'final check' if phase == 'before_final' else 'before first claim'
+                    self._wait_with_marker_diagnostic(
+                        lambda: self.wait_until(observed_park), observed_park,
+                        what, daemon, '--private-notifier-custodian', drained)
+                else:
+                    self.wait_until(observed_park)
                 if phase == 'pre_ready':
                     custodian = int(parked.read_text())
                     parked_entry_pid = custodian
@@ -1097,7 +1246,9 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 _, stderr = daemon.communicate(timeout=5)
                 elapsed = time.monotonic() - sent
                 self.assertEqual(daemon.returncode, 0 if phase == 'pre_ready' else 75, stderr)
-                self.assertLess(elapsed, 2 if early else 5, f'daemon stderr={stderr!r}')
+                # Main-Mac probe 20261207-221242: 3 s clears the early tail (1.835 s)
+                # but still rejects the 4 s late wait on the early path.
+                self.assertLess(elapsed, 3 if early else 5, f'daemon stderr={stderr!r}')
                 if early:
                     self.assertFalse(issued.exists())
                     saved_exit = read_optional(parked_exit)
@@ -1136,6 +1287,8 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 if stderr is None:
                     _, stderr = daemon.communicate(timeout=3)
                 if prior_failure is not None:
+                    if drained:
+                        stderr = bytes(drained) + stderr
                     prior_failure.add_note(f'daemon stderr={stderr!r}')
                 if early:
                     try:

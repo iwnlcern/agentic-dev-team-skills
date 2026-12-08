@@ -44,13 +44,14 @@ A closed sprint loses nothing by this, since only the engine's own commands read
 
 ```text
 .relays/<RUN_ID>/INDEX.md
-.relays/<RUN_ID>/boot/<boot-dispatch-id>/<PHASE>-<ROLE>-<YYYYMMDD-HHMMSS>.md
 .relays/<RUN_ID>/<cycle-id>/<PHASE>-<ROLE>-<YYYYMMDD-HHMMSS>.md
 ```
 
 The relay root is literal `.relays` (a rule, not a default) anchored beside the sprint or lane documents it serves, with exactly one run level `.relays/<RUN_ID>/`. The effective root of a run is recorded once by the INDEX `root:` marker; a `RELAY_ROOT` override or operator-directed divergence is valid only when so recorded. A divergent directory without a recorded override is nonconformance, not a second compliant reading.
 
-The `boot/` subtree exists only in orchestrator-tier (and above) runs, for orchestrator-planner `init` relays. Boot relays use the existing relay schema (`PHASE: SITREP`, `AUTHORITY: report-only`) and grant no work authority; they bring operator-relayed seats online.
+File boot relays in the regular relay tree.
+Use `PHASE: SITREP` and `AUTHORITY: report-only`.
+A boot relay grants no work authority.
 
 Index topology follows team structure: a master team keeps one lifetime INDEX at its own relay root; an independent orchestrator team opens one INDEX per sprint run; a subservient orchestrator team keeps one local INDEX per run rooted at its own run directory.
 
@@ -86,8 +87,9 @@ Do not assume `.relays/` is shared across worktrees or sessions. If a receiver c
 
 ## Standalone pair runs
 
-For a standalone pair run, the operator boots seats directly; do not create a `boot/` subtree.
-Operator quickstart: open one session per seat and load its role skill; boot the standalone Planner and Implementer sessions directly, or for an orchestrator-team run boot the Orchestrator Planner and trigger `init`.
+For a managed standalone pair, open a fresh session with `adt-pair:pair-planner` and give it the project and team names.
+The Planner provisions its Implementer as described below.
+For a hand-authored pair, the operator can open both sessions directly with their role skills.
 For the v3 delivery contract, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2).
 Only `TO` rings; carry the handoff pointer to seats using the fallback.
 Use the same relay tree, naming conventions, and `INDEX.md` discipline otherwise.
@@ -100,32 +102,28 @@ A root never changes mode implicitly (`relay migrate` is the only path between t
 
 ## Managed-root setup
 
-The operator chooses the root's mode before its first boot relay, as described in [Standalone pair runs](#standalone-pair-runs).
-For the managed mode, follow this order:
+The operator chooses the root's mode before its first boot relay.
 
-1. The operator names the top seat for the root's first start; every later start names the top seat already on record.
-   The eligible starter runs the start: the master Planner where a master tier exists, else the Orchestrator Planner, else the operator; in a standalone pair, the operator.
-   The starter passes the designated seat, including itself if the operator named it, and never picks a top seat on its own.
-   A first designation records the top-seat name; stand-down leaves that record in place.
-   Starting with that recorded name reuses its existing key only while its occupancy remains active; after stand-down, startup issues a fresh occupancy and key under the same name.
-   The earlier key file stays beside the new one after stand-down and restart; use the key file named for the `occupant_id` of the latest `occupied` entry shown by `tools/relay seat show <address>`, since the earlier key is refused with `E-KEY-MISMATCH`.
-2. The top seat declares the roster with `seat declare` using its own key issued by that start: every seat the run will address, the reviewer included, and for a commissioned team its members on the receiving root.
-   Check that each declaration result is `added` or `exists`; otherwise stop setup and report the result to the operator.
-3. The top seat registers each downstream seat once, at first occupancy; that registration files its engine boot record and issues its key.
-   Leave each key under the root's seat directory where the booted seat reads it.
-   Register the `operator` seat whenever the operator will file go-aheads or overrides as relays; this is always required in a standalone managed pair, where the operator's merge grant must be filed.
-4. Only then does the top Planner file its own hand-offs.
+1. The operator starts a fresh session with the team's top Planner skill and supplies the project, team, and optional parent names.
+   The Planner asks for a missing team name and can suggest the run name.
+2. The top Planner runs `adt seat claim ROLE --project NAME --team TEAM [--parent TEAM]`.
+   The claim creates an unknown project with that team, opens a new team in an existing project, or claims an existing team's top seat.
+   There is no separate project-creation command.
+3. The top Planner runs `adt connect --key PATH` with the printed key path.
+4. For each other seat in its own team, the top Planner files a report-only boot relay addressed only to that seat.
+   The top Planner runs `adt seat issue SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that relay's ID.
+   The top Planner gives the operator the printed boot-file path.
+5. The operator opens a new session with the printed boot file.
+   The file contains the skill, qualified address, `adt connect --key ABSOLUTE_KEY_PATH`, `adt read RELAY_ID`, and `This file grants no work authority.`
 
-The top seat does not register separately.
-A root without a top seat on record needs an operator-authorized start naming it; do not choose the first registrant as top seat and do not stop or restart a daemon without the operator.
-A resumed or re-booted seat uses the key for its current occupancy; a booted seat never registers itself, because the top seat registered it.
-A seat that cannot find its key under the root's seat directory asks the top seat or the operator for it.
-A `seat-occupied` refusal means the seat is already registered, not that it needs replacement.
-Replacing an occupant with `seat replace` is operator-directed only.
-A roster declaration recognises names only: it occupies no seat, issues no key, grants no authority, delivers nothing across roots and follows no later changes in another root.
-For the maintained start/register/submit procedure, see `tools/relay_engine/README.md` § Typical flow.
-For roster declaration flags, which that flow does not cover, see `tools/relay seat declare --help`.
-The two input forms not described there are defined in `tools/relay_engine/cli.py` (`_cmd_seat_declare`): `--key` takes the top seat's key file resolved against the root, as a root-relative path or an absolute path inside it, and `--from-file` takes one `<address> <role>` pair per line from a file resolved against the command’s working directory, not the relay root.
+Do not issue seats for another team.
+Do not claim another team's top seat from a connected session.
+For every child team, give the operator one launch line with its top Planner's skill and the project, team, and parent names.
+Wait for that Planner's claim before sending it a work relay.
+
+If a downstream key is lost, the team's top Planner uses `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID`.
+For a lost top-seat key or blocked top-seat recovery, the operator uses `adt seat replace-top SEAT_ADDRESS`.
+Do not replace an occupied seat just because its window is silent.
 
 ## Header convention
 
@@ -173,7 +171,7 @@ New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-
 ## Lifecycle mapping
 
 ```text
-BOOT/init    -> .relays/<RUN_ID>/boot/<run>-boot-<owner>-<role>/... (report-only onboarding; no work authority)
+BOOT/init    -> regular relay tree, before seat issue (report-only onboarding, no work authority)
 AUDIT        -> .relays/<RUN_ID>/<cycle-id>/... (sole report of record); audits/<dispatch-id>.md only when explicitly commissioned, as a non-duplicating pointer to the immutable relay
 DESIGN       -> designs/DD-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; DESIGN_LOCK_ID remains the separate logical identity
 PLAN         -> plans/PL-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; PLAN_LOCK_ID remains the separate logical identity

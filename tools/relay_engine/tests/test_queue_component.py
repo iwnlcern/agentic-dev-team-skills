@@ -1034,12 +1034,13 @@ class RegisteredWriterTests(unittest.TestCase):
     def test_non_question_answer_records_without_a_ledger(self):
         request = records.RaiseRequest(
             kind='cross_project_permission', subkind=None, project_id=P,
-            texts={'sentence': 'Allow transfer'}, pins={},
+            texts={'sentence': 'Allow transfer'},
+            pins=dict(relay_id='relay', expected_body_sha256='a' * 64, expected_allow_revision=0),
             condition_key={'relay_id': 'relay', 'body_sha256': 'a' * 64,
                            'receiver_project_id': Q}, operation_key='raise-permission')
         item = self.service.port.catalogue(lambda conn: records.raise_item(
             conn, ServicePrincipal('xproject_transfer'), request, self.f.clock,
-            enabled=frozenset({'pr2'})))
+            enabled=frozenset({'pr2', 'pr2x'})))
         self.assertIsInstance(item, records.RaiseResult)
         self.item = item.item_id
         self.fence_project()

@@ -36,9 +36,6 @@ class SettingsTests(unittest.TestCase):
 
         def seed(root):
             seed_service_store(root, self.keys, self.tick)
-            with closing(store_layout.open_catalogue(root)) as conn, conn:
-                store_layout.reserve_project(conn, Q, 'not-served', 1)
-                store_layout.activate_project(conn, Q)
 
         receipt = admitted_store_fixture(self.root, P, project_name='project', seed=seed).receipt
         self.service = api_service.ApiService(str(self.root),
@@ -315,6 +312,9 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.history(), [])
 
     def test_unknown_project(self):
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, Q, 'not-served', 1)
+            store_layout.activate_project(conn, Q)
         for project, reason, code in ((MISSING, 'project_unknown', 'E_API_NOT_FOUND'),
                                       (P.upper(), 'project_unknown', 'E_API_NOT_FOUND'),
                                       (Q, 'runtime_not_ready', 'E_API_UNAVAILABLE')):

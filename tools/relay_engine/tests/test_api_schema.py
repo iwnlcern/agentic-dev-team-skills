@@ -63,7 +63,7 @@ class TestExport(unittest.TestCase):
         old_digest = '9445baeef11240763072427eee4f9f629979f0a3cc03a6951428dc005784044a'
         artifact = self.export()
         self.assertNotEqual(artifact.digest, old_digest)
-        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 76)
+        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 78)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(load_generator().main(['--check']), 0)
 
@@ -87,7 +87,7 @@ class TestExport(unittest.TestCase):
             'protocol_window_v1', 'schema_payload_v1', 'negotiated_schema_v1'})
         scopes = [(rule.get('type_ref', rule.get('array_ref', rule.get('operation'))), rule['kind']) for rule in rules]
         self.assertEqual(scopes, sorted(set(scopes)))
-        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 76)
+        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 78)
         for item in doc['$defs'].values():
             if item.get('type') == 'object':
                 self.assertIs(item['additionalProperties'], False)
@@ -655,6 +655,10 @@ def consumer_scenarios():
         payload = {}
         if kind == 'protocol_window':
             payload = {'requested': {'min': '2.0', 'max': '2.9'}, 'supported': {'min': '3.0', 'max': '3.0'}}
+        elif kind == 'session_open_on_other_seat':
+            payload = {'other_seat': 'v3-platform.planner', 'other_project': 'p-2'}
+        elif kind == 'project_unreadable':
+            payload = {'project_id': 'p-2'}
         elif kind == 'pin_mismatch':
             payload = {'field': 'build_id', 'required': 'f' * 64, 'actual': 'a' * 64}
         elif kind == 'held_identity_unavailable':
@@ -987,16 +991,20 @@ class TestGeneratedConsumers(unittest.TestCase):
         rows = [('key_rejected', 'check_key_file'), ('key_replaced', 'obtain_current_key'),
                 ('seat_stood_down', 'ask_top_seat'), ('session_not_current', 'sign_in_again'),
                 ('not_signed_in', 'sign_in_first'), ('already_bound', 'open_new_connection'),
-                ('operation_key_reused', 'use_new_operation_key')]
+                ('operation_key_reused', 'use_new_operation_key'),
+                ('session_open_on_other_seat', 'end_other_session_first')]
         cases = []
         def frame(value):
             raw = jcs.jcs_encode(value)
             return (len(raw).to_bytes(4, 'big') + raw).hex()
         for kind, remedy in rows:
-            conflict = kind == 'operation_key_reused'
+            conflict = kind in {'operation_key_reused', 'session_open_on_other_seat'}
+            cause = {'kind': kind}
+            if kind == 'session_open_on_other_seat':
+                cause.update(other_seat='v3-platform.planner', other_project='p-2')
             error = {'code': 'E_API_CONFLICT' if conflict else 'E_API_AUTH',
                      'class': 'conflict' if conflict else 'auth',
-                     'cause': {'kind': kind}, 'remedy': remedy}
+                     'cause': cause, 'remedy': remedy}
             envelope = {'request_id': '1', 'error': error}
             bad = dict(error, remedy='unknown_remedy')
             cases.extend([

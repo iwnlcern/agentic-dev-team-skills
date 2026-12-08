@@ -1289,6 +1289,7 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
         )),
         ("E_API_UNAVAILABLE", "unavailable", "ApiUnavailableCause", (
             ("runtime_not_ready", "restore_expected_runtime"),
+            ("project_unreadable", "restore_expected_runtime"),
             ("schema_unavailable", "restore_expected_runtime"),
             ("held_identity_unavailable", "inspect_held_store"),
             ("authority_unavailable", "retry_same_submission"),
@@ -1319,6 +1320,7 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
         )),
         ("E_API_CONFLICT", "conflict", "ApiConflictCause", (
             ("operation_key_reused", "use_new_operation_key"),
+            ("session_open_on_other_seat", "end_other_session_first"),
             ("submission_key_reused", "use_new_submission_key"),
             ("settings_revision_stale", "reload_settings"),
             ("claim_held", "reread_deliverable"),
@@ -1393,6 +1395,11 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
                 members.extend((d.FieldDef("runtime_instance_id", d.TypeRef("OpaqueId")),
                                 d.FieldDef("build_id", d.TypeRef("Digest")),
                                 d.FieldDef("schema_digest", d.TypeRef("Digest"))))
+            elif kind == "session_open_on_other_seat":
+                members.extend((d.FieldDef("other_seat", d.TypeRef("OpaqueId")),
+                                d.FieldDef("other_project", d.TypeRef("OpaqueId"))))
+            elif kind == "project_unreadable":
+                members.append(d.FieldDef("project_id", d.TypeRef("OpaqueId")))
             elif kind == "revision_mismatch":
                 members.extend((d.FieldDef("current_revision", d.TypeRef("QueueInteger")),
                                 d.FieldDef("current_state", d.TypeRef("QueueState"))))
