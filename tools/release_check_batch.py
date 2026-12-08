@@ -1,16 +1,22 @@
 """Staged, sealed batch driver for release-check.py."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import signal
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -1208,3 +1214,476 @@ def verify_native_remote_receipts(directory):
             if path.is_file():
                 actual[path.relative_to(directory).as_posix()] = digest(path)
     require(expected and actual == expected, "native baseline seal does not match retained receipts")
+
+
+# Ordinary cadence. The existing staged full path above keeps its own roster
+# and receipts. These two stages run independently on their native hosts.
+ORDINARY_STAGES = ("debianhome", "mac-witness")
+ORDINARY_KINDS = {"verified-red", "custody-fault", "incomplete-run", "driver-error"}
+ORDINARY_SCANNERS = {"relay_engine.tests." + name for name in (
+    "test_adt_lint", "test_api_registry", "test_catalogue", "test_e2e_chain",
+    "test_records_census", "test_strings_gate",
+)}
+ORDINARY_FLOORS = {"debianhome": (100 * 1024**2, 50 * 1024**2),
+                   "mac-witness": (30_408_704, 20_971_520)}
+_ORDINARY_TEST_DIRS = {
+    "relay_engine.tests": "tools/relay_engine/tests",
+    "tools.kit_tests": "tools/kit_tests",
+    "tools.adapters.tests": "tools/adapters/tests",
+    "tools.release_check_sampler_tests": "tools/release_check_sampler_tests",
+    "tools.release_check_tests": "tools/release_check_tests",
+}
+# Leave room for nested temporary directories and their socket basename, not
+# just for one socket at TMPDIR's root. Darwin has the smaller limit.
+_SOCKET_SUFFIX = "/" + "s" * 63
+
+
+class OrdinaryStop(Refusal):
+    def __init__(self, kind, message, **details):
+        super().__init__(message)
+        self.kind, self.details = kind, details
+
+    def record(self):
+        return {"kind": self.kind, "message": str(self), **self.details}
+
+
+def check_checkout(repo, tip):
+    def check(ok, message):
+        if not ok:
+            raise OrdinaryStop("custody-fault", message)
+
+    def git(*args):
+        # Do not let a caller's GIT_DIR, GIT_INDEX_FILE or GIT_WORK_TREE
+        # make the checkout proof describe another tree.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+        return subprocess.check_output(["git", "-C", repo, *args], env=env, stderr=subprocess.PIPE)
+
+    check((repo / ".git").exists() and not (repo / ".git").is_symlink(),
+          "a Git-backed checkout with .git is required")
+    current_mask = os.umask(0o022)
+    os.umask(current_mask)
+    check(current_mask == 0o022, f"checkout umask must be 022, saw {current_mask:03o}")
+    try:
+        top = Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+        check(top.resolve() == repo.resolve(), ".git does not describe this checkout")
+        check(git("rev-parse", "HEAD").decode().strip() == tip, "checkout tip does not match the plan")
+        for row in git("ls-files", "--stage", "-z").split(b"\0"):
+            if not row:
+                continue
+            header, _, name = row.partition(b"\t")
+            mode, _, stage = header.split()
+            path = repo / os.fsdecode(name)
+            actual = path.lstat().st_mode
+            check(stage == b"0", f"unmerged index entry: {os.fsdecode(name)}")
+            if mode == b"120000":
+                matches = stat.S_ISLNK(actual)
+            else:
+                expected = {b"100644": 0o644, b"100755": 0o755}.get(mode)
+                matches = stat.S_ISREG(actual) and stat.S_IMODE(actual) == expected
+            check(matches, f"tracked file mode differs from Git: {os.fsdecode(name)}")
+        check(not git("--no-optional-locks", "-c", "core.filemode=true",
+                      "status", "--porcelain", "--untracked-files=no"),
+              "tracked checkout contents differ from the pinned tip")
+    except (OSError, subprocess.CalledProcessError, ValueError) as error:
+        if isinstance(error, OrdinaryStop):
+            raise
+        raise OrdinaryStop("custody-fault", f"cannot verify Git checkout: {error}") from error
+
+
+def check_ordinary_disk(root, floor):
+    free = shutil.disk_usage(root).free // 1024
+    if free < floor:
+        raise OrdinaryStop("incomplete-run", f"{root}: available {free} KiB below {floor} KiB",
+                           available_kib=free, floor_kib=floor)
+    return free
+
+
+def _socket_probe(root):
+    probe = os.fspath(root) + _SOCKET_SUFFIX
+    if len(os.fsencode(probe)) >= 104:
+        return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.bind(probe)
+    Path(probe).unlink()
+    return True
+
+
+@contextmanager
+def ordinary_scratch(preferred, short_root):
+    candidates = dict.fromkeys((Path(preferred), Path(short_root)))
+    for parent in candidates:
+        try:
+            area = tempfile.TemporaryDirectory(prefix="adb-", dir=parent)
+        except OSError:
+            continue
+        with area as name:
+            root = Path(name)
+            try:
+                fits = _socket_probe(root)
+            except OSError:
+                fits = False
+            if fits:
+                yield root
+                return
+    raise OrdinaryStop("custody-fault", "no owned temporary folder fits an AF_UNIX socket path")
+
+
+def check_ordinary_acl(parent):
+    if not parent:
+        raise OrdinaryStop("custody-fault", "RELAY_ENGINE_ACL_DIR must name a default-ACL folder")
+    parent = Path(parent)
+    if not parent.is_absolute():
+        raise OrdinaryStop("custody-fault", "RELAY_ENGINE_ACL_DIR must be absolute")
+    name = "system.posix_acl_default"
+    # Linux POSIX ACL xattr format, version 2. User/group/other object entries.
+    value = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, rights, 0xFFFFFFFF) for tag, rights in ((1, 7), (4, 5), (32, 0)))
+    try:
+        with tempfile.TemporaryDirectory(prefix="adb-acl-", dir=parent) as child:
+            target = Path(child)
+            os.setxattr(target, name, value)
+            if os.getxattr(target, name) != value:
+                raise OrdinaryStop("custody-fault", "default ACL readback differs from the probe")
+    except (AttributeError, OSError) as error:
+        raise OrdinaryStop("custody-fault", f"default ACL set/get failed under {parent}: {error}") from error
+
+
+def check_ordinary_dependency(folder, tip, plan):
+    if not (folder / "SHA256SUMS").is_file():
+        raise OrdinaryStop("incomplete-run", "no sealed debianHome stage receipt")
+    try:
+        verify_seal(folder)
+        receipt = read_json(folder / "stage.json")
+        require(isinstance(receipt, dict) and receipt.get("stage") == "debianhome"
+                and receipt.get("tip") == tip and receipt.get("plan") == plan,
+                "debianHome stage receipt has a different stage, tip or plan")
+        if receipt.get("status") == "pass":
+            require("stop" not in receipt, "debianHome stage has contradictory outcomes")
+            return
+        stop = receipt.get("stop")
+        require(receipt.get("status") == "stop" and isinstance(stop, dict) and
+                stop.get("kind") in ORDINARY_KINDS, "invalid debianHome stage outcome")
+    except (OSError, ValueError, TypeError) as error:
+        raise OrdinaryStop("custody-fault", f"cannot verify debianHome stage custody: {error}") from error
+    raise OrdinaryStop("incomplete-run", "debianHome stage did not pass", upstream_kind=stop["kind"])
+
+
+_ORDINARY_UNITTEST = r"""
+import json, sys, unittest
+from pathlib import Path
+output, mode, *selector = sys.argv[1:]
+loader = unittest.TestLoader()
+suite = loader.discover(*selector) if mode == "discover" else loader.loadTestsFromName(selector[0])
+result = unittest.TextTestRunner().run(suite)
+with Path(output).open("x", encoding="utf-8") as receipt:
+    json.dump(dict(tests=result.testsRun, failures=[case.id() for case, _ in result.failures],
+                   errors=[case.id() for case, _ in result.errors], skipped=len(result.skipped),
+                   expected_failures=len(result.expectedFailures),
+                   unexpected_successes=[case.id() for case in result.unexpectedSuccesses]), receipt)
+raise SystemExit(0 if result.wasSuccessful() and result.testsRun else 1)
+"""
+
+_NO_TEST_RECEIPT = object()
+
+
+def classify_ordinary_step(name, code, evidence=_NO_TEST_RECEIPT):
+    if evidence is _NO_TEST_RECEIPT or code not in (0, 1):
+        if code:
+            raise OrdinaryStop("driver-error", f"{name} exited {code}", step=name, exit=code)
+        return
+    if evidence is None:
+        raise OrdinaryStop("incomplete-run", f"{name} did not produce its unittest receipt", step=name, exit=code)
+    counts = ("tests", "skipped", "expected_failures")
+    lists = ("failures", "errors", "unexpected_successes")
+    if not isinstance(evidence, dict) or set(evidence) != set(counts + lists) or not all(
+            type(evidence[k]) is int and evidence[k] >= 0 for k in counts) or not all(
+            isinstance(evidence[k], list) and all(isinstance(i, str) and i for i in evidence[k]) for k in lists):
+        raise OrdinaryStop("custody-fault", f"{name} has a malformed unittest receipt", step=name, exit=code)
+    found = [i for k in lists for i in evidence[k]]
+    if found and code == 1:
+        raise OrdinaryStop("verified-red", f"{name} has verified failing tests", step=name, exit=code,
+                           failing_tests=found)
+    if found or code or not evidence["tests"] or evidence["skipped"] or evidence["expected_failures"]:
+        raise OrdinaryStop("incomplete-run", f"{name} did not complete a clean unittest run", step=name, exit=code)
+
+
+def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
+    out.mkdir(exist_ok=True)
+    write_json(out / "argv.json", {"argv": list(map(os.fspath, argv)), "cwd": str(repo)})
+    write_json(out / "start.json", now())
+    code = 127
+    try:
+        with (out / "stdout").open("wb") as stdout, (out / "stderr").open("wb") as stderr, \
+             (out / "stderr-timeline.jsonl").open("w", encoding="utf-8", buffering=1) as timeline:
+            def record(line):
+                timeline.write(json.dumps({"at": now(), "text": line.decode(errors="replace")}) + "\n")
+
+            with subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                                  stderr=subprocess.PIPE, start_new_session=True) as child, \
+                 selectors.DefaultSelector() as selector:
+                assert child.stderr is not None
+                selector.register(child.stderr, selectors.EVENT_READ)
+                remaining, eof = b"", False
+                last_guard = time.monotonic()
+                try:
+                    while not eof or child.poll() is None:
+                        if eof:
+                            try:
+                                child.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        elif selector.select(timeout=0.5):
+                            data = os.read(child.stderr.fileno(), 65_536)
+                            if data:
+                                stderr.write(data)
+                                lines = (remaining + data).split(b"\n")
+                                remaining = lines.pop()
+                                for line in lines:
+                                    record(line + b"\n")
+                            else:
+                                eof = True
+                        elif child.poll() is not None:
+                            raise OrdinaryStop("incomplete-run", "child exited with stderr still open",
+                                               exit=child.returncode)
+                        if time.monotonic() - last_guard >= 2:
+                            guard()
+                            last_guard = time.monotonic()
+                    code = child.wait()
+                    guard()
+                except BaseException:
+                    terminate(child)
+                    code = child.returncode
+                    raise
+                finally:
+                    if remaining:
+                        record(remaining)
+    except OSError as error:
+        raise OrdinaryStop("driver-error", f"cannot run {argv[0]}: {error}", exit=code) from error
+    finally:
+        write_json(out / "end.json", now())
+        (out / "exit").write_text(f"{code}\n", encoding="utf-8")
+    return code
+
+
+def ordinary_power_events(raw, start, end):
+    events = []
+    for line in raw.splitlines():
+        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})\s+(Sleep|Wake|DarkWake)\s", line)
+        if match and start.replace(microsecond=0) <= datetime.strptime(
+                match[1], "%Y-%m-%d %H:%M:%S %z") <= end:
+            events.append(line)
+    return events
+
+
+@contextmanager
+def ordinary_power(out):
+    def assertion(child):
+        answer = subprocess.check_output(["/usr/bin/pmset", "-g", "assertions"],
+                                         timeout=15, text=True)
+        return child.poll() is None and bool(re.search(
+            rf"pid {child.pid}\(caffeinate\).*PreventUserIdleSystemSleep", answer))
+
+    started = datetime.now(timezone.utc)
+    with (out / "caffeinate.stderr").open("wb") as err, subprocess.Popen(
+            ["/usr/bin/caffeinate", "-i"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=err, start_new_session=True) as child:
+        try:
+            for _ in range(10):
+                if assertion(child):
+                    break
+                time.sleep(0.1)
+            else:
+                raise OrdinaryStop("incomplete-run", "owned caffeinate assertion did not start")
+            yield child
+            if not assertion(child):
+                raise OrdinaryStop("incomplete-run", "owned caffeinate assertion was lost")
+        finally:
+            ended = datetime.now(timezone.utc)
+            terminate(child)
+            try:
+                history = subprocess.check_output(["/usr/bin/pmset", "-g", "log"],
+                                                  timeout=30, text=True)
+                events = ordinary_power_events(history, started, ended)
+                (out / "pmset.log").write_text(history, encoding="utf-8")
+                write_json(out / "power.json", {"start": started.isoformat(), "end": ended.isoformat(),
+                                               "events": events})
+                if events:
+                    raise OrdinaryStop("incomplete-run", "suspend transition inside witness window",
+                                       transition_count=len(events))
+            except (OSError, subprocess.SubprocessError) as error:
+                raise OrdinaryStop("custody-fault", f"cannot read independent power history: {error}") from error
+
+
+def parse_ordinary(config):
+    keys(config, {"tip", "linux", "mac"}, {"tip", "linux", "mac"}, where="ordinary plan")
+    require(isinstance(config["tip"], str) and OID.fullmatch(config["tip"]), "invalid ordinary tip")
+    linux, mac = config["linux"], config["mac"]
+    require(linux == "kept" or isinstance(linux, list) and linux and all(
+        isinstance(x, str) and x for x in linux), "ordinary linux must name selectors or kept")
+    require(isinstance(mac, list) and mac, "ordinary mac must name witnesses")
+    for x in mac:
+        if isinstance(x, str):
+            require(x, "empty Mac witness")
+        else:
+            keys(x, {"selector", "python"}, {"selector", "python"}, where="Mac witness")
+            require(isinstance(x["selector"], str) and x["selector"] and
+                    isinstance(x["python"], str) and Path(x["python"]).is_absolute(),
+                    "Mac witness interpreter must be absolute")
+    return config
+
+
+def ordinary_roster(release, repo, stage, config, pythons, *, read_tree=True):
+    os_leg = "linux" if stage == "debianhome" else "mac"
+    native = {}
+    if read_tree:
+        native = {s.id: s for s in release.selected_steps(release.steps(repo), os_leg, release.exclusions)}
+    generators = {name + " --check": ("python", f"tools/{name}", "--check")
+                  for name in ("generate-api.py", "generate-plugins.py")}
+    grouped = {"kit_tests": "tools.kit_tests", "release_check_sampler_tests": "tools.release_check_sampler_tests"}
+    extras = {"check-generate-plugins.py": ("python", "tools/check-generate-plugins.py")}
+    picks = config["linux"] if stage == "debianhome" else config["mac"]
+    if picks == "kept":
+        picks = [i for i in native if i not in grouped]
+        for id_, package in grouped.items():
+            if id_ in native:
+                picks.extend(f"{package}.{p.stem}" for p in sorted(
+                    (repo / _ORDINARY_TEST_DIRS[package]).glob("test_*.py")))
+    else:
+        picks = list(picks)
+    if stage == "debianhome":
+        picks.extend(sorted(ORDINARY_SCANNERS))
+        picks.extend(generators)
+        picks.extend(i for i in native if i.startswith("check-"))
+    made = {}
+    for pick in picks:
+        name = pick if isinstance(pick, str) else pick["selector"]
+        py = pythons[0] if isinstance(pick, str) else pick["python"]
+        key = (name, py)
+        if key in made:
+            continue
+        package, _, module = name.rpartition(".")
+        test = None
+        if package in _ORDINARY_TEST_DIRS and re.fullmatch(r"test_\w+", module, re.ASCII):
+            path = _ORDINARY_TEST_DIRS[package]
+            require(not read_tree or (repo / path / (module + ".py")).is_file(),
+                    f"missing test selector {name}")
+            if read_tree:
+                group = package.split(".")[-1]
+                if package == "relay_engine.tests":
+                    require(name in native, f"test selector not kept on this host: {name}")
+                elif package == "tools.adapters.tests":
+                    require("test-adapter.sh" in native and
+                            f"{path}/{module}.py" in native["test-adapter.sh"].covers,
+                            f"test selector not kept on this host: {name}")
+                else:
+                    require(group in native, f"test selector not kept on this host: {name}")
+            test = (["name", name] if package == "relay_engine.tests"
+                    else ["discover", path, module + ".py"])
+        elif name == "release_check_tests" and name in native:
+            test = ["discover", "tools/release_check_tests"]
+        if test:
+            argv = [py, "-B", "-c", _ORDINARY_UNITTEST]
+        elif name in generators or name in extras:
+            rule = (generators | extras)[name]
+            argv = [py, "-B", *rule[1:]]
+            require(not read_tree or (repo / rule[1]).is_file(), f"missing check {name}")
+        elif name in native and not native[name].summary:
+            argv = [py, "-B", *native[name].argv[1:]]
+        elif name == "test-adapter.sh" and name in native:
+            argv = list(native[name].argv)
+        elif name == "kit_tests" and name in native:
+            # A note can name the package. Keep each module in its own process.
+            for path in sorted((repo / "tools/kit_tests").glob("test_*.py")):
+                full_name = "tools.kit_tests." + path.stem
+                made.setdefault((full_name, py), (full_name, [py, "-B", "-c", _ORDINARY_UNITTEST],
+                                                 ["discover", "tools/kit_tests", path.name]))
+            continue
+        else:
+            raise Refusal(f"unknown or unqualified ordinary selector: {name}")
+        made[key] = (name, argv, test)
+    return list(made.values())
+
+
+@contextmanager
+def _without_power():
+    yield None
+
+
+def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None):
+    config = parse_ordinary(config)
+    require(stage in ORDINARY_STAGES, "unknown ordinary stage")
+    repo, root = repo.resolve(), root.resolve()
+    require(not root.is_relative_to(repo), "ordinary stage evidence must be outside the checkout")
+    stage_dir = root / stage
+    stage_dir.mkdir(parents=True)
+    stage_plan = hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    record = {"stage": stage, "tip": config["tip"], "plan": stage_plan, "start": now(), "steps": []}
+    stopped = release.stopped
+    opening, running = ORDINARY_FLOORS[stage]
+    env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(repo / "tools"),
+               PYTHONWARNINGS="error::ResourceWarning", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    mac = stage == "mac-witness"
+    try:
+        if not (sys.platform == "darwin" if mac else sys.platform.startswith("linux")):
+            raise OrdinaryStop("custody-fault", f"wrong native host for {stage}")
+        check_checkout(repo, config["tip"])
+        if mac:
+            check_ordinary_dependency(linux_evidence or root / "debianhome", config["tip"], stage_plan)
+        else:
+            check_ordinary_acl(env.get("RELAY_ENGINE_ACL_DIR"))
+        check_ordinary_disk(repo, opening)
+        check_ordinary_disk(stage_dir, opening)
+        steps = ordinary_roster(release, repo, stage, config, [sys.executable])
+        require(steps, "ordinary stage selected no steps")
+        short_root = Path("/tmp") if mac else Path.home() / "remote-work"
+        preferred = Path(env.get("TMPDIR") or short_root)
+        if not mac and not preferred.resolve().is_relative_to(short_root.resolve()):
+            preferred = short_root
+        results = stage_dir / "engine-results"
+        results.mkdir()
+        with ordinary_scratch(preferred, short_root) as tmp, \
+             (ordinary_power(stage_dir) if mac else _without_power()) as assertion:
+            check_ordinary_disk(tmp, opening)
+            env.update(TMPDIR=str(tmp), RELAY_ENGINE_RESULTS_ROOT=str(results),
+                       RELAY_ENGINE_MATRIX_RUN=str(uuid.uuid4()))
+
+            def guard():
+                if stopped() or (assertion and assertion.poll() is not None):
+                    raise OrdinaryStop("incomplete-run", "ordinary stage interrupted or sleep assertion lost")
+                for path in (repo, stage_dir, tmp):
+                    check_ordinary_disk(path, running)
+
+            for i, (name, argv, test) in enumerate(steps, 1):
+                guard()
+                out = stage_dir / f"{i:03d}-{name.replace(' ', '-')}"
+                if test:
+                    argv = [*argv, str(out / "unittest.json"), *test]
+                try:
+                    code = run_ordinary_step(argv, repo, env, out, guard)
+                finally:
+                    record["steps"].append(out.name)
+                evidence = _NO_TEST_RECEIPT
+                if test:
+                    receipt = out / "unittest.json"
+                    try:
+                        evidence = read_json(receipt) if receipt.is_file() else None
+                    except (OSError, ValueError) as error:
+                        raise OrdinaryStop("custody-fault", f"invalid unittest receipt for {name}: {error}") from error
+                classify_ordinary_step(name, code, evidence)
+            check_checkout(repo, config["tip"])
+        record["status"] = "pass"
+        return 0
+    except OrdinaryStop as stop:
+        record.update(status="stop", stop=stop.record())
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        exit_code = getattr(error, "returncode", None) or 2
+        stop = OrdinaryStop("driver-error", str(error), exit=exit_code)
+        record.update(status="stop", stop=stop.record())
+    finally:
+        record["end"] = now()
+        write_json(stage_dir / "stage.json", record)
+        seal(stage_dir)
+    print(f"release-check batch: {record['stop']['kind']}: {record['stop']['message']}", file=sys.stderr)
+    return 2

@@ -89,6 +89,42 @@ Full list entries are the existing full check's step IDs, such as `relay_engine.
 The full stage invokes the existing ordinary full check without changing its step table, exclusions, or verdict rules.
 A batch report is ordinary integration evidence, not a release verdict.
 
+### Native cadence stages
+
+Use the native stages for a batch note that names `debianhome` and `mac-witness`.
+Use a clean Git checkout of the exact tip and set umask 022 before making the checkout.
+The manifest uses this shape:
+
+```json
+{
+  "tip": "<40-hex tip>",
+  "linux": ["relay_engine.tests.test_addresses"],
+  "mac": ["test-adapter.sh", {"selector": "tools.release_check_tests.test_batch", "python": "/absolute/path/to/python3"}]
+}
+```
+
+Set `linux` to `"kept"` to run the whole kept Linux roster.
+The Linux stage adds its census, registry, inventory, and generator checks to either selection.
+The Mac stage runs only the named witnesses.
+Use an absolute interpreter path for a witness that requires a specific Python.
+
+On debianHome, set `RELAY_ENGINE_ACL_DIR` to an owned directory with working default ACLs.
+Keep the checkout and output under `~/remote-work/` on debianHome.
+Run from the checkout on each host:
+
+```sh
+python3 -B tools/release-check.py batch debianhome --file MANIFEST.json --out LINUX_OUT
+python3 -B tools/release-check.py batch mac-witness --file MANIFEST.json --out MAC_OUT --linux-evidence COPIED_DEBIANHOME_DIR
+```
+
+Copy the complete sealed `LINUX_OUT/debianhome` directory to the Mac and use its local path for `--linux-evidence`.
+The Mac stage checks the seal and manifest and reads the upstream stage status.
+It does not interpret another stage's step logs.
+Each step retains its command, output, exit code, and timed stderr lines.
+The Mac stage also retains the power log and flags any sleep or wake during the run.
+Inspect `stage.json` for the final result and stop kind.
+Send a verified red to the existing batch classification process.
+
 ## Quarantine
 
 Each batch note and builder reads this list at the tip.
