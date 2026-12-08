@@ -1,6 +1,11 @@
 """The macOS operator runner never uses live authentication in these tests."""
 
+import os
+import pty
+import signal
 import subprocess
+import textwrap
+import time
 from pathlib import Path
 from unittest import TestCase, mock
 
@@ -73,3 +78,106 @@ class OperatorActsTests(TestCase):
         operator_tests = [step for step in steps if
                           "tools/release_check_tests/test_operator_acts.py" in step.covers]
         self.assertEqual(len(operator_tests), 1)
+
+    def test_command_refuses_no_terminal_before_any_act_or_file(self):
+        from release_stage_r import operator_acts
+        with mock.patch.object(self.runner.sys, 'platform', 'darwin'), \
+             mock.patch.object(operator_acts, 'has_terminal', return_value=False), \
+             mock.patch.object(operator_acts, 'Session') as session:
+            code, out, errors = self.call('operator-acts')
+        self.assertEqual(code, 2)
+        self.assertIn('operator terminal required', errors)
+        self.assertFalse(out.exists())
+        session.assert_not_called()
+
+    def test_all_and_full_do_not_dispatch_operator_acts(self):
+        from release_stage_r import operator_acts
+        with mock.patch.object(self.runner, '_run_host', return_value=2) as host, \
+             mock.patch.object(self.runner, '_run_operator_acts') as operator, \
+             mock.patch.object(operator_acts, 'Session') as session:
+            self.assertEqual(self.call('all', name='all')[0], 1)
+            self.assertEqual(self.call('full', name='full')[0], 2)
+        self.assertEqual(host.call_count, 2)
+        operator.assert_not_called()
+        session.assert_not_called()
+
+    def test_timeout_reaps_the_foreground_act_and_its_grandchild(self):
+        from release_stage_r import operator_acts
+        tools = self.home / 'tools'
+        tools.mkdir()
+        pids = self.home / 'owned-pids'
+        result = self.home / 'operator-result'
+        checked = self.home / 'parent-checked'
+        (tools / 'adt').write_text(textwrap.dedent(f"""
+            import os, signal, time
+            from pathlib import Path
+            foreground = os.tcgetpgrp(0) == os.getpgrp()
+            ready, notify = os.pipe()
+            child = os.fork()
+            if child == 0:
+                os.close(ready)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                os.write(notify, b'1')
+                while True:
+                    signal.pause()
+            os.close(notify)
+            os.read(ready, 1)
+            Path({str(pids)!r}).write_text(f'{{os.getpid()}} {{child}} {{int(foreground)}}')
+            while True:
+                signal.pause()
+        """))
+        pid, tty = pty.fork()
+        if pid == 0:
+            try:
+                with mock.patch.object(operator_acts, 'ACT_TIMEOUT', 1):
+                    step = operator_acts.Session(self.home).act('store', 'migrate', 'continue', 'fixture')
+                restored = os.tcgetpgrp(0) == os.getpgrp()
+                result.write_text(f'{step.exit} {int(restored)}')
+                while not checked.exists():
+                    time.sleep(0.02)
+            finally:
+                os._exit(0)
+
+        deadline = time.monotonic() + 8
+        owned = ()
+        reaped = False
+        try:
+            while time.monotonic() < deadline and not result.exists():
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    reaped = True
+                    break
+                time.sleep(0.02)
+            if pids.exists():
+                child, grandchild, foreground = (int(field) for field in pids.read_text().split())
+                owned = (child, grandchild)
+            self.assertTrue(result.exists(), 'the act runner did not return')
+            self.assertTrue(owned, 'the stub did not start both processes')
+            self.assertEqual(foreground, 1, 'the stub did not own the original terminal')
+            self.assertEqual(result.read_text(), '124 1', 'timeout did not restore foreground ownership')
+            deadline = time.monotonic() + 2
+            while any(_running(process) for process in owned) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse([process for process in owned if _running(process)], 'act process survived timeout')
+        finally:
+            for process in owned:
+                if _running(process):
+                    try:
+                        os.kill(process, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if not reaped:
+                checked.touch()
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                        break
+                    time.sleep(0.02)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+            os.close(tty)
+
+
+def _running(pid):
+    state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], check=False, capture_output=True, text=True)
+    return bool(state.stdout.strip()) and not state.stdout.strip().startswith('Z')
