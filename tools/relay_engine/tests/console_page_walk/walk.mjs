@@ -245,7 +245,208 @@ const task5 = {
   },
 };
 
+const task4Id = i => '22222222-2222-7222-8222-00000000000' + i;
+const task4Keys = [...keys, '00000000000040008000000000000003'];
+const task4Choices = {
+  plain: 'Go ahead',
+  without: 'Go ahead without review',
+  waive: 'Waive this one verification',
+};
+const task4Limit = 'a browser extension with access to the v3 web page could do anything on it in your name, including the two waiver answers';
+const task4Advice = 'use a browser profile without extensions for the v3 page';
+
+async function task4OperationKeys(page) {
+  await page.addInitScript(values => {
+    const real = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => {
+      const n = Number(sessionStorage.getItem('task4-operation-index') ?? '0');
+      sessionStorage.setItem('task4-operation-index', String(n + 1));
+      return values[n] ?? real();
+    };
+  }, task4Keys.map(key => key.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')));
+}
+async function task4Open(page, i, title, first = false) {
+  await page.goto((first ? launchUrl() + '&' : origin + '/#') + 'item=' + task4Id(i));
+  if (!first) await page.reload();
+  await heading(page, title).waitFor({ timeout: 5000 });
+}
+async function task4Click(page, name, operation = 'queue.answer', http = 200) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === origin + '/api/op/' + operation, { timeout: 5000 }),
+    button(page, name).click({ timeout: 5000 }),
+  ]);
+  assert.equal(response.status(), http);
+  return response.json();
+}
+function task4Body(i, j, answer) {
+  const body = { item_id: task4Id(i), expected_revision: '7', operation_key: task4Keys[j - 1] };
+  return answer ? { ...body, answer } : body;
+}
+async function task4Acts(requests, expected) {
+  assert.deepEqual(acts(requests).map(r => ({
+    operation: new URL(r.url()).pathname.slice('/api/op/'.length),
+    body: r.postDataJSON(),
+  })), expected, 'browser act bodies');
+  assert.deepEqual(fixtureActs(await evidence()).map(({ operation, body }) => ({ operation, body })),
+    expected, 'fixture act bodies');
+}
+function task4Finding(page, text) {
+  return page.locator('.detail').getByText(text, { exact: true });
+}
+async function task4Record(page) {
+  const findings = page.locator('.detail').getByRole('list', { name: 'Open blocking findings' });
+  await findings.waitFor({ timeout: 5000 });
+  assert.deepEqual(await findings.getByRole('listitem').allTextContents(), ['F-17', 'F-24']);
+  await task4Finding(page, 'Verification state: objected').waitFor({ timeout: 5000 });
+  for (const value of ['payments-repo', '72', '4be1c9a', 'release', 'merge-claim-72'])
+    assert.equal(await task4Finding(page, value).count(), 1);
+  assert.ok(await findings.evaluate((node, name) => {
+    const act = [...document.querySelectorAll('button')].find(button => button.textContent === name);
+    return act && Boolean(node.compareDocumentPosition(act) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }, task4Choices.without), 'findings must come before the control');
+}
+const task4 = {
+  async answer_choice(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    assert.deepEqual(await page.locator('form .choices button').allTextContents(),
+      ['release first', 'test first']);
+    assert.equal(await page.getByRole('textbox', { name: 'Your answer' }).count(), 1);
+    await task4Acts(requests, []);
+    await task4Click(page, 'release first');
+    await status(page, 'Your answer is recorded and being delivered.').waitFor({ timeout: 5000 });
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'release first' }) }]);
+  },
+  async answer_text_kept_on_refusal(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    const draft = page.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Keep this draft.');
+    const refused = await task4Click(page, 'Send answer', 'queue.answer', 409);
+    assert.equal(refused.error.cause.kind, 'revision_mismatch');
+    await heading(page, 'Question at revision eight').waitFor({ timeout: 5000 });
+    assert.equal(await draft.inputValue(), 'Keep this draft.');
+    assert.equal(await page.getByRole('heading', { name: 'Recorded answer' }).count(), 0);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { text: 'Keep this draft.' }) }]);
+  },
+  async answer_outcomes(page, requests) {
+    for (const [i, label] of ['Answer delivered.', 'Answer delivery refused. answer_unroutable',
+      'Answer delivery faulted.'].entries()) {
+      await task4Open(page, i + 1, 'Task 4 question', i === 0);
+      await status(page, label).waitFor({ timeout: 5000 });
+      assert.equal(await send(page).count(), 0);
+      assert.equal(await page.getByText(/superseded/i).count(), 0);
+    }
+    await task4Acts(requests, []);
+  },
+  async question_without_answer_to(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    await task4Finding(page, 'No answer can be sent: the agent that asked this has left its team.')
+      .waitFor({ timeout: 5000 });
+    assert.equal(await page.locator('.detail form').count(), 0);
+    await task4Click(page, 'Dismiss', 'queue.dismiss');
+    await queueReady(page, 0);
+    await task4Acts(requests, [{ operation: 'queue.dismiss', body: task4Body(1, 1) }]);
+  },
+  async go_ahead_without_review_findings_first(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Merge review', true);
+    await task4Record(page);
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.without);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'go_ahead_without_review' }) }]);
+  },
+  async waiver_record_first(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 2, 'Held verification', true);
+    await task4Finding(page, 'no reviewer').waitFor({ timeout: 5000 });
+    await task4Open(page, 1, 'Held verification');
+    for (const value of ['claim-44', 'plan', 'payments.reviewer', 'At least 15 minutes',
+      'No verification result yet.']) {
+      await task4Finding(page, value).waitFor({ timeout: 5000 });
+      assert.ok(await task4Finding(page, value).evaluate((node, name) => {
+        const act = [...document.querySelectorAll('button')].find(button => button.textContent === name);
+        return act && Boolean(node.compareDocumentPosition(act) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }, task4Choices.waive), 'the waiver record must come before the control');
+    }
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.waive);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'waive' }) }]);
+  },
+  async waiver_sends_what_it_shows(page, requests) {
+    await task4OperationKeys(page);
+    const expected = [];
+    for (const [i, title, label, choice, text, stale] of [
+      [1, 'Merge review', task4Choices.without, 'go_ahead_without_review',
+        'Pinned findings accepted.', 'findings_changed'],
+      [2, 'Held verification', task4Choices.waive, 'waive',
+        'Pinned claim accepted.', 'verification_changed'],
+    ]) {
+      await task4Open(page, i, title, i === 1);
+      if (i === 1) await task4Record(page);
+      else await task4Finding(page, 'claim-44').waitFor({ timeout: 5000 });
+      await page.getByRole('textbox', { name: 'Why, optional' }).fill(text, { timeout: 5000 });
+      const received = page.waitForResponse(async r => {
+        if (!r.url().startsWith(origin + '/api/read/queue.get?')) return false;
+        const reply = await r.json();
+        return reply.result?.item?.state === 'superseded';
+      }, { timeout: 5000 });
+      await task4Click(page, label);
+      const reply = await (await received).json();
+      assert.equal(JSON.parse(reply.result.item.outcome).stale_pin, stale);
+      await status(page, stale).waitFor({ timeout: 5000 });
+      assert.equal(await button(page, label).count(), 0);
+      expected.push({ operation: 'queue.answer', body: task4Body(i, i, { choice, text }) });
+      await task4Acts(requests, expected);
+    }
+  },
+  async extension_limit_beside_waivers(page, requests) {
+    for (const [i, title, label] of [[1, 'Merge review', task4Choices.without],
+      [2, 'Held verification', task4Choices.waive]]) {
+      await task4Open(page, i, title, i === 1);
+      const control = button(page, label);
+      await control.waitFor({ timeout: 5000 });
+      const sameGroup = control.locator('..');
+      assert.equal(await sameGroup.getByText(task4Limit + '. ' + task4Advice + '.',
+        { exact: true }).count(), 1);
+    }
+    await task4Acts(requests, []);
+  },
+  async go_ahead_reviewer_absent_one_choice(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Merge review', true);
+    await task4Record(page);
+    assert.equal(await button(page, task4Choices.plain).count(), 0);
+    const expected = [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'go_ahead_without_review' }) }];
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.without);
+    await task4Acts(requests, expected);
+    await task4Open(page, 2, 'Merge review');
+    assert.equal(await button(page, task4Choices.without).count(), 1);
+    const refused = await task4Click(page, task4Choices.plain, 'queue.answer', 400);
+    assert.equal(refused.error.cause.kind, 'choice_not_allowed');
+    await status(page, 'choice_not_allowed').waitFor({ timeout: 5000 });
+    await button(page, task4Choices.plain).waitFor({ state: 'detached', timeout: 5000 });
+    assert.equal(await button(page, task4Choices.without).count(), 1);
+    expected.push({ operation: 'queue.answer', body: task4Body(2, 2, { choice: 'go_ahead' }) });
+    await task4Acts(requests, expected);
+    await task4Open(page, 3, 'Merge review');
+    assert.equal(await button(page, task4Choices.plain).count(), 1);
+    await task4Click(page, task4Choices.without);
+    expected.push({ operation: 'queue.answer',
+      body: task4Body(3, 3, { choice: 'go_ahead_without_review' }) });
+    await task4Acts(requests, expected);
+  },
+};
+
 const walks = new Map(Object.entries({
+  ...task4,
   ...task5,
   ...task3,
   async standing_allows(page, requests) {

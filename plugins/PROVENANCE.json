@@ -11162,13 +11162,13 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/console_page/page.css",
-    "sha256": "5c921cbc2cc2315a008b51fb3214c6e7ac03e40eb47aa0d611c7b5479591ead0",
+    "sha256": "09643f1ad9d43be291f991213ede0e75b0f50f55f214e4fe5181df81d5d1e568",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/console_page/page.js",
-    "sha256": "3a0392439e9c2c17ab9aea88e1f64192103262cda5563403067a381dc111f844",
+    "sha256": "ba2df1f8189fc76dc50c7b175beac8d9181533c357e62e6e343178d3c640cf0f",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -22706,13 +22706,13 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/console_page/page.css",
-    "sha256": "5c921cbc2cc2315a008b51fb3214c6e7ac03e40eb47aa0d611c7b5479591ead0",
+    "sha256": "09643f1ad9d43be291f991213ede0e75b0f50f55f214e4fe5181df81d5d1e568",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/console_page/page.js",
-    "sha256": "3a0392439e9c2c17ab9aea88e1f64192103262cda5563403067a381dc111f844",
+    "sha256": "ba2df1f8189fc76dc50c7b175beac8d9181533c357e62e6e343178d3c640cf0f",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -34154,13 +34154,13 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/console_page/page.css",
-    "sha256": "5c921cbc2cc2315a008b51fb3214c6e7ac03e40eb47aa0d611c7b5479591ead0",
+    "sha256": "09643f1ad9d43be291f991213ede0e75b0f50f55f214e4fe5181df81d5d1e568",
     "source": "tools/relay_engine/console_page/page.css"
   },
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/console_page/page.js",
-    "sha256": "3a0392439e9c2c17ab9aea88e1f64192103262cda5563403067a381dc111f844",
+    "sha256": "ba2df1f8189fc76dc50c7b175beac8d9181533c357e62e6e343178d3c640cf0f",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
