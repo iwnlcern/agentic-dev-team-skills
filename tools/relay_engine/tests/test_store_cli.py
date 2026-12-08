@@ -932,7 +932,10 @@ class TestMigrationCommands(unittest.TestCase):
 
     def test_cancel_cross_project_queue_refusal_rolls_back(self):
         from relay_engine.api_principals import ServicePrincipal
-        from relay_engine.operator_queue import records
+        from relay_engine.operator_queue import kinds, records
+
+        permission_tag = next(row.enabled_in for row in kinds.RAISER_MATRIX
+                              if row.kind == 'cross_project_permission' and row.subkind is None)
 
         f = self.fixtures._cancel_interrupted_undo('cancel-cli-cross-project', 'undo-route',
                                                   method='intent', after=True)
@@ -947,7 +950,7 @@ class TestMigrationCommands(unittest.TestCase):
                     'cross_project_permission', None, origin, {'sentence': 'Permission requested.'}, {},
                     {'relay_id': 'relay', 'body_sha256': 'a' * 64, 'receiver_project_id': project},
                     'wanted-permission'), 100,
-                enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
+                enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6', permission_tag}),
             )
         self.assertIsInstance(item, records.RaiseResult)
         journal = self.fixtures._migration_journal_rows(root, job)
