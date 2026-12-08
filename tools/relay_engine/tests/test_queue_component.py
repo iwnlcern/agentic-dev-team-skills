@@ -176,6 +176,53 @@ for name in exports:
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_cross_project_pins_need_restore_job(self):
+        transfer = ServicePrincipal('xproject_transfer')
+        key = dict(relay_id='relay', body_sha256='a' * 64, receiver_project_id=Q)
+        pins = dict(relay_id='relay', expected_body_sha256='a' * 64,
+                    expected_allow_revision=0)
+        args = dict(kind='cross_project_permission', subkind=None, project_id=P,
+                    texts={'sentence': 'Allow transfer'}, pins=pins, condition_key=key,
+                    actor_address=None, operation_key='raise-permission')
+        before = self.fixture.snapshot()
+        self.assertEqual(self.service.run('queue.raise', args, transfer),
+                         records.QueueRefusal('E_QUEUE_INVALID', 'subject_unresolved'))
+        self.assertEqual(self.fixture.snapshot(), before)
+        for delay, restore_job in enumerate(('', 'restore-job')):
+            with self.subTest(restore_job=restore_job):
+                restore_pins = dict(pins, expected_restore_job=restore_job)
+                restore_key = dict(key, relay_id='relay-' + str(delay))
+                restore_pins['relay_id'] = restore_key['relay_id']
+                result = self.service.run('queue.raise', dict(
+                    args, pins=restore_pins, condition_key=restore_key,
+                    operation_key='restore-' + str(delay)), transfer)
+                self.assertEqual(result['state'], 'pending')
+                (row,) = (row for row in self.service.open_condition_items(transfer, P)
+                          if row.item_id == result['item_id'])
+                self.assertEqual(row.pins, restore_pins)
+
+    def test_cross_project_raise_keeps_route_fences(self):
+        transfer = ServicePrincipal('xproject_transfer')
+        key = dict(relay_id='relay', body_sha256='a' * 64, receiver_project_id=Q)
+        pins = dict(relay_id='relay', expected_body_sha256='a' * 64,
+                    expected_allow_revision=0, expected_restore_job='')
+        args = dict(kind='cross_project_permission', subkind=None, project_id=P,
+                    texts={'sentence': 'Allow transfer'}, pins=pins, condition_key=key,
+                    actor_address=None, operation_key='raise-permission')
+        for route in (P, Q):
+            with self.subTest(route=route):
+                self.fixture.conn.execute(
+                    "UPDATE project_routes SET state='creating' WHERE project_id=?", (route,)).close()
+                self.fixture.conn.commit()
+                before = self.fixture.snapshot()
+                self.assertEqual(self.service.run('queue.raise', args, transfer),
+                                 records.QueueRefusal('E_QUEUE_STATE', 'project_not_active'))
+                self.assertEqual(self.fixture.snapshot(), before)
+                self.fixture.conn.execute(
+                    "UPDATE project_routes SET state='active' WHERE project_id=?", (route,)).close()
+                self.fixture.conn.commit()
+        self.assertEqual(self.service.run('queue.raise', args, transfer)['state'], 'pending')
+
     def test_not_ready_refuses(self):
         notice = self.raise_notice()
         action = dict(item_id=notice['item_id'], expected_revision='1', operation_key='action')

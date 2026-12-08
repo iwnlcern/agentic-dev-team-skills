@@ -9,6 +9,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- README and AGENTS.md state the Git 2.47 minimum, and README lists what each operating system needs for optional desktop notifications.
 - The v3 rulebook is under 15 KB, backed by a sentence census; edit one working design or plan and retain evidence on disk.
 - v3 delivery uses `adt connect` with an existing seat key; only `TO` rings, at most 20 on connect, then `adt connect --list` shows the remainder.
   Filing no longer binds or switches a seat; the old cross-root watcher gap is retired by the connect contract (DD-v3-adapter § 4.1–4.2).

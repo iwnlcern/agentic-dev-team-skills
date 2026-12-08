@@ -146,6 +146,8 @@ class TestQueueSupervision(unittest.TestCase):
         own = self.raise_notice('notifier_unhealthy', 'notify_worker', 'worker-failed')
         stall = self.raise_notice('worker_stalled', 'queue_reconcile', 'stall')
         self.assertCountEqual(self.service.open_condition_items(self.supervision, None), [
-            records.OpenCondition('notice', 'notifier_unhealthy', 'notify_worker', own['item_id']),
-            records.OpenCondition('notice', 'worker_stalled', 'queue_reconcile', stall['item_id']),
+            records.OpenCondition('notice', 'notifier_unhealthy', 'notify_worker', own['item_id'],
+                                  {}, 'pending'),
+            records.OpenCondition('notice', 'worker_stalled', 'queue_reconcile', stall['item_id'],
+                                  {}, 'pending'),
         ])

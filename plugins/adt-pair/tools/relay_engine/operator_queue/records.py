@@ -87,6 +87,8 @@ class OpenCondition:
     subkind: str | None
     condition_key: Mapping | str
     item_id: str
+    pins: Mapping
+    state: str
 
 
 @dataclass(frozen=True)
@@ -430,10 +432,11 @@ def open_condition_items(conn, principal, project_id: str | None) -> list[OpenCo
     scope, identity = principal_scope(principal)
     if scope != 'service':
         return []
-    return [OpenCondition(kind, subkind, json.loads(key), item_id)
-            for kind, subkind, key, item_id in _rows(conn,
-                'SELECT kind,subkind,condition_key,item_id FROM queue_conditions '
-                'WHERE raiser=? AND project_id IS ? AND closed_at_ms IS NULL ORDER BY item_id',
+    return [OpenCondition(kind, subkind, json.loads(key), item_id, json.loads(pins), state)
+            for kind, subkind, key, item_id, pins, state in _rows(conn,
+                'SELECT c.kind,c.subkind,c.condition_key,c.item_id,i.pins,i.state '
+                'FROM queue_conditions AS c JOIN queue_items AS i ON i.item_id=c.item_id '
+                'WHERE c.raiser=? AND c.project_id IS ? AND c.closed_at_ms IS NULL ORDER BY c.item_id',
                 (identity, project_id))]
 
 

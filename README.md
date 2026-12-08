@@ -179,6 +179,11 @@ implementation into governance seats.
 - **Python 3.11 or newer** — required as the first `python3` on `PATH` by the engine entry point `tools/relay` and the Python host-adapter entry points in `tools/adapters/`.
   The skills can report that optional linting is unavailable; those Python entry points still require the interpreter.
   Install the generated `tools/` directory under your skills root, or point at it however your host resolves skills.
+- **Git 2.47 or newer** — required for the engine's repository and worktree operations.
+- **Desktop notifications are optional.** `adt engine serve` attempts them only when started with `--bridge-port`, and serves without them otherwise.
+  - macOS: the built-in `osascript` at `/usr/bin/osascript`, or a `terminal-notifier` named with `--terminal-notifier PATH`.
+  - Linux: `notify-send` at `/usr/bin/notify-send`, with a desktop notification service running to show it.
+  - Other operating systems: `adt engine serve` serves without notifications.
 
 ## License
 

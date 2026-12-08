@@ -6,10 +6,13 @@ import json
 import sqlite3
 from typing import Literal
 
-from . import approvals, claims, errors, guardrail, header, queries, restore_cancel, slips, strings, submit
+from . import approvals, claims, errors, guardrail, header, lifecycle_outbox, queries, restore_cancel, slips, strings, submit
 
 
 RELEASE_BRANCH = 'refs/heads/main'
+
+MergedOutcome = Literal['consumed-on-target', 'consumed-target-changed', 'alarm-only',
+                        'nothing-to-record', 'already-reported']
 
 
 @dataclass(frozen=True)
@@ -238,6 +241,66 @@ def _close_claim(conn, claim_id: str,
     approvals._close_merge_claim_rows(conn, project, claim_id, reason, now_ms, actor)
 
 
+def merged(conn, seat_id: str, slip_id: str, merge_commit: str, measured_base: str,
+           now_ms: int) -> MergedOutcome:
+    """Record the holder's measured merge without reviving an ended slip."""
+    if (not isinstance(merge_commit, str) or len(merge_commit) not in (40, 64)
+            or any(c not in '0123456789abcdef' for c in merge_commit)):
+        raise ValueError('invalid merge commit')
+    if (not isinstance(measured_base, str) or not measured_base
+            or any(c in measured_base for c in '\r\n\0')):
+        raise ValueError('invalid measured base')
+    if type(now_ms) is not int or not 0 <= now_ms < 2**63:
+        raise ValueError('invalid merge report time')
+
+    _begin(conn)
+    try:
+        report = _one(conn, 'SELECT s.project_id, s.seat_id, s.state,'
+                      ' c.id, c.pr, c.target_branch FROM slips s'
+                      ' JOIN merge_intents i ON i.slip_id=s.id'
+                      ' JOIN merge_claims c ON c.id=i.claim_id AND c.project_id=s.project_id'
+                      " WHERE s.id=? AND s.kind='merge'", (slip_id,))
+        if report is None or report[1] != seat_id:
+            raise ValueError('only the merge slip holder can report its merge')
+        project, holder, state, claim, pr, target = report
+        if state == 'consumed' or _one(conn, 'SELECT 1 FROM merge_alarms WHERE slip_id=?',
+                                       (slip_id,)):
+            conn.rollback()
+            return 'already-reported'
+        changed = not guardrail.same_branch(measured_base, target)
+        if state != 'live' and not changed:
+            conn.rollback()
+            return 'nothing-to-record'
+
+        def record_report() -> MergedOutcome:
+            if state == 'live':
+                declared = ('merge-claim-closed', 'merge-target-changed') if changed else None
+                approvals.record(conn, project, 'merge-claim-closed',
+                                 {'claim_id': claim, 'reason': 'merged', 'closed_at': now_ms,
+                                  'by_principal': holder}, declared_kinds=declared)
+                approvals._close_merge_claim_rows(conn, project, claim, 'merged', now_ms, holder)
+            if not changed:
+                return 'consumed-on-target'
+            approvals.record(conn, project, 'merge-target-changed',
+                             {'slip_id': slip_id, 'pr': pr, 'merge_commit': merge_commit,
+                              'target': target, 'measured_base': measured_base,
+                              'recorded_at': now_ms})
+            conn.execute('INSERT INTO merge_alarms (slip_id, project_id, pr, merge_commit, target,'
+                         ' measured_base, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                         (slip_id, project, pr, merge_commit, target, measured_base, now_ms)).close()
+            lifecycle_outbox.append_merge_alarm_row(
+                conn, project_id=project, slip_id=slip_id, holder_seat_id=holder, pr=pr,
+                merge_commit=merge_commit, allowed_target=target, landed_target=measured_base,
+                committed_at_ms=now_ms,
+            )
+            return 'consumed-target-changed' if state == 'live' else 'alarm-only'
+
+        return claims._commit_recorded_change(conn, project, record_report)
+    except BaseException as fault:
+        _rollback(conn, fault)
+        raise
+
+
 def pr_closed(conn, seat_id: str, claim_id: str, now_ms: int) -> None:
     """Close the claim at its project's serving orchestrator planner's request."""
     _begin(conn)
@@ -349,8 +412,7 @@ def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
         return _catalogue_answer('head-moved', planner, slip)
     if source == 'orchestrator' and guardrail.protected(effect.target, (RELEASE_BRANCH,)):
         return _catalogue_answer('release-needs-operator', 'operator', slip)
-    if ((effect.target if effect.target.startswith('refs/') else 'refs/heads/' + effect.target)
-            != (target if target.startswith('refs/') else 'refs/heads/' + target)):
+    if not guardrail.same_branch(effect.target, target):
         return _catalogue_answer('target-moved', planner, slip)
     claim = slip['issued_in']
     if not waive:

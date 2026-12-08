@@ -407,14 +407,21 @@ class _ForegroundEpoch:
 
 
 class ServiceStartRefused(Exception):
-    def __init__(self, reason, *, project=None):
+    def __init__(self, reason: str, *, project=None, entry: str | None = None):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
                           'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
-                          'store_held', 'start_fault', 'catalogue_unopenable'}:
+                          'store_held', 'start_fault', 'catalogue_unopenable',
+                          'console_page_unavailable'}:
             raise ValueError('unknown service start refusal')
+        if entry is not None and (reason != 'console_page_unavailable' or entry not in (
+                'relay_engine/console_page/index.html',
+                'relay_engine/console_page/page.js',
+                'relay_engine/console_page/page.css')):
+            raise ValueError('invalid page entry')
         self.reason = reason
         self.project = project
-        super().__init__(reason)
+        self.entry = entry
+        super().__init__(reason if entry is None else f'{reason}: {entry}')
 
 
 class _DiscoveryConnection:
@@ -845,6 +852,12 @@ class ApiService:
     def start(self) -> str | None:
         if self._listener is not None:
             return self.ready_path
+        page_files: Mapping[str, bytes] = {}
+        if self.bridge_port is not None and not self.is_stopping():
+            from relay_engine import api_operator_bridge
+
+            page_files = api_operator_bridge.load_page_files(
+                str(api_operator_bridge._PAGE_DIRECTORY.parent))
         build_id = version.fingerprint(Path(__file__).resolve().parents[1])
         if not os.path.isdir(self.store_root):
             raise store_layout.LayoutFault('missing')
@@ -1018,7 +1031,7 @@ class ApiService:
                      'build_id': build_id, 'schema_digest': artifact.digest, 'pid': os.getpid(),
                      **asdict(lifecycle_paths.ReadyFields(result.state, result.causes))}
             if self.bridge_port is not None:
-                ready['bridge_origin'] = self._start_bridge(instance_id, store_id, artifact)
+                ready['bridge_origin'] = self._start_bridge(instance_id, store_id, artifact, page_files)
             pending = self.runtime_dir / 'ready.pending'
             with open(pending, 'x', opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
                 status = os.fstat(stream.fileno())
@@ -1153,7 +1166,7 @@ class ApiService:
             raise OSError('launch_page_unavailable')
         return bridge.open_at(item_id)
 
-    def _start_bridge(self, instance_id, store_id, artifact):
+    def _start_bridge(self, instance_id, store_id, artifact, page_files):
         from relay_engine import api_operator_bridge
 
         self._bridge = api_operator_bridge._new_operator_bridge(
@@ -1163,7 +1176,7 @@ class ApiService:
             page_registry=self.registry, page_state=lambda: api_protocol.ConnectionState(
                 'connected', None, artifact.protocol, artifact.digest),
             drain_seconds=BRIDGE_STOP_DRAIN, admission=self._admits,
-            after_page_reply=self._finish_lifecycle_reply)
+            after_page_reply=self._finish_lifecycle_reply, page_files=page_files)
         return self._bridge.start()
 
     def _queue_pass(self, projects):

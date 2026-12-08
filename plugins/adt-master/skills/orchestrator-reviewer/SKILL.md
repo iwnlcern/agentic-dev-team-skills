@@ -72,7 +72,14 @@ Ask:
 - Are `FROM` / `TO` / `CC` fields present where routing is ambiguous, does `ROLE` match `FROM`, and does only the `TO` addressee receive action authority?
 - Has anyone mistaken a merge, green tests, or deploy for live proof?
 - Does a new-feature/`still-open` bundle carry a design lock (the pair Planner's design conversation with the operator) before its plan lock?
-- Is the orchestrator inserting a standing post-plan approval gate? Flag it as too heavy by default — the pair's Implementer plan review is the plan gate. Verify instead that PLAN dispatches delegate conditional `DISPATCH IMPL` authority, define the deviation triggers (scope/boundary-contract deviation, hard trigger, cross-bundle collision), and address any future dispatch token to exactly one Implementer-role `TO` addressee.
+- Is the orchestrator inserting a standing post-plan approval gate?
+  Flag it as too heavy by default.
+  The Implementer's plan review is the plan gate.
+  Check that PLAN dispatches delegate conditional authority and define deviation triggers for scope, the boundary contract, hard triggers, and cross-bundle collisions.
+  Check that the IMPL relay has `NEEDS: act` and exactly one `TO`, an Implementer in the issuer's own project.
+  The engine decides whether to issue a live implement slip.
+  Admission alone does not grant a live slip.
+  No text in a relay grants implementation authority.
 
 ## Verdicts
 

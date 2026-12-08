@@ -98,12 +98,12 @@ def _record(conn, key, call, digest, now_ms, stale_pin=None):
     return outcome
 
 
-def _record_stale(conn, project, key, call, digest, now_ms, pin):
+def _record_stale(conn, project, key, call, digest, now_ms, pin, *, custody=None):
     outcome = _record(conn, key, call, digest, now_ms, pin)
     approvals.record(conn, project, 'xproject-refused', {
         'call': call, 'apply_key': key, 'arguments_sha256': digest,
         'stale_pin': pin, 'receipt_id': outcome.receipt_id, 'recorded_at': now_ms,
-    })
+    }, custody=custody)
     return outcome
 
 
@@ -121,7 +121,7 @@ def _status(conn, relay_id, receiver_project_id):
 
 def answer(conn, relay_id, receiver_project_id, choice, by_principal, now_ms, *, surface,
            apply_key, expected_body_sha256, expected_allow_revision, expected_restore_job,
-           facts) -> ApplyOutcome:
+           facts, custody=None) -> ApplyOutcome:
     """Apply one answer inside the caller's transaction or return its saved outcome."""
     digest, prior = _lookup(conn, apply_key, dict(
         relay_id=relay_id, receiver_project_id=receiver_project_id, choice=choice,
@@ -152,7 +152,7 @@ def answer(conn, relay_id, receiver_project_id, choice, by_principal, now_ms, *,
         elif facts.route == 'not_active':
             pin = 'destination_unavailable'
     if pin is not None:
-        return _record_stale(conn, subject[0], apply_key, 'answer', digest, now_ms, pin)
+        return _record_stale(conn, subject[0], apply_key, 'answer', digest, now_ms, pin, custody=custody)
 
     if choice == 'always':
         conn.execute(
@@ -178,7 +178,7 @@ def answer(conn, relay_id, receiver_project_id, choice, by_principal, now_ms, *,
     kind = 'xproject-denied' if choice == 'deny' else 'xproject-allowed'
     if kind == 'xproject-allowed':
         fields.update(choice=choice, revision=allow_revision(conn, receiver_project_id))
-    approvals.record(conn, subject[0], kind, fields)
+    approvals.record(conn, subject[0], kind, fields, custody=custody)
     return _record(conn, apply_key, 'answer', digest, now_ms)
 
 
@@ -192,7 +192,7 @@ def _sender_project(conn):
 
 
 def revoke_always(conn, receiver_project_id, by_principal, now_ms, *, surface, apply_key,
-                  expected_allow_revision, expected_restore_job, facts) -> ApplyOutcome:
+                  expected_allow_revision, expected_restore_job, facts, custody=None) -> ApplyOutcome:
     """Revoke a standing allow, stepping only its affected undelivered transfers."""
     digest, prior = _lookup(conn, apply_key, dict(
         receiver_project_id=receiver_project_id, by_principal=by_principal,
@@ -208,9 +208,11 @@ def revoke_always(conn, receiver_project_id, by_principal, now_ms, *, surface, a
         raise ApplyRefused('subject-unknown')
     project = _sender_project(conn)
     if restore_generation(conn, project) != expected_restore_job:
-        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms, 'source_restored')
+        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms,
+                             'source_restored', custody=custody)
     if current[0] != expected_allow_revision:
-        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms, 'allow_changed')
+        return _record_stale(conn, project, apply_key, 'revoke_always', digest, now_ms,
+                             'allow_changed', custody=custody)
 
     conn.execute(
         "UPDATE cross_project_allows SET revoked_at=?,revoked_by='operator',revision=revision+1 "
@@ -226,7 +228,7 @@ def revoke_always(conn, receiver_project_id, by_principal, now_ms, *, surface, a
     approvals.record(conn, project, 'xproject-revoked', {
         'receiver_project_id': receiver_project_id, 'revision': current[0] + 1,
         'apply_key': apply_key, **approvals._principal_fields(by_principal, surface=surface),
-    })
+    }, custody=custody)
     return _record(conn, apply_key, 'revoke_always', digest, now_ms)
 
 

@@ -452,6 +452,17 @@ class TestGuardrail(unittest.TestCase):
             with self.subTest(ref=ref):
                 self.assertFalse(g.protected(ref, ["main"]))
 
+    def test_same_branch_compares_full_refs(self):
+        for a, b, expected in (
+            ("v3", "v3", True),
+            ("v3", "refs/heads/v3", True),
+            ("heads/v3", "v3", False),
+            ("main", "refs/tags/main", False),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertIs(g.same_branch(a, b), expected)
+                self.assertIs(g.same_branch(b, a), expected)
+
     def test_parse_prepush(self):
         rows = g.parse_prepush(f"refs/heads/a {HEAD} refs/heads/main {'b'*40}\n"
                               f"refs/heads/a {'c'*40} refs/heads/v3 {HEAD}\n"

@@ -26,7 +26,7 @@ _TABLES = {name for name, owner in schema.TABLE_OWNERS.items()
 # Remove each table when its first writer and census turn land together.
 # Task 11 removes this staging set and restores the full equality.
 _TABLES_WITHOUT_WRITERS = {
-    "waiver_findings", "apply_outcomes", "merge_alarms",
+    "waiver_findings", "apply_outcomes",
 }
 
 
@@ -216,8 +216,15 @@ class RecordsCensusTests(unittest.TestCase):
             pending = case.merge_claim(pr=case.pr + 1, target="main")
             with turn(case, ("merge-requested",), "merge_requests"):
                 case.request_merge(pending)
+            ended, = case.live_merge_slips()
             with turn(case, ("merge-claim-closed",), "merge_claims", "slips", "slip_events"):
                 merges.pr_closed(case.conn, ORCH.seat_id, claim, case.clock)
+            with turn(case, ("merge-target-changed",), "merge_alarms"):
+                self.assertEqual(case.report_landed(ended, "main"), "alarm-only")
+            _, live = case.report_slip(pr=case.pr + 2)
+            with turn(case, ("merge-claim-closed", "merge-target-changed"),
+                      "merge_claims", "slips", "slip_events", "merge_alarms"):
+                self.assertEqual(case.report_landed(live, "main"), "consumed-target-changed")
             case.doCleanups()
 
             permission = self.fixture(restore_cases.TestPermissionRecords).permission()

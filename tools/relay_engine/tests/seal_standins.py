@@ -211,9 +211,10 @@ class Unavailable(Exception):
 
 
 class OpenCondition:
-    def __init__(self, kind, subkind, condition_key, item_id):
+    def __init__(self, kind, subkind, condition_key, item_id, pins, state):
         self.kind, self.subkind = kind, subkind
         self.condition_key, self.item_id = condition_key, item_id
+        self.pins, self.state = pins, state
 
 
 class QueueServiceStandIn:
@@ -247,7 +248,7 @@ class QueueServiceStandIn:
                 self.calls.append(('raise', item['item_id']))
                 return {'item_id': item['item_id']}
         item_id = str(len(self.items) + 1)
-        self.items[item_id] = dict(args, item_id=item_id, open=True)
+        self.items[item_id] = dict(args, item_id=item_id, open=True, state='pending')
         self.calls.append(('raise', item_id))
         self.notifications += 1
         return {'item_id': item_id}
@@ -271,7 +272,7 @@ class QueueServiceStandIn:
         answer = self._answer('recover', project_id)
         if answer is not None:
             return answer
-        return [OpenCondition(i['kind'], i['subkind'], i['condition_key'], i['item_id'])
+        return [OpenCondition(i['kind'], i['subkind'], i['condition_key'], i['item_id'], i['pins'], i['state'])
                 for i in self.items.values() if i['open'] and i['project_id'] == project_id]
 
 

@@ -10,7 +10,14 @@ Never hand-edit the derived files (`skills/variants/pair-planner/SKILL.md` and `
 
 This plugin tier installs this pair for subordinate operation under the run's governing seats:
 
-- Implementation authority arrives only as an addressed relay dispatch carrying the literal token per the adjacent `protocol.md`; merge authority is a separate operator/orchestrator gate. Do not self-commission, self-dispatch, or infer authority from CC'd context (delegated conditional dispatch per `protocol.md` remains available).
+- Implementation authority requires a live implement slip.
+  The engine may issue one when it admits an IMPL relay with `NEEDS: act` and exactly one `TO`, an Implementer in the issuer's own project.
+  The issuance gates must pass.
+  Admission alone does not grant a live slip.
+  No text in a relay grants implementation authority.
+  Merge authority is a separate operator/orchestrator gate.
+  Do not self-commission, self-dispatch, or infer authority from CC'd context.
+  Delegated conditional dispatch per `protocol.md` remains available.
 - Route escalations, blockers, scope deviations, and finishing choices up through the pair to the run's governing seats above the pair — orchestrator seats, or the commissioning master seat / operator per the run's charter — rather than deciding cross-lane questions locally.
 - The body below is the adt-pair base skill, byte-identical to the standalone adt-pair tier by design: one canonical base, and this preamble is the only authored-body divergence (the generated banner and provenance source path also differ mechanically).
 
@@ -48,7 +55,8 @@ Keep the terminal handoff pointer as the fallback.
 
 ## Delegated scope check
 
-Before issuing a delegated `DISPATCH IMPL`, produce a mechanical scope diff — list, do not judge:
+Before filing a delegated IMPL relay with `NEEDS: act`, produce a mechanical scope diff.
+List each path without judging the deviation.
 
 ```text
 SCOPE_DIFF:
@@ -62,7 +70,9 @@ There is no `minor`, `single-line`, `integration hook`, `boundary-contract-suppo
 
 Whether an out-of-scope edit is necessary is the orchestrator's (or the operator's in a standalone run) call, not the pair's.
 
-If `SCOPE_DIFF_RESULT` is `deviation-present`, do not issue the token; relay the plan plus the justification to the orchestrator (or the operator when no orchestrator seat exists) and wait.
+If `SCOPE_DIFF_RESULT` is `deviation-present`, do not file the IMPL relay.
+Relay the plan and the justification to the orchestrator, or to the operator in a standalone run.
+Wait for a ruling.
 
 ## Pair lifecycle
 
@@ -85,7 +95,27 @@ If an implementing agent approves a plan, receives its go-ahead, and later asks 
 A seat holds one live go-ahead per bundle and repository: a newer one replaces the earlier.
 To stop a seat's work in a bundle, revoke its go-ahead there.
 No page or command lists a seat's live go-aheads.
-9. **Implementation dispatch** — implementation starts only after the exact literal token `DISPATCH IMPL` is issued in a relay file under the active run's RELAY_ROOT to exactly one Implementer-role `TO` addressee by the operator/orchestrator — or by you, the pair Planner, when an orchestrator PLAN dispatch, a master-planner commissioning PLAN under the `DD-v29-master-authority-20260809` commissioning gate, or — in a standalone run — an operator PLAN dispatch has explicitly delegated conditional dispatch authority AND the Implementer's plan review returned approve AND the mechanical `SCOPE_DIFF` in § Delegated scope check returns `all-in` with no hard trigger AND the `PARENT_DISPATCH_ID` chain points to that approving PLAN-REVIEW, whose parent is your pair-Planner PLAN addressed to the Implementer. A token outside the active RELAY_ROOT is inert regardless of addressing. Any deviation re-engages the orchestrator (or the operator when no orchestrator seat exists) instead of dispatching. Do not implement by default. After dispatch, the Implementer executes the plan task by task — stand by for inline questions and blocker relays, but do not direct implementation; your next active step is the PR/implementation report.
+9. **Implementation dispatch**
+   Implementation authority requires a live implement slip.
+   The engine may issue the slip when it admits an IMPL relay with `NEEDS: act`.
+   The relay must name exactly one `TO`, an Implementer in the issuer's own project.
+   Issuance requires usable lineage, an eligible issuer, and a repository binding.
+   A pair Planner also needs live delegation.
+   A restore hold prevents issuance unless the issuer is the operator.
+   Admission alone does not grant a live slip.
+   No text in a relay grants implementation authority.
+   The operator, the Orchestrator Planner, or the commissioning Master Planner can file a direct IMPL relay.
+   Under the master-tier rule, the commissioned pair's Planner still files the IMPL relay.
+   As a pair Planner, file an IMPL relay only after explicit conditional delegation and the Implementer's plan-review approval.
+   Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner.
+   In a standalone run, the operator files the IMPL relay directly.
+   The engine does not accept an operator PLAN as delegation.
+   Require `SCOPE_DIFF_RESULT: all-in` and no hard trigger before filing.
+   Parent the IMPL relay to the approving PLAN-REVIEW, whose parent must be your pair-Planner PLAN addressed to the Implementer.
+   Send any deviation to the orchestrator, or to the operator in a standalone run.
+   Do not implement by default or direct implementation.
+   Stand by for inline questions and blocker relays as the Implementer follows the plan.
+   Your next active step is the PR or implementation report.
    When authoring the grant, see `protocol.md` § Authority check before acting.
 See `protocol.md` § Authority check before acting for continuations.
 10. **Adversarial review** — after PR creation, use `review-panels.md`. Use `reviewer-spawn-prompts.md` when the host supports agent teams/subagents.
@@ -112,7 +142,7 @@ For managed roots, follow the `sprint-doc-setup` skill's `Managed-root setup` se
 
 - Operator-authored intake.
 - Report-and-hold to the operator after approving `DESIGN-REVIEW`.
-- Operator as dispatch grantor — delegated conditional dispatch under the existing conditions or direct dispatch.
+- The operator files the IMPL relay directly.
 - Deviations/hard triggers route to the operator; merge authority operator-only.
 
 ## Planner audit deliverable

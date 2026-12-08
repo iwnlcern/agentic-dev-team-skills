@@ -157,7 +157,7 @@ FOLD_SCOPE_RESULT:
 174	After an approve, a correction that leaves bound items unchanged rides the existing `-erratum-N` stem grammar with a delta review of the erratum alone, rather than a full reissue.	rewritten	shared/protocol.md:36 After approval, a correction that leaves bound items unchanged gets an erratum and delta review only; a bound-item change requires reissue.
 175	The erratum's carrier is a pair-Planner `PHASE: PLAN` relay taking the next `-plan-N` handoff id, with `PLAN_ARTIFACT` and `PLAN_SHA256` naming the erratum stem and its bytes and `PLAN_LOCK_ID` unchanged; the delta review is the Implementer's `PHASE: PLAN-REVIEW` parented to that carrier and scoped to the erratum.	deleted	`_required_artifacts` in `tools/relay_engine/authority.py`
 176	The delta review declares the erratum’s locator and digest as its carrier does: `_required_artifacts` in `tools/relay_engine/authority.py` counts the erratum only from such a review, although a digest declared by a relay the grant’s lineage rests on pins it independently.	deleted	`_required_artifacts` in `tools/relay_engine/authority.py`
-177	An approved erratum does not re-open `DISPATCH IMPL` when implementation is already dispatched; the Implementer resumes under the standing dispatch after reading the approved erratum.	moved	skills/pair-implementer/SKILL.md:52
+177	An approved erratum does not re-open `DISPATCH IMPL` when implementation is already dispatched; the Implementer resumes under the standing dispatch after reading the approved erratum.	rewritten	skills/pair-implementer/SKILL.md:59 An approved erratum does not require a new implement slip when implementation is already authorized.
 178	A change to a bound item requires a reissue.	rewritten	shared/protocol.md:36 After approval, a correction that leaves bound items unchanged gets an erratum and delta review only; a bound-item change requires reissue.
 180	The `plan shape` and `plan revision ordinal` lint warnings are advisory signals; they refuse nothing.	deleted	`plan_shape_warnings` in `tools/relay_engine/rules.py`
 181	When one fires, re-read the plan against this section before filing; neither warning changes any gate or verdict.	rewritten	shared/protocol.md:38 Plan-shape and revision warnings prompt contract review; they prove no defect.
@@ -316,16 +316,16 @@ GATE_DISPOSITION: operator-in-chat <YYYYMMDD-HHMMSS> — ""<the operator's words
 358	A missing parent edge is a structural error, not a legacy compatibility path.	deleted	`_lineage` in `tools/relay_engine/authority.py`
 358	A CC'd orchestrator PLAN is context only and is not yours to approve.	deleted	`_lineage` in `tools/relay_engine/authority.py`
 358	Operator/orchestrator direct dispatch is the override path, not a pair delegation.	deleted	`_lineage` in `tools/relay_engine/authority.py`
-360	Before issuing a delegated `DISPATCH IMPL`, produce a mechanical scope diff — list, do not judge:	moved	skills/pair-planner/SKILL.md:39
+360	Before issuing a delegated `DISPATCH IMPL`, produce a mechanical scope diff — list, do not judge:	rewritten	skills/pair-planner/SKILL.md:39 Before filing a delegated IMPL relay with `NEEDS: act`, produce a mechanical scope diff.
 362	"```text
 SCOPE_DIFF:
 - <each file/dir the locked plan touches> -> <in | OUT vs the dispatch's in-scope list>
 SCOPE_DIFF_RESULT: <all-in | deviation-present>
 ```"	moved	skills/pair-planner/SKILL.md:43
-368	Any file or directory not covered by the dispatch's in-scope list is a deviation.	moved	skills/pair-planner/SKILL.md:47
-368	There is no `minor`, `single-line`, `integration hook`, `boundary-contract-supporting`, or `needed-for-acceptance` exception, and an Implementer plan-review approve does not convert an out-of-scope file into an in-scope one.	moved	skills/pair-planner/SKILL.md:49
-368	Whether an out-of-scope edit is necessary is the orchestrator's (or the operator's in a standalone run) call, not the pair's.	moved	skills/pair-planner/SKILL.md:51
-368	If `SCOPE_DIFF_RESULT` is `deviation-present`, do not issue the token; relay the plan plus the justification to the orchestrator (or the operator when no orchestrator seat exists) and wait.	moved	skills/pair-planner/SKILL.md:53
+368	Any file or directory not covered by the dispatch's in-scope list is a deviation.	moved	skills/pair-planner/SKILL.md:48
+368	There is no `minor`, `single-line`, `integration hook`, `boundary-contract-supporting`, or `needed-for-acceptance` exception, and an Implementer plan-review approve does not convert an out-of-scope file into an in-scope one.	moved	skills/pair-planner/SKILL.md:50
+368	Whether an out-of-scope edit is necessary is the orchestrator's (or the operator's in a standalone run) call, not the pair's.	moved	skills/pair-planner/SKILL.md:52
+368	If `SCOPE_DIFF_RESULT` is `deviation-present`, do not issue the token; relay the plan plus the justification to the orchestrator (or the operator when no orchestrator seat exists) and wait.	rewritten	skills/pair-planner/SKILL.md:54 If `SCOPE_DIFF_RESULT` is `deviation-present`, do not file the IMPL relay.
 370	"```text
 DISPATCH IMPL
 ```"	deleted	`_lineage` in `tools/relay_engine/authority.py`
@@ -392,12 +392,12 @@ DISPATCH MERGE
 444	A command failure never turns a managed root into a hand-authored root.	kept	shared/protocol.md:67
 446	Ask again before resuming after a stop in which anything the answer is computed from changed.	rewritten	shared/protocol.md:70 Before treating a resume as unchanged, apply `skills/pair-implementer/SKILL.md` § Resume checks; unknown needs a new authority check.
 447	Examples include changed plan or design bytes, an approved amendment or its later review, supersession in the lineage, or a change in the state of a cycle the answer rests on.	rewritten	shared/protocol.md:70 Before treating a resume as unchanged, apply `skills/pair-implementer/SKILL.md` § Resume checks; unknown needs a new authority check.
-448	A resume is unchanged only when the seat establishes all three conditions:	moved	skills/pair-implementer/SKILL.md:53
-449	- Every plan and design artifact the last answer rested on, the base and every approved amendment, hashes as it did at that check.	moved	skills/pair-implementer/SKILL.md:54
-450	- Since that check no relay was filed by the pair's Planner, the operator or an orchestrator seat, and this seat filed no review; this test is by author, not by the presence of lock headers.	moved	skills/pair-implementer/SKILL.md:55
-451	- The grant's cycle and, for a pair-Planner grant, the cycle of each relay in its pair lineage are open, established from the root's record rather than inferred from authors or the absence of particular relay kinds.	moved	skills/pair-implementer/SKILL.md:56
-453	Anything the seat cannot establish is unknown, and unknown asks again.	moved	skills/pair-implementer/SKILL.md:57
-454	With all three established, an unchanged resume needs no new check.	moved	skills/pair-implementer/SKILL.md:58
+448	A resume is unchanged only when the seat establishes all three conditions:	moved	skills/pair-implementer/SKILL.md:61
+449	- Every plan and design artifact the last answer rested on, the base and every approved amendment, hashes as it did at that check.	moved	skills/pair-implementer/SKILL.md:62
+450	- Since that check no relay was filed by the pair's Planner, the operator or an orchestrator seat, and this seat filed no review; this test is by author, not by the presence of lock headers.	moved	skills/pair-implementer/SKILL.md:63
+451	- The grant's cycle and, for a pair-Planner grant, the cycle of each relay in its pair lineage are open, established from the root's record rather than inferred from authors or the absence of particular relay kinds.	moved	skills/pair-implementer/SKILL.md:64
+453	Anything the seat cannot establish is unknown, and unknown asks again.	moved	skills/pair-implementer/SKILL.md:65
+454	With all three established, an unchanged resume needs no new check.	moved	skills/pair-implementer/SKILL.md:66
 455	A changed artifact always requires a fresh answer; for the grant in hand, an approved amendment filed as a new file beside an unchanged base can make that answer yes.	rewritten	shared/protocol.md:61 Check the filed grant before implementation, changed-evidence resume or merge; findings grant nothing.
 456	An artifact pinned by that grant's lineage keeps its pin for that grant, as `_required_artifacts` in `tools/relay_engine/authority.py` decides; a relay outside the lineage cannot replace that pin, so an in-place edit of the pinned artifact is refused for that grant.	rewritten	shared/protocol.md:62 Run `tools/relay authority check <relay> --seat <own address> --action implement|merge --root <root>`; `_check` in `tools/relay_engine/authority.py` decides permission.
 457	An amendment pinned instead through later counted carriers and reviews takes its latest counted declaration’s digest, so a later counted carrier and review can move that pin.	rewritten	shared/protocol.md:68 Retain every check's command, output or stderr/code and exit status; cite the latest before the act.
@@ -641,9 +641,9 @@ Next requested action:
 716	Terminal-only relays are the fallback, not the default — use them only when the agent lacks write access or the receiver cannot reach any filesystem, and in that case relay the full contents inline.	rewritten	shared/protocol.md:54 After filing, print your FROM and 3–6 summary lines, then terminal RELAY/TO/CC blocks in filing order, with nothing after them.
 716	The file contents are the payload; a path is only a convenience when the receiver shares the filesystem.	rewritten	shared/protocol.md:54 After filing, print your FROM and 3–6 summary lines, then terminal RELAY/TO/CC blocks in filing order, with nothing after them.
 718	Authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id; one directory per cycle; the gated design-doc PLAN's parent edge names the approving DESIGN-REVIEW.	deleted	`_rendered_path` in `tools/relay_engine/ledger.py`
-719	For an IMPL action report, `PARENT_DISPATCH_ID` is the `DISPATCH_ID` of the addressed dispatch that authorized the reported work, never that dispatch's own `PARENT_DISPATCH_ID`.	moved	skills/pair-implementer/SKILL.md:46
-720	`IN_REPLY_TO` may locate the dispatch file but does not substitute for this parent edge.	moved	skills/pair-implementer/SKILL.md:47
-721	This report-parent rule is independent of the report's own `DISPATCH_ID` allocation below.	moved	skills/pair-implementer/SKILL.md:48
+719	For an IMPL action report, `PARENT_DISPATCH_ID` is the `DISPATCH_ID` of the addressed dispatch that authorized the reported work, never that dispatch's own `PARENT_DISPATCH_ID`.	moved	skills/pair-implementer/SKILL.md:53
+720	`IN_REPLY_TO` may locate the dispatch file but does not substitute for this parent edge.	moved	skills/pair-implementer/SKILL.md:54
+721	This report-parent rule is independent of the report's own `DISPATCH_ID` allocation below.	moved	skills/pair-implementer/SKILL.md:55
 722	Allocation is mechanical: PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id, because that gate requires the pair; non-authority-chain status relays carry the cycle id, never a handoff id.	rewritten	skills/sprint-doc-setup/SKILL.md:164 PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.
 723	For a hand-authored root, the cycle directory is named by that cycle id; follow an authority-chain relay's `PARENT_DISPATCH_ID` lineage to the cycle id and file it in the existing cycle directory.	deleted	`_rendered_path` in `tools/relay_engine/ledger.py`
 724	For an engine filing, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.	deleted	`_rendered_path` in `tools/relay_engine/ledger.py`

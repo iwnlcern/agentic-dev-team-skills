@@ -42,8 +42,8 @@ _REFUSED = b'{"error":"refused"}'
 _PAGE_DIRECTORY = Path(__file__).with_name('console_page')
 _PAGE_ASSETS = {
     '/': ('index.html', 'text/html; charset=utf-8'),
-    '/page.css': ('page.css', 'text/css; charset=utf-8'),
     '/page.js': ('page.js', 'text/javascript; charset=utf-8'),
+    '/page.css': ('page.css', 'text/css; charset=utf-8'),
 }
 _DISCOVERY = frozenset({'/api/connect', '/api/schema'})
 _PAGE_OPERATION_PREFIX = '/api/op/'
@@ -363,10 +363,39 @@ class OperatorDispatch(Protocol):
                  principal: OperatorPrincipal | None = None) -> ResponseAndConnectionState: ...
 
 
+def load_page_files(engine_dir: str) -> Mapping[str, bytes]:
+    """Snapshot the three kit documents before starting the listener."""
+    from relay_engine.api_service import ServiceStartRefused
+
+    pages = {}
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    for filename, _ in _PAGE_ASSETS.values():
+        path = Path(engine_dir) / 'console_page' / filename
+        try:
+            fd = os.open(path, flags)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError('not a regular file')
+                chunks = []
+                while chunk := os.read(fd, 1024 * 1024):
+                    chunks.append(chunk)
+                pages[filename] = b''.join(chunks)
+            finally:
+                os.close(fd)
+        except OSError:
+            raise ServiceStartRefused(
+                'console_page_unavailable', entry=f'relay_engine/console_page/{filename}') from None
+    return pages
+
+
 class OperatorBridge:
     def __init__(self, *, port: int, run_id: str, store_id: str, clock_ms: Callable[[], int],
-                 dispatch: OperatorDispatch, supervisor_post: Callable[[QueueEntry], bool] | None):
+                 dispatch: OperatorDispatch, supervisor_post: Callable[[QueueEntry], bool] | None,
+                 page_files: Mapping[str, bytes]):
         self._port = port
+        self._page_files = dict(page_files)
+        if self._page_files.keys() != {filename for filename, _ in _PAGE_ASSETS.values()}:
+            raise ValueError('invalid page file names')
         self._after_page_reply = None
         self._run_id = run_id
         self._store_id = store_id
@@ -461,9 +490,12 @@ def _new_operator_bridge(*, port: int, run_id: str, store_id: str, clock_ms: Cal
                          page_state: Callable[[], ConnectionState] | None = None,
                          drain_seconds: float | None = None,
                          admission: Callable[[], bool] | None = None,
-                         after_page_reply: Callable[[], None] | None = None) -> OperatorBridge:
+                         after_page_reply: Callable[[], None] | None = None,
+                         page_files: Mapping[str, bytes] | None = None) -> OperatorBridge:
+    if page_files is None:
+        page_files = load_page_files(str(_PAGE_DIRECTORY.parent))
     bridge = OperatorBridge(port=port, run_id=run_id, store_id=store_id, clock_ms=clock_ms,
-                            dispatch=dispatch, supervisor_post=supervisor_post)
+                            dispatch=dispatch, supervisor_post=supervisor_post, page_files=page_files)
     bridge._open_discovery_backend = open_backend
     bridge._launch_runtime_dir = runtime_dir
     bridge._page_registry = page_registry
@@ -876,14 +908,14 @@ class _RequestHandler(BaseHTTPRequestHandler):
         return self._reply(status, response)
 
     def _serve_asset(self, path):
-        if self.headers.get_all('Host', []) != [self.server.context.advertised_host]:
+        context = self.server.context
+        if self.headers.get_all('Host', []) != [context.advertised_host]:
             return self._refuse('host')
+        origins = self.headers.get_all('Origin', [])
+        if origins and origins != [context.advertised_origin]:
+            return self._refuse('origin')
         filename, content_type = _PAGE_ASSETS[path]
-        try:
-            content = (_PAGE_DIRECTORY / filename).read_bytes()
-        except OSError:
-            return self._reply(404, _REFUSED)
-        return self._reply(200, content, content_type)
+        return self._reply(200, self.server.bridge._page_files[filename], content_type)
 
     def _route(self, path, query, body):
         if self.command == 'GET' and path in _PAGE_ASSETS and not query:

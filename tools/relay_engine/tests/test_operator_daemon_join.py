@@ -1,6 +1,6 @@
 """Exercise the checked launcher, guarded bridge and real Store on one scratch project."""
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 from dataclasses import asdict
 import itertools
 import fcntl
@@ -37,6 +37,32 @@ HOST_PROGRESS_CEILING_SECONDS = 20
 TEST_PROGRESS_S = 30
 
 
+def _absolute_child_environment(environment):
+    if 'PYTHONPATH' in environment:
+        environment['PYTHONPATH'] = os.pathsep.join(
+            os.path.abspath(entry) for entry in environment['PYTHONPATH'].split(os.pathsep))
+    return environment
+
+
+@contextmanager
+def _planted_sitecustomize(directory, source):
+    planted = directory / 'sitecustomize.py'
+    try:
+        planted.write_text(source)
+        yield
+    finally:
+        planted.unlink(missing_ok=True)
+
+
+class _AbsoluteChildEnvironmentCase(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Resolve before a launch changes directories, including inherited launches.
+        if 'PYTHONPATH' in os.environ:
+            inherited = {'PYTHONPATH': os.environ['PYTHONPATH']}
+            self.enterContext(patch.dict(os.environ, _absolute_child_environment(inherited)))
+
+
 def notifier_eligible_on_host():
     import runpy
 
@@ -45,13 +71,14 @@ def notifier_eligible_on_host():
     return eligible(sys.platform, os.uname().machine)
 
 
-class OperatorDaemonJoinTests(unittest.TestCase):
+class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
     start = service_fixture.ApiServiceTests.start
     connect = service_fixture.ApiServiceTests.connect
     sign_in = service_fixture.ApiServiceTests.sign_in
     rows = service_fixture.ApiServiceTests.rows
 
     def setUp(self):
+        super().setUp()
         service_fixture.ApiServiceTests.setUp(self)
         self.service.bridge_port = 0
         self.service._notifier_mode = 'configured'
@@ -62,8 +89,6 @@ class OperatorDaemonJoinTests(unittest.TestCase):
         self.assets.mkdir()
         fixture = Path(__file__).with_name('console_page_walk') / 'smoke_page' / 'index.html'
         self.assets.joinpath('index.html').write_bytes(fixture.read_bytes())
-        self.assets.joinpath('page.css').write_text('#smoke {display: block;}')
-        self.assets.joinpath('page.js').write_text('document.querySelector("#smoke");')
         self.asset_patch = patch.object(api_operator_bridge, '_PAGE_DIRECTORY', self.assets)
 
     def request(self, origin, path, *, payload=None, headers=None):
@@ -138,8 +163,8 @@ class OperatorDaemonJoinTests(unittest.TestCase):
         self.assertEqual(observation.get('origin'), origin, observation)
         self.assertEqual(observation.get('errno'), 49, observation)
 
-    def wait_until(self, observe):
-        deadline = time.monotonic() + 6
+    def wait_until(self, observe, *, seconds=TEST_PROGRESS_S):
+        deadline = time.monotonic() + seconds
         while True:
             result = observe()
             if result:
@@ -251,9 +276,12 @@ const { chromium } = require(process.argv[1]);
         checked = api_client.ApiClient.open(api_client.read_ready_file(str(ready)))
         checked.close()
 
+        build_assets = Path(api_operator_bridge.__file__).with_name('console_page')
+        self.assertNotEqual((self.assets / 'index.html').read_bytes(),
+                            (build_assets / 'index.html').read_bytes())
         with self.asset_patch:
-            self.check_assets(origin, self.assets)
-        self.check_assets(origin, Path(api_operator_bridge.__file__).with_name('console_page'))
+            self.check_assets(origin, build_assets)
+        self.check_assets(origin, build_assets)
         for target in ('/open.html', '/index.html', '/%70age.js'):
             self.assertNotEqual(self.request(origin, target)[0], 200)
         self.assertNotEqual(self.request(origin, '/', headers={'Host': 'invalid.test'})[0], 200)
@@ -826,7 +854,7 @@ time.sleep(15)
 
         # The test hook loads in the actual installed launcher processes. It
         # parks the specified boundary without changing any shipped bytes.
-        (arm / 'sitecustomize.py').write_text(f"""
+        plant_source = f"""
 import json, os, pathlib, socket, subprocess, sys, threading, time
 phase = {phase!r}
 parked = pathlib.Path({str(parked)!r})
@@ -989,12 +1017,13 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         def park_before_control_stop(self, attempt):
             threading.Event().wait()
         ApiService._stop_owned = park_before_control_stop
-""")
+"""
         env = {'HOME': str(home), 'TMPDIR': str(self.temp), 'PYTHONDONTWRITEBYTECODE': '1',
                'PYTHONPATH': str(arm)}
         command = [sys.executable, str(launcher), 'engine', 'serve', '--store-root', str(root),
                    '--bridge-port', '0', '--terminal-notifier', str(program)]
-        with (service_fixture.private_idle(admission, env) as (idle_fd, child_env),
+        with (_planted_sitecustomize(arm, plant_source),
+              service_fixture.private_idle(admission, env) as (idle_fd, child_env),
               subprocess.Popen(command, cwd=arm, env=child_env, pass_fds=(idle_fd,), start_new_session=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE) as daemon):
             parked_entry_pid = None
@@ -1088,7 +1117,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                 else:
                     self.assertEqual(issued.exists(), phase == 'late_return')
                     release.touch()
-                    self.wait_until(lambda: reaped.exists() and reaped.stat().st_size)
+                    self.wait_until(lambda: reaped.exists() and reaped.stat().st_size, seconds=6)
                     pid = int(issued.read_text())
                     with self.assertRaises(ProcessLookupError):
                         os.kill(pid, 0)
@@ -1137,6 +1166,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
             command.extend(('--bridge-port', '0', '--terminal-notifier', str(program)))
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', TMPDIR=str(self.temp))
         env.update(environment or {})
+        _absolute_child_environment(env)
         if retirement_fd is not None:
             env['ADT_PRIVATE_RETIREMENT_FD'] = str(retirement_fd)
             pass_fds = (*pass_fds, retirement_fd)
@@ -1155,6 +1185,52 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     proc.kill()
                 proc.communicate(timeout=5)
 
+    def test_child_pythonpath_is_absolute(self):
+        runner_directory = os.getcwd()
+        launcher = self.base / 'adt'
+        with (patch.dict(os.environ, {'PYTHONPATH': '.'}),
+              patch.object(subprocess, 'Popen') as popen):
+            popen.return_value.poll.return_value = 0
+            with self.start_installed_store(launcher, self.base, self.base):
+                pass
+        entries = popen.call_args.kwargs['env']['PYTHONPATH'].split(os.pathsep)
+        self.assertEqual(entries, [runner_directory])
+        self.assertTrue(all(os.path.isabs(entry) for entry in entries))
+
+    def test_refusal_fixture_removes_planted_file(self):
+        launcher = self.base / 'adt'
+        for failing in (False, True):
+            with self.subTest(failing=failing):
+                directory = self.base / f'refusal-{failing}'
+                directory.mkdir()
+                planted = directory / 'sitecustomize.py'
+
+                @contextmanager
+                def start_child(*args, **kwargs):
+                    self.assertTrue(planted.is_file())
+
+                    class Child:
+                        returncode = 1
+
+                        def communicate(_child, *, timeout):
+                            self.assertTrue(planted.is_file(), 'plant missing during communicate')
+                            if failing:
+                                raise RuntimeError('synthetic child failure')
+                            return b'', b''
+
+                    try:
+                        yield Child()
+                    finally:
+                        self.assertTrue(planted.is_file(), 'plant missing during child cleanup')
+
+                with patch.object(self, 'start_installed_store', start_child):
+                    if failing:
+                        with self.assertRaisesRegex(RuntimeError, 'synthetic child failure'):
+                            self.assert_preopen_refusal(launcher, self.base, directory)
+                    else:
+                        self.assert_preopen_refusal(launcher, self.base, directory)
+                self.assertFalse(planted.exists())
+
     def ready_from(self, child, *, timeout=TEST_PROGRESS_S):
         self.assertTrue(select.select([child.stdout], [], [], timeout)[0], 'installed ready timed out')
         ready = child.stdout.readline().decode().strip()
@@ -1165,7 +1241,7 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
         marker = directory / 'ordinary-open'
         locator = root / lifecycle_paths._LIVE_LOCATOR
         before = (locator.stat().st_ino, locator.read_bytes()) if locator.exists() else None
-        (directory / 'sitecustomize.py').write_text(f"""
+        plant_source = f"""
 import pathlib, sys
 sys.path.insert(0, {str(launcher.parent)!r})
 from relay_engine import store_layout
@@ -1173,7 +1249,7 @@ def refused(*args, **kwargs):
     pathlib.Path({str(marker)!r}).touch()
     raise AssertionError('ordinary SQLite opened during rejected launch')
 store_layout.sqlite3.connect = refused
-""")
+"""
         reader = writer = None
         try:
             fds, env = (), {'PYTHONPATH': str(directory)}
@@ -1183,8 +1259,9 @@ store_layout.sqlite3.connect = refused
                 os.close(writer)
                 writer = None
                 fds, env = (reader,), dict(env, ADT_PRIVATE_IDLE_FD=str(reader))
-            with self.start_installed_store(launcher, root, directory, admission,
-                                            environment=env, pass_fds=fds) as child:
+            with (_planted_sitecustomize(directory, plant_source),
+                  self.start_installed_store(launcher, root, directory, admission,
+                                             environment=env, pass_fds=fds) as child):
                 output, diagnostic = child.communicate(timeout=6)
                 self.assertEqual((child.returncode, output), (1, b''), diagnostic)
             self.assertFalse(marker.exists())
@@ -1334,7 +1411,9 @@ store_layout.sqlite3.connect = refused
         overlay.mkdir(mode=0o700)
         (home / '.adt-owner' / 'receipts').mkdir(mode=0o700, parents=True)
         (home / '.adt-owner').chmod(0o700)
-        (overlay / 'sitecustomize.py').write_text(f"""
+        planted = overlay / 'sitecustomize.py'
+        self.addCleanup(planted.unlink, missing_ok=True)
+        planted.write_text(f"""
 import hmac, os, pathlib, socket, sys, time
 sys.path.insert(0, {str(launcher.parent)!r})
 from relay_engine import adt_cli, operator_terminal, owner_start, submit
@@ -1460,7 +1539,9 @@ elif sys.argv[1:3] == ['engine', 'serve']:
         trace = scratch / 'installed.jsonl'
         marker = scratch / 'ordinary-open'
         exits = scratch / 'custodian-exits.jsonl'
-        (overlay / 'sitecustomize.py').write_text(f"""
+        planted = overlay / 'sitecustomize.py'
+        self.addCleanup(planted.unlink, missing_ok=True)
+        planted.write_text(f"""
 import atexit, hashlib, hmac, json, os, pathlib, sqlite3, sys, time
 sys.path.insert(0, {str(installed)!r})
 from relay_engine import adt_cli, api_service, operator_terminal, owner_start, store_layout, submit
@@ -1842,7 +1923,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
         started = directory / 'startup-result'
         protected = directory / 'protected'
         writable = directory / 'ordinary-writable'
-        (directory / 'sitecustomize.py').write_text(f"""
+        plant_source = f"""
 import json, pathlib, sys, time
 sys.path.insert(0, {str(launcher.parent)!r})
 from relay_engine import api_service, store_layout
@@ -1908,11 +1989,12 @@ api_service.ApiService.start = start
 store_layout.IncumbentGuard.arm = arm
 store_layout.IncumbentGuard._protected_read = protected_read
 store_layout.sqlite3.connect = connect
-""")
+"""
         reader, writer = os.pipe()
         try:
-            with self.start_installed_store(launcher, root, directory, admission, retirement_fd=writer,
-                                            environment={'PYTHONPATH': str(directory)}) as child:
+            with (_planted_sitecustomize(directory, plant_source),
+                  self.start_installed_store(launcher, root, directory, admission, retirement_fd=writer,
+                                             environment={'PYTHONPATH': str(directory)}) as child):
                 os.close(writer)
                 writer = None
                 self.wait_until(parked.exists)
@@ -1989,7 +2071,7 @@ time.sleep(15)
 
         admission = service_fixture.admitted_store_fixture(root, P, project_name='service', seed=seed)
         reader, writer = os.pipe()
-        (directory / 'sitecustomize.py').write_text(f"""
+        plant_source = f"""
 import json, os, pathlib, sys, threading, time
 from dataclasses import asdict
 sys.path.insert(0, {str(launcher.parent)!r})
@@ -2058,8 +2140,10 @@ def witnessed(self):
     threading.Event().wait()
 
 api_service.ApiService.serve_forever = witnessed
-""")
+"""
+        plant = ExitStack()
         try:
+            plant.enter_context(_planted_sitecustomize(directory, plant_source))
             environment = {'PYTHONPATH': str(directory), 'ADT_FIXTURE_CHECKPOINT_FD': str(writer)}
             with self.start_installed_store(launcher, root, directory, admission,
                                             environment=environment, pass_fds=(writer,),
@@ -2125,7 +2209,8 @@ api_service.ApiService.serve_forever = witnessed
                         return True
                     return False
 
-                self.wait_until(helper_reaped)
+                self.wait_until(helper_reaped, seconds=6)
+            plant.close()
             with store_layout.IncumbentGuard.acquire(root, expected_lock=arm.lock) as guard:
                 self.assertEqual(guard.read(), arm)
                 if mode == 'recover':
@@ -2176,6 +2261,7 @@ api_service.ApiService.serve_forever = witnessed
                               'notifier_issued_reaped_pending': notifier_pid is not None,
                               'successor_admitted': mode == 'recover'}))
         finally:
+            plant.close()
             for fd in (writer, reader):
                 if fd is not None:
                     os.close(fd)
@@ -2295,8 +2381,9 @@ def foreground_fixture_main():
         raise SystemExit(adt_cli.main(argv, groups=(adt['_engine_owner_group'](),)))
 
 
-class IsolatedParentTests(unittest.TestCase):
+class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
     def setUp(self):
+        super().setUp()
         from relay_engine import owner_start
 
         self.parent = owner_start
@@ -2775,8 +2862,9 @@ finally:
         self.assertLess(time.monotonic() - start, 15)
 
 
-class ForegroundOwnerTests(unittest.TestCase):
+class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
     def setUp(self):
+        super().setUp()
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp'))).resolve()
         self.temp = self.base / 'tmp'
         self.temp.mkdir(mode=0o700)

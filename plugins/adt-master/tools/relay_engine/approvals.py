@@ -12,7 +12,7 @@ from typing import Literal, Mapping
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from . import approval_seal, lifecycle_outbox
+from . import approval_seal, guardrail, lifecycle_outbox
 from .api_principals import OPERATOR_SURFACES
 from .jcs import jcs_encode
 from .seal_types import EventRow, ReservationEntry, SealUnusable
@@ -189,6 +189,7 @@ _SUBJECT_FIELDS = {
     'merge-claim-closed': 'claim_id',
     'merge-requested': 'claim_id',
     'merge-go-ahead': 'claim_id',
+    'merge-target-changed': 'slip_id',
     'verification-approved': 'claim_relay_id',
     'verification-objected': 'claim_relay_id',
     'verification-interrupted': 'claim_relay_id',
@@ -490,17 +491,18 @@ def _close_merge_claim_rows(conn, project, claim, reason, closed_at, actor):
     """Apply the same close transition in a writer turn and in settlement."""
     _execute(conn, "UPDATE merge_claims SET state='closed', close_reason=?, closed_at=?"
                    ' WHERE project_id=? AND id=?', (reason, closed_at, project, claim))
-    if reason not in ('head-moved', 'pr-closed'):
+    if reason not in ('head-moved', 'merged', 'pr-closed'):
         return
     row = _fetchone(conn, "SELECT id, revision FROM slips WHERE issued_in=? AND project_id=?"
                           " AND kind='merge' AND state='live'", (claim, project))
     if row is None:
         return
     sid, revision = row
-    _execute(conn, "UPDATE slips SET state='ended', end_reason=?, ended_at=?, revision=? WHERE id=?",
-             (reason, closed_at, revision + 1, sid))
-    _execute(conn, "INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)"
-                   " VALUES (?, ?, 'end', ?, ?, NULL, ?)", (sid, revision + 1, closed_at, actor, reason))
+    state, slip_event = ('consumed', 'consume') if reason == 'merged' else ('ended', 'end')
+    _execute(conn, 'UPDATE slips SET state=?, end_reason=?, ended_at=?, revision=? WHERE id=?',
+             (state, reason, closed_at, revision + 1, sid))
+    _execute(conn, 'INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)'
+                   ' VALUES (?, ?, ?, ?, ?, NULL, ?)', (sid, revision + 1, slip_event, closed_at, actor, reason))
 
 
 def _settlement_effect(conn, project_id, chain_id, entry):
@@ -551,6 +553,37 @@ def _settlement_effect(conn, project_id, chain_id, entry):
             _close_merge_claim_rows(conn, project_id, claim, reason, closed_at, actor)
 
         return ('merge-claim', claim), entry.kind, payload, apply
+
+    if entry.kind == 'merge-target-changed':
+        sid, pr, commit_id, target, measured, recorded_at = (
+            payload.get(key) for key in ('slip_id', 'pr', 'merge_commit', 'target',
+                                         'measured_base', 'recorded_at')
+        )
+        if (not isinstance(sid, str) or not sid
+                or type(pr) is not int or not 1 <= pr < 2**63
+                or not isinstance(commit_id, str) or len(commit_id) not in (40, 64)
+                or any(c not in '0123456789abcdef' for c in commit_id)
+                or not all(isinstance(ref, str) and ref and not any(c in ref for c in '\r\n\0')
+                           for ref in (target, measured))
+                or type(recorded_at) is not int or not 0 <= recorded_at < 2**63
+                or guardrail.same_branch(measured, target)):
+            return None
+        holder = _fetchone(conn, "SELECT seat_id FROM slips WHERE id=? AND project_id=? AND kind='merge'",
+                           (sid, project_id))
+        if holder is None or _fetchone(conn, 'SELECT 1 FROM merge_alarms WHERE slip_id=?', (sid,)):
+            return None
+
+        def apply(_at):
+            _execute(conn, 'INSERT INTO merge_alarms (slip_id, project_id, pr, merge_commit, target,'
+                           ' measured_base, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                     (sid, project_id, pr, commit_id, target, measured, recorded_at))
+            lifecycle_outbox.append_merge_alarm_row(
+                conn, project_id=project_id, slip_id=sid, holder_seat_id=holder[0], pr=pr,
+                merge_commit=commit_id, allowed_target=target, landed_target=measured,
+                committed_at_ms=recorded_at,
+            )
+
+        return ('merge-alarm', sid), entry.kind, payload, apply
 
     if entry.kind == 'branch-bound':
         parts = tuple(payload.get(key) for key in ('repository_id', 'branch', 'seat_id', 'bundle_id'))
