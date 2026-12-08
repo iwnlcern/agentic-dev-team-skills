@@ -1,5 +1,6 @@
 """Pin the operator's store instructions to the alpha boundary."""
 
+import ast
 from pathlib import Path
 import re
 import unittest
@@ -10,6 +11,12 @@ NEVER_BY_HAND = (
     "Never put a store file or a project's approval folder back by hand, whether the engine is running or stopped; "
     "to go back to an earlier copy, stop the engine and restore through the restore steps, "
     "which report what the restore removed."
+)
+ALPHA_LIMIT = 'In this alpha the restore steps are not available; they come with the full release.'
+NO_OFFER = 'No completed restore offers to put back the 2.9.7 folders for job {job}.'
+COMPUTED_DETAILS = (
+    'If a folder changed, the refusal names its path and the reason it could not be put back.',
+    'If a source cannot be set aside safely, the refusal names its path and the reason.',
 )
 COMMANDS = (
     'adt store migrate start PROJECT ROOT',
@@ -44,7 +51,31 @@ class TestStoresAndRestores(unittest.TestCase):
         ):
             with self.subTest(refusal=refusal):
                 self.assertIn(refusal, body)
-        self.assertIn('Putting back legacy folders needs operator confirmation.', body)
+        with self.subTest(pin='alpha restore limit'):
+            self.assertTrue(body.startswith(NEVER_BY_HAND + '\n' + ALPHA_LIMIT),
+                            'The alpha restore limit must follow the shipped instruction')
+        with self.subTest(pin='unmark no offer'):
+            self.assertIn(NO_OFFER, body, 'The reachable unmark no-offer refusal is required')
+            self.assertNotIn('Putting back legacy folders needs operator confirmation.', body)
+        with self.subTest(pin='cancel refusals'):
+            source = (ROOT / 'tools/relay_engine/strings.py').read_text(encoding='utf-8')
+            catalogue = {}
+            for node in ast.walk(ast.parse(source)):
+                if not isinstance(node, ast.Dict):
+                    continue
+                for key, value in zip(node.keys, node.values):
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        name = key.value
+                        if name.startswith('store-cancel-') or name in {
+                            'store-engine-running', 'store-migration-stop-restore-alpha',
+                        }:
+                            catalogue[name] = ast.literal_eval(value)
+            self.assertEqual(len(catalogue), 25)
+            for key, literal in catalogue.items():
+                if key not in {'store-cancel-done', 'store-cancel-root-drift', 'store-cancel-unsafe-source'}:
+                    self.assertIn(literal, body, key)
+            for description in COMPUTED_DETAILS:
+                self.assertIn(description, body)
         self.assertIn('Restoring a whole store from a backup comes with the full release', body)
         self.assertRegex(body, r'`adt store unmark(?: JOB)?` refuses in the alpha')
         self.assertNotRegex(body, r'(?i)\b(?:engine census|course[- ]B)\b')

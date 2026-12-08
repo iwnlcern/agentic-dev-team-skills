@@ -251,6 +251,7 @@ This alpha has no command that starts an engine for a store outside your home's 
 ## Stores and restores
 
 Never put a store file or a project's approval folder back by hand, whether the engine is running or stopped; to go back to an earlier copy, stop the engine and restore through the restore steps, which report what the restore removed.
+In this alpha the restore steps are not available; they come with the full release.
 
 - To record a project and its 2.9.7 roots for migration, run `adt store migrate start PROJECT ROOT [ROOT ...]`.
   Supply the project name and each 2.9.7 root.
@@ -271,7 +272,38 @@ The migration commands can print these refusals, with the job, project or phase 
 - The Store changed for migration {job}.
 - Undo requires a completed cutover, not {phase}.
 
-Restoring a whole store from a backup comes with the full release, and `adt store unmark JOB` refuses in the alpha with “Putting back legacy folders needs operator confirmation.”
+If an engine holds the store, the migration command prints “Stop the engine first: adt engine stop”.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+A cancellation refusal or retry can print these lines.
+
+- This job cannot be put back with migration cancel. The store restore comes with the full release.
+- There is no migration job {job}.
+- Migration {job} has not begun moving the project, so there is nothing to cancel.
+- Migration {job} has finished moving the project; use adt store migrate undo {job} instead.
+- Migration {job} was already cancelled.
+- Migration {job} was already undone; there is nothing to cancel.
+- Cancellation of {job} has started; run adt store migrate cancel {job} again.
+- Project {project} has v3 work since the move, so cancel cannot put it back.
+- The original folder could not be verified.
+- Once the cause above is cleared, run adt store migrate cancel {job} again.
+- Settle or wait out these items, then run adt store migrate cancel {job} again.
+- Migration {job} cannot be cancelled while {other} holds {scope}.
+- It is not an ordinary file.
+- It is owned by another user.
+- A destination name is already taken.
+- It is on a different file system.
+- Permission to read or verify the file was denied.
+- It could not be verified.
+- Migration {job} cannot be put back safely from its current state.
+- Undo of {job} has nearly finished; run adt store migrate undo {job} again to finish it.
+- Cutover of {job} has nearly finished; run adt store migrate continue {job} again to finish it.
+
+If a folder changed, the refusal names its path and the reason it could not be put back.
+If a source cannot be set aside safely, the refusal names its path and the reason.
+
+Restoring a whole store from a backup comes with the full release, and `adt store unmark JOB` refuses in the alpha with “No completed restore offers to put back the 2.9.7 folders for job {job}.”
+No restore report exists in this alpha to offer the legacy folders.
 
 ## Requirements
 
