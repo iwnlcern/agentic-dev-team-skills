@@ -114,7 +114,7 @@ class StartableProjectsTests(unittest.TestCase):
             info = path.stat()
             records[path.name] = (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, path.read_bytes())
         record = self.root / self.layout._INCUMBENT
-        return records, record.read_bytes()
+        return records, record.read_bytes(), sorted(path.name for path in self.root.iterdir())
 
     def test_startable_projects_verifies_and_lists_in_input_order_under_one_guard(self):
         idle, proof = self.layout._decode_idle_receipt(self.frame)

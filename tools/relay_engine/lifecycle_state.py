@@ -522,6 +522,13 @@ def _identity_line(root, fault):
     return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
+def store_start_command(root):
+    from relay_engine import owner_start
+
+    command = 'adt engine start'
+    return command if Path(root) == owner_start._production_root() else f'{command} --store-root {quote(root)}'
+
+
 def cold_start_lines(root, routes, project_id=None):
     from relay_engine import owner_start
 
@@ -533,13 +540,14 @@ def cold_start_lines(root, routes, project_id=None):
         return ("The engine's store is in use, so this command cannot tell which project can start it; "
                 'run it again in a moment.',)
     if not startable:
-        return ('No active project in this store has a restart record, so adt engine run '
-                'cannot start it in this alpha.',)
+        return ('No active project in this store has a restart record that adt engine run '
+                'can use, so it cannot start this store in this alpha.',)
     prefix = ()
     choices = ()
     if project_id not in startable:
         if project_id is not None:
-            prefix = (f'Project {active[project_id]} has no restart record yet, so the start uses another project.',)
+            name = active.get(project_id, project_id)
+            prefix = (f'Project {name} has no restart record yet, so the start uses another project.',)
         if len(startable) == 1:
             project_id = startable[0]
         else:
@@ -604,7 +612,7 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         since = row.stopped_at
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00', since):
             since = since[:-6] + 'Z'
-        return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: adt engine start',
+        return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: {store_start_command(root)}',
                          path=path, since=since, by=row.stopped_by, restore=clear)
     observation = _ordinary('down', 'The engine is not running.', path=path, why='ordinary', restore=clear)
     return replace(observation, offline_routes=tuple(routes))

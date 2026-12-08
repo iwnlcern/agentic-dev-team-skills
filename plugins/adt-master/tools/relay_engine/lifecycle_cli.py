@@ -12,7 +12,7 @@ import time
 from uuid import UUID, uuid4
 
 from relay_engine import api_client, api_lifecycle, api_writer, errors, lifecycle_lock, lifecycle_paths
-from relay_engine import lifecycle_state as state, operator_terminal, owner_start, store_backup, store_cli, store_layout, store_steps, strings
+from relay_engine import lifecycle_state as state, operator_terminal, store_backup, store_cli, store_layout, store_steps, strings
 
 _STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)')
 _HELD_LINES = {'ingest_fault': "The engine's startup ingest failed.",
@@ -54,8 +54,8 @@ def _status_exit(observation):
     return 75
 
 
-def _stopped_line(instant):
-    return f'The engine is stopped since {printed_stop_time(instant)}. Start it with: adt engine start'
+def _stopped_line(instant, root):
+    return f'The engine is stopped since {printed_stop_time(instant)}. Start it with: {state.store_start_command(root)}'
 
 
 def _status_lines(observation, root):
@@ -65,7 +65,7 @@ def _status_lines(observation, root):
                f'schema {observation.diagnostic.verified_schema_digest}.')
         return
     if observation.state == 'stopped':
-        yield _stopped_line(observation.stopped_since)
+        yield _stopped_line(observation.stopped_since, root)
     else:
         yield from observation.lines
         if observation.offline_routes is not None:
@@ -362,7 +362,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         if refused is not None:
             _act_lines(refused)
             return 1, None
-        kind = 'production' if Path(root) == owner_start._production_root() else 'isolated'
+        kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
         run_id = uuid4().hex
         store_id = lifecycle_paths.store_target(root).store_id
     except (lifecycle_paths.StoreUnreadable, lifecycle_paths.UnsupportedLifecyclePlatform) as error:
@@ -388,7 +388,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         return _outcome(act, name, 'already_stopped', row), None
     if act == 'start' and row is None:
         if route is not None and store_stop is not None:
-            _act_lines(_stopped_line(store_stop.stopped_at))
+            _act_lines(_stopped_line(store_stop.stopped_at, root))
             return 1, None
         return 0, _ColdStart(store_id if route is None else None, project_id, routes)
     scope, purpose = ('store', f'engine_{act}') if route is None else ('project', f'project_{act}')
@@ -411,10 +411,9 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     except (OSError, sqlite3.Error, api_writer.WriterUnavailable, store_layout.LayoutFault):
         return _catalogue_unavailable(act), None
     code = _outcome(act, name, answer, row)
-    if act == 'start' and (answer in ('started', 'not_stopped')
-                           or (route is None and answer == 'not_known')):
+    if act == 'start' and answer in ('started', 'not_stopped'):
         if route is not None and store_stop is not None:
-            _act_lines(_stopped_line(store_stop.stopped_at))
+            _act_lines(_stopped_line(store_stop.stopped_at, root))
             return 1, None
         return code, _ColdStart(store_id if route is None else None, project_id, routes)
     return code, None
