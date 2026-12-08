@@ -1,5 +1,5 @@
 """Observation, terminal rendering and real socket parity for engine status."""
-from contextlib import ExitStack, closing, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime
 import errno
@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from relay_engine import adt_cli, api_client, api_service, api_wire, api_writer, jcs, lifecycle_paths
 from relay_engine import lifecycle_cli, lifecycle_lock, lifecycle_state as state
-from relay_engine import addresses, errors, operator_terminal
+from relay_engine import addresses, errors, operator_terminal, owner_start
 from relay_engine import store_backup, store_cli, store_layout, supervision
 from relay_engine.tests import test_api_lifecycle_page as page, test_api_service as service
 
@@ -397,31 +397,118 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
     def test_cold_status_production_single_active_project(self):
         with closing(store_layout.open_catalogue(self.root)) as db, db:
             store_layout.reserve_project(db, page.Q, 'pending', 2)
-        with patch.object(store_layout, 'production_root', return_value=self.root):
+        with (patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', return_value=(page.P,), create=True) as read):
             self.assertEqual(self.run_status(), (75, self.cold_start_output(page.P)))
+            read.assert_called_once_with(os.path.realpath(self.root), (page.P,))
 
     def test_cold_status_production_multiple_active_projects(self):
         with closing(store_layout.open_catalogue(self.root)) as db, db:
             store_layout.reserve_project(db, page.Q, 'beta', 2)
             store_layout.activate_project(db, page.Q)
-        with patch.object(store_layout, 'production_root', return_value=self.root):
+        with (patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', return_value=(page.P, page.Q), create=True)):
             self.assertEqual(self.run_status(), (
                 75, self.cold_start_output('PROJECT_ID')
-                + f'Projects in this store: alpha ({page.P}), beta ({page.Q})\n'))
+                + f'Projects that can start: alpha ({page.P}), beta ({page.Q})\n'))
 
     def test_cold_status_isolated_store(self):
         self.assertEqual(self.run_status(), (
             75, 'The engine is not running.\n'
             "This alpha has no command that starts an engine for a store outside your home's .adt folder.\n"))
 
+    def test_symlinked_production_leaf_does_not_offer_an_unrunnable_start(self):
+        alias = self.root.parent / '.adt'
+        alias.symlink_to(self.root, target_is_directory=True)
+        remedy = ('The engine is not running.\n'
+                  "This alpha has no command that starts an engine for a store outside your home's .adt folder.\n")
+        with patch.object(store_layout, 'production_root', return_value=alias):
+            with self.subTest(command='status'):
+                self.assertEqual(self.run_status(root=alias), (75, remedy))
+            with self.subTest(command='start'):
+                self.assertEqual(self.run_act('start', 'alpha'), (1, remedy, ''))
+
+    def test_cold_status_matches_owner_form_under_leaf_and_home_aliases(self):
+        leaf = self.root.parent / '.adt'
+        self.root.rename(leaf)
+        self.root.symlink_to(leaf, target_is_directory=True)
+        home_alias = self.root.parent / 'linked home'
+        home_alias.symlink_to(self.root.parent, target_is_directory=True)
+        for configured in (self.root, home_alias / '.adt'):
+            with (self.subTest(configured=configured),
+                  patch.object(store_layout, 'production_root', return_value=configured),
+                  patch.object(owner_start, 'startable_projects', return_value=(page.P,), create=True) as read):
+                resolved = os.path.realpath(configured)
+                production = str(owner_start._production_root())
+                if resolved == production:
+                    self.assertEqual(self.run_status(root=configured), (75, self.cold_start_output(page.P)))
+                    read.assert_called_once_with(production, (page.P,))
+                else:
+                    self.assertIn('outside your home', self.run_status(root=configured)[1])
+                    read.assert_not_called()
+
+    def test_cold_store_with_no_startable_projects_has_no_run_line(self):
+        with (patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', return_value=(), create=True)):
+            self.assertEqual(self.run_status(), (
+                75, 'The engine is not running.\n'
+                'No active project in this store has a restart record, so adt engine run '
+                'cannot start it in this alpha.\n'))
+
+    def test_cold_status_remedy_does_not_run_when_receipt_guard_is_busy(self):
+        held_store = store_cli.held_store
+        startable = getattr(owner_start, 'startable_projects', lambda *_: None)
+
+        @contextmanager
+        def handoff(root, command):
+            with held_store(root, command):
+                yield
+                # The reader must not run until this lifecycle lock is closed.
+                self.assertFalse(read.called)
+            hold.enter_context(store_layout.IncumbentGuard.acquire(root))
+
+        with (ExitStack() as hold,
+              patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', create=True, side_effect=startable) as read,
+              patch.object(store_cli, 'held_store', side_effect=handoff)):
+            self.assertEqual(self.run_status(), (
+                75, "The engine is not running.\nThe engine's store is in use, so this command cannot tell "
+                'which project can start it; run it again in a moment.\n'))
+            read.assert_called_once_with(os.path.realpath(self.root), (page.P,))
+
+    def test_project_start_without_receipt_names_a_verified_alternative(self):
+        with closing(store_layout.open_catalogue(self.root)) as db, db:
+            db.execute("UPDATE catalogue_identity SET kind='production' WHERE id=1").close()
+            store_layout.reserve_project(db, page.Q, 'beta', 2)
+            store_layout.activate_project(db, page.Q)
+        with (patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', return_value=(page.P,), create=True)):
+            before, run = self.cold_start_output(page.P).splitlines()
+            self.assertEqual(self.run_act('start', 'beta'), (
+                1, f'{before}\nProject beta has no restart record yet, so the start uses another project.\n'
+                f'{run}\n', ''))
+
+    def test_project_start_does_not_suggest_run_while_store_stop_is_open(self):
+        with self.confirm():
+            self.assertEqual(self.run_act('stop', 'alpha')[0], 0)
+            self.assertEqual(self.run_act('stop')[0], 0)
+            code, out, err = self.run_act('start', 'alpha')
+        self.assertEqual((code, err), (1, ''))
+        self.assertEqual(out.splitlines()[0], 'Project alpha is started.')
+        self.assertEqual(len(out.splitlines()), 2)
+        self.assertTrue(out.splitlines()[1].startswith('The engine is stopped since '))
+        self.assertTrue(out.splitlines()[1].endswith('. Start it with: adt engine start'))
+        self.assertEqual(self.stops(), [('store', None, 'engine_stop|terminal')])
+
     def test_cold_start_production_uses_store_or_named_project(self):
         with closing(store_layout.open_catalogue(self.root)) as db, db:
             db.execute("UPDATE catalogue_identity SET kind='production' WHERE id=1").close()
             store_layout.reserve_project(db, page.Q, 'beta', 2)
             store_layout.activate_project(db, page.Q)
-        with patch.object(store_layout, 'production_root', return_value=self.root):
+        with (patch.object(store_layout, 'production_root', return_value=self.root),
+              patch.object(owner_start, 'startable_projects', return_value=(page.P, page.Q), create=True)):
             for project, project_id, listing in (
-                    (None, 'PROJECT_ID', f'Projects in this store: alpha ({page.P}), beta ({page.Q})\n'),
+                    (None, 'PROJECT_ID', f'Projects that can start: alpha ({page.P}), beta ({page.Q})\n'),
                     ('beta', page.Q, '')):
                 with self.subTest(project=project, stopped=False):
                     self.assertEqual(self.run_act('start', project),

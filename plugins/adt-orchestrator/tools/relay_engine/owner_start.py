@@ -723,6 +723,32 @@ def read_owner_receipt(selection: StartSelection) -> bytes:
     return frame
 
 
+def startable_projects(root, project_ids) -> tuple[str, ...] | None:
+    """Check restart receipts under one guard without starting or changing the Store."""
+    root = Path(root)
+    if root != _production_root():
+        return ()
+    try:
+        guard = store_layout.IncumbentGuard.acquire(root)
+    except store_layout.LayoutFault as error:
+        return None if error.cause == 'store-locked' else ()
+    except OSError:
+        return ()
+    selected = []
+    with guard:
+        for project in project_ids:
+            try:
+                frame = _read_selected_receipt(root, project)
+                record, _ = store_layout._decode_idle_receipt(frame)
+                selection = StartSelection.checked(root, record.store, project)
+                idle, proof = _selected_frame(selection, frame)
+                guard.verify_idle(idle, proof)
+            except (StartupRefused, store_layout.LayoutFault, OSError, ValueError):
+                continue
+            selected.append(project)
+    return tuple(selected)
+
+
 def _stage_receipt(directory, frame):
     temporary = uuid4().hex + '.tmp'
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | store_layout._NOFOLLOW,

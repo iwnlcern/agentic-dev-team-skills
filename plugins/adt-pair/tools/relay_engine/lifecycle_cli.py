@@ -12,7 +12,7 @@ import time
 from uuid import UUID, uuid4
 
 from relay_engine import api_client, api_lifecycle, api_writer, errors, lifecycle_lock, lifecycle_paths
-from relay_engine import lifecycle_state as state, operator_terminal, store_backup, store_cli, store_layout, store_steps, strings
+from relay_engine import lifecycle_state as state, operator_terminal, owner_start, store_backup, store_cli, store_layout, store_steps, strings
 
 _STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)')
 _HELD_LINES = {'ingest_fault': "The engine's startup ingest failed.",
@@ -54,17 +54,22 @@ def _status_exit(observation):
     return 75
 
 
-def _status_lines(observation):
+def _stopped_line(instant):
+    return f'The engine is stopped since {printed_stop_time(instant)}. Start it with: adt engine start'
+
+
+def _status_lines(observation, root):
     if type(observation) is state.DiagnosticEngineState:
         yield from observation.lines
         yield (f'Verified build {observation.diagnostic.verified_build_id}; '
                f'schema {observation.diagnostic.verified_schema_digest}.')
         return
     if observation.state == 'stopped':
-        since = printed_stop_time(observation.stopped_since)
-        yield f'The engine is stopped since {since}. Start it with: adt engine start'
+        yield _stopped_line(observation.stopped_since)
     else:
         yield from observation.lines
+        if observation.offline_routes is not None:
+            yield from state.cold_start_lines(root, observation.offline_routes)
     if observation.state == 'running' and observation.store_state == 'held':
         for cause in observation.held_causes:
             yield _HELD_LINES.get(cause, f'The engine store is held ({cause}).') + _HELD_EXIT
@@ -118,7 +123,7 @@ def run_status(store_root=None, *, as_json=False):
                  else state.state_json(observation))
         strings.emit('stdout', 'engine-status-json', result=strings.ordered_status_json(value))
     else:
-        for line in _status_lines(observation):
+        for line in _status_lines(observation, root):
             _line(line)
         for block in _stop_record_blocks(root):
             if isinstance(block, Exception):
@@ -170,11 +175,12 @@ def _project_snapshot(db, argument):
 
 def _read_snapshot(db, argument):
     route, routes = _project_snapshot(db, argument)
-    row = next((row for row in store_layout.open_stops(db)
-                if (argument is None and row.scope == 'store')
-                or (route is not None and row.scope == 'project' and row.project_id == route.project_id)),
-               None)
-    return route, routes, row
+    rows = store_layout.open_stops(db)
+    store_stop = next((row for row in rows if row.scope == 'store'), None)
+    row = (store_stop if argument is None else
+           next((row for row in rows if route is not None
+                 and row.scope == 'project' and row.project_id == route.project_id), None))
+    return route, routes, row, store_stop
 
 
 def _snapshot(root, argument):
@@ -356,7 +362,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         if refused is not None:
             _act_lines(refused)
             return 1, None
-        kind = 'production' if Path(root) == store_layout.production_root().resolve() else 'isolated'
+        kind = 'production' if Path(root) == owner_start._production_root() else 'isolated'
         run_id = uuid4().hex
         store_id = lifecycle_paths.store_target(root).store_id
     except (lifecycle_paths.StoreUnreadable, lifecycle_paths.UnsupportedLifecyclePlatform) as error:
@@ -369,7 +375,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         _act_lines(lifecycle_paths.identity_line(root, error))
         return 1, None
     try:
-        route, routes, row = _offline_snapshot(root, argument, kind, run_id)
+        route, routes, row, store_stop = _offline_snapshot(root, argument, kind, run_id)
     except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
         return _jobs_refusal(error), None
     except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError,
@@ -381,6 +387,9 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     if act == 'stop' and row is not None:
         return _outcome(act, name, 'already_stopped', row), None
     if act == 'start' and row is None:
+        if route is not None and store_stop is not None:
+            _act_lines(_stopped_line(store_stop.stopped_at))
+            return 1, None
         return 0, _ColdStart(store_id if route is None else None, project_id, routes)
     scope, purpose = ('store', f'engine_{act}') if route is None else ('project', f'project_{act}')
     args = {} if route is None else {'project_id': project_id}
@@ -404,6 +413,9 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
     code = _outcome(act, name, answer, row)
     if act == 'start' and (answer in ('started', 'not_stopped')
                            or (route is None and answer == 'not_known')):
+        if route is not None and store_stop is not None:
+            _act_lines(_stopped_line(store_stop.stopped_at))
+            return 1, None
         return code, _ColdStart(store_id if route is None else None, project_id, routes)
     return code, None
 
@@ -431,7 +443,7 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
             _act_lines('The engine is running. Nothing changed.')
             return 0
         try:
-            route, routes, row = _snapshot(root, argument)
+            route, routes, row, _ = _snapshot(root, argument)
         except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
             return _catalogue_unavailable(act)
         if argument is not None and route is None:
@@ -489,7 +501,7 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
             return _outcome(act, name, 'not_known')
         if answer == 'already_stopped':
             try:
-                _, _, row = _snapshot(root, argument)
+                _, _, row, _ = _snapshot(root, argument)
             except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
                 pass
         return _outcome(act, name, answer, row)
@@ -573,7 +585,7 @@ def _run_act(act, store_root, project, io, mark_write_possible):
                 # Resolve before polling a busy holder. The no-service path above
                 # instead applies the restore guard under the acquired lock.
                 try:
-                    route, routes, row = _snapshot(root, project)
+                    route, routes, row, _ = _snapshot(root, project)
                 except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
                     # A command can own the lock without an open catalogue. Keep
                     # waiting rather than interpreting an unavailable read as absence.

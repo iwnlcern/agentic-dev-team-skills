@@ -79,6 +79,105 @@ def child_main(path, pub, root, clock, wrong_parent):
         return error.reason
 
 
+class StartableProjectsTests(unittest.TestCase):
+    OTHER = str(UUID(int=3))
+
+    def setUp(self):
+        from relay_engine import owner_start, store_layout
+
+        self.startup = owner_start
+        self.layout = store_layout
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.home / '.adt'
+        self.enterContext(patch.object(self.layout, 'production_root', return_value=self.root))
+        self.frame = self.birth(self.root)
+        self.directory = self.home / '.adt-owner' / 'receipts'
+        self.directory.parent.mkdir(mode=0o700)
+        self.directory.mkdir(mode=0o700)
+        self.keep(PROJECT, self.frame)
+
+    def birth(self, root):
+        with patch.object(self.layout, 'production_root', return_value=root):
+            selection = self.startup.StartSelection.checked(
+                root, STORE, PROJECT, initialize=True, project_name='Example')
+            return synthetic_birth(selection, lambda *_: None)
+
+    def keep(self, project, frame, suffix=''):
+        name = self.startup._receipt_name(self.root, project) + suffix
+        fd = os.open(self.directory / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(frame)
+
+    def snapshot(self):
+        records = {}
+        for path in self.directory.iterdir():
+            info = path.stat()
+            records[path.name] = (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, path.read_bytes())
+        record = self.root / self.layout._INCUMBENT
+        return records, record.read_bytes()
+
+    def test_startable_projects_verifies_and_lists_in_input_order_under_one_guard(self):
+        idle, proof = self.layout._decode_idle_receipt(self.frame)
+        other_proof = replace(proof, project=self.OTHER)
+        other_idle = replace(idle, project=self.OTHER, disposition=other_proof.summary())
+        self.keep(self.OTHER, self.layout._encode_idle_receipt(other_idle, other_proof))
+        guard = self.layout.IncumbentGuard
+        with patch.object(guard, 'acquire', wraps=guard.acquire) as acquire:
+            # Only the currently published frame verifies on a real store.
+            self.assertEqual(self.startup.startable_projects(self.root, (self.OTHER, PROJECT)), (PROJECT,))
+            self.assertEqual(acquire.call_count, 1)
+        # Simulate a verifier admitting both receipts to check the API's input order.
+        with patch.object(guard, 'verify_idle', autospec=True) as verify:
+            self.assertEqual(self.startup.startable_projects(self.root, (self.OTHER, PROJECT)),
+                             (self.OTHER, PROJECT))
+        self.assertEqual([call.args[1].project for call in verify.call_args_list], [self.OTHER, PROJECT])
+        with guard.acquire(self.root):
+            pass
+
+    def test_startable_projects_excludes_each_receipt_refusal(self):
+        self.assertEqual(self.startup.startable_projects(self.root, (self.OTHER,)), ())
+        self.keep(PROJECT, self.frame, '.pending')
+        self.assertEqual(self.startup.startable_projects(self.root, (PROJECT,)), ())
+        (self.directory / (self.startup._receipt_name(self.root, PROJECT) + '.pending')).unlink()
+        self.keep(self.OTHER, self.frame)
+        self.assertEqual(self.startup.startable_projects(self.root, (self.OTHER,)), ())
+        other_root = self.home / 'other'
+        self.keep(PROJECT, self.birth(other_root))
+        self.assertEqual(self.startup.startable_projects(self.root, (PROJECT,)), ())
+        self.assertEqual(self.startup.startable_projects(other_root, (PROJECT,)), ())
+        idle, proof = self.layout._decode_idle_receipt(self.frame)
+        stale = replace(proof, evidence=b'different valid disposition')
+        self.keep(PROJECT, self.layout._encode_idle_receipt(replace(idle, disposition=stale.summary()), stale))
+        self.assertEqual(self.startup.startable_projects(self.root, (PROJECT,)), ())
+
+    def test_startable_projects_does_not_change_receipts_or_store_record(self):
+        before = self.snapshot()
+        self.assertEqual(self.startup.startable_projects(self.root, (self.OTHER, PROJECT)), (PROJECT,))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_startable_projects_held_guard_returns_none_without_releasing_holder(self):
+        child = '''
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+print('held', flush=True)
+sys.stdin.read()
+'''
+        lock = self.root / self.layout._INCUMBENT_LOCK
+        with subprocess.Popen([sys.executable, '-B', '-c', child, str(lock)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+            try:
+                self.assertTrue(select.select([holder.stdout], [], [], 10)[0], 'holder not ready')
+                self.assertEqual(holder.stdout.readline(), 'held\n')
+                self.assertIsNone(self.startup.startable_projects(self.root, (PROJECT,)))
+                with self.assertRaisesRegex(self.layout.LayoutFault, '^store-locked$'):
+                    self.layout.IncumbentGuard.acquire(self.root)
+            finally:
+                holder.stdin.close()
+                holder.wait(timeout=10)
+        self.assertEqual(holder.returncode, 0)
+
+
 class OwnerStartupBoundaryTests(unittest.TestCase):
     BOOT = str(UUID(int=7))
 

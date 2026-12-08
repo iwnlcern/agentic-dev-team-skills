@@ -7,9 +7,12 @@ import re
 from shlex import quote
 import sqlite3
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from relay_engine.lifecycle_lock import HolderRecord
+
+if TYPE_CHECKING:
+    from relay_engine.store_layout import ProjectRoute
 
 DownReason = Literal['ordinary', 'identity_unavailable', 'restore_blocked', 'unavailable']
 _CAUSES = ('store_job_open', 'catalogue_unopenable', 'catalogue_faulted', 'start_fault', 'ingest_fault')
@@ -128,6 +131,7 @@ class EngineState:
     normal_ready_path: str | None
     down_reason: DownReason | None
     restore_observation: RestoreObservation
+    offline_routes: 'tuple[ProjectRoute, ...] | None' = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         _require(_text(self.state) and self.state in _STATES
@@ -519,20 +523,30 @@ def _identity_line(root, fault):
 
 
 def cold_start_lines(root, routes, project_id=None):
-    from relay_engine import store_layout
+    from relay_engine import owner_start
 
-    if Path(root) != store_layout.production_root().resolve():
+    if Path(root) != owner_start._production_root():
         return ("This alpha has no command that starts an engine for a store outside your home's .adt folder.",)
-    active = tuple(route for route in routes if route.state == 'active')
+    active = {route.project_id: route.name for route in routes if route.state == 'active'}
+    startable = owner_start.startable_projects(root, tuple(active))
+    if startable is None:
+        return ("The engine's store is in use, so this command cannot tell which project can start it; "
+                'run it again in a moment.',)
+    if not startable:
+        return ('No active project in this store has a restart record, so adt engine run '
+                'cannot start it in this alpha.',)
+    prefix = ()
     choices = ()
-    if project_id is None:
-        if len(active) == 1:
-            project_id = active[0].project_id
+    if project_id not in startable:
+        if project_id is not None:
+            prefix = (f'Project {active[project_id]} has no restart record yet, so the start uses another project.',)
+        if len(startable) == 1:
+            project_id = startable[0]
         else:
             project_id = 'PROJECT_ID'
-            choices = ('Projects in this store: ' + ', '.join(
-                f'{route.name} ({route.project_id})' for route in active),)
-    return (f'To start it in this terminal: adt engine run --store-root {quote(root)} '
+            choices = ('Projects that can start: ' + ', '.join(
+                f'{active[item]} ({item})' for item in startable),)
+    return (*prefix, f'To start it in this terminal: adt engine run --store-root {quote(root)} '
             f'--project-id {quote(project_id)}', *choices)
 
 
@@ -593,7 +607,7 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: adt engine start',
                          path=path, since=since, by=row.stopped_by, restore=clear)
     observation = _ordinary('down', 'The engine is not running.', path=path, why='ordinary', restore=clear)
-    return replace(observation, lines=observation.lines + cold_start_lines(root, routes))
+    return replace(observation, offline_routes=tuple(routes))
 
 
 def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> EngineObservation:
