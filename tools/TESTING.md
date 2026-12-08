@@ -98,7 +98,11 @@ A sixth finding that would enter Quarantine stops the batch for the Tests Planne
 Remove an entry in the commit that lands its fix and run the whole test module in that commit's verification.
 A quarantined test still runs and its result is reported alongside the batch's other results.
 Quarantine only changes whether the recorded failure blocks the batch.
-Search the entry's regular expression in the first assertion line of each failure block, one block per test or subtest; an entry matches only a block whose unittest ID is the entry's, and every block no entry matches is red.
+Classify each FAIL or ERROR block in the unittest output on its own; one test can print several blocks, one for each failing subtest and one for each error in setup or cleanup.
+A block's unittest ID is the dotted name in parentheses on its header line; subtest parameters after it do not change the ID.
+A block's exception line is the line that follows the last stack frame of the block's last traceback, so in a chained traceback it is the final exception's line, and notes printed after it are not part of it.
+An entry matches a block only when the block's unittest ID is the entry's, its exception line starts with AssertionError:, and a regular-expression search of the entry's signature finds a match in that line.
+Every block that no entry matches is red.
 A test that runs on one host by design and skips elsewhere by its own guard is not a quarantine entry.
 Run it on its designated host at the milestone full runs, and name it as a batch witness on that host when a member's changed paths reach it.
 
