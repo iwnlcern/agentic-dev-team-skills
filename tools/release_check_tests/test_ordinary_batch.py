@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -444,7 +445,7 @@ class FoldContracts(unittest.TestCase):
     def test_sealed_dependency_rejects_pass_with_stop(self):
         self.check_invalid_sealed_dependency(stop={"kind": "custody-fault"})
 
-    def run_fixture_stage(self, tip, source, stage, output, *, claimed=False):
+    def run_fixture_stage(self, tip, source, stage, output, *, claimed=False, test_args=None):
         plan = {"tip": tip, "linux": ["fixture"], "mac": ["fixture"]}
         release = SimpleNamespace(stopped=lambda: False)
         scratch = batch.ordinary_scratch
@@ -454,7 +455,7 @@ class FoldContracts(unittest.TestCase):
              patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
              patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"), \
              patch.object(batch, "ordinary_power", side_effect=lambda _: batch._without_power()), \
-             patch.object(batch, "ordinary_roster", return_value=[("fixture", argv, None)]):
+             patch.object(batch, "ordinary_roster", return_value=[("fixture", argv, test_args)]):
             args = (release, self.repo, output, plan, stage, os.environ)
             code = (batch.run_claimed_ordinary(*args, seat="test.fixture") if claimed
                     else batch.run_ordinary(*args))
@@ -565,3 +566,209 @@ with open(path, "rb") as contender:
         self.assertEqual([kind for kind, _ in events], ["write", "fsync"])
         self.assertEqual(events[0][1], b'{"id":"first"}\n')
         self.assertEqual(log.read_bytes(), events[0][1])
+
+
+class SecondFoldContracts(unittest.TestCase):
+    setUp = FoldContracts.setUp
+    git = FoldContracts.git
+    make_checkout = FoldContracts.make_checkout
+    assert_stop = FoldContracts.assert_stop
+    run_fixture_stage = FoldContracts.run_fixture_stage
+
+    def test_fold2_root_module_cannot_shadow_stdlib(self):
+        _, tip = self.make_checkout()
+        (self.repo / "json.py").write_text("raise RuntimeError('root module loaded')\n")
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold2_root_package_cannot_shadow_stdlib(self):
+        _, tip = self.make_checkout()
+        (self.repo / "json").mkdir()
+        (self.repo / "json" / "__init__.py").write_text("# untracked package\n")
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold2_linked_root_package_cannot_shadow_stdlib(self):
+        _, tip = self.make_checkout()
+        outside = self.root / "outside-package"
+        outside.mkdir()
+        (outside / "__init__.py").write_text("# linked package\n")
+        (self.repo / "json").symlink_to(outside, target_is_directory=True)
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold2_tracked_tools_namespace_is_importable(self):
+        self.make_checkout()
+        package = self.repo / "tools" / "adapters"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("sentinel = 7\n")
+        self.git("add", "tools")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "adapter fixture")
+        tip = self.git("rev-parse", "HEAD")
+        code, receipt = self.run_fixture_stage(
+            tip, "from tools.adapters import sentinel; assert sentinel == 7", "debianhome", self.root / "result")
+        self.assertEqual((code, receipt["status"]), (0, "pass"), receipt)
+
+    def test_fold2_tagged_bytecode_cache_does_not_block_checkout(self):
+        _, tip = self.make_checkout()
+        path = self.repo / "tools" / "__pycache__" / "sample.cpython-314.pyc"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"non-importable test file")
+        with mask(0o022):
+            try:
+                batch.check_checkout(self.repo, tip)
+            except batch.OrdinaryStop as stop:
+                self.fail(str(stop))
+
+    def test_fold2_sourceless_bytecode_still_blocks_checkout(self):
+        _, tip = self.make_checkout()
+        path = self.repo / "tools" / "sample.pyc"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"test file")
+        with mask(0o022):
+            self.assert_stop("custody-fault", batch.check_checkout, self.repo, tip)
+
+    def test_fold2_leftover_receipt_names_killed_member_and_stage_passes(self):
+        _, tip = self.make_checkout()
+        source = """import subprocess
+p = subprocess.Popen(['/bin/sleep', '30'])
+print(p.pid, flush=True)
+"""
+        code, record = self.run_fixture_stage(tip, source, "debianhome", self.root / "out")
+        self.assertEqual((code, record["status"]), (0, "pass"), record)
+        out = self.root / "out/debianhome/001-fixture"
+        pid = int((out / "stdout").read_text())
+        report = out / "group.json"
+        self.assertTrue(report.is_file(), "no step group receipt")
+        self.assertIn({"pid": pid, "command": "/bin/sleep 30"}, batch.read_json(report)["leftovers"])
+        self.assertEqual(record["leftovers"], ["001-fixture"])
+
+    def test_fold2_ps_timeout_is_secondary_to_verified_red(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        receipt = out / "debianhome/001-fixture/unittest.json"
+        source = f"""import json, pathlib, subprocess
+subprocess.Popen(['/bin/sleep', '30'])
+pathlib.Path({str(receipt)!r}).write_text(json.dumps(dict(
+    tests=1, skipped=0, expected_failures=0, failures=['fixture.Case.test_red'],
+    errors=[], unexpected_successes=[])))
+raise SystemExit(1)
+"""
+        real = subprocess.check_output
+
+        probes = []
+
+        def probe(argv, *args, **kwargs):
+            if argv[0] in {"ps", "/bin/ps"}:
+                probes.append(argv[0])
+                raise subprocess.TimeoutExpired(argv, 2)
+            return real(argv, *args, **kwargs)
+
+        with patch.object(batch.subprocess, "check_output", side_effect=probe):
+            code, record = self.run_fixture_stage(tip, source, "debianhome", out, test_args=["fixture"])
+        self.assertEqual(code, 2)
+        self.assertEqual(record["stop"]["kind"], "verified-red", record)
+        self.assertEqual(record["stop"]["failing_tests"], ["fixture.Case.test_red"])
+        self.assertTrue(probes)
+        self.assertEqual(set(probes), {"/bin/ps"})
+        fault = batch.read_json(receipt.parent / "group.json")["fault"]
+        self.assertIn("timed out", fault["message"])
+
+    def test_fold2_zombie_not_live_when_signal_probe_denied(self):
+        with patch.object(batch.os, "killpg", side_effect=PermissionError), \
+             patch.object(batch.subprocess, "check_output", return_value=b"4321 4321 Z Mon Dec  7 10:00:00 2026 exited\n"):
+            self.assertFalse(batch._ordinary_group_live(4321))
+
+    def test_fold2_permission_denied_does_not_hide_live_group(self):
+        with patch.object(batch.os, "killpg", side_effect=PermissionError), \
+             patch.object(batch.subprocess, "check_output", return_value=b"4321 4321 S Mon Dec  7 10:00:00 2026 /bin/sleep 30\n"):
+            self.assertTrue(batch._ordinary_group_live(4321))
+
+    def test_fold2_kill_escalation_after_term_ignored(self):
+        source = """import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print(os.getpid(), flush=True)
+time.sleep(8)
+"""
+        out = self.root / "step"
+
+        def guard():
+            if (out / "stdout").stat().st_size:
+                raise batch.OrdinaryStop("incomplete-run", "fixture stop")
+
+        stop = self.assert_stop("incomplete-run", batch.run_ordinary_step,
+                                [sys.executable, "-B", "-c", source],
+                                self.repo, os.environ, out, guard)
+        self.assertIn("fixture stop", str(stop))
+        self.assertEqual((out / "exit").read_text().strip(), "-9")
+
+    def test_fold2_open_stderr_outside_group_never_passes(self):
+        pidfile = self.root / "outside"
+        source = f"""import pathlib, subprocess, sys, time
+p = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'],
+                     start_new_session=True, stdout=subprocess.DEVNULL)
+pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))
+"""
+        try:
+            stop = self.assert_stop("incomplete-run", batch.run_ordinary_step,
+                                    [sys.executable, "-B", "-c", source],
+                                    self.repo, os.environ, self.root / "step")
+            self.assertIn("stderr remained open", str(stop))
+        finally:
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_fold2_next_claim_stops_owned_work_after_driver_dies(self):
+        _, tip = self.make_checkout()
+        pidfile = self.root / "worker.pid"
+        folder = self.root / "remote-work/host-claims"
+        worker = (
+            f"import os,time; from pathlib import Path; Path({str(pidfile)!r}).write_text(str(os.getpid()));"
+            "time.sleep(30)"
+        )
+        driver_code = (
+            "from test_ordinary_batch import FoldContracts, Path;"
+            "case=FoldContracts();"
+            f"case.root=Path({str(self.root)!r});case.repo=Path({str(self.repo)!r});"
+            f"case.run_fixture_stage({tip!r},{worker!r},'debianhome',case.root/'first',claimed=True)"
+        )
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            [str(Path(__file__).resolve().parent), str(Path(batch.__file__).resolve().parent)]))
+        with subprocess.Popen([sys.executable, "-B", "-P", "-c", driver_code], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as driver:
+            pid = None
+            cleaned = False
+            try:
+                for _ in range(500):
+                    if pidfile.is_file() and pidfile.read_text():
+                        pid = int(pidfile.read_text())
+                        break
+                    if driver.poll() is not None:
+                        break
+                    time.sleep(.02)
+                self.assertIsNotNone(pid, "worker did not reach the fixture")
+                driver.kill()
+                self.assertEqual(driver.wait(timeout=5), -9)
+                with batch.host_claim(folder, "next", tip, "debianhome", plan=PLAN, out=folder) as claim:
+                    listing = subprocess.check_output(["/bin/ps", "-axo", "pid=,stat="], text=True)
+                    self.assertFalse(any(int(p) == pid and not state.startswith("Z")
+                                         for p, state in (line.split() for line in listing.splitlines())),
+                                     "the next driver admitted a claim with the old worker alive")
+                    cleaned = True
+                    claim.exit = 0
+                rows = [json.loads(line) for line in (folder / "claims.jsonl").read_text().splitlines()]
+                self.assertEqual(rows[1]["previous_missing_end"], rows[0]["id"])
+                self.assertEqual(rows[0]["step_group"]["pgid"], pid)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait(timeout=5)
+                if pid is not None and not cleaned:
+                    try:
+                        os.kill(pid, 9)
+                    except ProcessLookupError:
+                        pass

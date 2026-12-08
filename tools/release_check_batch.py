@@ -1290,9 +1290,17 @@ def check_checkout(repo, tip):
                   f"tracked file has an assume-unchanged or skip-worktree flag: {os.fsdecode(name)}")
         # Do not use --exclude-standard. An ignored module can shadow a tracked import.
         suffixes = (*all_suffixes(), ".zip")
-        for name in git("ls-files", "--others", "-z", "--", "tools/").split(b"\0"):
+        entries = git("ls-files", "--others", "-z", "--",
+                      ":(top,glob)*", ":(top,glob)*/__init__.*", "tools/")
+        for name in entries.split(b"\0"):
             path = os.fsdecode(name)
-            check(not path.endswith(suffixes), f"untracked importable file under tools: {path}")
+            if path.endswith(".pyc") and Path(path).parent.name == "__pycache__":
+                continue
+            kind = "under tools" if path.startswith("tools/") else "at the checkout root"
+            target = repo / path
+            linked_package = bool(path and "/" not in path and target.is_symlink() and any(
+                (target / ("__init__" + suffix)).is_file() for suffix in suffixes if suffix != ".zip"))
+            check(not (path.endswith(suffixes) or linked_package), f"untracked importable file {kind}: {path}")
         check(not git("--no-optional-locks", "-c", "core.filemode=true",
                       "status", "--porcelain", "--untracked-files=no"),
               "tracked checkout contents differ from the pinned tip")
@@ -1419,6 +1427,18 @@ def classify_ordinary_step(name, code, evidence=_NO_TEST_RECEIPT):
         raise OrdinaryStop("incomplete-run", f"{name} did not complete a clean unittest run", step=name, exit=code)
 
 
+def _ordinary_group_members(pgid):
+    listing = subprocess.check_output(
+        ["/bin/ps", "-axww", "-o", "pid=,pgid=,stat=,lstart=,command="], timeout=2)
+    group = str(pgid).encode()
+    return [
+        (int(fields[0]), fields[2], b" ".join(fields[3:8]).decode(),
+         fields[8].decode(errors="replace"))
+        for line in listing.splitlines()
+        if len(fields := line.split(None, 8)) == 9 and fields[1] == group and fields[0].isdigit()
+    ]
+
+
 def _ordinary_group_live(pgid):
     try:
         os.killpg(pgid, 0)
@@ -1427,37 +1447,104 @@ def _ordinary_group_live(pgid):
     except PermissionError:
         # Darwin can report EPERM while init has an orphan zombie to reap.
         pass
-    listing = subprocess.check_output(["ps", "-axo", "pgid=,stat="], timeout=2)
-    group = str(pgid).encode()
-    return any(fields[0] == group and not fields[1].startswith(b"Z")
-               for line in listing.splitlines() if len(fields := line.split()) == 2)
+    return any(not state.startswith(b"Z") for _, state, _, _ in _ordinary_group_members(pgid))
 
 
-def _stop_ordinary_group(child):
-    # The child starts a new session and owns this process group. Reap that
-    # child while checking the group so an exited leader cannot look live.
-    for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 3)):
-        child.poll()
-        try:
-            os.killpg(child.pid, sig)
-        except ProcessLookupError:
+def _stop_ordinary_group(pgid, report, *, child=None, leader_start=None):
+    def reap():
+        if child is not None:
+            child.poll()
+
+    def ps_fault(error):
+        return OrdinaryStop("custody-fault", f"cannot inspect step process group: {error}",
+                            process_group=pgid)
+
+    reap()
+    fault = None
+    try:
+        members = _ordinary_group_members(pgid)
+    except (OSError, subprocess.SubprocessError) as error:
+        fault = ps_fault(error)
+        # Recovery cannot signal a group that it could not identify. A
+        # current driver can still stop the group of its own known child.
+        if child is None:
+            raise fault from error
+    else:
+        live = [member for member in members if not member[1].startswith(b"Z")]
+        if live and leader_start is not None and not any(
+                pid == pgid and start == leader_start for pid, _, start, _ in members):
+            raise OrdinaryStop("custody-fault", "cannot identify the recorded step group leader",
+                               process_group=pgid)
+        if child is None or child.returncode is not None:
+            report["leftovers"] = [{"pid": pid, "command": command} for pid, _, _, command in live]
+        if not live:
+            report["empty"] = True
             return
+
+    for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 3)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            report["empty"] = True
+            break
         except PermissionError:
-            # Check whether the group has live members before escalating.
             pass
+        except OSError as error:
+            fault = fault or OrdinaryStop("custody-fault", f"cannot signal step process group: {error}",
+                                          process_group=pgid)
         deadline = time.monotonic() + grace
         while True:
-            child.poll()
-            if not _ordinary_group_live(child.pid):
-                return
+            reap()
+            try:
+                live = _ordinary_group_live(pgid)
+            except (OSError, subprocess.SubprocessError) as error:
+                fault = fault or ps_fault(error)
+                # Escalate even if ps fails. Do not admit a new step based
+                # on a failed read.
+                break
+            if not live:
+                report["empty"] = True
+                break
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.025)
-    raise OrdinaryStop("incomplete-run", "step process group did not become empty",
-                       process_group=child.pid, exit=child.returncode)
+        if report.get("empty"):
+            break
+    if fault is not None:
+        raise fault
+    if not report.get("empty"):
+        raise OrdinaryStop("incomplete-run", "step process group did not become empty",
+                           process_group=pgid)
 
 
-def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
+@contextmanager
+def _ordinary_child(argv, repo, env, stdout, claim):
+    # Do not let the workload run before its group is recorded. If the
+    # driver dies before that write, the pipe closes and the shell exits.
+    launch = argv
+    if claim is not None:
+        launch = ["/bin/sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@" </dev/null',
+                  "ordinary-step", *argv]
+    with subprocess.Popen(launch, cwd=repo, env=env,
+                          stdin=subprocess.PIPE if claim is not None else subprocess.DEVNULL,
+                          stdout=stdout, stderr=subprocess.PIPE, start_new_session=True) as child:
+        try:
+            if claim is not None:
+                assert child.stdin is not None
+                try:
+                    claim.step_started(child.pid)
+                    child.stdin.write(b"go\n")
+                finally:
+                    child.stdin.close()
+            yield child
+        finally:
+            # The caller handles the launched group. A failed registration
+            # left only the gated shell, which cannot start the workload.
+            if child.stdin is not None and not child.stdin.closed:
+                child.stdin.close()
+
+
+def run_ordinary_step(argv, repo, env, out, guard=lambda: None, *, claim=None, classify=None):
     out.mkdir(exist_ok=True)
     write_json(out / "argv.json", {"argv": list(map(os.fspath, argv)), "cwd": str(repo)})
     write_json(out / "start.json", now())
@@ -1468,8 +1555,7 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
             def record(line):
                 timeline.write(json.dumps({"at": now(), "text": line.decode(errors="replace")}) + "\n")
 
-            with subprocess.Popen(argv, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
-                                  stderr=subprocess.PIPE, start_new_session=True) as child, \
+            with _ordinary_child(argv, repo, env, stdout, claim) as child, \
                  selectors.DefaultSelector() as selector:
                 assert child.stderr is not None
                 fd = child.stderr.fileno()
@@ -1494,6 +1580,8 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
                         eof = True
                     return True
 
+                group = {"pgid": child.pid, "leftovers": []}
+                group_fault = None
                 try:
                     try:
                         while child.poll() is None:
@@ -1509,9 +1597,23 @@ def run_ordinary_step(argv, repo, env, out, guard=lambda: None):
                                 last_guard = time.monotonic()
                     finally:
                         try:
-                            _stop_ordinary_group(child)
+                            _stop_ordinary_group(child.pid, group, child=child)
+                        except OrdinaryStop as error:
+                            group_fault = error
+                            group["fault"] = error.record()
                         finally:
                             code = child.poll()
+                            if claim is not None and group.get("empty"):
+                                claim.step_finished()
+                            write_json(out / "group.json", group)
+                    if group_fault is not None:
+                        if classify is not None:
+                            try:
+                                classify(code)
+                            except OrdinaryStop as classified:
+                                if classified.kind == "verified-red":
+                                    raise
+                        raise group_fault
                     # A quiet select does not establish open stderr. After the
                     # group is gone, read its final buffered bytes and EOF.
                     while not eof:
@@ -1687,7 +1789,7 @@ def _ordinary_plan_hash(config):
     return hashlib.sha256(json.dumps(config, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None):
+def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=None, claim=None):
     config = parse_ordinary(config)
     require(stage in ORDINARY_STAGES, "unknown ordinary stage")
     repo, root = repo.resolve(), root.resolve()
@@ -1695,7 +1797,8 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
     stage_dir = root / stage
     stage_dir.mkdir(parents=True)
     stage_plan = _ordinary_plan_hash(config)
-    record = {"stage": stage, "tip": config["tip"], "plan": stage_plan, "start": now(), "steps": []}
+    record = {"stage": stage, "tip": config["tip"], "plan": stage_plan, "start": now(),
+              "steps": [], "leftovers": []}
     stopped = release.stopped
     opening, running = ORDINARY_FLOORS[stage]
     env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
@@ -1737,18 +1840,24 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
                 out = stage_dir / f"{i:03d}-{name.replace(' ', '-')}"
                 if test:
                     argv = [*argv, str(out / "unittest.json"), *test]
+                def classify(code):
+                    evidence = _NO_TEST_RECEIPT
+                    if test:
+                        receipt = out / "unittest.json"
+                        try:
+                            evidence = read_json(receipt) if receipt.is_file() else None
+                        except (OSError, ValueError) as error:
+                            raise OrdinaryStop("custody-fault", f"invalid unittest receipt for {name}: {error}") from error
+                    classify_ordinary_step(name, code, evidence)
+
                 try:
-                    code = run_ordinary_step(argv, repo, env, out, guard)
+                    code = run_ordinary_step(argv, repo, env, out, guard, claim=claim, classify=classify)
                 finally:
                     record["steps"].append(out.name)
-                evidence = _NO_TEST_RECEIPT
-                if test:
-                    receipt = out / "unittest.json"
-                    try:
-                        evidence = read_json(receipt) if receipt.is_file() else None
-                    except (OSError, ValueError) as error:
-                        raise OrdinaryStop("custody-fault", f"invalid unittest receipt for {name}: {error}") from error
-                classify_ordinary_step(name, code, evidence)
+                    group_report = out / "group.json"
+                    if group_report.is_file() and read_json(group_report)["leftovers"]:
+                        record["leftovers"].append(out.name)
+                classify(code)
             check_checkout(repo, config["tip"])
         record["status"] = "pass"
         return 0
@@ -1767,8 +1876,22 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
 
 
 class HostClaim:
-    def __init__(self):
+    def __init__(self, active, row):
         self.exit = 2
+        self.active, self.row = active, row
+
+    def step_started(self, pgid):
+        members = _ordinary_group_members(pgid)
+        leader = next((start for pid, state, start, _ in members
+                       if pid == pgid and not state.startswith(b"Z")), None)
+        if leader is None:
+            raise OrdinaryStop("custody-fault", "cannot identify gated step process group", process_group=pgid)
+        self.row["step_group"] = {"pgid": pgid, "leader_start": leader}
+        _claim_snapshot(self.active, self.row)
+
+    def step_finished(self):
+        self.row.pop("step_group")
+        _claim_snapshot(self.active, self.row)
 
 
 def _claim_snapshot(path, row):
@@ -1844,20 +1967,30 @@ def host_claim(folder, seat, tip, stage, *, plan, out, stopped=lambda: False):
             require(isinstance(old, dict) and isinstance(old.get("id"), str) and
                     all(key in old for key in ("seat", "tip", "stage", "start", "end", "exit")),
                     f"invalid active claim: {active}")
+            if "step_group" in old and not old.get("group_recovery", {}).get("empty"):
+                group = old["step_group"]
+                require(isinstance(group, dict) and type(group.get("pgid")) is int and group["pgid"] > 1
+                        and isinstance(group.get("leader_start"), str) and group["leader_start"],
+                        f"invalid active step group: {active}")
+                recovery = {"pgid": group["pgid"], "leftovers": []}
+                _stop_ordinary_group(group["pgid"], recovery, leader_start=group["leader_start"])
+                old["group_recovery"] = recovery
+                _claim_snapshot(active, old)
             if old["end"] is None:
                 row["previous_missing_end"] = old["id"]
                 old["missing_end"] = True
             if last_id != old["id"]:
                 _append_claim(log, old)
         _claim_snapshot(active, row)
-        claim = HostClaim()
+        claim = HostClaim(active, row)
         try:
             yield claim
         finally:
             row.update(end=now(), exit=claim.exit)
             _claim_snapshot(active, row)
-            _append_claim(log, row)
-            active.unlink()
+            if "step_group" not in row:
+                _append_claim(log, row)
+                active.unlink()
     finally:
         os.close(fd)
 
@@ -1875,5 +2008,5 @@ def run_claimed_ordinary(release, repo, root, config, stage, environ, *, seat, l
     with host_claim(folder, seat, config["tip"], stage, plan=_ordinary_plan_hash(config),
                     out=root.resolve(), stopped=release.stopped) as claim:
         claim.exit = run_ordinary(release, repo, root, config, stage, environ,
-                                  linux_evidence=linux_evidence)
+                                  linux_evidence=linux_evidence, claim=claim)
         return claim.exit

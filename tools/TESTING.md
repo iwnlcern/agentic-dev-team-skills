@@ -141,15 +141,24 @@ The host writes `claims.jsonl` under `~/remote-work/host-claims/` on debianHome 
 Each claim has one row with its ID, seat, tip, stage, plan hash, output path, start, end, and exit.
 The driver appends the complete row with a newline and syncs it to disk.
 Steps do not inherit the lock.
-The driver stops each step group and checks that no live member remains before it continues.
+The checkout guard refuses untracked or ignored modules and packages that the checkout root could supply to a step.
+The checkout root stays on the import path for the tracked `tools` namespace.
+The checkout guard allows tagged bytecode in `__pycache__` and rejects untracked sourceless bytecode under `tools/` outside that directory.
+The driver records each step group in `active.json` before it releases the step to run.
+The driver stops the group and checks that no live member remains before it continues.
+The step's `group.json` records each live leftover member's PID and command before cleanup.
+The stage lists steps with leftovers, even when they pass.
+A process that leaves the step session with `setsid` escapes group cleanup.
+If that process keeps stderr open, the step stops as incomplete.
 Compare the row's tip, stage, and plan hash with the sealed `stage.json` under the recorded output path.
 The stage receipt has its own start and end, plus its status and any stop.
 The claim row separately records the seat and the process exit.
 
 If the driver dies, the operating system releases its lock.
-Check that the prior workload stopped before using the host again.
 Leave a valid `active.json` for the next driver to reconcile under the lock.
-If it lacks an end, the driver records the prior row with null end and exit.
+The next driver stops any recorded live step group before admitting a new claim.
+If the group still has live members but the driver cannot identify its recorded leader, it refuses the claim without signaling that group.
+If `active.json` lacks an end, the driver records the prior row with null end and exit.
 The driver adds the prior ID to the new row's `previous_missing_end` field.
 If the log already contains the active row at its tail, the driver does not append it again.
 
