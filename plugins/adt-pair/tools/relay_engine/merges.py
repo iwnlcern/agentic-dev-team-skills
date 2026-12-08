@@ -25,6 +25,18 @@ class OperatorPendingItem:
     requested_at: int
 
 
+@dataclass(frozen=True)
+class ClaimStep:
+    outcome: Literal['claimed', 'closed-prior']
+    claim_id: str | None
+
+
+class MergeRequestRefused(ValueError):
+    def __init__(self, code: Literal['unknown-claim']):
+        self.code = code
+        super().__init__(code)
+
+
 class MergeClaimRefused(Exception):
     code: Literal['not-planner', 'no-orchestrator', 'no-reviewer', 'reviewer-withheld',
                   'head-branch-unbound', 'repository-unknown']
@@ -98,9 +110,10 @@ def _review_route(conn, ctx, team_id, restore_authorizer):
         if restore_authorizer is not None:
             conn.set_authorizer(restore_authorizer)
     project = ctx.sender.project_id
+    recipient_id = reviewer if reviewer is not None else queries.serving_orchestrators(conn, project)[0]
     row = _one(conn, "SELECT t.name || '.' || s.role FROM seats s"
                     ' JOIN team_instances t ON t.id = s.team_instance_id'
-                    ' WHERE s.id = ? AND t.project_id = ?', (reviewer, project))
+                    ' WHERE s.id = ? AND t.project_id = ?', (recipient_id, project))
     if row is None:
         raise MergeClaimRefused('no-reviewer')
     address = row[0]
@@ -109,7 +122,7 @@ def _review_route(conn, ctx, team_id, restore_authorizer):
         recipient = ctx.directory.resolve(address, system)
     except header.AddressRefused as error:
         raise MergeClaimRefused('no-reviewer') from error
-    if (recipient.project_id, recipient.seat_id) != (project, reviewer):
+    if (recipient.project_id, recipient.seat_id) != (project, recipient_id):
         raise MergeClaimRefused('no-reviewer')
 
     class CheckedDirectory:
@@ -121,7 +134,7 @@ def _review_route(conn, ctx, team_id, restore_authorizer):
     return reviewer, address, CheckedDirectory()
 
 
-def _grant(conn, ctx, bundle_name, route, identity, now_ms, restore_authorizer):
+def _grant(conn, ctx, bundle_name, route, identity, now_ms, restore_authorizer, *, custody):
     reviewer, address, directory = route
     project = ctx.sender.project_id
     body = [f'Repository: {identity["repository_id"]}', f'PR: {identity["pr"]}',
@@ -130,84 +143,103 @@ def _grant(conn, ctx, bundle_name, route, identity, now_ms, restore_authorizer):
     filing = replace(ctx, directory=directory, now_ms=lambda: now_ms, sender_check=None,
                      after_admit=None, after_stamp=None, after_rollback=None, operator=None,
                      hook_state=None)
-    admitted = submit.file_system_review_request(
-        conn, filing, bundle=bundle_name, to=address, subject='Verify merge claim',
-        body_lines=body, restore_authorizer=restore_authorizer,
-    )
+    if reviewer is None:
+        admitted = submit.file_system_notice(
+            conn, filing, bundle=bundle_name, to=address, subject='Merge claim waits for the operator',
+            body_lines=body[:5], restore_authorizer=restore_authorizer,
+        )
+    else:
+        admitted = submit.file_system_review_request(
+            conn, filing, bundle=bundle_name, to=address, subject='Verify merge claim',
+            body_lines=body, restore_authorizer=restore_authorizer,
+        )
     claim_id = admitted.relay_id
     digest = claims._body_digest(conn, claim_id)
+    request_id = claim_id if reviewer is not None else None
     payload = {
         'claim_relay_id': claim_id, 'kind': 'merge', 'body_sha256': digest,
-        'request_relay_id': claim_id, 'request_body_sha256': digest,
+        'request_relay_id': request_id, 'request_body_sha256': digest if request_id else None,
         'reviewer_seat_id': reviewer, 'locks': [], 'created_at': now_ms, 'merge_claim': identity,
     }
 
-    def write():
-        conn.execute(
-            'INSERT INTO merge_claims (id, project_id, repository_id, bundle_id, pr, head, head_branch,'
-            ' target_branch, claimer_seat_id, measured_by, state, created_at)'
-            " VALUES (:id, :project_id, :repository_id, :bundle_id, :pr, :head, :head_branch,"
-            " :target_branch, :claimer_seat_id, :measured_by, 'open', :created_at)",
-            dict(identity, id=claim_id, project_id=project, created_at=now_ms),
-        ).close()
-        conn.execute(
-            'INSERT INTO verification_requests (claim_relay_id, artifact, kind, request_relay_id,'
-            " reviewer_seat_id, created_at) VALUES (?, 'merge', 'merge', ?, ?, ?)",
-            (claim_id, claim_id, reviewer, now_ms),
-        ).close()
-        return claim_id
-
-    return claims._record_writer(conn, project, 'claim-recorded', payload, write)
+    approvals.record(conn, project, 'claim-recorded', payload, custody=custody)
+    conn.execute(
+        'INSERT INTO merge_claims (id, project_id, repository_id, bundle_id, pr, head, head_branch,'
+        ' target_branch, claimer_seat_id, measured_by, state, created_at)'
+        " VALUES (:id, :project_id, :repository_id, :bundle_id, :pr, :head, :head_branch,"
+        " :target_branch, :claimer_seat_id, :measured_by, 'open', :created_at)",
+        dict(identity, id=claim_id, project_id=project, created_at=now_ms),
+    ).close()
+    conn.execute(
+        'INSERT INTO verification_requests (claim_relay_id, artifact, kind, request_relay_id,'
+        " reviewer_seat_id, created_at) VALUES (?, 'merge', 'merge', ?, ?, ?)",
+        (claim_id, request_id, reviewer, now_ms),
+    ).close()
+    return claim_id
 
 
-def merge_claim(conn, ctx, repository_id: str, pr: int, head: str, head_branch: str,
-                target_branch: str, now_ms: int, *, restore_authorizer=None) -> str:
-    """File one system review for a pair planner's pinned PR head."""
+def claim_step(conn, ctx, repository_id: str, pr: int, head: str, head_branch: str,
+               target_branch: str, now_ms: int, *, custody) -> ClaimStep:
+    """Run one claim turn in a plain writer's transaction."""
+    return _claim_step(conn, ctx, repository_id, pr, head, head_branch,
+                       target_branch, now_ms, custody=custody, restore_authorizer=None)
+
+
+def _claim_step(conn, ctx, repository_id, pr, head, head_branch, target_branch,
+                now_ms, *, custody, restore_authorizer):
+    if not conn.in_transaction:
+        raise ValueError('claim step requires the caller transaction')
     if type(pr) is not int or not 1 <= pr < 2**63 or type(now_ms) is not int or not 0 <= now_ms < 2**63:
         raise ValueError('invalid PR number or claim time')
     if any(not isinstance(value, str) or not value or any(c in value for c in '\r\n\0')
            for value in (repository_id, head, head_branch, target_branch)):
         raise ValueError('merge identity fields must be nonempty single-line text')
     sender = ctx.sender
+    submit.run_sender_check(conn, ctx, restore_authorizer=restore_authorizer)
+    bundle, name, team_id = _claim_bundle(conn, sender, repository_id, head_branch)
+    route = _review_route(conn, ctx, team_id, restore_authorizer)
+    existing = _one(conn, 'SELECT c.id,c.head,r.handle FROM merge_claims c'
+                          ' JOIN relays r ON r.id=c.id WHERE c.project_id=?'
+                          " AND c.repository_id=? AND c.pr=? AND c.state='open'",
+                    (sender.project_id, repository_id, pr))
+    if existing is not None:
+        reason = 'head-moved'
+        if existing[1] == head:
+            if not _is_cut(conn, sender.project_id, existing[2], restore_authorizer=restore_authorizer):
+                return ClaimStep('claimed', existing[0])
+            reason = 'withdrawn'
+        _close_claim(conn, existing[0], reason, now_ms, by_seat=sender.seat_id, custody=custody)
+        return ClaimStep('closed-prior', None)
+
+    identity = {
+        'repository_id': repository_id, 'bundle_id': bundle, 'pr': pr, 'head': head,
+        'head_branch': head_branch, 'target_branch': target_branch,
+        'claimer_seat_id': sender.seat_id, 'measured_by': 'seat-supplied',
+    }
+    claim_id = _grant(conn, ctx, name, route, identity, now_ms, restore_authorizer, custody=custody)
+    return ClaimStep('claimed', claim_id)
+
+
+def merge_claim(conn, ctx, repository_id: str, pr: int, head: str, head_branch: str,
+                target_branch: str, now_ms: int, *, restore_authorizer=None) -> str:
+    """Own the transaction when the caller does not supply a Store writer."""
     while True:
         _begin(conn)
         try:
-            submit.run_sender_check(conn, ctx, restore_authorizer=restore_authorizer)
-            bundle, name, team_id = _claim_bundle(conn, sender, repository_id, head_branch)
-            route = _review_route(conn, ctx, team_id, restore_authorizer)
-            existing = _one(conn, 'SELECT c.id, c.head, r.handle FROM merge_claims c'
-                                  ' JOIN relays r ON r.id = c.id WHERE c.project_id = ?'
-                                  " AND c.repository_id = ? AND c.pr = ? AND c.state = 'open'",
-                            (sender.project_id, repository_id, pr))
-            if existing is not None:
-                reason = 'head-moved'
-                if existing[1] == head:
-                    if not _is_cut(conn, sender.project_id, existing[2],
-                                   restore_authorizer=restore_authorizer):
-                        conn.rollback()
-                        return existing[0]
-                    reason = 'withdrawn'
-                claims._commit_recorded_change(
-                    conn, sender.project_id,
-                    lambda: _close_claim(conn, existing[0], reason, now_ms, by_seat=sender.seat_id),
-                )
-                # Read again under the new writer turn. Another writer may have won it.
-                continue
-
-            identity = {
-                'repository_id': repository_id, 'bundle_id': bundle, 'pr': pr, 'head': head,
-                'head_branch': head_branch, 'target_branch': target_branch,
-                'claimer_seat_id': sender.seat_id, 'measured_by': 'seat-supplied',
-            }
-            return _grant(conn, ctx, name, route, identity, now_ms, restore_authorizer)
+            step = claims._commit_recorded_change(conn, ctx.sender.project_id,
+                lambda: _claim_step(conn, ctx, repository_id, pr, head, head_branch,
+                                    target_branch, now_ms, custody=None,
+                                    restore_authorizer=restore_authorizer))
         except BaseException as fault:
             _rollback(conn, fault)
             raise
+        if step.outcome == 'claimed':
+            return step.claim_id
 
 
 def _close_claim(conn, claim_id: str,
                  reason: Literal['head-moved', 'merged', 'pr-closed', 'withdrawn'],
-                 now_ms: int, *, by_seat: str | None = None) -> None:
+                 now_ms: int, *, by_seat: str | None = None, custody=None) -> None:
     """Record a removal and close its claim in the caller's transaction."""
     claim = _one(conn, 'SELECT project_id, state, claimer_seat_id FROM merge_claims WHERE id = ?',
                  (claim_id,))
@@ -228,11 +260,11 @@ def _close_claim(conn, claim_id: str,
     declared = ('merge-claim-closed', 'slip-revoked') if revoked else None
     approvals.record(conn, project, 'merge-claim-closed',
                      {'claim_id': claim_id, 'reason': reason, 'closed_at': now_ms, 'by_principal': actor},
-                     declared_kinds=declared)
+                     declared_kinds=declared, custody=custody)
     if revoked:
         sid, revision = revoked
         approvals.record(conn, project, 'slip-revoked',
-                         {'slip_id': sid, 'reason': reason, 'by_principal': actor})
+                         {'slip_id': sid, 'reason': reason, 'by_principal': actor}, custody=custody)
         conn.execute("UPDATE slips SET state='revoked', ended_at=?, end_reason='revoked', revision=?"
                      ' WHERE id=?', (now_ms, revision + 1, sid)).close()
         conn.execute('INSERT INTO slip_events (slip_id, revision, event, at, by_seat_id, by_special, detail)'
@@ -432,6 +464,12 @@ def _act_merge(conn, seat_id, project, effect, *, slip_id=None):
     return slips._allow(slip)
 
 
+def _recorded_reviewer(conn, claim_id):
+    row = _one(conn, 'SELECT reviewer_seat_id FROM verification_requests WHERE claim_relay_id=?',
+               (claim_id,))
+    return row[0] if row is not None else None
+
+
 def _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target):
     intent = _one(conn, 'SELECT slip_id FROM merge_intents WHERE claim_id = ?', (claim_id,))
     if intent is None:
@@ -537,6 +575,8 @@ def _operator_apply(conn, call, args, by_principal, surface, now_ms):
             return 'target_changed'
         if claim[9] is not None:
             return 'already_given'
+        if not waive and not claims.reviewer_can_answer(conn, _recorded_reviewer(conn, claim_id)):
+            return 'no_reviewer'
         if waive:
             shown_state = args['shown_state']
             if shown_state != claims.verification_state(conn, claim_id):
@@ -561,46 +601,52 @@ def _operator_apply(conn, call, args, by_principal, surface, now_ms):
                             surface=surface, refuse=refuse, pins=pins, effect=effect)
 
 
-def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answer:
-    """Record one merge request for its claim, or read back its existing answer."""
+def request_step(conn, seat_id: str, claim_id: str, now_ms: int, *, custody) -> slips.Answer:
+    """Record or read one request inside the caller's transaction."""
+    if not conn.in_transaction:
+        raise ValueError('request step requires the caller transaction')
     if type(now_ms) is not int or not 0 <= now_ms < 2**63:
         raise ValueError('invalid merge request time')
+    row = _one(conn, 'SELECT c.project_id, c.repository_id, c.bundle_id, c.pr, c.head,'
+                     ' c.target_branch, c.state, r.handle FROM merge_claims c'
+                     ' JOIN relays r ON r.id=c.id WHERE c.id=?', (claim_id,))
+    if row is None:
+        raise MergeRequestRefused('unknown-claim')
+    project, repository, bundle, pr, head, target, state, handle = row
+    if not seat_id or not _orchestrator_serves(conn, project, seat_id):
+        return slips._answer('not-issuer', strings.render('authority-not-issuer'),
+                             slips._orchestrator(conn, project))
+    if _one(conn, 'SELECT 1 FROM merge_requests WHERE claim_id=?', (claim_id,)):
+        return _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
+    if state != 'open':
+        return slips._answer('slip-missing', strings.render('authority-state', state=state),
+                             slips._orchestrator(conn, project))
+    wait_for_operator = (not claims.reviewer_can_answer(conn, _recorded_reviewer(conn, claim_id))
+                         or guardrail.protected(target, (RELEASE_BRANCH,))
+                         or restore_cancel.held(conn, project) is not None
+                         or _is_cut(conn, project, handle))
+    approvals.record(conn, project, 'merge-requested',
+                     {'claim_id': claim_id, 'seat_id': seat_id, 'requested_at': now_ms},
+                     custody=custody)
+    conn.execute('INSERT INTO merge_requests (claim_id, seat_id, requested_at) VALUES (?, ?, ?)',
+                 (claim_id, seat_id, now_ms)).close()
+    if not wait_for_operator:
+        sid = _issue_merge_slip(conn, claim_id, project, bundle, repository, pr, head,
+                                target, seat_id, seat_id, now_ms)
+        conn.execute('INSERT INTO merge_intents (claim_id, source, surface, waive, slip_id, recorded_at)'
+                     " VALUES (?, 'orchestrator', NULL, 0, ?, ?)", (claim_id, sid, now_ms)).close()
+    return _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
+
+
+def merge_request(conn, seat_id: str, claim_id: str, now_ms: int) -> slips.Answer:
+    """Own the transaction when the caller does not supply a Store writer."""
     _begin(conn)
     try:
-        row = _one(conn, 'SELECT c.project_id, c.repository_id, c.bundle_id, c.pr, c.head,'
-                         ' c.target_branch, c.state, r.handle FROM merge_claims c'
-                         ' JOIN relays r ON r.id = c.id WHERE c.id = ?', (claim_id,))
-        if row is None:
-            raise ValueError('unknown merge claim')
-        project, repository, bundle, pr, head, target, state, handle = row
-        if not seat_id or not _orchestrator_serves(conn, project, seat_id):
-            conn.rollback()
-            return slips._answer('not-issuer', strings.render('authority-not-issuer'),
-                                 slips._orchestrator(conn, project))
-        if _one(conn, 'SELECT 1 FROM merge_requests WHERE claim_id = ?', (claim_id,)):
-            answer = _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
-            conn.rollback()
-            return answer
-        if state != 'open':
-            conn.rollback()
-            return slips._answer('slip-missing', strings.render('authority-state', state=state),
-                                 slips._orchestrator(conn, project))
-        wait_for_operator = (guardrail.protected(target, (RELEASE_BRANCH,))
-                             or restore_cancel.held(conn, project) is not None
-                             or _is_cut(conn, project, handle))
-
-        def write():
-            conn.execute('INSERT INTO merge_requests (claim_id, seat_id, requested_at) VALUES (?, ?, ?)',
-                         (claim_id, seat_id, now_ms)).close()
-            if not wait_for_operator:
-                sid = _issue_merge_slip(conn, claim_id, project, bundle, repository, pr, head,
-                                        target, seat_id, seat_id, now_ms)
-                conn.execute('INSERT INTO merge_intents (claim_id, source, surface, waive, slip_id, recorded_at)'
-                             " VALUES (?, 'orchestrator', NULL, 0, ?, ?)", (claim_id, sid, now_ms)).close()
-            return _request_answer(conn, claim_id, seat_id, project, repository, pr, head, target)
-
-        payload = {'claim_id': claim_id, 'seat_id': seat_id, 'requested_at': now_ms}
-        return claims._record_writer(conn, project, 'merge-requested', payload, write)
+        owner = _one(conn, 'SELECT project_id FROM merge_claims WHERE id=?', (claim_id,))
+        if owner is None:
+            raise MergeRequestRefused('unknown-claim')
+        return claims._commit_recorded_change(conn, owner[0],
+            lambda: request_step(conn, seat_id, claim_id, now_ms, custody=None))
     except BaseException as fault:
         _rollback(conn, fault)
         raise

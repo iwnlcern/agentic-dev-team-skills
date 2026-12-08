@@ -1,0 +1,276 @@
+"""Seat-session PR claim and slip requests on a served, sealed Store ledger."""
+
+from contextlib import closing
+from dataclasses import replace
+from itertools import count
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from relay_engine import (
+    api_protocol, api_service, api_sessions, api_wire, api_writer, approvals, errors,
+    header, merges, restore_cancel, store_layout, submit,
+)
+from relay_engine.tests import records_seal
+from relay_engine.tests.test_api_service import P, admitted_store_fixture, wait_for_served
+
+
+CLAIM = 'authority.pr-claim'
+REQUEST = 'authority.pr-slip-request'
+
+
+class TestAuthorityPrRoute(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / 'store'
+        self.clock = count(1_700_000_000_000)
+
+        def seed(root):
+            with closing(store_layout.open_ledger(root, P)) as conn, conn:
+                conn.executemany(
+                    'INSERT INTO team_instances (id,project_id,name,level,parent_instance_id,'
+                    " opened_at,opened_by) VALUES (?, ?, ?, ?, ?, 1, 'operator')",
+                    (('orch', P, 'root', 'orchestrator', None),
+                     ('pair', P, 'pair', 'pair', 'orch'))).close()
+                for seat, team, role in (('planner', 'pair', 'planner'),
+                                         ('implementer', 'pair', 'implementer'),
+                                         ('issuer', 'orch', 'orchestrator-planner'),
+                                         ('reviewer', 'orch', 'orchestrator-reviewer')):
+                    conn.execute(
+                        "INSERT INTO seats VALUES (?, ?, ?, 'occupied')", (seat, team, role)).close()
+                    conn.execute(
+                        'INSERT INTO seat_occupants (id,seat_id,key_id,key_verifier,issued_at)'
+                        " VALUES (?, ?, ?, 'fixture', 1)",
+                        ('occupant-' + seat, seat, 'key-' + seat)).close()
+                    conn.execute(
+                        'INSERT INTO seat_sessions (id,seat_id,occupant_id,host,host_session_id,'
+                        " generation,signed_in_at,last_seen_at) VALUES (?, ?, ?, 'codex', ?, 1, 1, 1)",
+                        ('session-' + seat, seat, 'occupant-' + seat, 'host-' + seat)).close()
+                conn.execute("INSERT INTO repositories VALUES ('repo', ?, 'repo')", (P,)).close()
+                conn.execute(
+                    'INSERT INTO bundles (id,project_id,team_instance_id,name,opened_by_special)'
+                    " VALUES ('bundle', ?, 'pair', 'merge-work', 'operator')", (P,)).close()
+                conn.execute(
+                    "INSERT INTO branch_bindings VALUES ('repo', 'work', 'implementer', 'bundle', 1)"
+                ).close()
+                conn.commit()
+                records_seal.bind_existing_ledger(self, conn)
+
+        admission = admitted_store_fixture(self.root, P, project_name='project', seed=seed)
+        self.service = api_service.ApiService(str(self.root), clock=lambda: next(self.clock),
+                                              admission=admission.receipt)
+        self.addCleanup(self.service.stop)
+        self.service.start()
+        wait_for_served(self.service, P)
+        self.writer = self.service.writer
+
+    def ledger(self):
+        return closing(store_layout.open_ledger(self.root, P))
+
+    def rows(self, sql, args=()):
+        with self.ledger() as conn, closing(conn.execute(sql, args)) as cursor:
+            return cursor.fetchall()
+
+    def change(self, sql, args=()):
+        with self.ledger() as conn, conn:
+            conn.execute(sql, args).close()
+
+    def call(self, op, args, seat):
+        with self.ledger() as conn:
+            binding = api_sessions.current_binding(conn, 'session-' + seat)
+        runtime, registry, ports = self.service.runtime, self.service.registry, self.service.operation_ports
+        connected = api_protocol.dispatch_api(
+            api_protocol.initial_connection_state(), api_wire.ApiRequest(
+                '1', 'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}),
+            runtime, registry, ports)
+        reply = api_protocol.dispatch_api(replace(connected.state, binding=binding),
+                                          api_wire.ApiRequest('2', op, args),
+                                          runtime, registry, ports)
+        self.assertFalse(reply.close, reply.response)
+        return reply.response
+
+    def claim(self, seat='planner', **args):
+        supplied = {'repository_id': 'repo', 'pr': '24', 'head': 'a' * 40,
+                    'head_branch': 'work', 'target_branch': 'v3'} | args
+        return self.call(CLAIM, supplied, seat)
+
+    def claimed(self, **args):
+        response = self.claim(**args)
+        self.assertIn('result', response, response)
+        result = response['result']
+        self.assertEqual(result['outcome'], 'claimed')
+        return result['claim_id']
+
+    def request(self, claim, seat='issuer'):
+        response = self.call(REQUEST, {'claim_id': claim}, seat)
+        self.assertIn('result', response, response)
+        return response['result']
+
+    def counts(self):
+        return tuple(self.rows(f'SELECT count(*) FROM {table}')[0][0] for table in (
+            'relays', 'verification_requests', 'merge_claims', 'merge_requests',
+            'merge_intents', 'slips', 'authority_events'))
+
+    def test_pr_claim_operation_files_claim(self):
+        cid = self.claimed()
+        self.assertEqual(self.rows(
+            'SELECT repository_id,pr,head,target_branch,claimer_seat_id FROM merge_claims WHERE id=?',
+            (cid,)), [('repo', 24, 'a' * 40, 'v3', 'planner')])
+        self.assertEqual(self.rows(
+            'SELECT request_relay_id,reviewer_seat_id FROM verification_requests WHERE claim_relay_id=?',
+            (cid,)), [(cid, 'reviewer')])
+        self.assertEqual(self.rows("SELECT kind,needs FROM relays WHERE id=?", (cid,)),
+                         [('REVIEW', 'review')])
+        self.assertEqual(len(self.rows("SELECT 1 FROM authority_events WHERE kind='claim-recorded'")), 1)
+
+    def test_pr_claim_operation_refusals(self):
+        def assert_refused(outcome, **args):
+            before = self.counts()
+            response = self.claim(**args)
+            self.assertEqual(response.get('result'), {'outcome': outcome}, response)
+            self.assertEqual(self.counts(), before)
+
+        assert_refused('not-planner', seat='implementer')
+        assert_refused('repository-unknown', repository_id='missing')
+        assert_refused('head-branch-unbound', head_branch='missing')
+        self.change("UPDATE seats SET state='stood-down' WHERE id='issuer'")
+        assert_refused('no-orchestrator')
+        self.change("UPDATE seats SET state='occupied' WHERE id='issuer'")
+        directory_resolve = submit.TableDirectory.resolve
+
+        def reject_address(directory, address, sender):
+            if address == 'root.orchestrator-reviewer':
+                raise header.AddressRefused('fixture rejects the recorded reviewer address')
+            return directory_resolve(directory, address, sender)
+
+        with mock.patch.object(submit.TableDirectory, 'resolve', reject_address):
+            assert_refused('no-reviewer')
+        # The current reviewer selector cannot emit the legacy withheld refusal.
+        with mock.patch.object(merges, '_review_route',
+                               side_effect=merges.MergeClaimRefused('reviewer-withheld')):
+            assert_refused('reviewer-withheld')
+
+    def test_pr_claim_head_moved_two_jobs(self):
+        old = self.claimed()
+        original = self.writer.submit
+        observed = []
+
+        def run(project, job):
+            observed.append(self.rows('SELECT id,state,close_reason FROM merge_claims'))
+            return original(project, job)
+
+        with mock.patch.object(self.writer, 'submit', side_effect=run):
+            new = self.claimed(head='b' * 40, target_branch='other')
+        self.assertEqual(observed, [[(old, 'open', None)], [(old, 'closed', 'head-moved')]])
+        self.assertEqual(self.rows('SELECT head,target_branch FROM merge_claims WHERE id=?', (new,)),
+                         [('b' * 40, 'other')])
+
+        observed.clear()
+        def stop_between(project, job):
+            if observed:
+                raise api_writer.WriterUnavailable('fixture_stop_between_jobs')
+            outcome = original(project, job)
+            self.assertTrue(outcome.commit)
+            observed.append(outcome)
+            return outcome
+
+        with mock.patch.object(self.writer, 'submit', side_effect=stop_between):
+            response = self.claim(head='c' * 40)
+        self.assertIn('error', response, response)
+        self.assertEqual(self.rows(
+            "SELECT state,close_reason FROM merge_claims WHERE id=?", (new,)), [('closed', 'head-moved')])
+        self.assertEqual(self.rows("SELECT head FROM merge_claims WHERE state='open'"), [])
+
+    def test_pr_claim_same_head_cut_two_jobs(self):
+        old = self.claimed(target_branch='main')
+        with self.ledger() as conn:
+            restore_cancel.cancel_all(conn, P, 'fixture-restore', next(self.clock))
+            restore_cancel.release(conn, P, 'operator', next(self.clock), surface='page')
+        self.assertEqual(self.request(old)['decision'], 'held')
+        with self.ledger() as conn:
+            self.assertEqual(merges.operator_go_ahead_without_review(
+                conn, old, 'repo', 24, 'a' * 40, 'main', 'pending', (), 'fixture waiver', 'operator',
+                next(self.clock), surface='page', apply_key='fixture-waive').status, 'applied')
+        original = self.writer.submit
+        checkpoints = []
+
+        def run(project, job):
+            checkpoints.append(self.rows(
+                'SELECT c.state,c.close_reason,s.state FROM merge_claims c '
+                'JOIN slips s ON s.issued_in=c.id WHERE c.id=?', (old,)))
+            return original(project, job)
+
+        with mock.patch.object(self.writer, 'submit', side_effect=run):
+            new = self.claimed(target_branch='other')
+        self.assertNotEqual(new, old)
+        self.assertEqual(checkpoints, [[('open', None, 'live')], [('closed', 'withdrawn', 'revoked')]])
+        self.assertEqual(self.rows('SELECT head,target_branch,state FROM merge_claims WHERE id=?',
+                                   (new,)), [('a' * 40, 'other', 'open')])
+
+    def test_pr_claim_same_head_repeat(self):
+        cid = self.claimed()
+        before = self.counts()
+        self.assertEqual(self.claimed(), cid)
+        self.assertEqual(self.counts(), before)
+
+    def test_pr_slip_request_operation(self):
+        cid = self.claimed()
+        before = self.counts()
+        denied = self.request(cid, 'planner')
+        self.assertEqual((denied['decision'], denied['code']), ('deny', 'authority.not-issuer'))
+        self.assertNotIn('slip_id', denied)
+        self.assertEqual(self.request('00000000-0000-4000-8000-000000000000'),
+                         {'outcome': 'unknown-claim'})
+        self.assertEqual(self.counts(), before)
+        issued = self.request(cid)
+        self.assertEqual((issued['decision'], issued['code'], issued['remedy']),
+                         ('held', 'authority.verification-pending',
+                          errors.authority_remedy('authority.verification-pending')))
+        self.assertEqual(self.rows('SELECT slip_id FROM merge_intents WHERE claim_id=?',
+                                   (cid,)), [(issued['slip_id'],)])
+        held_claim = self.claimed(pr='25', target_branch='main')
+        held = self.request(held_claim)
+        self.assertEqual((held['decision'], held['code']), ('held', 'authority.operator-pending'))
+        self.assertNotIn('slip_id', held)
+
+        with self.subTest(case='recorded reviewer stands down before request'):
+            waiting = self.claimed(pr='26', target_branch='v3')
+            reviewer_sql = ('SELECT reviewer_seat_id, request_relay_id FROM verification_requests '
+                            'WHERE claim_relay_id=?')
+            self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
+            self.change("UPDATE seats SET state='stood-down' WHERE id='reviewer'")
+            waiting_answer = self.request(waiting)
+            self.assertEqual(waiting_answer, {
+                'decision': 'held', 'code': 'authority.operator-pending',
+                'remedy': errors.authority_remedy('authority.operator-pending'),
+            })
+            self.assertEqual(self.rows(reviewer_sql, (waiting,)), [('reviewer', waiting)])
+            self.assertEqual(self.rows('SELECT claim_id FROM merge_requests WHERE claim_id=?',
+                                       (waiting,)), [(waiting,)])
+            self.assertEqual(self.rows('SELECT claim_id FROM merge_intents WHERE claim_id=?',
+                                       (waiting,)), [])
+            self.assertEqual(self.rows('SELECT id FROM slips WHERE issued_in=?', (waiting,)), [])
+            with self.ledger() as conn:
+                self.assertIn(waiting, [item.claim_id for item in merges.operator_pending(conn, P)])
+
+    def test_pr_route_in_writer_turn(self):
+        original = approvals._new_turn
+        observations = []
+
+        def observe(conn, *args, **kwargs):
+            turn = original(conn, *args, **kwargs)
+            observations.append((conn.in_transaction, kwargs.get('custody') is not None,
+                                 approvals._current_turn(conn) is turn))
+            return turn
+
+        with mock.patch.object(approvals, '_new_turn', side_effect=observe):
+            cid = self.claimed()
+            answer = self.request(cid)
+            self.assertEqual((answer['decision'], answer['code']),
+                             ('held', 'authority.verification-pending'))
+            self.assertIn('slip_id', answer)
+        self.assertEqual(observations, [(True, True, False), (True, True, False)])
+        self.assertTrue(self.rows('SELECT 1 FROM merge_claims WHERE id=?', (cid,)))
+        self.assertTrue(self.rows('SELECT 1 FROM merge_requests WHERE claim_id=?', (cid,)))

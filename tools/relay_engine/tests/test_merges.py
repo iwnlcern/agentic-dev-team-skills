@@ -361,13 +361,99 @@ class TestMergeClaims(SlipStore):
 
     def test_merge_claim_refusals(self):
         self.assert_refused('repository-unknown', repo='unregistered')
-        for seat, code in ((REVIEWER, 'no-reviewer'), (ORCH, 'no-orchestrator')):
-            with self.subTest(code=code):
-                self.conn.execute("UPDATE seats SET state = 'stood-down' WHERE id = ?", (seat.seat_id,))
-                self.conn.commit()
-                self.assert_refused(code)
-                self.conn.execute("UPDATE seats SET state = 'occupied' WHERE id = ?", (seat.seat_id,))
-                self.conn.commit()
+        self.conn.execute("UPDATE seats SET state='stood-down' WHERE id=?", (ORCH.seat_id,))
+        self.conn.commit()
+        self.assert_refused('no-orchestrator')
+
+    def stand_down_reviewer(self):
+        self.conn.execute("UPDATE seats SET state='stood-down' WHERE id=?", (REVIEWER.seat_id,))
+        self.conn.commit()
+
+    def assert_stale_no_reviewer(self, claim, *, pr, target, reviewer):
+        key = f'plain-{claim}'
+        events_before = len(self.events('apply-stale'))
+        self.assertEqual(self.conn.execute(
+            'SELECT reviewer_seat_id FROM verification_requests WHERE claim_relay_id=?',
+            (claim,)).fetchone(), (reviewer,))
+        outcome = merges.operator_go_ahead(
+            self.conn, claim, self.repository, pr, self.head, target, 'operator',
+            self.clock, surface='page', apply_key=key)
+        self.assertEqual((outcome.status, outcome.stale_pin), ('stale', 'no_reviewer'))
+        events = self.events('apply-stale')
+        self.assertEqual(len(events), events_before + 1)
+        self.assertEqual((events[-1].payload['apply_key'], events[-1].payload['stale_pin']),
+                         (key, 'no_reviewer'))
+        self.assertEqual(self.conn.execute(
+            'SELECT status, stale_pin, receipt_id FROM apply_outcomes WHERE apply_key=?',
+            (key,)).fetchall(), [('stale', 'no_reviewer', outcome.receipt_id)])
+        self.assertEqual(self.conn.execute(
+            'SELECT reviewer_seat_id FROM verification_requests WHERE claim_relay_id=?',
+            (claim,)).fetchone(), (reviewer,))
+        self.assertIsNone(self.conn.execute(
+            'SELECT slip_id FROM merge_intents WHERE claim_id=?', (claim,)).fetchone())
+        self.assertIsNone(self.conn.execute(
+            'SELECT id FROM slips WHERE issued_in=?', (claim,)).fetchone())
+        self.assertIn(claim, [item.claim_id for item in self.pending()])
+
+    def assert_operator_waiver_lands(self, claim):
+        outcome = merges.operator_go_ahead_without_review(
+            self.conn, claim, self.repository, self.pr, self.head, self.target_branch,
+            'pending', (), 'operator accepts the check', 'operator',
+            self.clock, surface='page', apply_key=f'waive-{claim}')
+        self.assertEqual(outcome.status, 'applied')
+        slip_id, = self.live_merge_slips()
+        answer = self.merge_effect_answer(target=self.target_branch)
+        self.assertEqual((answer.outcome, answer.slip_id), ('allow', slip_id))
+
+    def test_no_reviewer_claim_goes_to_operator(self):
+        self.stand_down_reviewer()
+        claim = self.merge_claim()
+        relay = self.relay(claim)
+        self.assertEqual((relay['kind'], relay['needs'], relay['sender_special']),
+                         ('SITREP', 'none', 'system'))
+        self.assertEqual(self.conn.execute(
+            "SELECT seat_id FROM recipients WHERE relay_id=? AND role='to'", (claim,)
+        ).fetchall(), [(ORCH.seat_id,)])
+        self.assertEqual(self.conn.execute(
+            'SELECT reviewer_seat_id,request_relay_id FROM verification_requests '
+            'WHERE claim_relay_id=?', (claim,)).fetchone(), (None, None))
+        self.assert_operator_pending(self.request_merge(claim))
+        self.assertEqual(self.request_count(claim), 1)
+        self.assertIsNone(self.conn.execute(
+            'SELECT slip_id FROM merge_intents WHERE claim_id=?', (claim,)).fetchone())
+        self.assertEqual(self.live_merge_slips(), ())
+        self.assertEqual([row.claim_id for row in self.pending()], [claim])
+        self.assert_operator_waiver_lands(claim)
+
+    def test_no_reviewer_plain_go_ahead_refused(self):
+        self.stand_down_reviewer()
+        claim = self.merge_claim()
+        self.assert_operator_pending(self.request_merge(claim))
+        self.assert_stale_no_reviewer(claim, pr=self.pr, target=self.target_branch, reviewer=None)
+        self.assert_operator_waiver_lands(claim)
+
+    def test_stood_down_reviewer_plain_go_ahead_refused(self):
+        # Keep a non-null reviewer on both requests. Only the seat or team state changes.
+        target = merges.RELEASE_BRANCH
+        claims.assign_reviewer(self.conn, PLANNER.team_instance_id, SECOND.seat_id,
+                               'operator', self.clock, surface='page')
+        first = self.merge_claim(target=target)
+        second = self.merge_claim(target=target, pr=self.pr + 1)
+        for claim in (first, second):
+            self.assert_operator_pending(self.request_merge(claim))
+            self.assertIsNone(self.conn.execute(
+                'SELECT slip_id FROM merge_intents WHERE claim_id=?', (claim,)).fetchone())
+        self.conn.execute("UPDATE seats SET state='stood-down' WHERE id=?", (SECOND.seat_id,))
+        self.conn.commit()
+        with self.subTest(cause='stood-down seat'):
+            self.assert_stale_no_reviewer(first, pr=self.pr, target=target, reviewer=SECOND.seat_id)
+        self.conn.execute("UPDATE seats SET state='occupied' WHERE id=?", (SECOND.seat_id,))
+        self.conn.execute('UPDATE team_instances SET closed_at=? WHERE id=?',
+                          (self.clock, SECOND.team_instance_id))
+        self.conn.commit()
+        with self.subTest(cause='closed team'):
+            self.assert_stale_no_reviewer(second, pr=self.pr + 1, target=target,
+                                          reviewer=SECOND.seat_id)
 
     def test_new_head_closes_old_claim_first(self):
         old = self.merge_claim()
