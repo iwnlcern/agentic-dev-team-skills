@@ -1211,12 +1211,16 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                     class Child:
                         returncode = 1
 
-                        def communicate(self, *, timeout):
+                        def communicate(_child, *, timeout):
+                            self.assertTrue(planted.is_file(), 'plant missing during communicate')
                             if failing:
                                 raise RuntimeError('synthetic child failure')
                             return b'', b''
 
-                    yield Child()
+                    try:
+                        yield Child()
+                    finally:
+                        self.assertTrue(planted.is_file(), 'plant missing during child cleanup')
 
                 with patch.object(self, 'start_installed_store', start_child):
                     if failing:
