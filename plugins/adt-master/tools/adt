@@ -837,6 +837,18 @@ def _start_manager(store_id):
 
 
 
+def resolve_common_dir(path: str) -> str:
+    from relay_engine.act_cli import resolve_timeout
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    result = subprocess.run(
+        ['git', '-C', path, 'rev-parse', '--git-common-dir'], env=env, check=True,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=resolve_timeout(),
+    )
+    common = os.fsdecode(result.stdout.removesuffix(b'\n'))
+    return os.path.realpath(os.path.join(path, common))
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         _, _, configured, gate_fd, channel_fd, epoch = sys.argv
@@ -845,6 +857,7 @@ if __name__ == '__main__':
     from adapters.hooks_cli import HOOKS_GROUP
     from adapters.resolver import adapter_resolver
     from adapters.sign_in import SIGN_IN_GROUP
+    from relay_engine.act_cli import act_group
     from relay_engine.authority_cli import authority_group
     from relay_engine.lint_cli import LINT_GROUP
     from relay_engine.seat_cli import seat_group
@@ -854,7 +867,8 @@ if __name__ == '__main__':
                                                SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP, HOOKS_GROUP,
                                                seat_group(resolver=adapter_resolver, confirm=confirm_with_service),
                                                store_group(confirm_locally, prove=_default_terminal_prove),
-                                               authority_group(confirm_with_service)),
+                                               authority_group(confirm_with_service),
+                                               act_group(resolve_common_dir)),
                           queue_notifier=_queue_notifier, stop_report=_report_incomplete_stop,
                           resolver=adapter_resolver, installed_serve_process=True,
                           lifecycle_hooks={

@@ -33,6 +33,7 @@ assert ENGINE_SET == (
     "relay_engine/adt_cli.py",
     "relay_engine/lint_cli.py",
     "relay_engine/api_bridge.py",
+    "relay_engine/act_cli.py",
     "relay_engine/api_act.py",
     "relay_engine/api_authority.py",
     "relay_engine/api_checkout.py",
