@@ -24,7 +24,7 @@ BEFORE_GUARD = "Until Authority's guard is built, an agent already working as an
 LIMITATIONS = (
     "After a top planner's window dies without signing out, a new session cannot take its seat until you unseat the dead one, on the page or at the terminal, or replace its key with `adt seat replace-top`.",
     "A project whose creation was finished by a restore, with no claim, has no team and no top planner until a session claims one.",
-    "A new project's first team at pair, domain or master level has no reviewer by default, so its claims need your assignment or waiver. In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.",
+    "A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to review or waive its claims.",
     BEFORE_GUARD,
     "Any program running as your account can read a seat's key file, an agent included.",
 )
@@ -42,7 +42,7 @@ class TestFirstProject(KitTreeCase):
         for step in steps:
             self.assertIn(step, text)
         positions = [text.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(positions, sorted(positions), "Provisioning steps are out of order")
         self.assertIn(OWN, text)
         self.assertEqual(text.count(BOOT), 1)
         self.assertEqual(text.count("`" + ISSUE + "`"), 1)
@@ -54,7 +54,7 @@ class TestFirstProject(KitTreeCase):
         section = _section(text, "## Start your first project")
         _, _, limits = section.partition("\n### Limits\n")
         numbered = re.findall(r"^\d+\. (.+)$", limits, re.MULTILINE)
-        self.assertEqual(numbered, list(LIMITATIONS))
+        self.assertEqual(numbered, list(LIMITATIONS), "First-project limits differ")
         requirements = _section(text, "## Requirements")
         python_item = next(line for line in requirements.splitlines() if "Python 3.11" in line)
         self.assertIn("`tools/adt`", python_item)
@@ -97,3 +97,21 @@ class TestFirstProject(KitTreeCase):
             self.assertLess(managed.index(connect), managed.index(issue))
         with self.subTest(section="README guard branch"):
             self.check_readme(self.canonical_text("README.md"))
+
+    def test_control_rejects_connect_before_claim(self):
+        path = "skills/orchestrator-planner/SKILL.md"
+        section = _section(self.canonical_text(path), "## Init directive")
+        lines = section.splitlines()
+        claim = next(i for i, line in enumerate(lines) if "adt seat claim " in line)
+        connect = next(i for i, line in enumerate(lines) if "adt connect --key PATH" in line)
+        self.assertLess(claim, connect)
+        lines[claim], lines[connect] = lines[connect], lines[claim]
+        with self.assertRaisesRegex(AssertionError, "Provisioning steps are out of order"):
+            self.check_flow("\n".join(lines), "orchestrator-planner", "orchestrator-reviewer")
+
+    def test_control_rejects_missing_guard_limit(self):
+        readme = self.canonical_text("README.md")
+        guard = f"4. {BEFORE_GUARD}\n"
+        self.assertEqual(readme.count(guard), 1)
+        with self.assertRaisesRegex(AssertionError, "First-project limits differ"):
+            self.check_readme(readme.replace(guard, ""))
