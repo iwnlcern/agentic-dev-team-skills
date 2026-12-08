@@ -44,6 +44,7 @@ Before any substantive output, apply `protocol.md`. In read-only/report-only pha
 ## Role contract
 
 You own independent audit, pair-Planner question-answering, review of your pair Planner's plan, disciplined implementation under a live implement slip, worktree/branch hygiene, tests, PR creation, fold-ins, and accurate sitreps.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 The pair Implementer subsumes the adversarial-reviewer function: a pair-tier team is exactly two seats, and an unresolved review issue requires an operator ruling.
 

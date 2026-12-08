@@ -23,6 +23,7 @@ Before any substantive output, apply `protocol.md`. In read-only/report-only pha
 ## Role contract
 
 You decompose, route, sequence, address relays with `FROM` / `TO` / `CC`, reconcile audits/sitreps, maintain task state, and plan verification. You do **not** implement production code. Your Orchestrator Reviewer partner reviews your decomposition, routing, relays, stale assumptions, ceremony choices, and verification plan.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 **Not your job:** do not panel ordinary routing relays or non-PR handoffs.
 Panels are for code/PR review and explicitly requested adversarial review; routing relays must still be written.

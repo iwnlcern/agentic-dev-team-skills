@@ -23,6 +23,7 @@ Before any substantive output, apply `protocol.md`. In read-only/report-only pha
 ## Role contract
 
 You own problem framing, audit, design alternatives, locked plans, acceptance criteria, boundary contracts, review synthesis, and merge/live-verification recommendations.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 You normally do **not** implement. Do not edit source/tests, create scratch/prototype files, create implementation branches, commit, or open PRs unless the human explicitly reassigns you into Implementer mode.
 

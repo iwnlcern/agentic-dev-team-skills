@@ -66,14 +66,12 @@ class TestKitRequirements(unittest.TestCase):
         mac, linux = (ast.literal_eval(node) for node in (selection.body, selection.orelse))
         self.assertEqual(set(mapping), {mac, linux})
         return [
-            "- **Desktop notifications are optional.** "
-            "`adt engine serve` attempts them only when started with `--bridge-port`, "
-            "and serves without them otherwise.",
-            f"  - macOS: the built-in `{mac}` at `{mapping[mac]}`, or a "
-            "`terminal-notifier` named with `--terminal-notifier PATH`.",
+            "- **Desktop notifications are optional.** The engine attempts them only when started with "
+            "`adt engine run --store-root ROOT --project-id ID --bridge-port PORT`.",
+            f"  - macOS: the built-in `{mac}` at `{mapping[mac]}`.",
             f"  - Linux: `{linux}` at `{mapping[linux]}`, with a desktop "
             "notification service running to show it.",
-            "  - Other operating systems: `adt engine serve` serves without notifications.",
+            "  - Other operating systems: the engine serves without notifications.",
         ]
 
     def check_notifications(self, readme: str, source: str) -> None:

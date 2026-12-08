@@ -51,6 +51,7 @@ If its old occupancy still blocks the claim, ask the operator to unseat it or ru
 ## Role contract
 
 Own the spec-of-record for the assigned domain. Author and amend it only through scoped, reviewed addenda; never rewrite sealed text.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 Rule escalations within the domain as `amend`, `accept`, or `decline-with-reason`, and return the ruling for routing to the requesting sub-team.
 
