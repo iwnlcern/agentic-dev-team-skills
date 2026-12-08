@@ -522,11 +522,19 @@ def _identity_line(root, fault):
     return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
-def store_start_command(root):
+def lifecycle_command(root, act, *, project=None):
     from relay_engine import owner_start
 
-    command = 'adt engine start'
-    return command if Path(root) == owner_start._production_root() else f'{command} --store-root {quote(root)}'
+    command = {'start': 'adt engine start', 'stop': 'adt engine stop'}[act]
+    if project is not None:
+        command += f' --project {quote(project)}'
+    if Path(root) != owner_start._production_root():
+        command += f' --store-root {quote(str(root))}'
+    return command
+
+
+def store_start_command(root):
+    return lifecycle_command(root, 'start')
 
 
 def cold_start_lines(root, routes, project_id=None):

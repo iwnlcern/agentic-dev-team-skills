@@ -1,4 +1,5 @@
 """Observation, terminal rendering and real socket parity for engine status."""
+import ast
 from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime
@@ -177,15 +178,20 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
               as probe):
             code, text = self.run_status()
             self.assertEqual(code, 0)
+            suffix = f' --store-root {quote(self.root)}'
+            isolated_restart = (f' Run adt engine stop{suffix}, then adt engine start{suffix}; '
+                                'if this line repeats, the store needs the operator.')
             self.assertEqual(text.splitlines(), [
                 RUNNING + ' The store is held: store_job_open, catalogue_faulted, ingest_fault.',
-                'The engine store is held (store_job_open).' + RESTART,
-                "The engine's catalogue faulted." + RESTART,
-                "The engine's startup ingest failed." + RESTART,
+                'The engine store is held (store_job_open).' + isolated_restart,
+                "The engine's catalogue faulted." + isolated_restart,
+                "The engine's startup ingest failed." + isolated_restart,
             ])
+            with patch.object(store_layout, 'production_root', return_value=Path(self.root)):
+                self.assertEqual(self.run_status(), (0, text.replace(isolated_restart, RESTART)))
             probe.return_value = state.ProbeResult('answered', dict(answered, held_causes=[]), BUILD)
             self.assertEqual(self.run_status(), (0, RUNNING + '\n'))
-            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(probe.call_count, 3)
 
     def test_diagnostic_status_json_closed_order(self):
         # Held branch plan r3 line 62 pins this exact ordered key set.
@@ -244,11 +250,17 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
         observation = state._ordinary('running', RUNNING, pid=4242, store='serving', projects=projects)
         with (patch.object(state, 'engine_state', return_value=observation),
               patch.object(lifecycle_cli, 'printed_stop_time', return_value='2026-05-02 10:05')):
-            self.assertEqual(self.run_status(), (0, RUNNING + '\n'
+            isolated = Path(self.root) / "builder's store"
+            isolated.mkdir()
+            expected = (RUNNING + '\n'
                              'Project Étoile is served.\n'
                              'Project launch is not served yet; the engine is still starting it.\n'
                              "Project oak grove is stopped since 2026-05-02 10:05. "
-                             "Start it with: adt engine start --project 'oak grove'\n"))
+                             "Start it with: adt engine start --project 'oak grove'")
+            self.assertEqual(self.run_status(root=isolated),
+                             (0, expected + f' --store-root {quote(str(isolated))}\n'))
+            with patch.object(store_layout, 'production_root', return_value=isolated):
+                self.assertEqual(self.run_status(root=isolated), (0, expected + '\n'))
             code, line = self.run_status('--json')
         self.assertEqual(code, 0)
         self.assertEqual([row['name'] for row in json.loads(line)['projects']],
@@ -266,6 +278,11 @@ class LifecycleStatusTests(_StatusCLI, unittest.TestCase):
             self.assertEqual(self.run_status(), (0, 'The engine is stopped since 2026-05-02 10:05. '
                                                  'Start it with: adt engine start\n'))
         convert.assert_called_once_with(STAMP)
+
+    def test_store_start_hint_quotes_path_root(self):
+        root = Path(self.root) / "builder's store"
+        self.assertEqual(state.store_start_command(root),
+                         f'adt engine start --store-root {quote(str(root))}')
 
     def test_only_root_validation_refusals_are_rendered(self):
         for failure in (FileNotFoundError('observer'), NotADirectoryError('observer'),
@@ -529,15 +546,19 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
 
     def test_cold_start_missing_named_project_uses_id_and_lists_only_verified_routes(self):
         absent = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        present = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
         active = (SimpleNamespace(project_id=page.P, name='alpha', state='active'),
-                  SimpleNamespace(project_id=page.Q, name='beta', state='active'))
+                  SimpleNamespace(project_id=page.Q, name='beta', state='active'),
+                  SimpleNamespace(project_id=present, name='no receipt', state='active'))
         with (patch.object(store_layout, 'production_root', return_value=self.root),
               patch.object(owner_start, 'startable_projects', return_value=(page.P, page.Q))):
-            self.assertEqual(state.cold_start_lines(os.path.realpath(self.root), active, absent), (
-                f'Project {absent} has no restart record yet, so the start uses another project.',
-                self.cold_start_output('PROJECT_ID').splitlines()[-1],
-                f'Projects that can start: alpha ({page.P}), beta ({page.Q})',
-            ))
+            for project_id, name in ((absent, absent), (present, 'no receipt')):
+                with self.subTest(project_id=project_id):
+                    self.assertEqual(state.cold_start_lines(os.path.realpath(self.root), active, project_id), (
+                        f'Project {name} has no restart record yet, so the start uses another project.',
+                        self.cold_start_output('PROJECT_ID').splitlines()[-1],
+                        f'Projects that can start: alpha ({page.P}), beta ({page.Q})',
+                    ))
 
     def test_cold_start_production_uses_store_or_named_project(self):
         with closing(store_layout.open_catalogue(self.root)) as db, db:
@@ -575,6 +596,33 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
             with self.subTest(module=module.__name__):
                 self.assertNotIn('adt engine serve', Path(module.__file__).read_text(encoding='utf-8'))
 
+    def test_lifecycle_source_has_no_bare_start_stop_hints(self):
+        for path in sorted(Path(lifecycle_cli.__file__).parent.glob('lifecycle_*.py')):
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            approved = set()
+            if path.name == 'lifecycle_state.py':
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name == 'lifecycle_command':
+                        approved.update(ast.walk(node))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or node in approved:
+                    continue
+                if (path.name == 'lifecycle_paths.py' and node.value ==
+                        'adt engine start and adt engine stop run only on macOS and Linux.'):
+                    continue  # This is a platform limitation, not advice to run a command.
+                if 'adt engine start' in node.value or 'adt engine stop' in node.value:
+                    self.fail(f'Lifecycle command outside its renderer: {path.name}:{node.lineno}: {node.value!r}')
+
+    def test_store_stop_twice_names_the_isolated_root(self):
+        with self.confirm() as confirm:
+            self.assertEqual(self.run_act('stop'), (0, 'The engine is stopped.\n', ''))
+            code, out, err = self.run_act('stop')
+        self.assertEqual((code, err), (1, ''))
+        self.assertTrue(out.startswith('The engine is stopped since '), out)
+        self.assertTrue(out.endswith(f'. Start it with: adt engine start --store-root '
+                                     f'{quote(os.path.realpath(self.root))}\n'), out)
+        confirm.assert_called_once()
+
     def test_project_argument_by_name(self):
         with self.confirm() as confirm:
             code, out, err = self.run_act('stop', 'alpha')
@@ -594,7 +642,8 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
             code, out, err = self.run_act('stop', 'alpha')
         self.assertEqual((code, err), (1, ''))
         self.assertIn('already stopped', out)
-        self.assertIn('adt engine start --project alpha', out)
+        self.assertIn(f'To start it again: adt engine start --project alpha --store-root '
+                      f'{quote(os.path.realpath(self.root))}\n', out)
         confirm.assert_not_called()
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|page')])
 
@@ -776,7 +825,8 @@ class LifecycleActTests(_StatusCLI, unittest.TestCase):
         self.assertEqual(lines[0], 'Project alpha is stopped.')
         self.assertEqual(lines[3:], [
             'The other projects in this store keep running.',
-            'To start it again: adt engine start --project alpha',
+            f'To start it again: adt engine start --project alpha --store-root '
+            f'{quote(os.path.realpath(self.root))}',
         ])
 
     def test_project_name_rule_excludes_ids(self):
@@ -1041,7 +1091,8 @@ raise SystemExit(adt_cli.main(['engine', 'stop', '--store-root', sys.argv[1], '-
                                 capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(result.returncode, 75, result)
         self.assertEqual(result.stdout.splitlines()[0], 'Project alpha is stopped.')
-        self.assertIn('To start it again: adt engine start --project alpha', result.stdout)
+        self.assertIn(f'To start it again: adt engine start --project alpha --store-root '
+                      f'{quote(os.path.realpath(self.root))}\n', result.stdout)
         self.assertEqual(result.stderr, '')
         self.assertEqual(self.stops(), [('project', page.P, 'project_stop|terminal')])
 
@@ -1346,6 +1397,11 @@ class LifecycleLiveActTests(unittest.TestCase):
             with self.subTest(answer=answer):
                 status, out, err = self.run_live_act('stop', Mock(return_value={'result': answer}), None)
                 self.assertEqual((status, err, out.splitlines()[0]), (code, '', line))
+                if answer in ('stopped', 'already_stopped'):
+                    prefix = 'To start it again' if answer == 'stopped' else 'Start it with'
+                    self.assertEqual(out.splitlines()[-1],
+                                     f'{prefix}: adt engine start --project alpha --store-root '
+                                     f'{quote(os.path.realpath(self.root))}')
                 if answer == 'not_known':
                     self.assertNotIn('not recorded', out)
                     self.assertNotIn('running', out)

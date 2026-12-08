@@ -17,8 +17,6 @@ from relay_engine import lifecycle_state as state, operator_terminal, store_back
 _STAMP = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:Z|\+00:00)')
 _HELD_LINES = {'ingest_fault': "The engine's startup ingest failed.",
                'catalogue_faulted': "The engine's catalogue faulted."}
-_HELD_EXIT = (' Run adt engine stop, then adt engine start; if this line repeats, '
-              'the store needs the operator.')
 
 
 def printed_stop_time(text, *, now=None, to_local=datetime.astimezone, form='dated'):
@@ -71,8 +69,11 @@ def _status_lines(observation, root):
         if observation.offline_routes is not None:
             yield from state.cold_start_lines(root, observation.offline_routes)
     if observation.state == 'running' and observation.store_state == 'held':
+        stop = state.lifecycle_command(root, 'stop')
+        start = state.store_start_command(root)
+        restart = f' Run {stop}, then {start}; if this line repeats, the store needs the operator.'
         for cause in observation.held_causes:
-            yield _HELD_LINES.get(cause, f'The engine store is held ({cause}).') + _HELD_EXIT
+            yield _HELD_LINES.get(cause, f'The engine store is held ({cause}).') + restart
         return
     if observation.state != 'running':
         return
@@ -83,8 +84,8 @@ def _status_lines(observation, root):
             yield f'Project {project.name} is not served yet; the engine is still starting it.'
         else:
             since = printed_stop_time(project.stopped_since)
-            yield (f'Project {project.name} is stopped since {since}. '
-                   f'Start it with: adt engine start --project {quote(project.name)}')
+            command = state.lifecycle_command(root, 'start', project=project.name)
+            yield f'Project {project.name} is stopped since {since}. Start it with: {command}'
 
 
 def _stop_record_blocks(root):
@@ -222,16 +223,16 @@ def _unknown_project(act, root, argument, routes):
     return 1
 
 
-def _already_stopped(name, row):
-    since = printed_stop_time(row.stopped_at, now=datetime.now().astimezone(), form='today')
+def _already_stopped(root, name, row):
     if name is None:
-        return (f'The engine is stopped since {printed_stop_time(row.stopped_at)}. '
-                'Start it with: adt engine start',)
+        return (_stopped_line(row.stopped_at, root),)
+    since = printed_stop_time(row.stopped_at, now=datetime.now().astimezone(), form='today')
+    command = state.lifecycle_command(root, 'start', project=name)
     return (f'Project {name} is already stopped, since {since}. Nothing changed.',
-            f'To start it again: adt engine start --project {quote(name)}')
+            f'To start it again: {command}')
 
 
-def _answer_lines(act, name, answer, row=None):
+def _answer_lines(root, act, name, answer, row=None):
     subject = 'the engine' if name is None else f'project {name}'
     title = 'The engine' if name is None else f'Project {name}'
     retry = 'Run this command again.'
@@ -239,6 +240,7 @@ def _answer_lines(act, name, answer, row=None):
     if answer in ('stopped', 'stopping'):
         if name is None:
             return (f'The engine is {answer}.',)
+        command = state.lifecycle_command(root, 'start', project=name)
         return (f'{title} is stopped.',
                 "The engine now refuses every request from its agents, so none can send a relay, "
                 "get an approval, or make a commit or merge that needs the engine's permission, "
@@ -247,12 +249,12 @@ def _answer_lines(act, name, answer, row=None):
                 "works, such as editing files, pushing to branches the kit does not protect, and "
                 "opening pull requests.",
                 'The other projects in this store keep running.',
-                f'To start it again: adt engine start --project {quote(name)}')
+                f'To start it again: {command}')
     if answer == 'already_stopped':
         if row is not None:
-            return _already_stopped(name, row)
-        start = '' if name is None else f' --project {quote(name)}'
-        return (f'{title} is already stopped.', f'Start it with: adt engine start{start}')
+            return _already_stopped(root, name, row)
+        command = state.lifecycle_command(root, 'start', project=name)
+        return (f'{title} is already stopped.', f'Start it with: {command}')
     if answer == 'not_recorded':
         return ('Not stopped: the engine could not record the stop. Nothing changed.', retry)
     if answer == 'started':
@@ -330,8 +332,8 @@ def _cancelled(act):
     return 130
 
 
-def _outcome(act, name, answer, row=None):
-    _act_lines(*_answer_lines(act, name, answer, row))
+def _outcome(root, act, name, answer, row=None):
+    _act_lines(*_answer_lines(root, act, name, answer, row))
     return 0 if answer in ('started', 'stopped', 'stopping') else 75 if answer == 'not_known' else 1
 
 
@@ -385,7 +387,7 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         return _unknown_project(act, root, argument, routes), None
     name, project_id = (None, None) if route is None else (route.name, route.project_id)
     if act == 'stop' and row is not None:
-        return _outcome(act, name, 'already_stopped', row), None
+        return _outcome(root, act, name, 'already_stopped', row), None
     if act == 'start' and row is None:
         if route is not None and store_stop is not None:
             _act_lines(_stopped_line(store_stop.stopped_at, root))
@@ -405,12 +407,12 @@ def _offline_act(act, root, argument, prove, mark_write_possible):
         answer = api_writer.record_lifecycle_act(
             root, kind=kind, runtime_instance_id=run_id, act=act, scope=scope, project_id=project_id,
             by=api_lifecycle.make_by(purpose, principal.surface),
-            emit_answer=lambda value: _act_lines(*_answer_lines(act, name, value, row)))
+            emit_answer=lambda value: _act_lines(*_answer_lines(root, act, name, value, row)))
     except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
         return _jobs_refusal(error), None
     except (OSError, sqlite3.Error, api_writer.WriterUnavailable, store_layout.LayoutFault):
         return _catalogue_unavailable(act), None
-    code = _outcome(act, name, answer, row)
+    code = _outcome(root, act, name, answer, row)
     if act == 'start' and answer in ('started', 'not_stopped'):
         if route is not None and store_stop is not None:
             _act_lines(_stopped_line(store_stop.stopped_at, root))
@@ -449,9 +451,9 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
             return _unknown_project(act, root, argument, routes)
         name = None if route is None else route.name
         if act == 'stop' and row is not None:
-            return _outcome(act, name, 'already_stopped', row)
+            return _outcome(root, act, name, 'already_stopped', row)
         if act == 'start' and route is not None and row is None:
-            return _outcome(act, name, 'not_stopped')
+            return _outcome(root, act, name, 'not_stopped')
         proof = _tty_prove(prove)
         if confirm_live is None:
             return _password_refusal(act, operator_terminal.OperatorCheckRefused('no_prove'))
@@ -497,13 +499,13 @@ def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_pos
 
             allowed = ENGINE_PROJECT_STOP_RESULTS if act == 'stop' else ENGINE_PROJECT_START_RESULTS
         if answer not in allowed:
-            return _outcome(act, name, 'not_known')
+            return _outcome(root, act, name, 'not_known')
         if answer == 'already_stopped':
             try:
                 _, _, row, _ = _snapshot(root, argument)
             except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
                 pass
-        return _outcome(act, name, answer, row)
+        return _outcome(root, act, name, answer, row)
 
 
 def _wait_exhausted(act, initial, last):
@@ -593,7 +595,7 @@ def _run_act(act, store_root, project, io, mark_write_possible):
                     if route is None:
                         return _unknown_project(act, root, project, routes)
                     if act == 'stop' and row is not None:
-                        return _outcome(act, route.name, 'already_stopped', row)
+                        return _outcome(root, act, route.name, 'already_stopped', row)
         now = time.monotonic()
         if now >= deadline:
             return _wait_exhausted(act, initial, last)
