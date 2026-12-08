@@ -814,9 +814,7 @@ class ApiServiceTests(QuietStderrTestCase):
 
         def request(key):
             with closing(Connection(service.socket_path)) as client:
-                return client.call('session.sign-in', dict(
-                    key, host='codex', host_session_id='boundary-' + end,
-                    operation_key='boundary-' + end))
+                return client.call('seat.identify', key)
 
         with ThreadPoolExecutor(max_workers=3) as clients:
             pending = {}
@@ -859,7 +857,7 @@ class ApiServiceTests(QuietStderrTestCase):
                                     self.assertTrue(
                                         isinstance(answer, dict) and 'result' not in answer
                                         and answer.get('error') == expected,
-                                        f'{project}: unexpected sign-in reply {answer!r}')
+                                        f'{project}: unexpected seat.identify reply {answer!r}')
                                 observed_stop = stopped[project].wait(2)
                                 outcome = wait_outcome.get(project, 'did not return')
                                 self.assertTrue(observed_stop, f'{project}: startup wait {outcome}')
@@ -886,6 +884,41 @@ class ApiServiceTests(QuietStderrTestCase):
                 if acceptor.ident is not None:
                     acceptor.join(5)
                 self._task7_last_idle = service._retired_admission
+
+    def test_sign_in_obeys_other_project_startup_cap(self):
+        other, _ = self._second_routed_project()
+        reached_other, release_other = threading.Event(), threading.Event()
+
+        def join(_port, project):
+            if project == other:
+                reached_other.set()
+                if not release_other.wait(5):
+                    raise RuntimeError('fixture failed to release other join')
+
+        service = self.m.ApiService(str(self.root), clock=lambda: next(self.tick),
+                                    admission=self.admitted.receipt, project_join=join)
+        self.addCleanup(service.stop)
+        try:
+            _, ready = self.start(service)
+            wait_for_served(service, P)
+            self.assertTrue(reached_other.wait(5), 'other join did not park')
+            with closing(self.connect(ready)) as client, ThreadPoolExecutor(max_workers=1) as clients:
+                args = dict(self.keys['planner'], host='codex', host_session_id='startup-cap',
+                            operation_key='startup-cap')
+                pending = clients.submit(client.call, 'session.sign-in', args)
+                try:
+                    # Allow for transport and scheduling, but keep the other join parked.
+                    answer = pending.result(api_writer.STARTUP_PROJECT_JOIN_WAIT_SECONDS + 1)
+                except FutureTimeout:
+                    self.fail('sign-in waited beyond the other project startup cap')
+                finally:
+                    release_other.set()
+            self.assertNotIn('result', answer)
+            self.assertEqual(answer.get('error'),
+                             p.api_error(service.registry, 'project_unreadable', project_id=other),
+                             answer)
+        finally:
+            release_other.set()
 
     def test_start_project_read_fault_refuses(self):
         self._assert_project_read_start_failure(

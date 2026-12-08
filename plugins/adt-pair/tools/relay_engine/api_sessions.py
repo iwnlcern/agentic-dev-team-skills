@@ -4,10 +4,11 @@ from dataclasses import dataclass
 import hashlib
 import json
 import sqlite3
+import threading
 
-from relay_engine import delivery_state, store_layout
+from relay_engine import act_lookup, api_act, delivery_state, store_layout
 from relay_engine.api_keys import verifier_matches
-from relay_engine.api_protocol import SeatBinding, SessionOutcome, SessionRefusal
+from relay_engine.api_protocol import ComponentRefusal, SeatBinding, SessionOutcome, SessionRefusal
 from relay_engine.api_writer import JobOutcome, StorePort, UndeclaredFile, WriterUnavailable
 from relay_engine.errors import error_for
 from relay_engine.jcs import jcs_encode
@@ -128,32 +129,61 @@ class _SessionWrite:
 
 
 @dataclass(frozen=True, slots=True)
+class OtherOpen:
+    seat_address: str
+    project_id: str
+
+
+def other_open(scan: api_act.Scan) -> OtherOpen | None:
+    open_rows = (OtherOpen(hit.seat_address, ledger.project_id)
+                 for ledger in scan.reads for hit in (*ledger.binding, *ledger.unbound))
+    return min(open_rows, key=lambda row: (row.project_id, row.seat_address), default=None)
+
+
+def _same_project_open(conn, project, seat_id, args):
+    rows = act_lookup.read_ledger(conn, project, '', args['host'], args['host_session_id'])
+    rows = act_lookup.LedgerRows(project, '',
+        tuple(row for row in rows.binding if row.seat_id != seat_id),
+        tuple(row for row in rows.unbound if row.seat_id != seat_id), rows.ended)
+    return other_open(api_act.Scan((rows,), frozenset()))
+
+
+def _other_seat_refusal(other: OtherOpen) -> ComponentRefusal:
+    return ComponentRefusal('E_API_CONFLICT', 'session_open_on_other_seat',
+                            {'other_seat': other.seat_address, 'other_project': other.project_id})
+
+
+@dataclass(frozen=True, slots=True)
 class _SessionJob:
     service: 'SessionService'
     project_id: str
     operation: str
     args: Mapping
     binding: SeatBinding | None
+    other: OtherOpen | None = None
 
     @property
     def files(self) -> frozenset[str]:
         return frozenset({self.service.writer.ledger_file(self.project_id)})
 
     def run(self, conn):
-        return self.service._run_job(conn, self.operation, self.args, self.binding)
+        return self.service._run_job(conn, self.project_id, self.operation, self.args, self.binding, self.other)
 
 
 class SessionService:
     def __init__(self, writer: StorePort, clock: Callable[[], int], *,
                  step_hook: Callable[[str], None] | None = None,
-                 delivery_store_id: str | None = None):
+                 delivery_store_id: str | None = None,
+                 scan_clock: Callable[[], int] = api_act.monotonic_ms):
         self.writer = writer
         self.clock = clock
         self.step_hook = step_hook
         self.delivery_store_id = delivery_store_id
+        self.sign_in_lock = threading.Lock()
+        self.scan_clock = scan_clock
 
     def run(self, operation: str, args: Mapping,
-            binding: SeatBinding | None) -> SessionOutcome | SessionRefusal | Mapping:
+            binding: SeatBinding | None) -> SessionOutcome | SessionRefusal | ComponentRefusal | Mapping:
         try:
             project = self.writer.read_catalogue(lambda conn: store_layout.route_key(conn, args['key_id']))
         except (WriterUnavailable, UndeclaredFile, sqlite3.Error, OSError, store_layout.LayoutFault):
@@ -163,7 +193,20 @@ class SessionService:
         try:
             if operation == 'seat.identify':
                 return self.writer.read(project, lambda conn: self._identify(conn, args, project))
-            outcome = self.writer.submit(project, _SessionJob(self, project, operation, dict(args), binding))
+            if operation == 'session.sign-in':
+                deadline = self.scan_clock() + 10_000
+                with self.sign_in_lock:
+                    found = api_act.scan(self.writer, args['host'], args['host_session_id'],
+                                         deadline_at_ms=deadline, clock_ms=self.scan_clock, exclude=project)
+                    if isinstance(found, act_lookup.ProbeRefused):
+                        return _refuse('runtime_not_ready')
+                    if found.unread:
+                        return ComponentRefusal('E_API_UNAVAILABLE', 'project_unreadable',
+                                                {'project_id': min(found.unread)})
+                    outcome = self.writer.submit(
+                        project, _SessionJob(self, project, operation, dict(args), binding, other_open(found)))
+            else:
+                outcome = self.writer.submit(project, _SessionJob(self, project, operation, dict(args), binding))
             if outcome.indeterminate:
                 return _refuse('handler_fault')
             if outcome.commit:
@@ -194,7 +237,7 @@ class SessionService:
         if self.step_hook is not None:
             self.step_hook(name)
 
-    def _run_job(self, conn, operation, args, binding):
+    def _run_job(self, conn, project, operation, args, binding, other):
         # All authentication and receipt checks run under the writer's write lock.
         identity = _key_identity(conn, args)
         if isinstance(identity, SessionRefusal):
@@ -224,13 +267,23 @@ class SessionService:
         if operation == 'session.sign-in':
             if binding is not None:
                 return JobOutcome(False, _refuse('already_bound'))
+            if other is None:
+                other = _same_project_open(conn, project, seat_id, args)
+            if other is not None:
+                return JobOutcome(False, _other_seat_refusal(other))
             cursor = conn.execute(
                 'SELECT id FROM seat_sessions WHERE seat_id = ? AND ended_at IS NULL', (seat_id,))
             try:
                 ended = tuple(session_id for (session_id,) in cursor)
             finally:
                 cursor.close()
-            session_id = record_session_step(conn, args['host_session_id'], args['host'], seat_id, now)
+            try:
+                session_id = record_session_step(conn, args['host_session_id'], args['host'], seat_id, now)
+            except sqlite3.IntegrityError:
+                other = _same_project_open(conn, project, seat_id, args)
+                if other is None:
+                    raise
+                return JobOutcome(False, _other_seat_refusal(other))
             current = _session(conn, session_id)
             if current is None or current['occupant_id'] != occupant or current['seat_id'] != seat_id:
                 raise ValueError('session_occupant_mismatch')

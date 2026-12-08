@@ -3,12 +3,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
+import time
+import uuid
 from typing import TYPE_CHECKING
 
 from relay_engine import api_compose, api_definitions as d, api_protocol
+from relay_engine import errors, strings
+from relay_engine.api_principals import ServicePrincipal
 
 if TYPE_CHECKING:
-    from relay_engine.act_lookup import ProbeRefused, SeatFind, Unavailable
+    from relay_engine.act_lookup import LedgerRows, ProbeRefused, SeatFind, Unavailable
+    from relay_engine.api_writer import StorePort
     from relay_engine.api_submit import ServiceContext
     from relay_engine.slips import Answer
 
@@ -19,13 +25,168 @@ class ActPort:
     act: Callable[..., Answer | Unavailable | api_protocol.ComponentRefusal]
 
 
-def _unwired(*_args, **_kwargs):
+@dataclass(frozen=True)
+class Scan:
+    reads: tuple[LedgerRows, ...]
+    unread: frozenset[str]
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    """Stand-in for the supervision post contract on pre-supervision heads."""
+
+    principal: ServicePrincipal
+    call: str
+    args: dict
+    dedupe_key: str
+    on_result: Callable[[object], None]
+
+
+def monotonic_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
+def scan(port: StorePort, host: str, host_session_id: str, *, deadline_at_ms: int,
+         clock_ms: Callable[[], int], exclude: str | None = None) -> Scan | ProbeRefused:
+    from relay_engine import act_lookup, store_layout, store_steps
+    from relay_engine.act_lookup import ProbeRefused
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+
+    try:
+        routes = port.read_catalogue(store_layout.project_routes)
+    except WriterUnavailable:
+        return ProbeRefused(frozenset())
+    active = sorted((route for route in routes
+                     if route.state == 'active' and route.project_id != exclude),
+                    key=lambda route: route.project_id)
+    reads = []
+    unread = set()
+    for index, route in enumerate(active):
+        if clock_ms() > deadline_at_ms:
+            return ProbeRefused(frozenset(item.project_id for item in active[index:]))
+        project = route.project_id
+        declared = store_steps.Declared(catalogue=None, ledgers={project: 'read'})
+
+        def read(conns):
+            return act_lookup.read_ledger(conns[project], project, route.name, host, host_session_id)
+
+        try:
+            reads.append(port.read_declared(declared, read))
+        except (WriterUnavailable, store_layout.LayoutFault, UndeclaredFile):
+            unread.add(project)
+        except errors.EngineError as exc:
+            if exc.code != 'E-SCHEMA-MISMATCH':
+                raise
+            unread.add(project)
+    return Scan(tuple(reads), frozenset(unread))
+
+
+def probe(port: StorePort, host: str, host_session_id: str, record_seat_id: str | None, *,
+          deadline_at_ms: int, clock_ms: Callable[[], int]) -> SeatFind | ProbeRefused:
+    from relay_engine import act_lookup
+    from relay_engine.act_lookup import ProbeRefused
+
+    result = scan(port, host, host_session_id, deadline_at_ms=deadline_at_ms, clock_ms=clock_ms)
+    if isinstance(result, ProbeRefused):
+        return result
+    return act_lookup.decide(result.reads, result.unread, record_seat_id)
+
+
+class _NoticePostRefused(Exception):
+    pass
+
+
+def _notice_diagnostic(subkind: str, code: str) -> None:
+    try:
+        strings.report_diagnostic(_NoticePostRefused(subkind, code))
+    except Exception:
+        # A failed diagnostics sink cannot change a lookup answer.
+        pass
+
+
+def _log_refusal(subkind: str, result: object) -> None:
+    if isinstance(result, api_protocol.ComponentRefusal):
+        _notice_diagnostic(subkind, result.code)
+
+
+def post_notice(post: Callable[[QueueEntry], bool], found: SeatFind,
+                host: str, host_session_id: str, record_seat_id: str | None) -> None:
+    if found.form == 'unanswerable':
+        subkind = 'seat_ambiguous'
+        pins = {}
+        key_fields = {'host': host}
+        subject = host
+    elif (record_seat_id is None and found.seat_id is not None
+          and found.form in {'seat', 'not-current'}):
+        subkind = 'seat_record_missing'
+        pins = {'seat_id': found.seat_id}
+        key_fields = pins
+        subject = found.seat_id
+    else:
+        return
+    digest = hashlib.sha256(host_session_id.encode('utf-8')).hexdigest()
+    entry = QueueEntry(
+        principal=ServicePrincipal('act_lookup'), call='raise',
+        args=dict(kind='notice', subkind=subkind, project_id=None, actor_address=None,
+                  condition_key=key_fields | {'session_digest': digest}, pins=pins,
+                  operation_key=str(uuid.uuid4()), texts={'sentence': subkind}),
+        dedupe_key=f'{subkind}:{subject}:{digest}',
+        on_result=lambda value: _log_refusal(subkind, value),
+    )
+    # The enqueue contract is nonblocking; a full or unavailable queue never
+    # changes the probe result or causes a retry here.
+    try:
+        post(entry)
+    except Exception:
+        _notice_diagnostic(subkind, 'post_refused')
+
+
+def _runtime_not_ready():
     return api_protocol.ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 
 
-def act_port_factory(_ctx: ServiceContext) -> ActPort:
-    # Store-backed lookup and job submission are wired together in Task 5.
-    return ActPort(_unwired, _unwired)
+def _drop_notice(_entry: QueueEntry) -> bool:
+    return False
+
+
+def act_port_factory(ctx: ServiceContext) -> ActPort:
+    from relay_engine import act_lookup, store_layout
+    from relay_engine.act_lookup import ProbeRefused
+    from relay_engine.api_writer import WriterUnavailable
+
+    post = getattr(ctx, 'post', _drop_notice)
+
+    def find(host, session, record, *, deadline_at_ms):
+        found = probe(ctx.port, host, session, record, deadline_at_ms=deadline_at_ms,
+                      clock_ms=monotonic_ms)
+        if not isinstance(found, ProbeRefused):
+            post_notice(post, found, host, session, record)
+        return found
+
+    def act(found, common_dir, effect, *, host, host_session_id, deadline_at_ms):
+        try:
+            def read_catalogue(conn):
+                route = act_lookup.match_checkout(conn, common_dir)
+                if route is None or route.project_id != found.project_id:
+                    return route, False
+                stopped = any(stop.scope == 'store' or stop.project_id == route.project_id
+                              for stop in store_layout.open_stops(conn))
+                return route, stopped
+
+            route, stopped = ctx.port.read_catalogue(read_catalogue)
+
+            def submit():
+                files = frozenset({ctx.port.ledger_file(route.project_id)})
+                job = act_lookup.ActJob(files, found, route, effect, host, host_session_id,
+                                        deadline_at_ms, monotonic_ms, ctx.clock())
+                outcome = ctx.port.submit_callee(route.project_id, job)
+                return act_lookup._late_job().value if outcome.indeterminate else outcome.value
+
+            return act_lookup.act_answer(found, route, stopped, submit)
+        except WriterUnavailable:
+            return act_lookup._late_job().value
+
+    return ActPort(find, act)
 
 
 def seat_find_answer(found: SeatFind) -> dict:
@@ -40,9 +201,10 @@ def seat_find_answer(found: SeatFind) -> dict:
 
 
 def act_answer_wire(answer: Answer | Unavailable) -> dict:
-    from relay_engine import act_lookup, errors, slips
+    from relay_engine import slips
+    from relay_engine.act_lookup import Unavailable
 
-    if isinstance(answer, act_lookup.Unavailable):
+    if isinstance(answer, Unavailable):
         return dict(outcome=answer.outcome, code=answer.code, reason=answer.reason,
                     unblocker=None, remedy=answer.remedy, slip_id=None, revision=None)
     revision = answer.revision
@@ -65,7 +227,7 @@ def _seat_find(args, _principal, port: ActPort):
     if isinstance(found, api_protocol.ComponentRefusal):
         return found
     if isinstance(found, ProbeRefused):
-        return _unwired()
+        return _runtime_not_ready()
     return seat_find_answer(found)
 
 

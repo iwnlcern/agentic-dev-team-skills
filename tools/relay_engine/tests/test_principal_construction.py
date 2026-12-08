@@ -6,7 +6,8 @@ import tempfile
 import unittest
 
 PACKAGE = Path(__file__).parents[1]
-CONSTRUCTION_SITES = {'ServicePrincipal': {'approval_seal': 'seal_worker.py',
+CONSTRUCTION_SITES = {'ServicePrincipal': {'act_lookup': 'api_act.py',
+                                           'approval_seal': 'seal_worker.py',
                                            'supervision': 'supervision.py'},
                       'OperatorPrincipal': {'page': 'api_operator_bridge.py',
                                             'terminal': 'operator_terminal.py'}}
@@ -90,6 +91,14 @@ class TestPrincipalConstruction(unittest.TestCase):
                   for path, _, kind, principal in constructions(PACKAGE)
                   if path != 'supervision.py']
         self.assertCountEqual(actual, expected)
+
+    def test_act_lookup_principal_one_site(self):
+        self.assertEqual([(path, name) for path, _line, kind, name in constructions(PACKAGE)
+                          if kind == 'ServicePrincipal' and name == 'act_lookup'],
+                         [('api_act.py', 'act_lookup')])
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'stray.py').write_text("ServicePrincipal('act_lookup')\n")
+            self.assertEqual(violations(d), [('stray.py', 1, 'ServicePrincipal', 'act_lookup')])
 
     def test_construction_scan_recursive(self):
         with tempfile.TemporaryDirectory() as d:

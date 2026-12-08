@@ -21,9 +21,11 @@ from unittest.mock import patch
 from relay_engine.tests.writer_support import serve_for_test
 from relay_engine import api_keys as keys, api_platform as platform, api_sessions as sessions
 from relay_engine import api_protocol as p, api_schema, api_wire as w, api_writer as writer
-from relay_engine import api_relay_reads, jcs, store_layout
+from relay_engine import api_act, api_delivery, api_relay_reads, delivery_state, jcs, store_layout
 
 P = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
 TOOLS = Path(__file__).resolve().parents[2]
 
 
@@ -133,6 +135,9 @@ class SessionTests(unittest.TestCase):
         self.submitted = []
         self.returned = []
         self.raised = []
+        self.multi_project = False
+        self.scans = []
+        self.unread = set()
         self.writer = writer.StoreWriter(self.root, runtime_instance_id="r1",
             phase_hook=lambda phase: self.phase(phase) if self.phase else None)
         self.writer.start()
@@ -146,6 +151,14 @@ class SessionTests(unittest.TestCase):
                 return owner.writer.read(project_id, fn)
             def read_catalogue(self, fn):
                 return owner.writer.read_catalogue(fn)
+            def read_declared(self, declared, fn):
+                if not owner.multi_project:
+                    owner.fail('single-project sign-in made a ledger read')
+                (project_id,) = declared.ledgers
+                owner.scans.append(project_id)
+                if project_id in owner.unread:
+                    raise writer.WriterUnavailable('project_not_served')
+                return owner.writer.read_declared(declared, fn)
             def submit(self, project_id, job):
                 owner.submitted.append((project_id, job.files))
                 def run(conn):
@@ -183,9 +196,9 @@ class SessionTests(unittest.TestCase):
             w.ApiRequest('1', 'protocol.connect', {'supported': {'min': '3.0', 'max': '3.0'}}),
             self.runtime, self.registry, self.ports).state
 
-    def add_seat(self):
+    def add_seat(self, project=P):
         seat = 'seat' + str(next(self.seat_n))
-        conn = store_layout.open_ledger(self.root, P)
+        conn = store_layout.open_ledger(self.root, project)
         try:
             conn.execute("INSERT INTO seats(id,team_instance_id,role,state) VALUES (?,'team',?,'vacant')",
                          (seat, seat)).close()
@@ -193,8 +206,228 @@ class SessionTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
-        route_fixture_key(self.root, P, key_id, next(self.n))
+        route_fixture_key(self.root, project, key_id, next(self.n))
         return {'seat': seat, 'key_id': key_id, 'key_secret': secret}
+
+    def add_project(self, project):
+        self.multi_project = True
+        with closing(store_layout.open_ledger(self.root, project, create=True)) as conn, conn:
+            conn.execute('INSERT INTO projects(id,name,created_at) VALUES (?,?,1)',
+                         (project, project)).close()
+            conn.execute("INSERT INTO team_instances(id,project_id,name,level,opened_at,opened_by)"
+                         " VALUES ('team',?,?,'pair',1,'operator')",
+                         (project, project)).close()
+        with closing(store_layout.open_catalogue(self.root)) as cat, cat:
+            store_layout.reserve_project(cat, project, project, 1)
+            store_layout.activate_project(cat, project)
+        serve_for_test(self.writer, project)
+        return self.add_seat(project)
+
+    def signing(self, key=None, *, operation_key='operation', session='shared', **changes):
+        args = self.args(key, operation_key)
+        args.update(host_session_id=session, **changes)
+        return args
+
+    def test_sign_in_refuses_open_session_in_another_project(self):
+        first = self.success(self.call(args=self.signing()))
+        b = self.add_project(B)
+        result = self.refusal(self.call(args=self.signing(b)), 'session_open_on_other_seat')
+        self.assertEqual(result.response['error']['cause'],
+                         {'kind': 'session_open_on_other_seat',
+                          'other_seat': 'test.' + self.key['seat'], 'other_project': P})
+        self.assertEqual(first['session_state'], 'open')
+
+    def test_sign_in_refused_past_unreadable_project(self):
+        self.add_project(B)
+        self.add_project(C)
+        self.unread.update((C, B))
+        outcome = self.refusal(self.call(args=self.signing()), 'project_unreadable')
+        self.assertEqual(outcome.response['error'],
+                         {'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
+                          'cause': {'kind': 'project_unreadable', 'project_id': B},
+                          'remedy': 'restore_expected_runtime'})
+        self.assertEqual(self.submitted, [])
+
+    def test_sign_in_refused_beside_unread_with_found_binding(self):
+        self.success(self.call(args=self.signing()))
+        self.add_project(B)
+        c = self.add_project(C)
+        self.unread.add(B)
+        self.submitted.clear()
+        for changes in ({}, {'key_secret': self.key['key_secret']}):
+            outcome = self.refusal(self.call(args=self.signing(c, **changes)), 'project_unreadable')
+            self.assertEqual(outcome.response['error']['cause']['project_id'], B)
+        self.assertEqual(self.submitted, [])
+
+    def test_sign_in_refuses_unbound_open_row(self):
+        self.success(self.call(args=self.signing()))
+        with closing(store_layout.open_ledger(self.root, P)) as conn, conn:
+            conn.execute("UPDATE seats SET state='stood-down' WHERE id=?",
+                         (self.key['seat'],)).close()
+        c = self.add_project(C)
+        outcome = self.refusal(self.call(args=self.signing(c)), 'session_open_on_other_seat')
+        self.assertEqual(outcome.response['error']['cause'],
+                         {'kind': 'session_open_on_other_seat',
+                          'other_seat': 'test.' + self.key['seat'], 'other_project': P})
+
+    def test_sign_in_refuses_multi_open(self):
+        self.success(self.call(args=self.signing()))
+        b = self.add_project(B)
+        # Restore the multi-ledger starting state without using the sign-in gate.
+        with closing(store_layout.open_ledger(self.root, B)) as conn, conn:
+            conn.execute('BEGIN IMMEDIATE').close()
+            sessions.record_session_step(conn, 'shared', 'codex', b['seat'], 3000)
+        c = self.add_project(C)
+        outcome = self.refusal(self.call(args=self.signing(c)), 'session_open_on_other_seat')
+        self.assertEqual(outcome.response['error']['cause']['other_project'], P)
+
+    def test_sign_in_other_seat_refused_after_key_check(self):
+        self.success(self.call(args=self.signing()))
+        b = self.add_project(B)
+        self.refusal(self.call(args=self.signing(b, key_secret=self.key['key_secret'])), 'key_rejected')
+        self.refusal(self.call(args=self.signing(b)), 'session_open_on_other_seat')
+        with closing(store_layout.open_ledger(self.root, B)) as conn, conn:
+            conn.execute("UPDATE seats SET state='stood-down' WHERE id=?", (b['seat'],)).close()
+        self.refusal(self.call(args=self.signing(b)), 'seat_stood_down')
+
+    def test_sign_in_same_ledger_other_seat_refused(self):
+        self.success(self.call(args=self.signing()))
+        other = self.add_seat()
+        refused = self.refusal(self.call(args=self.signing(other)), 'session_open_on_other_seat')
+        expected = {'kind': 'session_open_on_other_seat',
+                    'other_seat': 'test.' + self.key['seat'], 'other_project': P}
+        self.assertEqual(refused.response['error']['cause'], expected)
+        # Bypass only the pre-check. The open-host index must still refuse.
+        check = sessions._same_project_open
+        record = sessions.record_session_step
+
+        def observe_index(*args, **kwargs):
+            with self.assertRaises(sqlite3.IntegrityError) as violation:
+                record(*args, **kwargs)
+            raise violation.exception
+
+        with (patch.object(sessions, '_same_project_open') as precheck,
+              patch.object(sessions, 'record_session_step', side_effect=observe_index) as insert):
+            def miss_first(*args):
+                return None if precheck.call_count == 1 else check(*args)
+            precheck.side_effect = miss_first
+            refused = self.refusal(self.call(args=self.signing(other)), 'session_open_on_other_seat')
+        insert.assert_called_once()
+        self.assertEqual(precheck.call_count, 2)
+        self.assertEqual(refused.response['error']['cause'], expected)
+
+    def test_cross_seat_refusal_does_not_wake_but_committed_replacement_does(self):
+        old = self.call(args=self.signing())
+        self.success(old)
+        other = self.add_seat()
+        binding = old.state.binding
+        delivery = delivery_state.DeliveryState(lambda: 1, lambda _connection: True)
+        self.service.delivery_store_id = 'task5-delivery-test'
+        delivery_state.install_state(self.service.delivery_store_id, delivery)
+        self.addCleanup(delivery_state.remove_state, self.service.delivery_store_id)
+        condition = delivery.condition(P)
+        parked = threading.Event()
+        seen = []
+        wait = condition.wait
+        notify = delivery_state.notify_session_ended
+
+        def observe_wait(*args, **kwargs):
+            parked.set()
+            return wait(*args, **kwargs)
+
+        def observe_notify(*args):
+            # The job outcome is back, and observers can read committed bytes.
+            ended_at = self.writer.read(P, lambda conn: sessions._session(conn, binding.session_id)['ended_at'])
+            seen.append((args, self.returned[-1].commit, ended_at))
+            return notify(*args)
+
+        port = SimpleNamespace(delivery=api_delivery.DeliveryService(
+            self.service.writer, lambda: 1, self.service.delivery_store_id))
+        args = {'instance_id': 'instance', 'timeout_ms': '5000'}
+        with (patch.object(condition, 'wait', side_effect=observe_wait) as wait_spy,
+              patch.object(condition, 'notify_all', wraps=condition.notify_all) as wake,
+              patch.object(delivery_state, 'notify_session_ended', side_effect=observe_notify) as notice,
+              ThreadPoolExecutor(max_workers=1) as pool):
+            pending = pool.submit(api_delivery._handle_wait, args, binding, port, connection_id='test')
+            try:
+                self.assertTrue(parked.wait(timeout=2))
+                self.refusal(self.call(args=self.signing(other)), 'session_open_on_other_seat')
+                notice.assert_not_called()
+                wake.assert_not_called()
+                self.assertFalse(pending.done())
+                self.success(self.call(args=self.signing(session='replacement', operation_key='replacement')))
+                self.assertEqual(pending.result(timeout=2).cause_kind, 'session_replaced')
+                self.assertEqual(wait_spy.call_count, 1)
+                wake.assert_called_once()
+                notice.assert_called_once_with(self.service.delivery_store_id, P, binding.session_id)
+                self.assertEqual(len(seen), 1)
+                self.assertTrue(seen[0][1])
+                self.assertIsNotNone(seen[0][2])
+            finally:
+                delivery.relay_admitted(P)
+
+    def test_sign_ins_serialized_across_projects(self):
+        b = self.add_project(B)
+        both = threading.Barrier(2)
+        states = [self.connection(), self.connection()]
+
+        def sign(key, state):
+            both.wait(timeout=3)
+            return self.call(args=self.signing(key), state=state).response
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = [pool.submit(sign, key, state) for key, state in zip((self.key, b), states)]
+            responses = [f.result(timeout=5) for f in pending]
+        self.assertEqual(sum('result' in response for response in responses), 1)
+        (error,) = (response['error'] for response in responses if 'error' in response)
+        self.assertEqual(error['cause']['kind'], 'session_open_on_other_seat')
+
+    def test_sign_in_probe_outside_job(self):
+        self.add_project(B)
+        marked = []
+        real_read = self.service.writer.read_declared
+        real_submit = self.service.writer.submit
+
+        def read(declared, fn):
+            marked.append('scan starts')
+            result = real_read(declared, fn)
+            marked.append('scan ends')
+            return result
+
+        def submit(project, job):
+            marked.append('sign-in submitted')
+            return real_submit(project, job)
+
+        self.phase = lambda name: marked.append(name)
+        with (patch.object(self.service.writer, 'read_declared', side_effect=read),
+              patch.object(self.service.writer, 'submit', side_effect=submit)):
+            self.success(self.call(args=self.signing()))
+        self.assertEqual(marked[0], 'scan starts')
+        self.assertIn('dequeued', marked[:marked.index('scan ends')])
+        self.assertLess(marked.index('scan ends'), marked.index('sign-in submitted'))
+        self.assertIn('dequeued', marked[marked.index('sign-in submitted'):])
+        self.assertEqual(len(self.submitted), 1)
+
+    def test_sign_in_scan_deadline_stays_runtime_not_ready(self):
+        self.add_project(B)
+        with (patch.object(self.service, 'scan_clock', side_effect=(0, 10001)),
+              patch.object(self.service.writer, 'read_declared') as read):
+            outcome = self.refusal(self.call(args=self.signing()), 'runtime_not_ready')
+        self.assertEqual(outcome.response['error']['cause'], {'kind': 'runtime_not_ready'})
+        self.assertEqual(self.submitted, [])
+        read.assert_not_called()
+
+    def test_session_open_on_other_seat_wire(self):
+        expected = {'code': 'E_API_CONFLICT', 'class': 'conflict',
+                    'cause': {'kind': 'session_open_on_other_seat',
+                              'other_seat': 'v3-platform.planner', 'other_project': 'p-1'},
+                    'remedy': 'end_other_session_first'}
+        self.assertEqual(p.api_error(self.registry, 'session_open_on_other_seat',
+                                     other_seat='v3-platform.planner', other_project='p-1'), expected)
+        for data in ({}, {'other_project': ''}):
+            with self.assertRaisesRegex(ValueError, 'invalid_api_error'):
+                p.api_error(self.registry, 'session_open_on_other_seat',
+                            other_seat='v3-platform.planner', **data)
 
     def args(self, key=None, operation_key='operation', **changes):
         key = self.key if key is None else key
