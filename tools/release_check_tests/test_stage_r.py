@@ -23,11 +23,21 @@ R6_DEFERRAL = {"row": "R6", "disposition": "out of 3.0", "date": "2026-12-03",
                "authority": "v3-run/SITREP-orchestrator-planner-20261113-230349.md item 1b"}
 
 
+class _ForbiddenArchivePin:
+    def __fspath__(self):
+        raise ValueError("unit tests require a synthetic archive")
+
+
 class StageR(unittest.TestCase):
     def setUp(self):
         spec = importlib.util.spec_from_file_location("stage_r_runner_test", TOOLS / "release-check.py")
         self.runner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.runner)
+        self._original_archive = self.runner.R10_ARCHIVE
+        self._original_git_dir = self.runner.common_git_dir
+        self.enterContext(mock.patch.object(self.runner, "common_git_dir",
+                                           side_effect=ValueError("unit tests require a synthetic archive")))
+        self.enterContext(mock.patch.object(self.runner, "R10_ARCHIVE", _ForbiddenArchivePin()))
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.environ = {"HOME": str(self.home)}
         self.enterContext(mock.patch.object(sys, "path", [str(TOOLS), *sys.path]))
@@ -348,6 +358,41 @@ class StageR(unittest.TestCase):
                                side_effect=AssertionError("no Git lookup")):
             self.assertEqual(migration._archive(source), source)
 
+    def test_r10_tests_refuse_the_real_archive_before_any_read(self):
+        from release_stage_r import migration, operator_acts
+
+        try:
+            checkout = self._original_git_dir(TOOLS.parent).parent
+        except self.runner.SetupError:
+            checkout = TOOLS.parent
+        given = str(checkout / self._original_archive)
+        evidence, _, _ = self._r10_staged_paths()
+        staged = evidence / "real-root-input"
+        manifest = evidence / "real-root-source-manifest.json"
+        with mock.patch.object(self.runner, "_under_home", return_value=True) as under_home, \
+             mock.patch.object(migration, "stage_real_root", return_value=(staged, manifest)) as stage, \
+             mock.patch.object(migration, "file_manifest") as read, \
+             mock.patch.object(operator_acts, "run_rows", return_value=[]) as run, \
+             mock.patch.object(operator_acts, "has_terminal", return_value=True), \
+             mock.patch.object(self.runner, "_commit", return_value="head"), \
+             mock.patch.object(self.runner.sys, "platform", "darwin"):
+            for command, args, name in (
+                ("stage-real-root", (), str(evidence)),
+                ("operator-acts", ("--real-root-copy", str(staged), "--real-root-manifest", str(manifest),
+                                   "--first-real-root"), "out"),
+            ):
+                with self.subTest(command=command):
+                    code, _, errors = self.call(command, "--archive-root", given, *args, name=name)
+                    self.assertEqual(code, 2, errors)
+                    self.assertIn("unit tests require a synthetic archive", errors)
+            # Exercise the constant guard separately when a test replaces the Git lookup.
+            with mock.patch.object(self.runner, "common_git_dir", return_value=checkout / ".git"):
+                code, _, errors = self.call("stage-real-root", "--archive-root", given, name=str(evidence))
+                self.assertEqual(code, 2, errors)
+                self.assertIn("unit tests require a synthetic archive", errors)
+            for operation in (under_home, stage, read, run):
+                operation.assert_not_called()
+
     def test_r10_cli_refuses_unpinned_archive_without_opening_it(self):
         from release_stage_r import migration
 
@@ -650,8 +695,7 @@ class StageR(unittest.TestCase):
                 run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), out, "head")
 
                 def fixture():
-                    with contextlib.closing(sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1",
-                                                           uri=True)) as conn:
+                    with contextlib.closing(run._read_stopped_ledger(target)) as conn:
                         self.assertEqual(conn.execute("SELECT count(*) FROM witness").fetchone(), (0,))
                     if operation == "file":
                         target.write_bytes(b"unexpected harness change")
@@ -675,6 +719,28 @@ class StageR(unittest.TestCase):
         with mock.patch.object(run, "_fixtures", return_value=None):
             scope, = run.fixtures()
         self.assertIn("child writes outside argument targets are not observed", scope.expected)
+
+    def test_r10_scope_reports_the_sql_statement_audit_limit(self):
+        from release_stage_r import migration
+
+        run = migration.MigrationRun(mock.Mock(repo=TOOLS.parent), self.home.resolve(), "head")
+        with mock.patch.object(run, "_fixtures", return_value=None):
+            scope, = run.fixtures()
+        self.assertIn("SQLite statements such as ATTACH and VACUUM INTO are not audited.", scope.expected)
+
+    def test_r10_scope_does_not_allow_a_non_uri_connect_with_mode_ro_text(self):
+        from release_stage_r import write_scope
+
+        area = self.home.resolve() / "fixture"
+        target = area / "store" / "synthetic.sqlite3"
+        target.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(target)) as conn:
+            conn.execute("CREATE TABLE witness(id INTEGER)")
+        scope = write_scope.WriteScope(area, TOOLS.parent)
+        with scope.observe(), self.assertRaises(write_scope.ScopeViolation):
+            with contextlib.closing(sqlite3.connect(target.as_uri() + "?mode=ro", uri=False)):
+                self.fail("a non-URI connect used the read-only bypass")
+        self.assertEqual(scope.denied[0]["path"], str(target))
 
     def test_r10_scope_blocks_an_unnamed_child_process(self):
         from release_stage_r import migration

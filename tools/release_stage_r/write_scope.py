@@ -5,11 +5,13 @@ from contextvars import ContextVar
 import fcntl
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 _ACTIVE = ContextVar('r10_write_scope', default=None)
+_READ_ONLY_URI = ContextVar('r10_read_only_uri', default=None)
 _INSTALLED = False
 _WRITE_OPEN = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 _PATH_EVENTS = {'os.mkdir': 2, 'os.remove': 1, 'os.rmdir': 1, 'os.chmod': 2, 'os.chown': 3,
@@ -29,6 +31,16 @@ def step_scratch(fallback):
 def permit_r10_child(kind, argv, cwd):
     scope = _ACTIVE.get()
     return nullcontext() if scope is None else scope.child(kind, tuple(argv), cwd)
+
+
+def connect_read_only(path, *, immutable):
+    # The audit arguments omit uri=. Authorize only this exact explicit URI call.
+    uri = path.as_uri() + ('?mode=ro&immutable=1' if immutable else '?mode=ro')
+    token = _READ_ONLY_URI.set(uri)
+    try:
+        return sqlite3.connect(uri, uri=True)
+    finally:
+        _READ_ONLY_URI.reset(token)
 
 
 def _fd_path(fd):
@@ -77,7 +89,7 @@ def _hook(event, args):
     elif event == 'sqlite3.connect':
         value = os.fsdecode(args[0])
         uri = urlsplit(value)
-        if uri.scheme == 'file' and parse_qs(uri.query).get('mode') == ['ro']:
+        if value == _READ_ONLY_URI.get():
             return
         scope.check(event, _path(unquote(uri.path) if uri.scheme == 'file' else value))
 

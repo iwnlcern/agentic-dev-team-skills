@@ -17,7 +17,7 @@ import sys
 from uuid import uuid4
 
 from .rows import StepRecord
-from .write_scope import ScopeViolation, WriteScope, permit_r10_child
+from .write_scope import ScopeViolation, WriteScope, connect_read_only, permit_r10_child
 
 
 _NO_OFFER = 'store-unmark-no-offer'
@@ -304,7 +304,8 @@ class MigrationRun:
             self.steps.append(StepRecord('R10 write scope', (), int(bool(scope.denied)),
                                          {'checked Python writes': scope.checked, 'denied': scope.denied},
                                          'No unexpected harness writes or out-of-scratch product targets. '
-                                         'Product child writes outside argument targets are not observed.'))
+                                         'Product child writes outside argument targets are not observed. '
+                                         'SQLite statements such as ATTACH and VACUUM INTO are not audited.'))
         return tuple(self.steps)
 
     def fixtures(self):
@@ -449,13 +450,22 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                             {'job': job, 'phase': phase}, 'cutover completed'))
         return job, data, source
 
+    def _read_stopped_ledger(self, path):
+        from relay_engine import store_layout
+
+        # Preserve Store's stopped-writer rule. The scope admits only explicit URI reads.
+        wal = Path(str(path) + '-wal').exists()
+        if wal and not Path(str(path) + '-shm').exists():
+            raise store_layout.LayoutFault('no-writer')
+        return connect_read_only(path, immutable=not wal)
+
     def _retain(self, area, store, work, job, data, source_manifest, *, private_copy=False):
-        from relay_engine import store_backup, store_layout
+        from relay_engine import store_layout
 
         retained = area / 'retained'
         retained.mkdir(mode=0o700)
         project = data['project_id']
-        with closing(store_backup._offline_read(store_layout.ledger_path(store, project))) as ledger:
+        with closing(self._read_stopped_ledger(store_layout.ledger_path(store, project))) as ledger:
             with closing(ledger.execute('SELECT * FROM imported_relays ORDER BY rowid')) as cursor:
                 imports = cursor.fetchall()
         _snapshot(store)
@@ -557,8 +567,6 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
             self.add(step)
 
     def _real_root(self, copy, manifest, pin, archive_root):
-        from relay_engine import store_backup
-
         source = _archive(archive_root)
         area = self._area('real-root')
         _private_dir(self.out.parent)
@@ -589,7 +597,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
             with self.scope.relocate(copy):
                 copy.rename(work)
             self.add(manifest_check('working copy faithful before migration', reference, file_manifest(work)))
-            with closing(store_backup._offline_read(work / '.engine' / 'ledger.db')) as ledger:
+            with closing(self._read_stopped_ledger(work / '.engine' / 'ledger.db')) as ledger:
                 with closing(ledger.execute('SELECT rendered_path FROM relays ORDER BY seq')) as cursor:
                     paths = [row[0] for row in cursor]
             store = area / 'store'
