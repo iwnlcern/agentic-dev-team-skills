@@ -201,6 +201,8 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
         deadline = started + 30
         arrived = None
         known = {}
+        custodian_arg = '--private-notifier-custodian'
+        role = 'custodian' if child_arg == custodian_arg else 'notifier'
 
         def snapshot():
             result = {'daemon': {'pid': daemon.pid, 'alive': daemon.poll() is None}}
@@ -223,17 +225,20 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
                     break
                 family.update(added)
             for pid in family - {daemon.pid}:
-                if f' {child_arg} ' in f' {processes[pid][2]} ':
-                    known[pid] = processes[pid][2]
+                _, _, command = processes[pid]
+                custodian = custodian_arg in command.split()
+                if ((role == 'custodian' and custodian) or
+                        (role == 'notifier' and not custodian and f' {child_arg} ' in f' {command} ')):
+                    known[pid] = command
             result['children'] = [
-                {'pid': pid, 'alive': pid in processes and processes[pid][2] == command
+                {'pid': pid, 'role': role, 'alive': pid in processes and processes[pid][2] == command
                  and not processes[pid][1].startswith('Z')}
                 for pid, command in sorted(known.items())
             ]
             return result
 
         opening = None
-        stderr_open = True
+        stderr_open = daemon.stderr is not None
         stderr_error = None
         while True:
             try:
@@ -283,7 +288,9 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
             return elapsed >= HOST_PROGRESS_CEILING_SECONDS + 3
 
         def processes(*args, **kwargs):
-            return subprocess.CompletedProcess(args, 0, '42 1 S daemon\n43 42 S test-notifier\n', '')
+            return subprocess.CompletedProcess(
+                args, 0, '42 1 S daemon\n43 42 S adt --private-notifier-custodian test-notifier\n'
+                         '44 43 S python3 test-notifier\n', '')
 
         reader, writer = os.pipe()
         with os.fdopen(reader, 'rb') as stderr, os.fdopen(writer, 'wb') as source:
@@ -306,7 +313,8 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
         note = json.loads(original.__notes__[0])['marker_timeout']
         self.assertEqual(note['marker_after_timeout_seconds'], 3.0)
         self.assertEqual(note['opening']['daemon'], {'pid': 42, 'alive': True})
-        self.assertEqual(note['closing']['children'], [{'pid': 43, 'alive': True}])
+        self.assertEqual(note['closing']['children'],
+                         [{'pid': 44, 'role': 'notifier', 'alive': True}])
         self.assertIn('daemon tail', note['stderr_tail'])
         self.assertEqual(drained, b'earlier line\ndaemon tail\n')
 
