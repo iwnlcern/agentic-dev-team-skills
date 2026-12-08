@@ -42,19 +42,19 @@ class TestAlphaEngine(unittest.TestCase):
         for kind, reason in (
             ('passwordless', "sudo does not ask for a password"),
             ('not_permitted', "Your account is not allowed to run the kit's password check with sudo."),
-            ('interpreter_unsafe', "Another account can change the Python that the check uses."),
             ('database unavailable', "The store's machine database could not be opened."),
         ):
             with self.subTest(refusal=kind):
                 self.assertIn(reason, engine)
-        self.assertNotIn('Use a Python installation', engine)
-        self.assertIn(
-            "Another account can change the Python that the check uses.\n"
-            "  The `adt operator install-check` command selects that Python.\n"
-            "  Correct the ownership or permissions of the reported path, or update that Python.\n"
-            "  Then run `adt operator install-check` again.",
-            engine, 'unsafe interpreter must point to the reported path, correction, and reinstall',
-        )
+        interpreter = [part for part in re.split(r'(?m)^- ', engine) if 'Python' in part]
+        self.assertEqual(len(interpreter), 1, 'expected one unsafe interpreter refusal')
+        self.assertNotIn('reported path', interpreter[0],
+                         'unsafe interpreter must not require a reported path')
+        self.assertNotIn('Use a Python installation', interpreter[0])
+        self.assertIn('an account other than root', interpreter[0])
+        self.assertIn('its first line cannot be read', interpreter[0])
+        self.assertIn('`adt operator install-check`', interpreter[0])
+        self.assertIn('`/opt/adt-operator/operator-check`', interpreter[0])
         for line in readme.splitlines():
             if 'E-VERSION-MISMATCH' in line:
                 self.assertNotRegex(line, r'\bengine\b', 'legacy-only error must not name the engine')
@@ -73,6 +73,8 @@ class TestAlphaEngine(unittest.TestCase):
             "a daemon on the newer kit refuses older seats with `E-VERSION-MISMATCH`",
             upgrade, 'the Upgrade line must name the daemon on the newer kit',
         )
+        self.assertNotRegex(upgrade, r'(?i)\b2\.9\.7\s+(?:relay\s+)?daemon\b',
+                            'Upgrade must not name the old 2.9.7 daemon')
         self.assertIn('`adt engine stop`', upgrade)
         self.assertIn('`adt engine run --store-root ROOT --project-id ID`', upgrade)
         self.assertTrue(all(L5 in p for p in upgrade.split('\n\n') if '`adt engine stop`' in p))

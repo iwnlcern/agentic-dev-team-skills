@@ -241,10 +241,10 @@ If a lifecycle command refuses and refers you to this section, check the reason 
   Use a sudo rule that requires a password for the kit's check.
 - Your account is not allowed to run the kit's password check with sudo.
   Your account's sudo rule must allow the helper.
-- Another account can change the Python that the check uses.
-  The `adt operator install-check` command selects that Python.
-  Correct the ownership or permissions of the reported path, or update that Python.
-  Then run `adt operator install-check` again.
+- The kit's password check runs a Python that an account other than root can change, or its first line cannot be read.
+  Run `adt operator install-check` again; it selects a safe Python, and if it finds none it lists each candidate path and why it failed.
+  If it lists a path, make that path owned by root and not writable by group or others, or install or update the system Python, then run it again.
+  The first line of `/opt/adt-operator/operator-check` names the Python the check uses.
 - The store's machine database could not be opened.
   The command cannot stop or start the engine in this case.
   Nothing changed.
