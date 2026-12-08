@@ -278,9 +278,12 @@ const { chromium } = require(process.argv[1]);
         checked = api_client.ApiClient.open(api_client.read_ready_file(str(ready)))
         checked.close()
 
+        build_assets = Path(api_operator_bridge.__file__).with_name('console_page')
+        self.assertNotEqual((self.assets / 'index.html').read_bytes(),
+                            (build_assets / 'index.html').read_bytes())
         with self.asset_patch:
-            self.check_assets(origin, self.assets)
-        self.check_assets(origin, Path(api_operator_bridge.__file__).with_name('console_page'))
+            self.check_assets(origin, build_assets)
+        self.check_assets(origin, build_assets)
         for target in ('/open.html', '/index.html', '/%70age.js'):
             self.assertNotEqual(self.request(origin, target)[0], 200)
         self.assertNotEqual(self.request(origin, '/', headers={'Host': 'invalid.test'})[0], 200)

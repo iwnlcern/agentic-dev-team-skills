@@ -1192,6 +1192,23 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                                 child.communicate(timeout=5)
                     self.assertEqual(record.read_bytes(), original)
 
+    def test_serve_missing_console_page_names_roster_entry(self):
+        from relay_engine import api_operator_bridge, version
+        page = self.base / 'console_page'
+        page.mkdir()
+        (page / 'index.html').write_bytes(b'fixture html')
+        (page / 'page.css').write_bytes(b'fixture css')
+        with (patch.object(api_operator_bridge, '_PAGE_DIRECTORY', page),
+              patch.object(version, 'fingerprint',
+                           side_effect=version.FingerprintError('missing-member')) as fingerprint):
+            status, out, err = self.run_command(
+                ['engine', 'serve', '--store-root', str(self.root), '--bridge-port', '0'])
+        self.assertEqual((status, out), (1, ''))
+        self.assertEqual(err, f'adt engine serve: this install cannot serve the store at {self.root} '
+                              '(console_page_unavailable: relay_engine/console_page/page.js); '
+                              'reinstall the kit\n')
+        fingerprint.assert_not_called()
+
     def test_serve_start_refusals_print_one_line(self):
         from relay_engine import api_service, store_layout, version
         # Literal copies from erratum 1 r8's table, not strings.INVENTORY.

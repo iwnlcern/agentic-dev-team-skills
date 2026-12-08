@@ -288,7 +288,8 @@ def _serve_refusal(error, root):
         strings.emit('stderr', 'serve-runtime-unsafe', path=path,
                      tmp=_show_path(tempfile.gettempdir()))
     else:
-        strings.emit('stderr', 'serve-install-incomplete', path=path, reason=error.reason)
+        reason = str(error) if error.reason == 'console_page_unavailable' else error.reason
+        strings.emit('stderr', 'serve-install-incomplete', path=path, reason=reason)
     return 1
 
 
