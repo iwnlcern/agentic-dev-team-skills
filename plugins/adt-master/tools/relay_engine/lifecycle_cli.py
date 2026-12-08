@@ -343,7 +343,7 @@ def _catalogue_unavailable(act):
     return 1
 
 
-def _offline_act(act, root, argument, prove):
+def _offline_act(act, root, argument, prove, mark_write_possible):
     try:
         refused = _guard_lines(root)
         if refused is not None:
@@ -355,12 +355,11 @@ def _offline_act(act, root, argument, prove):
     except lifecycle_paths.StoreUnreadable as error:
         _act_lines(error.line)
         return 1, None
-    except KeyboardInterrupt:
-        return _cancelled(act), None
+    except (ValueError, OSError, errors.EngineError) as error:
+        _act_lines(lifecycle_paths.identity_line(root, error))
+        return 1, None
     try:
         route, routes, row = _offline_snapshot(root, argument, kind, run_id)
-    except KeyboardInterrupt:
-        return _cancelled(act), None
     except (store_backup.JobsBusy, store_backup.JobsLockError) as error:
         return _jobs_refusal(error), None
     except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError,
@@ -382,11 +381,10 @@ def _offline_act(act, root, argument, prove):
                                    act_line=_act_line(act, route, root), prove=_tty_prove(prove))
     except operator_terminal.OperatorCheckRefused as error:
         return _password_refusal(act, error), None
-    except KeyboardInterrupt:
-        return _cancelled(act), None
     if type(principal) is not operator_terminal.OperatorPrincipal or principal.surface != 'terminal':
         return _password_refusal(act, operator_terminal.OperatorCheckRefused('invalid_principal')), None
     try:
+        mark_write_possible()
         answer = api_writer.record_lifecycle_act(
             root, kind=kind, runtime_instance_id=run_id, act=act, scope=scope, project_id=project_id,
             by=api_lifecycle.make_by(purpose, principal.surface),
@@ -401,7 +399,7 @@ def _offline_act(act, root, argument, prove):
     return code, None
 
 
-def _live_act(act, root, argument, prove, confirm_live, deadline):
+def _live_act(act, root, argument, prove, confirm_live, deadline, mark_write_possible):
     try:
         target = lifecycle_paths.store_target(root)
         store_id = target.store_id
@@ -409,8 +407,6 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
         if ready.store_id != store_id:
             return None
         client = api_client.ApiClient.open(ready, deadline=deadline)
-    except KeyboardInterrupt:
-        return _cancelled(act)
     except (api_client.LocalRefusal, api_client.EndpointUnavailable, lifecycle_paths.StoreUnreadable, errors.EngineError,
             OSError, sqlite3.Error, store_layout.LayoutFault, ValueError):
         return None
@@ -421,8 +417,6 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             return 0
         try:
             route, routes, row = _snapshot(root, argument)
-        except KeyboardInterrupt:
-            return _cancelled(act)
         except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
             return _catalogue_unavailable(act)
         if argument is not None and route is None:
@@ -432,10 +426,7 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             return _outcome(act, name, 'already_stopped', row)
         if act == 'start' and route is not None and row is None:
             return _outcome(act, name, 'not_stopped')
-        try:
-            proof = _tty_prove(prove)
-        except KeyboardInterrupt:
-            return _cancelled(act)
+        proof = _tty_prove(prove)
         if confirm_live is None:
             return _password_refusal(act, operator_terminal.OperatorCheckRefused('no_prove'))
         purpose = f'engine_{act}' if route is None else f'project_{act}'
@@ -444,15 +435,15 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
             def checked_proof(message, line):
                 if proof is None:
                     raise operator_terminal.OperatorCheckRefused('no_prove')
-                return proof(message, line)
+                signature = proof(message, line)
+                mark_write_possible()
+                return signature
 
             # Let the caller render typed local password failures.
             result = confirm_live(client, purpose, args, act_line=_act_line(act, route, root),
                                   prove=checked_proof, typed_refusals=True)
         except operator_terminal.OperatorCheckRefused as error:
             return _password_refusal(act, error)
-        except KeyboardInterrupt:
-            return _cancelled(act)
         except operator_terminal.ActNotSent as error:
             if error.line is None:
                 return _cancelled(act)
@@ -469,7 +460,8 @@ def _live_act(act, root, argument, prove, confirm_live, deadline):
                 _act_lines(f'Not {_past(act)}: the engine refused this terminal confirmation. Nothing changed.',
                            'Run this command again.')
                 return 1
-            _act_lines(f"{result.code} {result.cause['kind']}")
+            kind = result.cause.get('kind')
+            _act_lines(f'{result.code} {kind}' if kind else result.code)
             return 75 if result.code == 'E_API_UNAVAILABLE' else 1
         answer = result.get('result')
         if route is None:
@@ -514,21 +506,32 @@ class CommandIO:
 
 
 def run_act(act, store_root, project, *, io: CommandIO):
+    # Once the proof can be sent, an interrupt no longer proves no act was recorded.
+    write_possible = False
+
+    def mark_write_possible():
+        nonlocal write_possible
+        write_possible = True
+
+    try:
+        return _run_act(act, store_root, project, io, mark_write_possible)
+    except KeyboardInterrupt:
+        if write_possible:
+            raise
+        return _cancelled(act)
+
+
+def _run_act(act, store_root, project, io, mark_write_possible):
     selected = str(store_layout.production_root()) if store_root is None else store_root
     try:
         root = lifecycle_paths.canonical_locator_root(selected)
-    except KeyboardInterrupt:
-        return _cancelled(act)
     except (FileNotFoundError, NotADirectoryError):
         _act_lines(f'No engine store at {selected}.')
         return 1
     except (OSError, ValueError) as error:
         _act_lines(state._identity_line(selected, error))
         return 1
-    try:
-        began = time.monotonic()
-    except KeyboardInterrupt:
-        return _cancelled(act)
+    began = time.monotonic()
     deadline = began + 60
     waited = False
     first = True
@@ -537,15 +540,13 @@ def run_act(act, store_root, project, *, io: CommandIO):
         with ExitStack() as hold:
             try:
                 hold.enter_context(store_cli.held_store(root, f'adt engine {act}'))
-            except KeyboardInterrupt:
-                return _cancelled(act)
             except store_cli.StoreBusy as busy:
                 last = busy.record
             except (OSError, store_layout.LayoutFault) as error:
                 _act_lines(state._identity_line(root, error))
                 return 1
             else:
-                code, manager = _offline_act(act, root, project, io.prove)
+                code, manager = _offline_act(act, root, project, io.prove, mark_write_possible)
                 break
         if first:
             initial = last
@@ -555,8 +556,6 @@ def run_act(act, store_root, project, *, io: CommandIO):
                 # instead applies the restore guard under the acquired lock.
                 try:
                     route, routes, row = _snapshot(root, project)
-                except KeyboardInterrupt:
-                    return _cancelled(act)
                 except (OSError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
                     # A command can own the lock without an open catalogue. Keep
                     # waiting rather than interpreting an unavailable read as absence.
@@ -566,22 +565,17 @@ def run_act(act, store_root, project, *, io: CommandIO):
                         return _unknown_project(act, root, project, routes)
                     if act == 'stop' and row is not None:
                         return _outcome(act, route.name, 'already_stopped', row)
-        try:
-            now = time.monotonic()
-            if now >= deadline:
-                return _wait_exhausted(act, initial, last)
-            if not waited and now >= began + 1:
-                _act_lines('Waiting for the engine (up to 60 seconds)...')
-                waited = True
-        except KeyboardInterrupt:
-            return _cancelled(act)
-        live = _live_act(act, root, project, io.prove, io.confirm_live, min(deadline, now + 0.25))
+        now = time.monotonic()
+        if now >= deadline:
+            return _wait_exhausted(act, initial, last)
+        if not waited and now >= began + 1:
+            _act_lines('Waiting for the engine (up to 60 seconds)...')
+            waited = True
+        live = _live_act(act, root, project, io.prove, io.confirm_live,
+                         min(deadline, now + 0.25), mark_write_possible)
         if live is not None:
             return live
-        try:
-            time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
-        except KeyboardInterrupt:
-            return _cancelled(act)
+        time.sleep(max(0, min(deadline, now + 0.25) - time.monotonic()))
     if manager is not None and (io.manager_start is None or not io.manager_start(manager)):
         _act_lines('The engine could not be started by its service manager. Run this command again.',
                    f'To run it in this terminal: adt engine serve --store-root {quote(root)}')

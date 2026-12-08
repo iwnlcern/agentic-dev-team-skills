@@ -217,7 +217,7 @@ def identity_line(root, fault):
         return (f'The engine store at {root} was made by a different version of the kit than this command, '
                 'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
                 'if it says this again, the store and this kit are different versions.')
-    if reason == 'E-SQLITE-VERSION':
+    if reason in ('E-SQL-VERSION', 'E-SQLITE-VERSION'):
         return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
     return f'The engine store at {root} could not be read ({reason}). Run this command again.'
 
@@ -239,7 +239,7 @@ def store_target(store_root, *, read_store_id=None) -> StoreTarget:
     except (store_layout.LayoutFault, sqlite3.DatabaseError) as error:
         raise StoreUnreadable(identity_line(root, error)) from error
     except errors.EngineError as error:
-        if error.code not in ('E-SCHEMA-MISMATCH', 'E-SQLITE-VERSION'):
+        if error.code not in ('E-SCHEMA-MISMATCH', 'E-SQL-VERSION', 'E-SQLITE-VERSION'):
             raise
         raise StoreUnreadable(identity_line(root, error)) from error
     path = ready_file_path(identity, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
