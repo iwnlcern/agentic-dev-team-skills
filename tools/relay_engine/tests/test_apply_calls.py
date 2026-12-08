@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from relay_engine import approval_seal, approvals, claims, merges, submit, xproject
+from relay_engine.api_principals import ServicePrincipal
 from relay_engine.jcs import jcs_encode
 from relay_engine.tests import test_merges as merge_cases
 from relay_engine.tests.test_claims import ClaimStore, IMPL, PLANNER, REVIEWER, SECOND, draft
@@ -594,20 +595,69 @@ class RaiserFixture:
         runtime = saga.QueueRuntime()
         runtime.ready = True
         self.queue = component.QueueService(FileJobPort(root), runtime, lambda: self.poll_at)
+        self.principal = ServicePrincipal('authority_service')
 
     def poll(self, at):
         from relay_engine import raisers
         self.poll_at = at
-        with raisers.bind_queue(self.queue):
+        with raisers.bind_queue(self.queue, self.principal):
             raisers.poll(self.conn, self.project, at)
 
     def open_items(self):
-        from relay_engine.api_principals import ServicePrincipal
-        return self.queue.open_condition_items(ServicePrincipal('authority_service'), self.project)
+        return self.queue.open_condition_items(self.principal, self.project)
 
     def queue_snapshot(self):
         return tuple(self.catalogue.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall()
                      for table in ('queue_items', 'queue_conditions', 'queue_events', 'queue_receipts'))
+
+
+class TestRaiserBinding(RaiserFixture, TestMergeApply):
+    def test_wrong_principal_does_not_bind_or_write(self):
+        from relay_engine import raisers
+        self.poll_at = self.clock
+        before_queue = self.queue_snapshot()
+        before_authority = self.conn.total_changes
+        other_queue = mock.Mock()
+        with raisers.bind_queue(self.queue, self.principal):
+            with self.assertRaisesRegex(ValueError, 'authority_service'):
+                with raisers.bind_queue(other_queue, ServicePrincipal('supervision')):
+                    self.fail('invalid principal reached the bound turn')
+            self.assertEqual(self.queue_snapshot(), before_queue)
+            self.assertEqual(self.conn.total_changes, before_authority)
+            self.assertEqual(other_queue.mock_calls, [])
+            with mock.patch.object(self.queue, 'open_condition_items',
+                                   wraps=self.queue.open_condition_items) as read:
+                raisers.poll(self.conn, self.project, self.clock)
+            read.assert_called_once_with(self.principal, self.project)
+        self.assertEqual(self.queue_snapshot(), before_queue)
+        with self.assertRaises(LookupError):
+            raisers.poll(self.conn, self.project, self.clock)
+
+    def test_bound_principal_reaches_read_raise_and_clear(self):
+        from relay_engine import raisers
+        from relay_engine.operator_queue.records import OpenCondition
+
+        claim = self.requested()
+        nested_principal = ServicePrincipal('authority_service')
+        row = OpenCondition('merge_go_ahead', None, dict(claim_id=claim, head=self.head), 'item')
+        nested_queue = mock.Mock()
+        nested_queue.open_condition_items.return_value = []
+        nested_queue.run.return_value = {}
+        outer_queue = mock.Mock()
+        outer_queue.open_condition_items.return_value = [row]
+        with raisers.bind_queue(outer_queue, self.principal):
+            with raisers.bind_queue(nested_queue, nested_principal):
+                raisers.poll(self.conn, self.project, self.clock)
+            self.queued(claim)
+            raisers.poll(self.conn, self.project, self.clock)
+        nested_queue.open_condition_items.assert_called_once_with(nested_principal, self.project)
+        nested_queue.run.assert_called_once()
+        self.assertIs(nested_queue.open_condition_items.call_args.args[0], nested_principal)
+        self.assertIs(nested_queue.run.call_args.args[2], nested_principal)
+        outer_queue.open_condition_items.assert_called_once_with(self.principal, self.project)
+        outer_queue.clear_condition.assert_called_once()
+        self.assertIs(outer_queue.open_condition_items.call_args.args[0], self.principal)
+        self.assertIs(outer_queue.clear_condition.call_args.args[0], self.principal)
 
 
 class TestMergeRaisers(RaiserFixture, TestMergeApply):
@@ -779,7 +829,7 @@ def load_tests(loader, tests, pattern):
     from relay_engine.operator_queue.kinds import ENABLED_TAGS
     # Authority's apply tests run on Task 9. The raiser integration needs the
     # actual PR2 enablement, never an injected enablement set.
-    classes = [TestMergeApply, TestWaiverApply, TestApplyContract]
+    classes = [TestMergeApply, TestWaiverApply, TestApplyContract, TestRaiserBinding]
     if 'pr2' in ENABLED_TAGS:
         classes.extend((TestMergeRaisers, TestVerificationRaisers))
     return unittest.TestSuite(

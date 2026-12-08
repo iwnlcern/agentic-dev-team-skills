@@ -5,14 +5,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from uuid import uuid4
 
-from . import claims, merges
-from .api_principals import ServicePrincipal
+from . import api_principals, claims, merges
 from .operator_queue.records import OpenCondition, QueueRefusal
 
 
 VERIFICATION_RAISE_AFTER_MS = 900_000
-_PRINCIPAL = ServicePrincipal('authority_service')
-_QUEUE = ContextVar('authority_condition_queue')
+_TURN = ContextVar('authority_condition_turn')
 _KEY_FIELDS = {
     'merge_go_ahead': ('claim_id', 'head'),
     'verification_held': ('claim_relay_id', 'request_relay_id'),
@@ -20,17 +18,20 @@ _KEY_FIELDS = {
 
 
 @contextmanager
-def bind_queue(queue):
-    """Bind the supervising worker's Console port to one polling turn."""
-    token = _QUEUE.set(queue)
+def bind_queue(queue, principal):
+    """Bind the worker's Console port and Authority principal to one polling turn."""
+    if (type(principal) is not api_principals.ServicePrincipal
+            or principal.service != 'authority_service'):
+        raise ValueError('bind_queue requires the authority_service principal')
+    token = _TURN.set((queue, principal))
     try:
         yield
     finally:
-        _QUEUE.reset(token)
+        _TURN.reset(token)
 
 
-def _open_conditions(queue, project_id):
-    rows = queue.open_condition_items(_PRINCIPAL, project_id)
+def _open_conditions(queue, principal, project_id):
+    rows = queue.open_condition_items(principal, project_id)
     if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
         raise RuntimeError('authority condition read unavailable')
     found = {kind: {} for kind in _KEY_FIELDS}
@@ -51,11 +52,11 @@ def _open_conditions(queue, project_id):
     return found
 
 
-def _reconcile(queue, project_id, kind, existing, wanted, *, retained=()):
+def _reconcile(queue, principal, project_id, kind, existing, wanted, *, retained=()):
     key_fields = _KEY_FIELDS[kind]
     for key, row in existing.items():
         if key not in wanted and key not in retained:
-            result = queue.clear_condition(_PRINCIPAL, row.item_id, kind, None,
+            result = queue.clear_condition(principal, row.item_id, kind, None,
                                            project_id, row.condition_key)
             if isinstance(result, QueueRefusal):
                 raise RuntimeError(f'authority condition clear refused: {result.cause_kind}')
@@ -67,7 +68,7 @@ def _reconcile(queue, project_id, kind, existing, wanted, *, retained=()):
             'condition_key': dict(zip(key_fields, key)), 'pins': pins,
             'operation_key': f'authority-condition:{uuid4()}', 'actor_address': actor,
             'texts': {'sentence': sentence},
-        }, _PRINCIPAL)
+        }, principal)
         if not isinstance(result, Mapping):
             cause = result.cause_kind if isinstance(result, QueueRefusal) else 'unavailable'
             raise RuntimeError(f'authority condition raise refused: {cause}')
@@ -98,26 +99,26 @@ def _verification_items(conn, project_id, now_ms):
 
 
 def _raise_go_aheads(conn, project_id, now_ms):
-    queue = _QUEUE.get()
-    existing = _open_conditions(queue, project_id)
-    _reconcile(queue, project_id, 'merge_go_ahead', existing['merge_go_ahead'],
+    queue, principal = _TURN.get()
+    existing = _open_conditions(queue, principal, project_id)
+    _reconcile(queue, principal, project_id, 'merge_go_ahead', existing['merge_go_ahead'],
                _go_ahead_items(conn, project_id))
 
 
 def _raise_verifications(conn, project_id, now_ms):
-    queue = _QUEUE.get()
-    existing = _open_conditions(queue, project_id)
+    queue, principal = _TURN.get()
+    existing = _open_conditions(queue, principal, project_id)
     wanted, retained = _verification_items(conn, project_id, now_ms)
-    _reconcile(queue, project_id, 'verification_held', existing['verification_held'], wanted,
+    _reconcile(queue, principal, project_id, 'verification_held', existing['verification_held'], wanted,
                retained=retained)
 
 
 def poll(conn, project_id: str, now_ms: int) -> None:
     """Read both sources before any queue write, and fail closed on an unreadable queue."""
-    queue = _QUEUE.get()
-    existing = _open_conditions(queue, project_id)
+    queue, principal = _TURN.get()
+    existing = _open_conditions(queue, principal, project_id)
     go_aheads = _go_ahead_items(conn, project_id)
     verifications, retained = _verification_items(conn, project_id, now_ms)
-    _reconcile(queue, project_id, 'merge_go_ahead', existing['merge_go_ahead'], go_aheads)
-    _reconcile(queue, project_id, 'verification_held', existing['verification_held'], verifications,
+    _reconcile(queue, principal, project_id, 'merge_go_ahead', existing['merge_go_ahead'], go_aheads)
+    _reconcile(queue, principal, project_id, 'verification_held', existing['verification_held'], verifications,
                retained=retained)
