@@ -1,10 +1,10 @@
-"""Bounded phase-one sweep of pending cross-project transfers."""
+"""Store transfer turns for the cross-project sweep and operator entries."""
 from contextlib import closing
 from dataclasses import dataclass, field
 import sqlite3
 from threading import Event
 
-from relay_engine import api_writer, held_relays, store_layout, xproject
+from relay_engine import api_writer, approvals, held_relays, store_layout, strings, submit, xproject
 
 
 _RECEIVER_PAGE = 32
@@ -21,6 +21,25 @@ class SweepReport:
     stopped: bool = False
 
 
+@dataclass(frozen=True)
+class ReceiverRead:
+    active: bool
+    stopped: bool
+    seats: set[str] | api_writer.ReceiverUnavailable | None
+
+
+class AnswerIndeterminate(Exception):
+    def __init__(self, apply_key: str, fault: str | None):
+        self.apply_key, self.fault = apply_key, fault
+        super().__init__(apply_key, fault)
+
+
+class AnswerNotWritten(Exception):
+    def __init__(self, apply_key: str, fault: str):
+        self.apply_key, self.fault = apply_key, fault
+        super().__init__(apply_key, fault)
+
+
 def _read_seats(conn, project, expected):
     present = set()
     for start in range(0, len(expected), _ROW_PAGE):
@@ -35,6 +54,45 @@ def _read_seats(conn, project, expected):
     return present
 
 
+def _receiver_read(turn, receiver, seat_ids, *, eligible) -> ReceiverRead:
+    active = store_layout.route_state(turn.catalogue, receiver) == 'active'
+    stopped = active and any(
+        stop.scope == 'store' or stop.project_id == receiver
+        for stop in store_layout.open_stops(turn.catalogue)
+    )
+    seats = None
+    if active and not stopped and eligible:
+        seats = turn.read_receiver(receiver, 'optional',
+                                   lambda conn: _read_seats(conn, receiver, sorted(seat_ids)))
+    return ReceiverRead(active, stopped, seats)
+
+
+def proof_for_answer(read: ReceiverRead, recipients: set[str]) -> held_relays.ReceiverFacts:
+    if isinstance(read.seats, api_writer.ReceiverUnavailable):
+        proof = 'unavailable'
+    elif read.seats is None:
+        proof = 'not_read'
+    else:
+        proof = 'present' if recipients <= read.seats else 'missing'
+    return held_relays.ReceiverFacts('active' if read.active else 'not_active', read.stopped, proof)
+
+
+def facts_for(read: ReceiverRead, recipients: set[str] | None) -> held_relays.ReceiverFacts:
+    # A missing recipients entry means the sweep row was not allowed.
+    if recipients is None:
+        return held_relays.ReceiverFacts('active' if read.active else 'not_active',
+                                        read.stopped, 'not_read')
+    return proof_for_answer(read, recipients)
+
+
+def _recipients(conn, relay_id, receiver):
+    with closing(conn.execute(
+        'SELECT seat_id FROM xproject_recipients WHERE relay_id=? AND receiver_project_id=?',
+        (relay_id, receiver),
+    )) as cursor:
+        return {seat for (seat,) in cursor.fetchall()}
+
+
 def _decisions(conn, receiver, page):
     decisions = {}
     recipients = {}
@@ -46,11 +104,7 @@ def _decisions(conn, receiver, page):
             digest, = cursor.fetchone()
         decisions[row.relay_id] = xproject.decide(conn, *key, digest)
         if decisions[row.relay_id] == 'allowed':
-            with closing(conn.execute(
-                'SELECT seat_id FROM xproject_recipients WHERE relay_id=? AND receiver_project_id=?',
-                key,
-            )) as cursor:
-                recipients[row.relay_id] = {seat for (seat,) in cursor.fetchall()}
+            recipients[row.relay_id] = _recipients(conn, *key)
     return decisions, recipients
 
 
@@ -67,28 +121,14 @@ def _step_page(writer, sender, receiver, after, through, now_ms):
             return api_writer.JobOutcome(False, None)
         selected = page[-1].admit_seq
         final_page = len(page) < _ROW_PAGE
-        active = store_layout.route_state(turn.catalogue, receiver) == 'active'
-        stopped = active and any(
-            stop.scope == 'store' or stop.project_id == receiver
-            for stop in store_layout.open_stops(turn.catalogue)
-        )
         decisions, recipients = _decisions(turn.sender, receiver, page)
-        seats = None
-        if active and not stopped and recipients:
-            ids = sorted(set().union(*recipients.values()))
-            seats = turn.read_receiver(receiver, 'optional',
-                                      lambda conn: _read_seats(conn, receiver, ids))
+        read = _receiver_read(turn, receiver, set().union(*recipients.values()),
+                              eligible=bool(recipients))
         turn.open_sender_writes()
         for row in page:
-            decision = decisions[row.relay_id]
-            proof = 'not_read'
-            if decision == 'allowed':
-                if isinstance(seats, api_writer.ReceiverUnavailable):
-                    proof = 'unavailable'
-                elif seats is not None:
-                    proof = 'present' if recipients[row.relay_id] <= seats else 'missing'
-            facts = held_relays.ReceiverFacts('active' if active else 'not_active', stopped, proof)
-            held_relays.step(turn.sender, row.relay_id, receiver, decision, facts, now_ms)
+            facts = facts_for(read, recipients.get(row.relay_id))
+            held_relays.step(turn.sender, row.relay_id, receiver, decisions[row.relay_id],
+                             facts, now_ms)
         return api_writer.JobOutcome(True, None)
 
     try:
@@ -161,3 +201,74 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
                 break
     report.stopped |= stop.is_set()
     return report
+
+
+def _submit_entry(writer, sender, apply_key, apply):
+    holder = submit.HookState(ledger_path=writer.ledger_file(sender))
+
+    def run(turn):
+        try:
+            value = apply(turn, holder)
+        except xproject.ApplyRefused as refusal:
+            return api_writer.JobOutcome(False, refusal)
+        return api_writer.JobOutcome(True, value, records=holder.token)
+
+    outcome = None
+    try:
+        outcome = writer.submit_transfer(api_writer.TransferJob(sender, run))
+    finally:
+        committed = outcome is not None and outcome.commit and not outcome.indeterminate
+        approvals.end_turn(holder, 'committed' if committed else 'discarded')
+
+    if outcome.indeterminate:
+        raise AnswerIndeterminate(apply_key, outcome.fault)
+    if outcome.commit:
+        if outcome.fault is not None:
+            # A diagnostic failure must not change an already committed answer.
+            try:
+                if outcome.fault == 'rollback_failed':
+                    strings.emit('stderr', 'store-writer-rollback-failed')
+                else:
+                    strings.emit('stderr', 'unexpected-error')
+                    strings.report_diagnostic(RuntimeError(outcome.fault))
+            except Exception:
+                pass
+        return outcome.value
+    if outcome.fault is not None:
+        raise AnswerNotWritten(apply_key, outcome.fault)
+    raise outcome.value
+
+
+def xproject_answer(writer: api_writer.StorePort, sender: str, relay_id: str,
+                    receiver_project_id: str, choice: str, by_principal: str, now_ms: int,
+                    *, surface: str, apply_key: str, expected_body_sha256: str,
+                    expected_allow_revision: int, expected_restore_job: str) -> xproject.ApplyOutcome:
+    """Answer a held transfer and record its outcome in the same sender turn."""
+    def apply(turn, holder):
+        recipients = _recipients(turn.sender, relay_id, receiver_project_id)
+        read = _receiver_read(turn, receiver_project_id, recipients, eligible=True)
+        turn.open_sender_writes()
+        return xproject.answer(
+            turn.sender, relay_id, receiver_project_id, choice, by_principal, now_ms,
+            surface=surface, apply_key=apply_key, expected_body_sha256=expected_body_sha256,
+            expected_allow_revision=expected_allow_revision, expected_restore_job=expected_restore_job,
+            facts=proof_for_answer(read, recipients), custody=holder,
+        )
+
+    return _submit_entry(writer, sender, apply_key, apply)
+
+
+def xproject_revoke(writer: api_writer.StorePort, sender: str, receiver_project_id: str,
+                    by_principal: str, now_ms: int, *, surface: str, apply_key: str,
+                    expected_allow_revision: int, expected_restore_job: str) -> xproject.ApplyOutcome:
+    """Revoke a standing allow and record its outcome in the same sender turn."""
+    def apply(turn, holder):
+        read = _receiver_read(turn, receiver_project_id, frozenset(), eligible=False)
+        turn.open_sender_writes()
+        return xproject.revoke_always(
+            turn.sender, receiver_project_id, by_principal, now_ms, surface=surface,
+            apply_key=apply_key, expected_allow_revision=expected_allow_revision,
+            expected_restore_job=expected_restore_job, facts=facts_for(read, None), custody=holder,
+        )
+
+    return _submit_entry(writer, sender, apply_key, apply)

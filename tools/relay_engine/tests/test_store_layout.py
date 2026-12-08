@@ -1270,7 +1270,7 @@ def route_state_calls(source):
 def route_state_census_violations(sources):
     """Check the exact serving calls, exempting calls in tests."""
     allowed = {
-        'api_xproject.py': {('_step_page',), ('_step_page', 'run')},
+        'api_xproject.py': {('_receiver_read',)},
         'api_delivery.py': {('_handle_session_is_open',),
                             ('_handle_session_is_open', '<lambda>')},
     }
@@ -1541,9 +1541,8 @@ class TestReadonlyOpeners(unittest.TestCase):
         return {
             'api_xproject.py': (
                 'from relay_engine.store_layout import route_state as route\n'
-                'def _step_page(catalogue, receiver):\n'
-                '    def run():\n'
-                '        route(catalogue, receiver)\n'
+                'def _receiver_read(catalogue, receiver):\n'
+                '    route(catalogue, receiver)\n'
             ),
             'api_delivery.py': (
                 'from relay_engine import store_layout\n'
@@ -1555,7 +1554,7 @@ class TestReadonlyOpeners(unittest.TestCase):
     def test_route_state_census_requires_both_sites(self):
         sources = self.route_state_census_sources()
         self.assert_route_state_census(sources)
-        for path, scope in (('api_xproject.py', '_step_page'),
+        for path, scope in (('api_xproject.py', '_receiver_read'),
                             ('api_delivery.py', '_handle_session_is_open')):
             with self.subTest(path=path):
                 incomplete = dict(sources)
@@ -1567,17 +1566,20 @@ class TestReadonlyOpeners(unittest.TestCase):
         sources = self.route_state_census_sources()
         self.assert_route_state_census(sources)
         other = ('from relay_engine import store_layout\n'
-                 'def _step_page(catalogue, receiver):\n'
+                 'def _receiver_read(catalogue, receiver):\n'
                  '    store_layout.route_state(catalogue, receiver)\n')
         self.assertEqual(route_state_census_violations({**sources, 'other.py': other}),
-                         ['unauthorized route_state call at other.py:3 (_step_page)'])
+                         ['unauthorized route_state call at other.py:3 (_receiver_read)'])
 
     def test_route_state_census_rejects_a_second_call_in_api_xproject(self):
         self.check_route_state_census_extra_calls('api_xproject.py', (
-            ('        route(catalogue, receiver)\n',
-             'extra route_state call at api_xproject.py:5 (_step_page.run)'),
+            ('    route(catalogue, receiver)\n',
+             'extra route_state call at api_xproject.py:4 (_receiver_read)'),
             ('def other(catalogue, receiver):\n    route(catalogue, receiver)\n',
-             'unauthorized route_state call at api_xproject.py:6 (other)'),
+             'unauthorized route_state call at api_xproject.py:5 (other)'),
+            ('def _step_page(catalogue, receiver):\n    def run():\n'
+             '        route(catalogue, receiver)\n',
+             'unauthorized route_state call at api_xproject.py:6 (_step_page.run)'),
         ))
 
     def test_route_state_census_rejects_a_second_call_in_api_delivery(self):
