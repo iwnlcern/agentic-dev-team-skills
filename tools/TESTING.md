@@ -111,6 +111,7 @@ Run it on its designated host at the milestone full runs, and name it as a batch
 | `relay_engine.tests.test_parity.TestParity.test_native_blocked_script_leg_matches_frozen_golden` | `^AssertionError: \{'single': \{'tools/relay-engine-fixtures/.* != \{'file_root': \{'tools/relay-lint-fixtures/` | 2026-12-07 | Platform stage 4 step 5, named in `v3-platform/SITREP-pair-planner-20261207-045512.md` |
 | `relay_engine.tests.test_operator_daemon_join.OperatorDaemonJoinTests.test_installed_first_read_eof_after_foreground_loss` | ` : timed out waiting for the custodian to park before first claim$` | 2026-12-08 | Platform, `v3-platform/SITREP-pair-planner-20261207-223731.md` |
 | `relay_engine.tests.test_operator_daemon_join.OperatorDaemonJoinTests.test_installed_cli_delivers_and_reaps_held_notifier_on_term` | ` : timed out waiting for the custodian to park at final check$` | 2026-12-08 | Platform, `v3-platform/SITREP-pair-planner-20261207-223731.md` |
+| `relay_engine.tests.test_operator_daemon_join.OperatorDaemonJoinTests.test_installed_cli_delivers_and_reaps_held_notifier_on_term` | `^AssertionError: host delay: notifier program start after submit \(held\) not reached after [0-9]+\.[0-9] s \(ceiling 20 s\)$` | 2026-12-08 | Platform, `v3-platform/SITREP-pair-planner-20261207-223731.md` |
 
 ## The release check
 
