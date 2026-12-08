@@ -159,7 +159,7 @@ def _go_ahead_items(conn, project_id):
             dict(claim_id=row.claim_id, repository_id=row.repository_id, pr=row.pr,
                  head=row.head, target_branch=row.target_branch, verification_state=state,
                  blocking_findings=findings_by_bundle[bundle],
-                 reviewer='assigned' if reviewer is not None else 'absent'),
+                 reviewer='assigned' if claims.reviewer_can_answer(conn, reviewer) else 'absent'),
             None, f'PR {row.pr} waits for your go-ahead.',
         )
     return items
