@@ -66,3 +66,16 @@ def read_record(lock_path: str) -> HolderRecord | None:
         if exc.errno != errno.EPERM:
             raise
     return record
+
+
+def same_live_holder(before: HolderRecord | None, after: HolderRecord | None) -> HolderRecord | None:
+    if before is None or before != after:
+        return None
+    try:
+        os.kill(before.pid, 0)
+    except OverflowError:
+        return None
+    except OSError as error:
+        if error.errno != errno.EPERM:
+            return None
+    return before

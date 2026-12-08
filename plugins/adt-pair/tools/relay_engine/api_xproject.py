@@ -1,14 +1,21 @@
-"""Store transfer turns for the cross-project sweep and operator entries."""
+"""Cross-project sweep, derived projections, and operator entries."""
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import sqlite3
 from threading import Event
+from time import time_ns
 
-from relay_engine import api_writer, approvals, held_relays, store_layout, strings, submit, xproject
+from relay_engine import api_writer, approvals, held_relays, store_layout, store_steps, strings, submit, xproject
+from relay_engine.api_principals import ServicePrincipal
+from relay_engine.operator_queue import component, records, saga
 
 
 _RECEIVER_PAGE = 32
 _ROW_PAGE = 256
+_SWEEP_STOP_FAULTS = frozenset({
+    'stopped', 'closed', 'store_held', 'catalogue_unopenable',
+    'stop_unwritten', 'stop_commit_unknown',
+})
 
 
 @dataclass
@@ -19,6 +26,7 @@ class SweepReport:
     failed_senders: list[str] = field(default_factory=list)
     indeterminate_pages: list[tuple[str, str, int]] = field(default_factory=list)
     stopped: bool = False
+    projections: dict[str, 'ProjectionReport'] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,7 +177,7 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
                 if selected is None:
                     if outcome.fault is not None or outcome.value is not None:
                         report.failed_receivers.append((sender, receiver))
-                    if outcome.fault in ('stop_unwritten', 'stop_commit_unknown'):
+                    if outcome.fault in _SWEEP_STOP_FAULTS:
                         report.stopped = True
                         return
                     break
@@ -178,7 +186,7 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
                     report.indeterminate_pages.append((sender, receiver, after))
                 elif not outcome.commit:
                     report.aborted_pages.append((sender, receiver, after))
-                if outcome.fault in ('stop_unwritten', 'stop_commit_unknown'):
+                if outcome.fault in _SWEEP_STOP_FAULTS:
                     report.stopped = True
                     return
                 if final_page:
@@ -186,8 +194,11 @@ def _sweep_sender(writer, sender, scope, now_ms, stop, report):
 
 
 def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | None,
-                        now_ms: int, *, stop: Event) -> SweepReport:
+                        now_ms: int, *, principal: ServicePrincipal, stop: Event,
+                        make_queue=None) -> SweepReport:
     """Visit one snapshot of served senders, each at a fixed admission fence."""
+    if not isinstance(principal, ServicePrincipal) or principal.service != 'xproject_transfer':
+        raise ValueError('sweep needs the xproject_transfer principal')
     report = SweepReport()
     for sender in sorted(writer.served_projects()):
         if stop.is_set() or report.stopped:
@@ -199,6 +210,11 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
             if exc.reason != 'project_not_served':
                 report.stopped = True
                 break
+        if not (stop.is_set() or report.stopped):
+            result = xproject_project_pass(writer, sender, principal, make_queue=make_queue)
+            report.projections[sender] = result
+            if result.fault in _SWEEP_STOP_FAULTS:
+                report.stopped = True
     report.stopped |= stop.is_set()
     return report
 
@@ -272,3 +288,160 @@ def xproject_revoke(writer: api_writer.StorePort, sender: str, receiver_project_
         )
 
     return _submit_entry(writer, sender, apply_key, apply)
+
+
+_PERMISSION = 'cross_project_permission'
+
+
+@dataclass(frozen=True)
+class ProjectionReport:
+    committed: bool = False
+    indeterminate: bool = False
+    fault: str | None = None
+    refusal: records.QueueRefusal | None = None
+    raised: int = 0
+    cleared: int = 0
+    deferred: tuple[held_relays.AskKey, ...] = ()
+    skipped: tuple[tuple[held_relays.AskKey, str, str], ...] = ()
+    inbox_inserted: int = 0
+    inbox_deleted: int = 0
+
+
+@dataclass(frozen=True)
+class _ProjectionCatalogue:
+    """Run Queue callbacks on this turn. Never acquire another Store job."""
+    conn: sqlite3.Connection
+
+    def catalogue(self, fn):
+        return fn(self.conn)
+
+    read_catalogue = catalogue
+
+    def read_ledger(self, project_id, fn):
+        raise records.JobUnavailable('store_held')
+
+    catalogue_with_ledger_read = read_ledger
+    callee_ledger = read_ledger
+
+
+def _projection_queue(port):
+    runtime = saga.QueueRuntime()
+    runtime.ready = True
+    return component.QueueService(port, runtime, lambda: time_ns() // 1_000_000)
+
+
+def _ask_markers(catalogue, sender):
+    with closing(catalogue.execute(
+        'SELECT relay_id,receiver_project_id,incarnation,last_item_id '
+        'FROM xproject_asks WHERE source_project_id=?', (sender,),
+    )) as cursor:
+        return {(relay, receiver): held_relays.AskRow((relay, receiver), incarnation, item)
+                for relay, receiver, incarnation, item in cursor}
+
+
+def _inbox_rows(catalogue, sender):
+    with closing(catalogue.execute(
+        'SELECT source_project_id,relay_id,receiver_project_id,seat_id,role,delivered_at '
+        'FROM xproject_inbox WHERE source_project_id=?', (sender,),
+    )) as cursor:
+        return tuple(held_relays.InboxRow(*row) for row in cursor)
+
+
+def _wanted_asks(ledger, sender):
+    receivers = {key.receiver_project_id for key in held_relays.non_terminal(ledger)}
+    revisions = {receiver: xproject.allow_revision(ledger, receiver) for receiver in sorted(receivers)}
+    return held_relays.desired_asks(ledger, revisions, xproject.restore_generation(ledger, sender))
+
+
+def _reconcile_projection(catalogue, ledger, sender, principal, make_queue):
+    queue = make_queue(_ProjectionCatalogue(catalogue))
+    desired = _wanted_asks(ledger, sender)
+    conditions = queue.open_condition_items(principal, sender)
+    if isinstance(conditions, records.QueueRefusal):
+        return conditions
+    keys = {}
+    open_items = []
+    for condition in conditions:
+        if (condition.kind, condition.subkind) != (_PERMISSION, None):
+            continue
+        key = condition.condition_key
+        keys[condition.item_id] = key
+        open_items.append(held_relays.OpenAsk(
+            condition.item_id, (key['relay_id'], key['receiver_project_id']),
+            condition.pins, condition.state,
+        ))
+    clears = {}
+    deferred = set()
+    for item in held_relays.plan_clears(desired, open_items):
+        result = queue.clear_condition(principal, item.item_id, _PERMISSION, None,
+                                       sender, keys[item.item_id])
+        if isinstance(result, records.QueueRefusal):
+            return result
+        clears[item.item_id] = held_relays.ClearOutcome(item.item_id, result.outcome)
+        if result.outcome == 'clear_pending':
+            deferred.add(item.key)
+
+    planned = held_relays.plan_raises(sender, desired, open_items, clears, _ask_markers(catalogue, sender))
+    raised = {}
+    skipped = []
+    stops = store_layout.open_stops(catalogue) if planned else ()
+    stop_store = any(stop.scope == 'store' for stop in stops)
+    stopped = {stop.project_id for stop in stops}
+    for ask in planned:
+        relay, receiver = ask.key
+        sentence = ('Cross-project relay held: the receiving project is stopped.'
+                    if stop_store or receiver in stopped else 'Allow this cross-project relay?')
+        key = dict(relay_id=relay, receiver_project_id=receiver,
+                   body_sha256=ask.pins['expected_body_sha256'])
+        outcome = queue.run('queue.raise', dict(
+            kind=_PERMISSION, subkind=None, project_id=sender, texts={'sentence': sentence},
+            pins=ask.pins, condition_key=key, operation_key=ask.operation_key,
+        ), principal)
+        if isinstance(outcome, records.QueueRefusal):
+            skipped.append((ask.key, outcome.code, outcome.cause_kind))
+            continue
+        raised[ask.key] = held_relays.RaiseOutcome(outcome['item_id'], outcome['replayed'],
+                                                  ask.operation_key)
+
+    accepted = tuple(ask for ask in planned if ask.key in raised)
+    markers = held_relays.ask_rows_for(accepted, raised, frozenset(item.item_id for item in open_items))
+    inbox = held_relays.plan_inbox(sender, held_relays.delivered_recipients(ledger),
+                                  _inbox_rows(catalogue, sender))
+    held_relays.apply_ask_rows(catalogue, sender, markers)
+    held_relays.apply_inbox(catalogue, sender, inbox)
+    return ProjectionReport(raised=len(raised),
+                            cleared=sum(outcome.outcome != 'clear_pending' for outcome in clears.values()),
+                            deferred=tuple(sorted(deferred)), skipped=tuple(skipped),
+                            inbox_inserted=len(inbox.inserts), inbox_deleted=len(inbox.deletes))
+
+
+def xproject_project_pass(writer: api_writer.StorePort, sender: str, principal: ServicePrincipal,
+                          *, make_queue=None) -> ProjectionReport:
+    """Reconcile one served sender in a catalogue write and a sender read."""
+    if not isinstance(principal, ServicePrincipal) or principal.service != 'xproject_transfer':
+        return ProjectionReport(fault='invalid_principal')
+    if make_queue is None:
+        make_queue = _projection_queue
+
+    def run(connections):
+        result = _reconcile_projection(connections['catalogue'], connections[sender],
+                                       sender, principal, make_queue)
+        return api_writer.JobOutcome(not isinstance(result, records.QueueRefusal), result)
+
+    try:
+        job = api_writer.DeclaredJob(store_steps.Declared('written', {sender: 'read'}), run)
+        outcome = writer.submit_declared(job)
+        if outcome.commit and not outcome.indeterminate:
+            return replace(outcome.value, committed=True, fault=outcome.fault)
+        refusal = outcome.value if isinstance(outcome.value, records.QueueRefusal) else None
+        return ProjectionReport(indeterminate=outcome.indeterminate, fault=outcome.fault, refusal=refusal)
+    except api_writer.WriterUnavailable as error:
+        return ProjectionReport(fault=error.reason)
+    except (store_layout.LayoutFault, sqlite3.Error, OSError) as error:
+        return ProjectionReport(fault=type(error).__name__)
+    except Exception as error:
+        try:
+            strings.report_diagnostic(error)
+        except Exception:
+            pass
+        return ProjectionReport(fault='unexpected')

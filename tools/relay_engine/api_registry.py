@@ -178,7 +178,7 @@ def _check_type(node, types):
             raise RegistryCompileError('unsupported_shape') from error
     elif isinstance(shape, d.Array):
         _ref(shape.item, types)
-        if type(shape.max_items) is not int or not 0 <= shape.max_items <= d.MAX_CAPABILITIES:
+        if type(shape.max_items) is not int or not 0 <= shape.max_items <= d.MAX_ARRAY_ITEMS:
             raise RegistryCompileError('invalid_definition')
     elif isinstance(shape, d.Nullable):
         _ref(shape.inner, types)

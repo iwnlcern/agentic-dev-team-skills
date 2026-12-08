@@ -1,15 +1,19 @@
 """Closed lifecycle observations, ordinary status values, and held discovery."""
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import sqlite3
-import sys
 import time
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from relay_engine import strings
 from relay_engine.lifecycle_lock import HolderRecord
+
+if TYPE_CHECKING:
+    from relay_engine.store_layout import ProjectRoute
 
 DownReason = Literal['ordinary', 'identity_unavailable', 'restore_blocked', 'unavailable']
 _CAUSES = ('store_job_open', 'catalogue_unopenable', 'catalogue_faulted', 'start_fault', 'ingest_fault')
@@ -128,6 +132,7 @@ class EngineState:
     normal_ready_path: str | None
     down_reason: DownReason | None
     restore_observation: RestoreObservation
+    offline_routes: 'tuple[ProjectRoute, ...] | None' = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         _require(_text(self.state) and self.state in _STATES
@@ -513,36 +518,85 @@ def _unavailable(*, path=None, why='unavailable', restore=None, line=None):
 
 
 def _identity_line(root, fault):
-    reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
-    if reason == 'missing':
-        return f'No engine store at {root}.'
-    if reason == 'no-identity':
-        return (f'The engine store at {root} has no identity record, or an engine was starting while it '
-                'was read. Run this command again; if it says this again, the store is incomplete.')
-    if reason == 'E-SCHEMA-MISMATCH':
-        return (f'The engine store at {root} was made by a different version of the kit than this command, '
-                'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
-                'if it says this again, the store and this kit are different versions.')
-    if reason == 'E-SQLITE-VERSION':
-        return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
-    return f'The engine store at {root} could not be read ({reason}). Run this command again.'
+    from relay_engine import lifecycle_paths
+
+    return fault.line if isinstance(fault, lifecycle_paths.StoreUnreadable) else lifecycle_paths.identity_line(root, fault)
 
 
-def _read_stops(root):
+UNPRINTABLE_STORE_HINT = ("This store's folder name holds characters this terminal cannot show exactly, "
+                          "so no command is shown; give its folder to --store-root yourself.")
+
+
+def lifecycle_command(root, act, *, project=None):
+    from relay_engine import owner_start
+
+    command = {'start': 'adt engine start', 'stop': 'adt engine stop'}[act]
+    if project is not None:
+        command += f' --project {quote(project)}'
+    if Path(root) != owner_start._production_root():
+        command += f' --store-root {quote(str(root))}'
+    return command if strings.terminal_field(command) == command else None
+
+
+def store_start_command(root):
+    return lifecycle_command(root, 'start')
+
+
+def stopped_store_lines(root, since):
+    line = f'The engine is stopped since {since}.'
+    command = store_start_command(root)
+    return ((line, UNPRINTABLE_STORE_HINT) if command is None else
+            (f'{line} Start it with: {command}',))
+
+
+def cold_start_lines(root, routes, project_id=None):
+    from relay_engine import owner_start
+
+    if Path(root) != owner_start._production_root():
+        return ("This alpha has no command that starts an engine for a store outside your home's .adt folder.",)
+    active = {route.project_id: route.name for route in routes if route.state == 'active'}
+    startable = owner_start.startable_projects(root, tuple(active))
+    if startable is None:
+        return ("The engine's store is in use, so this command cannot tell which project can start it; "
+                'run it again in a moment.',)
+    if not startable:
+        return ('No active project in this store has a restart record that adt engine run '
+                'can use, so it cannot start this store in this alpha.',)
+    prefix = ()
+    choices = ()
+    if project_id not in startable:
+        if project_id is not None:
+            name = active.get(project_id, project_id)
+            prefix = (f'Project {name} has no restart record yet, so the start uses another project.',)
+        if len(startable) == 1:
+            project_id = startable[0]
+        else:
+            project_id = 'PROJECT_ID'
+            choices = ('Projects that can start: ' + ', '.join(
+                f'{active[item]} ({item})' for item in startable),)
+    command = f'adt engine run --store-root {quote(str(root))} --project-id {quote(project_id)}'
+    if strings.terminal_field(command) != command:
+        return (UNPRINTABLE_STORE_HINT,)
+    return (*prefix, f'To start it in this terminal: {command}', *choices)
+
+
+def _read_offline_status(root):
     from uuid import uuid4
     from relay_engine import api_writer, store_layout, store_steps
     writer = api_writer.StoreWriter(root, runtime_instance_id=uuid4().hex)
     try:
         writer.start()
-        return writer.read_declared(store_steps.Declared(catalogue='read', ledgers={}),
-                                    lambda conns: store_layout.open_stops(conns['catalogue']))
+        def read(conns):
+            db = conns['catalogue']
+            return store_layout.open_stops(db), store_layout.project_routes(db)
+
+        return writer.read_declared(store_steps.Declared(catalogue='read', ledgers={}), read)
     finally:
         if not writer.settle_private_io(time.monotonic() + 2.0):
             os._exit(75)
 
 
 def _locked_observation(root, path, identity_ok, identity_fault):
-    from shlex import quote
     from relay_engine import api_writer, errors, store_backup, store_layout
 
     try:
@@ -570,7 +624,7 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         return _unavailable(path=path, why='identity_unavailable', restore=clear,
                             line=_identity_line(root, identity_fault) if identity_fault is not None else None)
     try:
-        rows = _read_stops(root)
+        rows, routes = _read_offline_status(root)
     except (api_writer.WriterUnavailable, api_writer.UndeclaredFile, store_layout.LayoutFault,
             sqlite3.DatabaseError, errors.EngineError, OSError) as error:
         return _unavailable(path=path, why='identity_unavailable', restore=clear,
@@ -580,10 +634,11 @@ def _locked_observation(root, path, identity_ok, identity_fault):
         since = row.stopped_at
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00', since):
             since = since[:-6] + 'Z'
-        return _ordinary('stopped', f'The engine is stopped since {since}. Start it with: adt engine start',
-                         path=path, since=since, by=row.stopped_by, restore=clear)
-    return _ordinary('down', 'The engine is not running. Start it with: adt engine start',
-                     path=path, why='ordinary', restore=clear)
+        lines = stopped_store_lines(root, since)
+        stopped = _ordinary('stopped', lines[0], path=path, since=since, by=row.stopped_by, restore=clear)
+        return replace(stopped, lines=lines)
+    observation = _ordinary('down', 'The engine is not running.', path=path, why='ordinary', restore=clear)
+    return replace(observation, offline_routes=tuple(routes))
 
 
 def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> EngineObservation:
@@ -625,16 +680,14 @@ def engine_state(store_root: str, *, probe, lock, clock, deadline=None) -> Engin
         identity_fault = None
         if lookup:
             try:
-                store_id = store_layout.read_store_id(root)
-            except (store_layout.LayoutFault, sqlite3.DatabaseError, errors.EngineError) as error:
+                target = lifecycle_paths.store_target(root)
+            except (lifecycle_paths.StoreUnreadable, errors.EngineError) as error:
                 identity_fault = error
+            except (ValueError, OSError):
+                return _unavailable()
             else:
                 identity_ok = True
-                try:
-                    path = lifecycle_paths.ready_file_path(store_id, platform=sys.platform,
-                                                           environ=os.environ, home=os.path.expanduser('~'))
-                except (ValueError, OSError):
-                    return _unavailable()
+                store_id, path = target.store_id, target.ready_path
                 try:
                     ready = api_client.read_ready_file(path)
                 except api_client.LocalRefusal:

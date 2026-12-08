@@ -2,13 +2,14 @@
 from hashlib import sha256
 import json
 import os
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from relay_engine import lifecycle_paths as lifecycle
+from relay_engine import errors, lifecycle_paths as lifecycle, store_layout
 
 
 STORE = '01234567-89ab-4def-8abc-0123456789ab'
@@ -25,6 +26,43 @@ class LifecyclePathsTests(unittest.TestCase):
         self.root = self.base / 'store'
         for path in (self.home, self.xdg, self.root):
             path.mkdir(mode=0o700)
+
+    def assert_identity_fault(self, fault, expected):
+        root = os.path.realpath(self.root)
+        with patch.object(store_layout, 'read_store_id', side_effect=AssertionError('default reader')):
+            def reader(received):
+                self.assertEqual(received, root)
+                raise fault
+
+            with self.assertRaises(lifecycle.StoreUnreadable) as raised:
+                lifecycle.store_target(str(self.root), read_store_id=reader)
+        self.assertEqual(raised.exception.line, expected.format(root=root))
+
+    def test_store_unreadable_missing(self):
+        self.assert_identity_fault(store_layout.LayoutFault('missing'), 'No engine store at {root}.')
+
+    def test_store_unreadable_no_identity(self):
+        self.assert_identity_fault(
+            store_layout.LayoutFault('no-identity'),
+            'The engine store at {root} has no identity record, or an engine was starting while it was read. '
+            'Run this command again; if it says this again, the store is incomplete.')
+
+    def test_store_unreadable_schema_mismatch(self):
+        self.assert_identity_fault(
+            errors.error_for('E-SCHEMA-MISMATCH', found='fixture'),
+            'The engine store at {root} was made by a different version of the kit than this command, '
+            'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
+            'if it says this again, the store and this kit are different versions.')
+
+    def test_store_unreadable_sqlite_version(self):
+        self.assert_identity_fault(
+            errors.error_for('E-SQL-VERSION', found='3.8.0', minimum='3.35.0'),
+            "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION).")
+
+    def test_store_unreadable_torn_read(self):
+        self.assert_identity_fault(
+            sqlite3.DatabaseError('torn catalogue'),
+            'The engine store at {root} could not be read (DatabaseError). Run this command again.')
 
     def test_runtime_dir_by_platform(self):
         options = dict(environ={'XDG_RUNTIME_DIR': str(self.xdg)}, home=str(self.home))

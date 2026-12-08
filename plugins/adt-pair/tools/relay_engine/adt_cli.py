@@ -62,6 +62,12 @@ def _status_command(args):
     return run_status(args.store_root, as_json=args.json)
 
 
+def _lifecycle_command(args):
+    from relay_engine.lifecycle_cli import CommandIO, run_act
+
+    return run_act(args.engine_command, args.store_root, args.project, io=CommandIO(**args.lifecycle_hooks))
+
+
 def _parser(groups):
     parser = argparse.ArgumentParser(prog='adt')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -74,6 +80,11 @@ def _parser(groups):
     status.add_argument('--store-root', metavar='PATH')
     status.add_argument('--json', action='store_true')
     status.set_defaults(handler=_status_command)
+    for act in ('start', 'stop'):
+        command = engine.add_parser(act)
+        command.add_argument('--store-root', metavar='PATH')
+        command.add_argument('--project', metavar='NAME')
+        command.set_defaults(handler=_lifecycle_command)
     submit = commands.add_parser('submit')
     submit.add_argument('draft')
     submit.add_argument('--submission-key')
@@ -362,13 +373,15 @@ def read_draft(path):
 
 def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
          resolver: WindowResolver | None = None, queue_notifier: NotifierFactory | None = None,
-         stop_report=None, installed_serve_process: bool = False) -> int:
+         stop_report=None, installed_serve_process: bool = False, lifecycle_hooks=None) -> int:
     try:
         args = _parser(groups).parse_args(list(argv))
     except SystemExit as error:
         return int(error.code)
     except Exception as error:
         return _unexpected_error(error)
+    if getattr(args, 'handler', None) is _lifecycle_command:
+        args.lifecycle_hooks = {} if lifecycle_hooks is None else lifecycle_hooks
     if getattr(args, 'handler', None) is _status_command:
         # Status translates only its approved local refusals, not observer defects.
         return _status_command(args)

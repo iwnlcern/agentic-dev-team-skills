@@ -26,6 +26,17 @@ EXPECTED = {('worker_stalled', 'queue_question_ingest'): "v3 has stopped turning
                                           'page. Run adt engine status.'}
 EXPECTED[('backup_missed', 'daily')] = 'v3 has made no complete daily backup of its store yesterday or today, so putting the store back from a backup could lose more than a day of work. Run adt engine status.'
 EXPECTED[('worker_stalled', 'store_backup_daily')] = 'v3 has stopped making its daily backup, so your store may go without one. Run adt engine status.'
+SEAT_RECORD_MISSING_TEXT = ("Agent <seat> lost its sign-in record, so its commits and merges are checked only "
+                            "while the engine answers. Unseat it, then have its agent sign in again.")
+SEAT_AMBIGUOUS_RING_TEXT = ("An agent's session is open twice, so it is blocked from commits and merges. "
+                            "Have it sign in again: if the refusal names a seat in another project, start that "
+                            "project if stopped and unseat that seat.")
+SEAT_AMBIGUOUS_TEXT = (SEAT_AMBIGUOUS_RING_TEXT + " If it names this agent's own project or no seat, that "
+                       "project's files may be damaged: adt store restore BACKUP can put back the whole store from "
+                       "a backup made before the damage; it cancels go-aheads and approvals and can hold projects "
+                       "until you end the hold, and its report says which.")
+EXPECTED[('seat_record_missing', '*')] = SEAT_RECORD_MISSING_TEXT
+EXPECTED[('seat_ambiguous', '*')] = SEAT_AMBIGUOUS_TEXT
 LENGTHS = {('worker_stalled', 'queue_question_ingest'): 107,
  ('worker_stalled', 'queue_lifecycle_ingest'): 98,
  ('worker_stalled', 'queue_reconcile'): 115,
@@ -35,6 +46,8 @@ LENGTHS = {('worker_stalled', 'queue_question_ingest'): 107,
  ('notifier_unhealthy', 'notify_worker'): 134}
 LENGTHS[('backup_missed', 'daily')] = 168
 LENGTHS[('worker_stalled', 'store_backup_daily')] = 96
+LENGTHS[('seat_record_missing', '*')] = 152
+LENGTHS[('seat_ambiguous', '*')] = 484
 ALARM_TITLE = 'v3'
 ALARM_TEXT = 'v3 notifications have stopped. Run adt engine status.'
 
@@ -47,12 +60,33 @@ class TestQueueTexts(unittest.TestCase):
             self.assertEqual(len(kinds.FIXED_TEXTS[key].encode('utf-8')), LENGTHS[key])
             self.assertEqual(kinds.fixed_text(key[0], key[1]), text)
         self.assertEqual(set(kinds.FIXED_TEXTS), set(EXPECTED))
-        self.assertEqual(len(kinds.FIXED_TEXTS), 9)
+        self.assertEqual(len(kinds.FIXED_TEXTS), 11)
+        self.assertEqual(dict(kinds.FIXED_RING_TEXTS), {('seat_ambiguous', '*'): SEAT_AMBIGUOUS_RING_TEXT})
         self.assertIsNone(kinds.fixed_text('doorbell_off', 'anything'))
         self.assertEqual(kinds.fixed_text('bridge_refused', 'another-key'), EXPECTED[('bridge_refused', '*')])
         self.assertEqual(kinds.ALARM_TITLE, ALARM_TITLE)
         self.assertEqual(kinds.ALARM_TEXT.encode('utf-8'), ALARM_TEXT.encode('utf-8'))
         self.assertEqual(len(kinds.ALARM_TEXT.encode('utf-8')), 53)
+
+    def test_act_lookup_texts_exact(self):
+        self.assertIn(('seat_record_missing', '*'), kinds.FIXED_TEXTS)
+        self.assertIn(('seat_ambiguous', '*'), kinds.FIXED_TEXTS)
+        missing = kinds.FIXED_TEXTS[('seat_record_missing', '*')].encode('utf-8')
+        ambiguous = kinds.FIXED_TEXTS[('seat_ambiguous', '*')].encode('utf-8')
+        ring = kinds.FIXED_RING_TEXTS[('seat_ambiguous', '*')].encode('utf-8')
+        self.assertEqual(missing, SEAT_RECORD_MISSING_TEXT.encode('utf-8'))
+        self.assertEqual((len(missing), missing.count(b'<seat>'), len(missing.replace(b'<seat>', b''))),
+                         (152, 1, 146))
+        self.assertEqual(ambiguous, SEAT_AMBIGUOUS_TEXT.encode('utf-8'))
+        self.assertEqual(ring, SEAT_AMBIGUOUS_RING_TEXT.encode('utf-8'))
+        self.assertEqual((len(ambiguous), len(ring)), (484, 198))
+        self.assertNotIn(b'<', ambiguous)
+        self.assertNotIn(b'<', ring)
+        self.assertTrue(ambiguous.startswith(ring + b' '))
+        self.assertEqual(set(kinds.FIXED_RING_TEXTS), {('seat_ambiguous', '*')})
+        self.assertEqual(kinds.fixed_ring_text('seat_ambiguous', 'any'), SEAT_AMBIGUOUS_RING_TEXT)
+        self.assertIsNone(kinds.fixed_ring_text('seat_record_missing', '*'))
+        self.assertEqual(dict(kinds.PIN_TOKENS), {'seat_record_missing': ('<seat>', 'seat_id')})
 
     def test_alarm_words_in_argv(self):
         title, text = kinds.ALARM_TITLE, kinds.ALARM_TEXT

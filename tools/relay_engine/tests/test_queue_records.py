@@ -1,6 +1,6 @@
 """Queue occurrences, receipts and undo over fresh file-backed catalogues."""
 import ast
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import sqlite3
@@ -12,10 +12,14 @@ from relay_engine import api_principals, store_layout
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.api_protocol import SeatBinding
 from relay_engine.jcs import jcs_encode
-from relay_engine.operator_queue import kinds, records, saga
+from relay_engine.operator_queue import component, kinds, notifier, records, saga
 from relay_engine.tests.test_catalogue import P, Q, QUEUE_TABLES
+from relay_engine.tests.test_queue_texts import (
+    SEAT_AMBIGUOUS_RING_TEXT, SEAT_AMBIGUOUS_TEXT, SEAT_RECORD_MISSING_TEXT,
+)
 
 
+CUT_MARK = " … [cut: the whole message is on v3's page]"
 ALL = frozenset({'pr1', 'pr2', 'pr2x', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'})
 
 
@@ -106,7 +110,8 @@ class TestQueueRecords(unittest.TestCase):
                       pins={}, condition_key=key, operation_key='op-' + str(self.counter))
         if kind == 'merge_go_ahead':
             values['pins'] = dict(claim_id='claim', repository_id='repo', pr=1,
-                                  head='head', target_branch='main')
+                                  head='head', target_branch='main', verification_state='pending',
+                                  blocking_findings=[], reviewer='assigned')
         elif kind == 'cross_project_permission':
             values['pins'] = dict(relay_id='relay', expected_body_sha256='a' * 64,
                                   expected_allow_revision=0)
@@ -454,6 +459,160 @@ class TestQueueRecords(unittest.TestCase):
                 {'project_id': Q, 'seat_address': None},
             ]},
         )
+
+    def act_lookup_request(self, subkind='seat_record_missing', digest='1' * 64, seat='s-a'):
+        key = {'session_digest': digest}
+        if subkind == 'seat_record_missing':
+            key['seat_id'] = seat
+            pins = {'seat_id': seat}
+        else:
+            key['host'] = 'claude-code'
+            pins = {}
+        return self.request(subkind=subkind, project=None, key=key, pins=pins,
+                            texts={'sentence': 'raw', 'subject': 'raw'})
+
+    def act_lookup_service(self):
+        runtime = saga.QueueRuntime()
+        runtime.ready = True
+        return component.QueueService(FileJobPort(self.root), runtime, lambda: 100,
+                                      enabled=kinds.ENABLED_TAGS | {'pr8'})
+
+    def act_lookup_raise(self, service, request):
+        result = service.run('queue.raise', asdict(request), ServicePrincipal('act_lookup'))
+        self.assertNotIsInstance(result, records.QueueRefusal, f'missing act_lookup row: {result}')
+        return result
+
+    def act_lookup_texts(self, item):
+        return json.loads(self.conn.execute('SELECT texts FROM queue_items WHERE item_id=?',
+                                            (item['item_id'],)).fetchone()[0])
+
+    def act_lookup_popup(self, service, title, text):
+        argv = []
+        result = notifier.notify_pass(service.port, argv.append, 1000, notifier='notify-send')
+        self.assertEqual((result.delivered, result.failed), (1, 0))
+        self.assertEqual(argv, [['notify-send', '--', title, text]])
+
+    def test_act_lookup_raise(self):
+        service = self.act_lookup_service()
+        request = self.act_lookup_request()
+        missing = self.act_lookup_raise(service, request)
+        self.assertEqual(len(self.rows('queue_items')), 1)
+        item_id = missing['item_id']
+        self.assertEqual(self.conn.execute('SELECT project_id FROM queue_items WHERE item_id=?',
+                                           (item_id,)).fetchone(), (None,))
+        sentence = SEAT_RECORD_MISSING_TEXT.replace('<seat>', 's-a')
+        self.assertEqual(len(sentence.encode('utf-8')), 149)
+        self.assertEqual(self.act_lookup_texts(missing), {'sentence': sentence})
+        self.assertEqual(len(self.rows('queue_notifications')), 1)
+        self.act_lookup_popup(service, 'v3: act_lookup', sentence)
+
+        def visible_rows():
+            return self.rows('queue_events'), self.rows('queue_notifications')
+
+        before = visible_rows()
+        duplicate = self.act_lookup_raise(service, replace(request, operation_key='repeat'))
+        self.assertEqual(duplicate['item_id'], item_id)
+        self.assertEqual(visible_rows(), before)
+        dismissed = service.run('queue.dismiss', dict(item_id=item_id, expected_revision=missing['revision'],
+                                                       operation_key='dismiss-missing'), OperatorPrincipal('page'))
+        self.assertNotIsInstance(dismissed, records.QueueRefusal)
+        self.assertEqual(dismissed['state'], 'dismissed')
+        before = visible_rows()
+        repeated = self.act_lookup_raise(service, replace(request, operation_key='repeat-dismissed'))
+        self.assertEqual((repeated['item_id'], repeated['state']), (item_id, 'dismissed'))
+        self.assertEqual(visible_rows(), before)
+        fresh = self.act_lookup_raise(service, self.act_lookup_request(digest='2' * 64))
+        self.assertNotEqual(fresh['item_id'], item_id)
+        self.act_lookup_popup(service, 'v3: act_lookup', sentence)
+
+        ambiguous = self.act_lookup_raise(service, self.act_lookup_request('seat_ambiguous'))
+        self.assertEqual(self.act_lookup_texts(ambiguous), {'sentence': SEAT_AMBIGUOUS_TEXT,
+                                                           'ring_text': SEAT_AMBIGUOUS_RING_TEXT})
+        self.act_lookup_popup(service, 'v3: act_lookup', SEAT_AMBIGUOUS_RING_TEXT)
+        long_seat = 'a' * 55
+        long_item = self.act_lookup_raise(service, self.act_lookup_request(seat=long_seat))
+        full = SEAT_RECORD_MISSING_TEXT.replace('<seat>', long_seat)
+        self.assertEqual(len(full.encode('utf-8')), 201)
+        self.assertEqual(self.act_lookup_texts(long_item), {'sentence': full})
+        popup = full.encode('utf-8')[:155].decode('utf-8') + CUT_MARK
+        self.assertTrue(popup.removesuffix(CUT_MARK).endswith('the engine answers.'))
+        self.assertEqual(len(popup.encode('utf-8')), 200)
+        self.act_lookup_popup(service, 'v3: act_lookup', popup)
+
+    def test_act_lookup_refusals(self):
+        service = self.act_lookup_service()
+        actor = ServicePrincipal('act_lookup')
+        for subkind in ('seat_record_missing', 'seat_ambiguous'):
+            self.assertIsNotNone(kinds.raiser_row('notice', subkind, actor.service, enabled=service.enabled),
+                                 f'missing act_lookup row for {subkind}')
+
+        def refuse(request, principal=actor, cause='subject_unresolved'):
+            before = self.snapshot()
+            result = service.run('queue.raise', asdict(request), principal)
+            self.assertIsInstance(result, records.QueueRefusal)
+            self.assertEqual((result.code, result.cause_kind), ('E_QUEUE_INVALID', cause))
+            self.assertEqual(self.snapshot(), before)
+
+        for subkind, required in (('seat_record_missing', 'seat_id'), ('seat_ambiguous', 'host')):
+            with self.subTest(subkind=subkind):
+                request = self.act_lookup_request(subkind)
+                valid = self.act_lookup_raise(service, request)
+                key = request.condition_key
+                refuse(replace(request, project_id=P))
+                refuse(request, principal=self.internal, cause='kind_not_raisable')
+                before = self.snapshot()
+                refusal = records.clear_condition(self.conn, actor, valid['item_id'], request.kind,
+                    subkind, None, key, 200)
+                self.assertIsInstance(refusal, records.QueueRefusal)
+                self.assertEqual((refusal.code, refusal.cause_kind), ('E_QUEUE_INVALID', 'subject_unresolved'))
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(self.conn.execute('SELECT state FROM queue_items WHERE item_id=?',
+                                                   (valid['item_id'],)).fetchone(), ('pending',))
+                for invalid_key in ({**key, 'extra': 'x'},
+                                    {k: v for k, v in key.items() if k != 'session_digest'},
+                                    {k: v for k, v in key.items() if k != required},
+                                    {**key, 'session_digest': 'A' * 64},
+                                    {**key, 'session_digest': 'a' * 63}):
+                    with self.subTest(key=invalid_key):
+                        refuse(replace(request, condition_key=invalid_key))
+
+        request = self.act_lookup_request()
+        refuse(replace(request, pins={'seat_id': 's-b'}))
+        refuse(replace(request, pins={'seat_id': 's-a', 'extra': 'x'}))
+        for seat in ('', 'a\x00b', 'é' * 128 + 'a'):
+            with self.subTest(seat=seat):
+                refuse(self.act_lookup_request(seat=seat))
+        request = self.act_lookup_request('seat_ambiguous')
+        refuse(replace(request, condition_key={**request.condition_key, 'host': 'other'}))
+        refuse(replace(request, pins={'seat_id': 's-a'}))
+
+    def test_fixed_ring_text_controls(self):
+        service = self.act_lookup_service()
+        missing = self.act_lookup_raise(service, self.act_lookup_request())
+        sentence = SEAT_RECORD_MISSING_TEXT.replace('<seat>', 's-a')
+        self.assertEqual(self.act_lookup_texts(missing), {'sentence': sentence})
+        self.act_lookup_popup(service, 'v3: act_lookup', sentence)
+
+        with mock.patch.object(kinds, 'FIXED_RING_TEXTS', {}):
+            ambiguous = self.act_lookup_raise(service, self.act_lookup_request('seat_ambiguous'))
+        self.assertEqual(self.act_lookup_texts(ambiguous), {'sentence': SEAT_AMBIGUOUS_TEXT})
+        popup = SEAT_AMBIGUOUS_TEXT.encode('utf-8')[:155].decode('utf-8') + CUT_MARK
+        self.assertTrue(popup.removesuffix(CUT_MARK).endswith('another project, start th'))
+        self.assertEqual(len(popup.encode('utf-8')), 200)
+        self.act_lookup_popup(service, 'v3: act_lookup', popup)
+
+        key = ('seat_record_missing', '*')
+        with mock.patch.object(kinds, 'FIXED_TEXTS', {key: 'Agent <seat> lost it.'}), \
+                mock.patch.object(kinds, 'FIXED_RING_TEXTS', {key: 'Agent <seat> ring.'}):
+            both = self.act_lookup_raise(service, self.act_lookup_request(digest='2' * 64))
+        self.assertEqual(self.act_lookup_texts(both), {'sentence': 'Agent s-a lost it.',
+                                                      'ring_text': 'Agent s-a ring.'})
+        self.act_lookup_popup(service, 'v3: act_lookup', 'Agent s-a ring.')
+
+        with mock.patch.object(kinds, 'FIXED_TEXTS', {}):
+            raw = self.act_lookup_raise(service, self.act_lookup_request('seat_ambiguous', digest='2' * 64))
+        self.assertEqual(self.act_lookup_texts(raw), {'sentence': 'raw', 'subject': 'raw'})
+        self.act_lookup_popup(service, 'v3: act_lookup', 'raw')
 
     def test_host_unavailable_row(self):
         subkind = 'host_unavailable'

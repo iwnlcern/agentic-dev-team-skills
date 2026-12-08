@@ -144,7 +144,7 @@ Use Managed-root setup in the `sprint-doc-setup` skill for first-project and rec
 - Operator-authored intake.
 - Report-and-hold to the operator after approving `DESIGN-REVIEW`.
 - The operator files the IMPL relay directly.
-- Deviations/hard triggers route to the operator; merge authority operator-only.
+- Deviations/hard triggers route to the operator; merging a pull request is the operator's act in this alpha.
 
 ## Orchestrated delivery
 

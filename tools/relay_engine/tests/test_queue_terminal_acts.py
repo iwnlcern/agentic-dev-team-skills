@@ -80,7 +80,8 @@ class TestQueueTerminalActs(unittest.TestCase):
         queue = service.operation_ports['queue.answer']
         pins = key
         if kind == 'merge_go_ahead':
-            pins = dict(key, repository_id='repo', pr=1, target_branch='main')
+            pins = dict(key, repository_id='repo', pr=1, target_branch='main',
+                        verification_state='pending', blocking_findings=[], reviewer='assigned')
         elif kind == 'verification_held':
             pins = dict(claim_relay_id=key['claim_relay_id'], claim_kind='design',
                         expected_request_relay_id=key['request_relay_id'])
@@ -143,10 +144,6 @@ class TestQueueTerminalActs(unittest.TestCase):
                 self.assert_choice_refusal(self.act(service, 'queue.answer', args))
                 self.assertEqual(self.snapshot(service), before)
                 accepted = self.act(service, purpose, args)
-                if kind == 'merge_go_ahead':
-                    self.assert_choice_refusal(accepted)
-                    self.assertEqual(self.snapshot(service), before)
-                    continue
                 self.assertEqual(accepted.get('state'), 'applying', accepted)
                 self.assertEqual(self.rows(service, 'SELECT item_id FROM queue_answers WHERE item_id=?',
                                            (item_id,)), ((item_id,),))

@@ -4,6 +4,7 @@ import itertools
 import unittest
 from unittest import mock
 
+from relay_engine.api_principals import SERVICE_NAMES
 from relay_engine.operator_queue import kinds
 
 
@@ -42,8 +43,10 @@ EXPECTED_MATRIX = (
     ('notice', 'restore_command_started', 'internal', 'console_queue', 'pr3e', None),
     ('notice', 'report_awaiting_confirmation', 'internal', 'console_queue', 'pr3e', None),
     ('notice', 'host_unavailable', 'internal', 'console_queue', 'host_notice', None),
+    ('notice', 'seat_record_missing', 'queue.raise', 'act_lookup', 'pr8', None),
+    ('notice', 'seat_ambiguous', 'queue.raise', 'act_lookup', 'pr8', None),
 )
-ALL_TAGS = frozenset({'pr1','pr2','pr2x','pr3','pr3c','pr3e','pr4','pr5','pr6','host_notice'})
+ALL_TAGS = frozenset({'pr1','pr2','pr2x','pr3','pr3c','pr3e','pr4','pr5','pr6','host_notice','pr8'})
 NOTICE_NAMES = frozenset({'seat_registered','seat_replaced','seat_stood_down','seat_unseated',
     'engine_restart_requested','engine_updated','engine_update_failed','doorbell_off',
     'notifier_unhealthy','operator_act_carried','worker_stalled','bridge_refused',
@@ -84,7 +87,7 @@ class TestQueueKinds(unittest.TestCase):
         self.assertEqual(kinds.STALL_WORKERS,WORKERS)
 
     def test_rows_enabled_by_pr(self):
-        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr2','pr3','pr3e','host_notice'}))
+        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr2','pr3','pr3e','host_notice','pr8'}))
         for expected in EXPECTED_MATRIX:
             row = kinds.raiser_row(expected[0],expected[1],expected[3],enabled=frozenset({'pr1'}))
             self.assertEqual(row is not None,expected[4]=='pr1')
@@ -98,7 +101,8 @@ class TestQueueKinds(unittest.TestCase):
     def test_ring_set(self):
         expected = frozenset({'question','cross_project_permission','merge_go_ahead','verification_held',
                              'notice/doorbell_off','notice/instruction_carried','notice/worker_stalled','notice/bridge_refused','notice/answer_faulted','notice/backup_missed','notice/merge_target_changed','notice/approval_seal_unusable',
-                             'notice/restore_command_started','notice/report_awaiting_confirmation','notice/host_unavailable'})
+                             'notice/restore_command_started','notice/report_awaiting_confirmation','notice/host_unavailable',
+                             'notice/seat_record_missing','notice/seat_ambiguous'})
         self.assertEqual(kinds.RING_SET,expected)
         for member in expected:
             parts=member.split('/')
@@ -123,6 +127,22 @@ class TestQueueKinds(unittest.TestCase):
                      'operator_bridge','act_lookup','approval_seal'):
             self.assertIsNone(kinds.raiser_row('notice','operator_act_carried',name,enabled=ALL_TAGS))
         self.assertEqual(kinds.raiser_row('notice','operator_act_carried','console_queue',enabled=ALL_TAGS),rows[0])
+
+    def test_act_lookup_rows(self):
+        before = frozenset({'pr1'})
+        after = before | {'pr8'}
+        for subkind in ('seat_record_missing', 'seat_ambiguous'):
+            with self.subTest(subkind=subkind):
+                self.assertIsNone(kinds.raiser_row('notice', subkind, 'act_lookup', enabled=before))
+                row = kinds.raiser_row('notice', subkind, 'act_lookup', enabled=after)
+                self.assertEqual(row, kinds.RaiserRow('notice', subkind, 'queue.raise', 'act_lookup', 'pr8', None))
+                for name in set(SERVICE_NAMES) | {'console_queue'}:
+                    if name != 'act_lookup':
+                        self.assertIsNone(kinds.raiser_row('notice', subkind, name, enabled=after), name)
+                self.assertTrue(kinds.rings('notice', subkind))
+                self.assertIn(subkind, kinds.NO_PROJECT_SUBKINDS)
+                self.assertIn(subkind, kinds.NO_CLEAR_SUBKINDS)
+                self.assertNotIn(subkind, kinds.OPERATOR_CLOSED_SUBKINDS)
 
     def test_fixed_text_reads_the_table(self):
         fixture={('worker_stalled','queue_reconcile'):'a',('bridge_refused','*'):'b'}
@@ -158,7 +178,7 @@ class TestQueueKinds(unittest.TestCase):
         with mock.patch.object(kinds, 'SURFACES', frozenset({'page', 'frank_panel'})):
             check(frozenset({'page', 'frank_panel'}))
         self.assertEqual(kinds.fixed_choices('cross_project_permission'),('allow_always','allow_once','deny'))
-        self.assertEqual(kinds.fixed_choices('merge_go_ahead'),('go_ahead',))
+        self.assertEqual(kinds.fixed_choices('merge_go_ahead'), ('go_ahead', 'go_ahead_without_review'))
         self.assertEqual(kinds.fixed_choices('verification_held'),('waive',))
         self.assertEqual(kinds.fixed_choices('question'),())
 

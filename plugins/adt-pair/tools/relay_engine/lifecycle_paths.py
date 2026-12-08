@@ -2,12 +2,15 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from shlex import quote
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -155,6 +158,12 @@ def _base_path(anchor, components):
     return anchor.joinpath(*components)
 
 
+class _UnsafeRuntimeFolder(ValueError):
+    def __init__(self, path: Path):
+        super().__init__('runtime_dir_unsafe')
+        self.path = path
+
+
 def _inspect_directories(anchor, components):
     """Check existing runtime components; missing components are not created."""
     for component in components:
@@ -164,10 +173,10 @@ def _inspect_directories(anchor, components):
         except FileNotFoundError:
             return
         if not _private_directory(status):
-            raise ValueError('runtime_dir_unsafe')
+            raise _UnsafeRuntimeFolder(anchor)
 
 
-def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
+def store_key(store_id: str) -> str:
     # Store ids are canonical UUID text; the hex form is also useful to pure callers.
     if type(store_id) is not str:
         raise ValueError('invalid_store_id')
@@ -176,14 +185,113 @@ def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], hom
             (store_id != identity and store_id != '-'.join((identity[:8], identity[8:12],
                 identity[12:16], identity[16:20], identity[20:])))):
         raise ValueError('invalid_store_id')
+    return identity[:16]
+
+
+def runtime_dir(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
+    key = store_key(store_id)
     anchor, components = _runtime_base(platform=platform, environ=environ, home=home)
-    components = (*components, identity[:16])
+    components = (*components, key)
     _inspect_directories(anchor, components)
     return str(anchor.joinpath(*components))
 
 
 def ready_file_path(store_id: str, *, platform: str, environ: Mapping[str, str], home: str) -> str:
     return str(Path(runtime_dir(store_id, platform=platform, environ=environ, home=home)) / 'ready.json')
+
+
+
+@dataclass(frozen=True)
+class StoreTarget:
+    root: str
+    store_id: str
+    ready_path: str
+
+
+class StoreUnreadable(Exception):
+    def __init__(self, line: str):
+        super().__init__(line)
+        self.line = line
+
+
+class DamagedStoreIdentity(StoreUnreadable):
+    """The catalogue identity cannot identify a store."""
+
+
+class UnsupportedLifecyclePlatform(ValueError):
+    line = 'adt engine start and adt engine stop run only on macOS and Linux.'
+
+
+class RuntimeFolderUnavailable(ValueError):
+    """The ready path cannot use this runtime folder."""
+
+    def __init__(self, *lines: str):
+        super().__init__('\n'.join(lines))
+        self.lines = lines
+
+
+def identity_line(root, fault):
+    reason = getattr(fault, 'code', getattr(fault, 'cause', type(fault).__name__))
+    if reason == 'missing':
+        return f'No engine store at {root}.'
+    if reason == 'no-identity':
+        return (f'The engine store at {root} has no identity record, or an engine was starting while it '
+                'was read. Run this command again; if it says this again, the store is incomplete.')
+    if reason == 'E-SCHEMA-MISMATCH':
+        return (f'The engine store at {root} was made by a different version of the kit than this command, '
+                'or was being written when it was read (E-SCHEMA-MISMATCH). Run this command again; '
+                'if it says this again, the store and this kit are different versions.')
+    if reason == 'E-SQL-VERSION':
+        return "This computer's SQLite is older than the kit needs (E-SQLITE-VERSION)."
+    return f'The engine store at {root} could not be read ({reason}). Run this command again.'
+
+
+def store_target(store_root, *, read_store_id=None) -> StoreTarget:
+    """Resolve an ordinary Store identity through Store's reader."""
+    from relay_engine import errors, store_layout
+
+    selected = str(store_layout.production_root()) if store_root is None else store_root
+    try:
+        root = canonical_locator_root(selected)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise StoreUnreadable(f'No engine store at {selected}.') from error
+    except (OSError, ValueError) as error:
+        raise StoreUnreadable(identity_line(selected, error)) from error
+    reader = store_layout.read_store_id if read_store_id is None else read_store_id
+    try:
+        identity = reader(root)
+    except (store_layout.LayoutFault, sqlite3.DatabaseError) as error:
+        raise StoreUnreadable(identity_line(root, error)) from error
+    except errors.EngineError as error:
+        if error.code not in ('E-SCHEMA-MISMATCH', 'E-SQL-VERSION'):
+            raise
+        raise StoreUnreadable(identity_line(root, error)) from error
+    try:
+        path = ready_file_path(identity, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
+    except _UnsafeRuntimeFolder as error:
+        folder = quote(str(error.path))
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder {folder} is not private to you. Make it private with: chmod 700 {folder}',
+            'Then run this command again.',
+        ) from error
+    except OSError as error:
+        cause = errno.errorcode.get(error.errno, type(error).__name__)
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder for this store cannot be used ({cause}). Run this command again.',
+        ) from error
+    except ValueError as error:
+        cause = str(error) if type(error) is ValueError and str(error) else type(error).__name__
+        if cause == 'invalid_store_id':
+            raise DamagedStoreIdentity(
+                f'The engine store at {quote(root)} has an identity record that is not a store id, '
+                'so the store is damaged.',
+            ) from error
+        if cause == 'unsupported_platform':
+            raise UnsupportedLifecyclePlatform(cause) from error
+        raise RuntimeFolderUnavailable(
+            f'The runtime folder for this store cannot be used ({cause}). Run this command again.',
+        ) from error
+    return StoreTarget(root, identity, path)
 
 
 def _socket_bound(path, platform):

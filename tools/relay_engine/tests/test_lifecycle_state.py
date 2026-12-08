@@ -2,7 +2,9 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import io
 import os
+from shlex import quote
 import socket
 import subprocess
 import sys
@@ -13,7 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_client, api_compose, api_definitions as d, api_platform, api_protocol
+from relay_engine import adt_cli, api_client, api_compose, api_definitions as d, api_platform, api_protocol
 from relay_engine import api_registry, api_schema, api_wire, errors, jcs
 from relay_engine import lifecycle_paths, lifecycle_state as state, store_backup, store_cli, store_layout, version
 
@@ -412,6 +414,33 @@ class EngineStateTests(unittest.TestCase):
             self.assertEqual(fault.exception.cause, 'no-identity')
             self.assert_identity_fault_is_unavailable(root, 'has no identity record')
 
+    def test_damaged_catalogue_store_id_status_is_identity_unavailable_or_busy(self):
+        root, conn = self.open_store()
+        with contextlib.closing(conn):
+            conn.execute("UPDATE catalogue_identity SET store_id='invalid-store-id' WHERE id=1").close()
+            conn.commit()
+        self.assertEqual(store_layout.read_store_id(root), 'invalid-store-id')
+        damaged = (f'The engine store at {quote(root)} has an identity record that is not a store id, '
+                   'so the store is damaged.')
+        busy = (f'The engine is starting (process {os.getpid()}) and has not answered yet. '
+                'Run adt engine status again in a minute.')
+
+        for held, expected, code, line in (
+            (False, ('down', 'identity_unavailable'), 1, damaged),
+            (True, ('busy', None), 75, busy),
+        ):
+            lock = store_cli.held_store(root, 'engine') if held else contextlib.nullcontext()
+            with self.subTest(held=held), lock:
+                result = state.engine_state(root, probe=self.fail, lock=store_cli.held_store,
+                                            clock=time.monotonic)
+                self.assertEqual((result.state, result.down_reason), expected)
+                if held:
+                    self.assertEqual(result.holder.pid, os.getpid())
+                with (contextlib.redirect_stdout(io.StringIO()) as out,
+                      contextlib.redirect_stderr(io.StringIO()) as err):
+                    status = adt_cli.main(['engine', 'status', '--store-root', root])
+                self.assertEqual((status, out.getvalue(), err.getvalue()), (code, line + '\n', ''))
+
     def test_other_engine_error_from_identity_read_is_unavailable(self):
         root, conn = self.open_store()
         conn.close()
@@ -427,7 +456,7 @@ class EngineStateTests(unittest.TestCase):
             stack.enter_context(patch.object(state, '_probe_held_diagnostic',
                                             return_value=state.HeldProbeOutcome('stale_safe')))
             identity = stack.enter_context(patch.object(store_layout, 'read_store_id'))
-            stops = stack.enter_context(patch.object(state, '_read_stops'))
+            stops = stack.enter_context(patch.object(state, '_read_offline_status'))
             guard = stack.enter_context(patch.object(store_backup, 'unfinished_restore', wraps=store_backup.unfinished_restore))
             result = state.engine_state(root, probe=self.fail, lock=store_cli.held_store, clock=time.monotonic)
         self.assertEqual((result.state, result.down_reason), ('down', 'identity_unavailable'))

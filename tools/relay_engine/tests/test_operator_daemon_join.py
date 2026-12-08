@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -163,13 +164,14 @@ class OperatorDaemonJoinTests(_AbsoluteChildEnvironmentCase):
         self.assertEqual(observation.get('origin'), origin, observation)
         self.assertEqual(observation.get('errno'), 49, observation)
 
-    def wait_until(self, observe, *, seconds=TEST_PROGRESS_S):
+    def wait_until(self, observe, *, seconds=TEST_PROGRESS_S,
+                   message='timed out waiting for durable state'):
         deadline = time.monotonic() + seconds
         while True:
             result = observe()
             if result:
                 return result
-            self.assertLess(time.monotonic(), deadline, 'timed out waiting for durable state')
+            self.assertLess(time.monotonic(), deadline, message)
             time.sleep(0.05)
 
     def wait_for_host_progress(self, observe, what) -> object:
@@ -615,6 +617,43 @@ const { chromium } = require(process.argv[1]);
                 with self.subTest(phase=phase):
                     self.check_installed_custody_discriminator(launcher, phase)
 
+    def test_installed_notifier_start_timeout_names_the_subtest_phase(self):
+        launcher = self.install_candidate()
+        wait_for_progress = self.wait_for_host_progress
+        note_timeout = self._note_marker_timeout
+        write_text = Path.write_text
+
+        def short_notifier(path, data, *args, **kwargs):
+            # No notifier may outlive the deliberately failed arm.
+            if path == self.base / phase / 'terminal-notifier':
+                data = '#!/bin/sh\nexit 0\n'
+            return write_text(path, data, *args, **kwargs)
+
+        def force_timeout(_observe, what):
+            with patch.object(time, 'monotonic', side_effect=(0, HOST_PROGRESS_CEILING_SECONDS)):
+                return wait_for_progress(lambda: False, what)
+
+        def capture_note(*args):
+            with patch.object(time, 'monotonic', side_effect=itertools.count(0, 31)):
+                return note_timeout(*args)
+
+        for phase in ('held', 'ordinary'):
+            with self.subTest(phase=phase):
+                with (patch.object(Path, 'write_text', short_notifier),
+                      patch.object(self, 'wait_for_host_progress', side_effect=force_timeout),
+                      patch.object(self, '_note_marker_timeout', side_effect=capture_note),
+                      self.assertRaises(self.failureException) as failed):
+                    self.check_installed_notifier_arm(launcher, phase)
+                what = f'notifier program start after submit ({phase})'
+                lines = traceback.format_exception_only(failed.exception)
+                self.assertEqual(lines[0], f'AssertionError: host delay: {what} not reached '
+                                 f'after {HOST_PROGRESS_CEILING_SECONDS:.1f} s '
+                                 f'(ceiling {HOST_PROGRESS_CEILING_SECONDS} s)\n')
+                if phase == 'held':
+                    self.assertEqual(json.loads(lines[1])['marker_timeout']['what'], what)
+                else:
+                    self.assertEqual(len(lines), 1)
+
     def verify_custodian_inventory(self, custodian, foreground, root, runtime):
         if sys.platform == 'darwin':
             files = subprocess.check_output(['/usr/sbin/lsof', '-Ffatn', '-p', str(custodian)],
@@ -786,7 +825,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     self.assertEqual(snapshot(question), before)
                     self.assertFalse(started.exists())
                 else:
-                    what = 'notifier program start after submit'
+                    what = f'notifier program start after submit ({phase})'
                     if phase == 'held':
                         self._wait_with_marker_diagnostic(
                             lambda: self.wait_for_host_progress(started.exists, what),
@@ -1187,8 +1226,11 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
 
                 if phase in ('before_final', 'first_read'):
                     what = 'final check' if phase == 'before_final' else 'before first claim'
+                    message = ('timed out waiting for the custodian to park at final check'
+                               if phase == 'before_final' else
+                               'timed out waiting for the custodian to park before first claim')
                     self._wait_with_marker_diagnostic(
-                        lambda: self.wait_until(observed_park), observed_park,
+                        lambda: self.wait_until(observed_park, message=message), observed_park,
                         what, daemon, '--private-notifier-custodian', drained)
                 else:
                     self.wait_until(observed_park)
@@ -1300,6 +1342,38 @@ elif len(sys.argv) > 2 and sys.argv[1:3] == ['engine', 'serve']:
                         if prior_failure is None:
                             raise
                         prior_failure.add_note(f'unverified cleanup for {phase}: {error}')
+
+    def test_installed_custodian_marker_timeouts_name_the_park_phase(self):
+        launcher = self.install_candidate()
+        wait_until = self.wait_until
+        diagnose = self._wait_with_marker_diagnostic
+
+        def force_timeout(wait, observe, what, daemon, child_arg, drained):
+            def expire(_observe, **kwargs):
+                return wait_until(lambda: False, seconds=0, **kwargs)
+
+            with (patch.object(self, 'wait_until', side_effect=expire),
+                  patch.object(time, 'monotonic', side_effect=itertools.count(0, 31))):
+                return diagnose(wait, observe, what, daemon, child_arg, drained)
+
+        for phase, label, position in (('before_final', 'final check', 'at final check'),
+                                       ('first_read', 'before first claim', 'before first claim')):
+            with self.subTest(phase=phase):
+                with (patch.object(self, '_wait_with_marker_diagnostic',
+                                   side_effect=force_timeout),
+                      self.assertRaises(self.failureException) as failed):
+                    self.check_installed_custody_discriminator(launcher, phase)
+                lines = traceback.format_exception_only(failed.exception)
+                self.assertEqual(lines[0], 'AssertionError: 31 not less than 0 : '
+                                 f'timed out waiting for the custodian to park {position}\n')
+                self.assertEqual(json.loads(lines[1])['marker_timeout']['what'], label)
+
+    def test_durable_state_timeout_keeps_the_generic_line(self):
+        with (patch.object(time, 'monotonic', side_effect=(0, 31)),
+              self.assertRaises(self.failureException) as failed):
+            self.wait_until(lambda: False, seconds=0)
+        self.assertEqual(traceback.format_exception_only(failed.exception),
+                         ['AssertionError: 31 not less than 0 : timed out waiting for durable state\n'])
 
     def test_installed_first_read_eof_after_foreground_loss(self):
         self.check_installed_custody_discriminator(self.install_candidate(), 'first_read')

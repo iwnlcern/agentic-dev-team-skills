@@ -3474,7 +3474,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
                         records.RaiseRequest('merge_go_ahead', None, PROJECT,
                                              {'sentence': 'Other project go-ahead.'},
                                              {'claim_id': 'other-proposal', 'repository_id': 'repo',
-                                              'pr': 1, 'head': 'head', 'target_branch': 'main'},
+                                              'pr': 1, 'head': 'head', 'target_branch': 'main',
+                                              'verification_state': 'pending', 'blocking_findings': [],
+                                              'reviewer': 'assigned'},
                                              'other-go-ahead', 'other-operation'),
                         NOW_MS, enabled=frozenset({'pr1', 'pr2', 'pr3', 'pr3c', 'pr4', 'pr5', 'pr6'}),
                     )

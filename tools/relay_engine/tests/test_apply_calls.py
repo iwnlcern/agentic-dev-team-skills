@@ -639,7 +639,9 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
 
         claim = self.requested()
         nested_principal = ServicePrincipal('authority_service')
-        row = OpenCondition('merge_go_ahead', None, dict(claim_id=claim, head=self.head), 'item', {}, 'pending')
+        row = OpenCondition('merge_go_ahead', None, dict(claim_id=claim, head=self.head), 'item',
+                            dict(claim_id=claim, repository_id=self.repository, pr=self.pr,
+                                 head=self.head, target_branch='main'), 'pending')
         nested_queue = mock.Mock()
         nested_queue.open_condition_items.return_value = []
         nested_queue.run.return_value = {}
@@ -691,7 +693,9 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
         from relay_engine.operator_queue.records import OpenCondition
 
         stale = OpenCondition('merge_go_ahead', None,
-                              dict(claim_id='older-claim', head=self.head), 'old-item', {}, 'pending')
+                              dict(claim_id='older-claim', head=self.head), 'old-item',
+                              dict(claim_id='older-claim', repository_id=self.repository, pr=self.pr,
+                                   head=self.head, target_branch='main'), 'pending')
         queue = mock.Mock()
         queue.open_condition_items.return_value = [stale]
         queue.run.return_value = {}
@@ -783,6 +787,253 @@ class TestRaiserBinding(RaiserFixture, TestMergeApply):
         self.assertEqual(list(trace(queue_poll)), list(trace(queue_split)))
 
 class TestMergeRaisers(RaiserFixture, TestMergeApply):
+    def _merge_item(self, *, branch='main'):
+        item, = self.open_items()
+        self.assertEqual(item.kind, 'merge_go_ahead')
+        self.assertEqual(item.pins['target_branch'], branch)
+        return item
+
+    def _merge_answer(self, item, choice='go_ahead_without_review'):
+        from relay_engine.api_principals import OperatorPrincipal
+        revision, = self.catalogue.execute('SELECT revision FROM queue_items WHERE item_id=?',
+                                           (item.item_id,)).fetchone()
+        return self.queue.run('queue.answer', {
+            'item_id': item.item_id, 'expected_revision': revision,
+            'answer': {'choice': choice}, 'operation_key': 'answer-' + item.item_id,
+        }, OperatorPrincipal('page'))
+
+    def _apply_merge_answer(self, item):
+        from relay_engine.operator_queue import saga
+        job = saga.load_apply_job(self.catalogue, item.item_id)
+        result = saga.apply_authority(self.conn, job, self.clock)
+        with self.catalogue:
+            saga.confirm(self.catalogue, item.item_id, result, self.clock)
+        return result, job
+
+    def _blocking_review(self, claim, text):
+        return self.verify_merge_claim(claim, 'must-revise', refs=('file:' + str(self.plan),),
+                                       findings=('blocking 1 ' + text,))
+
+    def _blocking_findings(self):
+        return sorted(merge_cases.queries.blocking_findings(self.conn, self.bundle_id),
+                      key=lambda finding: finding.id)
+
+    def _replace_stored_pins(self, item, pins):
+        with self.catalogue:
+            self.catalogue.execute('UPDATE queue_items SET pins=? WHERE item_id=?',
+                                   (json.dumps(pins), item.item_id)).close()
+
+    def _receipt_count(self):
+        return self.catalogue.execute('SELECT count(*) FROM queue_receipts').fetchone()[0]
+
+    def test_go_ahead_item_pins_state_and_findings(self):
+        self.assign_merge_reviewer()
+        claim = self.requested()
+        other = self.merge_claim(pr=self.pr + 1, target='main')
+        self._blocking_review(other, 'open on the bundle')
+        finding, = self._blocking_findings()
+        self.assertEqual(claims.verification_state(self.conn, claim), 'pending')
+        self.poll(self.clock)
+        item = self._merge_item()
+        self.assertEqual(item.pins, dict(claim_id=claim, repository_id=self.repository,
+                         pr=self.pr, head=self.head, target_branch='main',
+                         verification_state='pending', blocking_findings=[finding.id], reviewer='assigned'))
+
+    def test_go_ahead_item_pins_reviewer_absent(self):
+        claim = self.requested()
+        # The earlier claim path requires a reviewer. Model the stored no-reviewer row.
+        with self.conn:
+            self.conn.execute(
+                'UPDATE verification_requests SET request_relay_id=NULL,reviewer_seat_id=NULL'
+                ' WHERE claim_relay_id=? AND kind=?', (claim, 'merge')).close()
+        route = self.conn.execute('SELECT request_relay_id,reviewer_seat_id FROM verification_requests'
+                                  ' WHERE claim_relay_id=?', (claim,)).fetchone()
+        self.assertEqual(route, (None, None))
+        self.poll(self.clock)
+        self.assertEqual(self._merge_item().pins, dict(claim_id=claim, repository_id=self.repository,
+                         pr=self.pr, head=self.head, target_branch='main',
+                         verification_state='pending', blocking_findings=[], reviewer='absent'))
+
+    def test_go_ahead_item_renews_on_change(self):
+        from relay_engine.operator_queue import records
+
+        self.assign_merge_reviewer()
+        claim = self.requested()
+        self.poll(self.clock)
+        pending = self._merge_item()
+
+        def renew(previous, shown):
+            receipts = self._receipt_count()
+            self.poll(self.clock + 1)
+            current = self._merge_item()
+            self.assertEqual(current.condition_key, previous.condition_key)
+            self.assertNotEqual(current.item_id, previous.item_id)
+            self.assertEqual(current.pins['verification_state'], 'objected')
+            self.assertEqual(current.pins['blocking_findings'], shown)
+            self.assertEqual(self._receipt_count(), receipts + 1)
+            self.assertIsNotNone(self.catalogue.execute(
+                'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (previous.item_id,)
+            ).fetchone()[0])
+            return current
+
+        self._blocking_review(claim, 'opened on the claim')
+        first, = self._blocking_findings()
+        objected = renew(pending, [first.id])
+        before = self.queue_snapshot()
+        refused = self._merge_answer(pending)
+        self.assertIsInstance(refused, records.QueueRefusal)
+        self.assertEqual(refused.cause_kind, 'item_not_pending')
+        self.assertEqual(self.queue_snapshot(), before)
+
+        other = self.merge_claim(pr=self.pr + 1, target='main')
+        review = self._blocking_review(other, 'opened later on the bundle')
+        both = self._blocking_findings()
+        self.assertEqual(len(both), 2)
+        latest = renew(objected, [finding.id for finding in both])
+        second, = (finding for finding in both if finding.id != first.id)
+        self.submit(draft(parent=review.relay_id, to=PLANNER.address,
+                          resolves=(f'F{second.handle} withdrawn no longer blocking',)), SECOND)
+        self.assertEqual([finding.id for finding in self._blocking_findings()], [first.id])
+        renew(latest, [first.id])
+
+    def test_go_ahead_unchanged_poll_writes_nothing(self):
+        self.assign_merge_reviewer()
+        claim = self.requested()
+        self._blocking_review(claim, 'already shown')
+        self.poll(self.clock)
+        before = self.queue_snapshot()
+        item = self._merge_item()
+        with mock.patch.object(self.queue, 'run', wraps=self.queue.run) as raise_it, \
+                mock.patch.object(self.queue, 'clear_condition', wraps=self.queue.clear_condition) as clear_it:
+            self.poll(self.clock + 1)
+            raise_it.assert_not_called()
+            clear_it.assert_not_called()
+        self.assertEqual(self.queue_snapshot(), before)
+        self.assertEqual(self._merge_item(), item)
+
+    def test_go_ahead_renewal_waits_for_applying_item(self):
+        from relay_engine.operator_queue import records
+
+        self.assign_merge_reviewer()
+        claim = self.requested()
+        self.poll(self.clock)
+        item = self._merge_item()
+        self.assertEqual(self._merge_answer(item)['state'], 'applying')
+        self._blocking_review(claim, 'opened while applying')
+        receipts = self._receipt_count()
+        with mock.patch.object(self.queue, 'run', wraps=self.queue.run) as raise_it, \
+                mock.patch.object(self.queue, 'clear_condition', wraps=self.queue.clear_condition) as clear_it:
+            for tick in (1, 2):
+                with self.subTest(tick=tick):
+                    self.poll(self.clock + tick)
+                    still_open = self._merge_item()
+                    self.assertEqual((still_open.item_id, still_open.state, still_open.pins),
+                                     (item.item_id, 'applying', item.pins))
+                    self.assertEqual(self._receipt_count(), receipts)
+                    raise_it.assert_not_called()
+                    self.assertEqual(clear_it.call_count, tick)
+                    self.assertEqual(self.catalogue.execute(
+                        'SELECT clear_requested FROM queue_conditions WHERE item_id=?',
+                        (item.item_id,)).fetchone(), (1,))
+                    if tick == 1:
+                        after_first_clear = self.queue_snapshot()
+                    else:
+                        self.assertEqual(self.queue_snapshot(), after_first_clear)
+        self.assertEqual(self.catalogue.execute(
+            "SELECT count(*) FROM queue_events WHERE item_id=? AND event_kind='clear_requested'",
+            (item.item_id,)).fetchone(), (1,))
+        result, _ = self._apply_merge_answer(item)
+        self.assertEqual((result.status, result.stale_pin), ('stale', 'verification_changed'))
+        self.assertEqual(self.open_items(), [])
+        self.poll(self.clock + 3)
+        fresh = self._merge_item()
+        self.assertNotEqual(fresh.item_id, item.item_id)
+        self.assertEqual(fresh.condition_key, item.condition_key)
+        self.assertEqual(fresh.pins['verification_state'], 'objected')
+        self.assertEqual(fresh.pins['blocking_findings'], [f.id for f in self._blocking_findings()])
+
+    def test_go_ahead_old_item_renews_malformed_refuses(self):
+        from relay_engine.operator_queue import records
+
+        self.assign_merge_reviewer()
+        claim = self.requested()
+        five = dict(claim_id=claim, repository_id=self.repository, pr=self.pr,
+                    head=self.head, target_branch='main')
+        seven = dict(five, verification_state='pending', blocking_findings=[])
+        eight = dict(seven, reviewer='assigned')
+        self.poll_at = self.clock
+        raised = self.queue.run('queue.raise', {
+            'kind': 'merge_go_ahead', 'subkind': None, 'project_id': self.project,
+            'condition_key': dict(claim_id=claim, head=self.head), 'pins': eight,
+            'operation_key': 'legacy-fixture', 'actor_address': None, 'texts': {'sentence': 'Old item'},
+        }, self.principal)
+        self.assertEqual(raised['state'], 'pending')
+        current = self._merge_item()
+        for old in (five, seven):
+            with self.subTest(pins=len(old)):
+                self._replace_stored_pins(current, old)
+                self.assertEqual(self._merge_item().pins, old)
+                self.poll(self.clock + 1)
+                renewed = self._merge_item()
+                self.assertNotEqual(renewed.item_id, current.item_id)
+                self.assertEqual(renewed.condition_key, current.condition_key)
+                self.assertEqual(renewed.pins, eight)
+                current = renewed
+        for malformed in ({}, dict(five, blocking_findings=[]),
+                          dict(eight, reviewer='unknown'), dict(eight, extra='unsupported')):
+            with self.subTest(malformed=malformed):
+                self._replace_stored_pins(current, malformed)
+                before = self.queue_snapshot()
+                with mock.patch.object(self.queue, 'run', wraps=self.queue.run) as raise_it, \
+                        mock.patch.object(self.queue, 'clear_condition', wraps=self.queue.clear_condition) as clear_it:
+                    with self.assertRaisesRegex(RuntimeError, 'condition read unavailable'):
+                        self.poll(self.clock + 2)
+                    raise_it.assert_not_called()
+                    clear_it.assert_not_called()
+                self.assertEqual(self.queue_snapshot(), before)
+
+        self._replace_stored_pins(current, five)
+        self.assertEqual(self._merge_answer(current, 'go_ahead')['state'], 'applying')
+        self.poll(self.clock + 3)
+        self.assertEqual(self._merge_item().item_id, current.item_id)
+        self.assertEqual(self.catalogue.execute(
+            'SELECT clear_requested FROM queue_conditions WHERE item_id=?', (current.item_id,)).fetchone(),
+            (1,))
+        outcome, job = self._apply_merge_answer(current)
+        self.assertEqual(outcome.status, 'applied')
+        self.assertEqual({key: job.call_args[key] for key in five}, five)
+        self.assertFalse({'verification_state', 'blocking_findings', 'reviewer'} & job.call_args.keys())
+        self.assertEqual(self.open_items(), [])
+
+    def test_without_review_from_item_pins(self):
+        for change, expected in (
+                ('unchanged', ('applied', None)), ('state', ('stale', 'verification_changed')),
+                ('findings', ('stale', 'findings_changed'))):
+            with self.subTest(change=change):
+                f = TestMergeRaisers()
+                self.addCleanup(f.doCleanups)
+                f.setUp()
+                f.assign_merge_reviewer()
+                claim = f.requested()
+                other = f.merge_claim(pr=f.pr + 1, target='main')
+                f._blocking_review(other, 'was shown')
+                shown, = f._blocking_findings()
+                f.poll(f.clock)
+                item = f._merge_item()
+                self.assertEqual((item.pins['verification_state'], item.pins['blocking_findings']),
+                                 ('pending', [shown.id]))
+                self.assertEqual(f._merge_answer(item)['state'], 'applying')
+                if change == 'state':
+                    f._blocking_review(claim, 'changed verification')
+                elif change == 'findings':
+                    third = f.merge_claim(pr=f.pr + 2, target='main')
+                    f._blocking_review(third, 'opened after the answer')
+                    self.assertEqual(claims.verification_state(f.conn, claim), 'pending')
+                result, job = f._apply_merge_answer(item)
+                self.assertEqual((result.status, result.stale_pin), expected)
+                self.assertEqual((job.call_args['shown_state'], job.call_args['shown_findings']),
+                                 ('pending', [shown.id]))
+
     def test_raise_go_ahead_keys_and_clears(self):
         claim = self.requested()
         self.poll(self.clock)
@@ -804,6 +1055,7 @@ class TestMergeRaisers(RaiserFixture, TestMergeApply):
     def test_raise_after_superseded_item_is_fresh(self):
         from relay_engine.api_principals import OperatorPrincipal
         from relay_engine.operator_queue import saga
+        self.assign_merge_reviewer()
         claim = self.requested()
         self.poll(self.clock)
         original, = self.open_items()
@@ -829,7 +1081,9 @@ class TestMergeRaisers(RaiserFixture, TestMergeApply):
         pins, = self.catalogue.execute('SELECT pins FROM queue_items WHERE item_id=?',
                                       (current.item_id,)).fetchone()
         self.assertEqual(json.loads(pins), dict(claim_id=claim, repository_id=self.repository,
-                                               pr=self.pr, head=self.head, target_branch='moved-target'))
+                                               pr=self.pr, head=self.head, target_branch='moved-target',
+                                               verification_state='pending', blocking_findings=[],
+                                               reviewer='assigned'))
 
     def test_unavailable_condition_read_raises_nothing(self):
         from relay_engine.operator_queue.records import QueueRefusal
