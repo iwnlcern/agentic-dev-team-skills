@@ -21,7 +21,7 @@ const state = {
   message: '',
   request: 0,
 };
-const allows = { listing: null, failed: false, confirm: null, message: '', read: 0 };
+const allows = { listing: null, failed: false, confirm: null, message: '', read: 0, readPending: true };
 let allowsKey = '';
 let viewKey = '';
 let noticeKey = '';
@@ -98,7 +98,6 @@ async function session(launch) {
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
   if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
-  if (launch) clearRevoke();
 }
 
 function signOut() {
@@ -367,7 +366,7 @@ function answerForm(item) {
     const offered = element('div', undefined, 'actions choices');
     for (const choice of choices) {
       if (typeof choice === 'string' && choice) {
-        offered.append(button(choice, () => sendAnswer({ choice })));
+        offered.append(button(choice, () => sendAnswer({ choice }, item)));
       }
     }
     form.append(element('p', 'Its suggested answers'), offered);
@@ -383,7 +382,7 @@ function answerForm(item) {
   submit.type = 'submit';
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (textarea.value.trim()) sendAnswer({ text: textarea.value });
+    if (textarea.value.trim()) sendAnswer({ text: textarea.value }, item);
   });
   const actions = element('div', undefined, 'actions');
   actions.append(submit, element('span', 'It goes to ' + item.answer_to + ' as your reply.', 'hint'));
@@ -432,7 +431,8 @@ function waiverWait(raisedAtMs) {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   const minuteText = minutes + (minutes === 1 ? ' minute' : ' minutes');
-  return hours ? hours + (hours === 1 ? ' hour ' : ' hours ') + minuteText : minuteText;
+  const hourText = hours + (hours === 1 ? ' hour' : ' hours');
+  return 'At least ' + (hours ? hourText + (minutes ? ' ' + minuteText : '') : minuteText);
 }
 
 function authorityRecord(rows) {
@@ -488,10 +488,12 @@ function authorityDetail(item) {
   } else {
     const reviewer = pins.expected_request_relay_id === null ? 'no reviewer' :
       (typeof item.actor_address === 'string' && item.actor_address || 'reviewer unavailable');
-    content.append(authorityRecord([
+    const record = authorityRecord([
       ['Claim', pins.claim_relay_id], ['Kind', pins.claim_kind], ['Reviewer', reviewer],
       ['Wait', waiverWait(item.raised_at_ms)],
-    ]), element('p', 'No verification result yet.'));
+    ]);
+    record.lastElementChild.dataset.waiverWait = '';
+    content.append(record, element('p', 'No verification result yet.'));
     if (item.state === 'pending') content.append(waiverAction(item, 'Waive this one verification', 'waive',
       'Work can continue without this verification. The waiver is recorded as yours.'));
   }
@@ -636,7 +638,8 @@ function revokeMessage(result, confirm) {
 }
 
 async function refreshAllows() {
-  if (!state.csrf || state.signedOut || state.itemId || state.sending) return;
+  if (!allows.readPending || !state.csrf || state.signedOut || state.lost || state.sending) return;
+  allows.readPending = false;
   const requestId = ++allows.read;
   const csrf = state.csrf;
   let listing;
@@ -679,10 +682,14 @@ async function sendRevoke() {
     } else {
       allows.message = revokeFault;
       final = true;
+      if (failure.kind === 'refused' && !await recheckSession() && !state.signedOut) state.lost = true;
     }
   } finally {
     state.sending = false;
-    if (final) clearRevoke();
+    if (final) {
+      clearRevoke();
+      allows.readPending = true;
+    }
     render();
     if (final) await refreshAllows();
   }
@@ -778,6 +785,12 @@ function render() {
       textarea.focus();
       textarea.setSelectionRange(...selection);
     }
+  } else {
+    const wait = view.querySelector('[data-waiver-wait]');
+    if (wait) {
+      const text = waiverWait(snapshot.item.raised_at_ms);
+      if (wait.textContent !== text) wait.textContent = text;
+    }
   }
   for (const control of view.querySelectorAll('button, select')) control.disabled = !canAct();
   const textarea = document.getElementById('answer-text');
@@ -809,7 +822,6 @@ async function refresh() {
     const csrf = state.csrf;
     // Status supplies labels only. It must not delay or fail the queue read.
     const namesRead = api.read('engine.status').catch(() => null);
-    void refreshAllows();
     const list = await pages('queue.list', { scope, state: 'pending', page_size: '100' },
       'continuation', 'items');
     const items = list.values.filter(item => item.state === 'pending')
@@ -835,6 +847,7 @@ async function refresh() {
     state.snapshot = next;
     state.sessionRechecked = false;
     state.lost = false;
+    void refreshAllows();
     void namesRead.then(result => {
       if (requestId !== state.request || state.scope !== scope || state.itemId !== itemId
           || state.signedOut || state.csrf !== csrf || state.snapshot !== next) return;
@@ -999,7 +1012,7 @@ function dismissNotices(scope, bound) {
   });
 }
 
-async function sendAnswer(answer, item = state.snapshot?.item) {
+async function sendAnswer(answer, item) {
   if (!canAct() || !isCurrentPendingItem(item)) return;
   if (item.kind === 'question') {
     if (!item.answer_to) return;

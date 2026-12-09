@@ -1,0 +1,110 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [],
+          "continuation": null,
+          "queue_event_position": "0"
+        }
+      }
+    }
+  ],
+  "engine.status": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "projects": [
+            {
+              "project_id": "origin",
+              "name": "Origin"
+            },
+            {
+              "project_id": "target",
+              "name": "Target"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "queue.allows": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "rows": [
+            {
+              "sender_project_id": "origin",
+              "receiver_project_id": "target",
+              "granted_at": "1793787120000",
+              "revision": "7",
+              "restore_job": ""
+            },
+            {
+              "sender_project_id": "target",
+              "receiver_project_id": "origin",
+              "granted_at": "1793787120000",
+              "revision": "7",
+              "restore_job": ""
+            }
+          ],
+          "unreadable": []
+        }
+      }
+    }
+  ],
+  "queue.revoke": [
+    {
+      "args": {
+        "apply_key": "00000000000040008000000000000001",
+        "expected_allow_revision": "7",
+        "expected_restore_job": "",
+        "receiver_project_id": "target",
+        "sender_project_id": "origin"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "kind": "applied"
+        }
+      },
+      "after": {
+        "queue.allows": [
+          {
+            "args": {},
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "rows": [
+                  {
+                    "sender_project_id": "target",
+                    "receiver_project_id": "origin",
+                    "granted_at": "1793787120000",
+                    "revision": "7",
+                    "restore_job": ""
+                  }
+                ],
+                "unreadable": []
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -348,9 +348,16 @@ def require_regular_mode(path: Path, expected_mode: int, context: str) -> None:
     status = path.lstat()
     expect(stat.S_ISREG(status.st_mode), f"{context} is non-regular: {path}")
     actual_mode = stat.S_IMODE(status.st_mode)
+    hint = ""
+    if actual_mode != expected_mode and actual_mode == (expected_mode & ~0o077):
+        hint = (
+            " (group and other permission bits are missing. "
+            "A checkout or copy under a restrictive mask such as 077 is a likely cause. "
+            "Check out again under mask 022.)"
+        )
     expect(
         actual_mode == expected_mode,
-        f"{context} mode differs: {path}: expected {expected_mode:o}, got {actual_mode:o}",
+        f"{context} mode differs: {path}: expected {expected_mode:o}, got {actual_mode:o}{hint}",
     )
 
 
