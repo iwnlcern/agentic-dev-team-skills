@@ -220,9 +220,12 @@ def step_table(repo):
     steps = []
     for path in sorted((repo / "tools/relay_engine/tests").glob("test_*.py")):
         module = "relay_engine.tests." + path.stem
+        legs = {
+            PDC_CONSUMER: MAC,
+            "relay_engine.tests.test_act_hook_binding": LINUX,
+        }.get(module, BOTH)
         steps.append(Step(module, [python, "-m", "unittest", module],
-                          MAC if module == PDC_CONSUMER else BOTH, (_rel(repo, path),),
-                          summary=True))
+                          legs, (_rel(repo, path),), summary=True))
     adapter = repo / ADAPTER_SCRIPT
     if adapter.is_file():
         # Covers exactly the modules test-adapter.sh names (plan r4 change 2); any other

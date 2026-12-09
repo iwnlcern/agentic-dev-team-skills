@@ -25,7 +25,9 @@ class ActHookBindingTests(unittest.TestCase):
             root = store_layout.production_root()
             store_entries = (lifecycle_paths._LIVE_LOCATOR, store_layout._INCUMBENT, "projects", "operator")
             self.assertFalse(any(os.path.lexists(root / name) for name in store_entries),
-                             "the account's production store is present")
+                             "Shipped adt act finds the v3 store through the account's "
+                             "password-database home, not HOME. "
+                             "This test fails by design on store accounts and requires a store-free account.")
             self.assertFalse((fixture.home / ".adt" / "projects").exists())
             launcher = fixture.home / ".adt/bin/adt"
             out, status = fixture.scratch / "act.json", fixture.scratch / "act.exit"
