@@ -13,7 +13,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - Document the shipped authority hook boundaries and direct reviewers to the engine claim checks.
 - The README, setup skill, and handoff templates distinguish v3 relay instructions from the `tools/relay` 2.9.7 relay tree, and the rulebook drops the obsolete file wording.
 - The README documents the attended alpha engine commands and optional desktop notifications, and the role skills direct agents to report a down or unanswering engine.
-- The Kit now states that only the operator merges pull requests in this alpha because no engine command requests a merge slip.
+- Document the pair Planner's PR claim and the serving Orchestrator Planner's slip request, including that a request held for the operator stays held because no page item or command gives the go-ahead in this alpha.
 - The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
   The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.
 - README and AGENTS.md state the Git 2.47 minimum, and README lists what each operating system needs for optional desktop notifications.

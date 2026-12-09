@@ -741,7 +741,7 @@ _AUTHORITY_TEXT = {
     'error-authority-target-moved-explain': 'a go-ahead covers one target',
     'error-authority-operator-pending-cause': "this merge waits for the operator's go-ahead",
     'error-authority-operator-pending-remedy': "wait for the operator's answer in the queue",
-    'error-authority-operator-pending-explain': 'merges into the release branch, every merge during a restore hold, and every merge of a pull request claimed before a restore, need the operator',
+    'error-authority-operator-pending-explain': 'merges into the release branch, every merge during a restore hold, every merge of a pull request claimed before a restore, and every merge whose claim has no reviewer who can answer, need the operator',
     'error-authority-findings-open-cause': 'the bundle has an open blocking finding',
     'error-authority-findings-open-remedy': 'resolve the finding, then merge',
     'error-authority-findings-open-explain': 'a merge waits until no blocking finding is open, except those a waiver listed',

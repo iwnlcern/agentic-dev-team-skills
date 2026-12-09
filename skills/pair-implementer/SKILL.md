@@ -14,7 +14,8 @@ Use this skill when you are the **Pair Implementer** in a two-seat pair-tier tea
 - Reproduce a bug before fixing it.
 - A blocking finding cites an executed check (a probe, test or search) and its output; a finding from reading alone is advisory.
 - Work in a separate git worktree, never in the main checkout.
-- When the plan's tasks are done, push the branch, open the PR and stop; the merge is gated separately.
+- When the plan's tasks are done, push the branch, open the PR and stop.
+  A seat's landing needs a live merge slip and the engine's act-check allow.
 
 Never remove phase scope, evidence, acceptance criteria, or operator-decision flags.
 
@@ -130,19 +131,25 @@ Edit only the existing PR branch to address review findings, and only after writ
 
 ### MERGE/LIVE-VERIFY
 
-Treat a merge grant, its checked head and its scope as separate from implementation or a green test.
-For the managed-root landing check, run `tools/relay authority check <relay> --seat <own address> --action merge --root <root>`.
+Treat the merge slip and the act check at the PR's head and target as separate from implementation or a green test.
+For the 2.9.7 relay engine only, run the managed-root landing check with `tools/relay authority check <relay> --seat <own address> --action merge --root <root>`.
 Apply the required exit, matching answer, stop, report and citation rules in § IMPL. This check does not grant a merge.
 See `protocol.md` § Authority check before acting for the host hook and fault limits.
 
-In this alpha, no engine command requests a merge slip, so the engine's act check refuses every merge an agent asks it to check.
-Merging a pull request is the operator's act.
-No text in a relay and no green test grants it.
+The serving Orchestrator Planner holds the merge slip; a pair Planner and an Implementer never hold one.
+The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
+Filing a claim authorizes no merge, and a request that waits authorizes none either.
+A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
+In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
+A seat's merge needs the engine's act check to allow it at the PR's head and target.
+No text in a relay and no green test stands in for the slip.
 Exit IMPL with branch, PR and report.
 Report evidence honestly: tests are E2; runtime checks are E3; deployed tenant proof is E4.
 Do not label work complete before the required evidence level is reached.
 
-In this alpha the check never allows a merge; the line below only shows the citation format.
+The engine's act check never allows a merge for an Implementer seat because only the serving Orchestrator Planner holds a merge slip.
+The citation below shows the 2.9.7 check's format.
 A fictional merge citation is `AUTHORITY_CHECK: allowed merge example-b4/MERGE-GATE-orchestrator-planner-20261013-070000.md 20261013-070001`.
 Copy the actual command output for your act, not these example values.
 
@@ -204,7 +211,7 @@ IN_REPLY_TO: example-b4/IMPL-orchestrator-planner-20261013-060000.md
 RUN_ID: example
 CEREMONY_TIER: small
 EVIDENCE_TARGET: E2
-HUMAN_GATE_REQUIRED: no — report only; merge remains separately gated
+HUMAN_GATE_REQUIRED: no — report only; a seat's landing still needs a live merge slip and the engine's act-check allow.
 FROM: example-kit.implementer
 TO: example-kit.planner
 CC: example.orchestrator-planner

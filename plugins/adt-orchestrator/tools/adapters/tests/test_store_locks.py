@@ -21,6 +21,8 @@ from tools.adapters.tests.test_relay_monitor import load_script
 
 
 ADAPTERS = Path(__file__).resolve().parents[1]
+# Bound a hung child only. The test checks the pending end left after death.
+DEATH_CHILD_HANG_GUARD_SECONDS = 60
 HOLDER = """
 import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -270,7 +272,10 @@ class StoreLocksTests(unittest.TestCase):
         self.assert_second_key_is_refused(first)
 
     def test_second_key_after_a_death_ends_nothing(self):
-        child = subprocess.run([sys.executable, "-c", DEATH], timeout=4, capture_output=True)
+        child = subprocess.run(
+            [sys.executable, "-c", DEATH],
+            timeout=DEATH_CHILD_HANG_GUARD_SECONDS, capture_output=True,
+        )
         self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr)
         self.assertEqual(self.record(), self.window)
         first, = self.records()

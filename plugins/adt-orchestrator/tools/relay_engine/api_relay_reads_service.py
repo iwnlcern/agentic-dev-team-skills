@@ -1,26 +1,32 @@
 """Runtime-only serving for relay reads and inbox pages."""
 import base64
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from functools import cache
 import sqlite3
+import threading
+import time
 
 from relay_engine import addresses, api_definitions as d, api_registry as r, jcs
 from relay_engine import errors, queries, store_layout, store_steps, xproject
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_relay_reads import MAX_RELAY_BODY_BYTES
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding
-from relay_engine.api_submit import ServiceContext, map_refusal
+from relay_engine.api_submit import ServiceContext, _route, _stopped, map_refusal
 from relay_engine.api_wire import MAX_API_FRAME
-from relay_engine.api_writer import JobOutcome, WriterUnavailable
+from relay_engine.api_writer import JobOutcome, TransferJob, WriterUnavailable
 from relay_engine.submit import party_sql
 
 
 _MAX_REQUEST_ID = str(d.MAX_UINT64)
+_NOTE_CAPACITY = 64
 _INVALID_ARGS = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
 _NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 _HANDLER_FAULT = ComponentRefusal('E_API_INTERNAL', 'handler_fault')
+_RELAY_UNKNOWN = ComponentRefusal('E_API_NOT_FOUND', 'relay_unknown')
+_PROJECT_UNKNOWN = ComponentRefusal('E_API_NOT_FOUND', 'project_unknown')
 
 
 def party_address(conn, party: str) -> str:
@@ -42,13 +48,16 @@ def _decimal(value):
     return None if value is None else str(value)
 
 
-def _project_envelope(conn, envelope):
+def _project_envelope(conn, envelope, *, receiver=None):
+    def recipient(seat):
+        return party_address(conn, seat) if receiver is None else receiver
+
     return {
         'handle': str(envelope['handle']),
         'kind': envelope['kind'],
         'sender': party_address(conn, envelope['sender']),
-        'to': [party_address(conn, seat) for seat in envelope['to']],
-        'cc': [party_address(conn, seat) for seat in envelope['cc']],
+        'to': [recipient(seat) for seat in envelope['to']],
+        'cc': [recipient(seat) for seat in envelope['cc']],
         'subject': envelope['subject'],
         'parent': _decimal(envelope['parent']),
         'parent_id': envelope['parent_id'],
@@ -60,10 +69,10 @@ def _project_envelope(conn, envelope):
     }
 
 
-def _project_values(conn, relay_id, envelope, body_base64, unopened, refs, findings):
+def _project_values(conn, relay_id, envelope, body_base64, unopened, refs, findings, *, receiver=None):
     return {
         'relay_id': relay_id,
-        'envelope': _project_envelope(conn, envelope),
+        'envelope': _project_envelope(conn, envelope, receiver=receiver),
         'body_base64': body_base64,
         'unopened': [{'relay_id': rid, 'handle': str(handle)} for rid, handle in unopened],
         'refs': [{'ordinal': str(line.ordinal), 'spelling': line.spelling} for line in refs],
@@ -144,9 +153,9 @@ def check_candidate(registry, candidate: ReadCandidate) -> None:
         raise AnswerOutOfBound('frame')
 
 
-def project_read(conn, relay_id: str, result: queries.ReadResult) -> Mapping:
+def project_read(conn, relay_id: str, result: queries.ReadResult, *, receiver=None) -> Mapping:
     return _project_values(conn, relay_id, result.envelope, base64.b64encode(result.body).decode('ascii'),
-                           result.unopened, result.refs, result.findings)
+                           result.unopened, result.refs, result.findings, receiver=receiver)
 
 
 class RelayReadJob:
@@ -167,10 +176,21 @@ class RelayReadJob:
         except KeyError as error:
             if error.args != (self.relay_id,):
                 raise
-            return JobOutcome(False, ComponentRefusal('E_API_NOT_FOUND', 'relay_unknown'))
+            return JobOutcome(False, _RELAY_UNKNOWN)
         check_candidate(self.registry, candidate)
         opened = self.opener(conn, self.relay_id, self.binding.seat_id, self.clock())
         return JobOutcome(True, project_read(conn, self.relay_id, opened))
+
+
+@dataclass(frozen=True)
+class _ForeignActivityJob:
+    files: frozenset[str]
+    seat: str
+    clock: Callable[[], int]
+
+    def run(self, conn):
+        queries.note_foreign_activity(conn, self.seat, self.clock())
+        return JobOutcome(True, None)
 
 
 def resolve_seat(conn, project_id: str, team: str, role: str) -> str | None:
@@ -223,10 +243,59 @@ def _registry():
 class RelayReadsService:
     def __init__(self, context: ServiceContext):
         self.context = context
+        self._note_ready = threading.Condition()
+        self._notes: deque[tuple[str, str]] = deque()
+        self._notes_closed = False
+        self._note_thread: threading.Thread | None = None
+
+    def close(self, deadline: float) -> None:
+        with self._note_ready:
+            self._notes_closed = True
+            self._notes.clear()
+            thread = self._note_thread
+            self._note_ready.notify_all()
+        if thread is not None:
+            thread.join(max(0, deadline - time.monotonic()))
+
+    def _queue_note(self, binding: SeatBinding) -> None:
+        with self._note_ready:
+            if self._notes_closed or len(self._notes) >= _NOTE_CAPACITY:
+                return
+            self._notes.append((binding.project_id, binding.seat_id))
+            if self._note_thread is None:
+                thread = threading.Thread(target=self._serve_notes, name='foreign-read-notes',
+                                          daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    self._notes.pop()
+                    return
+                self._note_thread = thread
+            self._note_ready.notify()
+
+    def _serve_notes(self) -> None:
+        port = self.context.port
+        while True:
+            with self._note_ready:
+                self._note_ready.wait_for(lambda: self._notes or self._notes_closed)
+                if self._notes_closed:
+                    return
+                project, seat = self._notes.popleft()
+            try:
+                files = frozenset({port.ledger_file(project)})
+                port.submit(project, _ForeignActivityJob(files, seat, self.context.clock))
+            except Exception:
+                # The sender already committed, and activity is advisory.
+                continue
 
     def read(self, args: Mapping, binding: SeatBinding) -> Mapping | ComponentRefusal:
         try:
             project_id = binding.project_id
+            if 'source_project' in args:
+                source = args['source_project']
+                project = self._source_for_read(source)
+                if project != project_id:
+                    return self._foreign_read(args['relay_id'], binding, source, project)
             files = frozenset({self.context.port.ledger_file(project_id)})
             job = RelayReadJob(files, binding, args['relay_id'], self.context.clock, _registry())
             return self.context.port.submit_callee(project_id, job).value
@@ -236,6 +305,77 @@ class RelayReadsService:
             return _NOT_READY
         except (AnswerOutOfBound, ValueError):
             return _HANDLER_FAULT
+
+    def _source_for_read(self, source):
+        def resolve(conn):
+            with closing(conn.execute('SELECT project_id,state FROM project_routes WHERE name=?',
+                                      (source,))) as cursor:
+                row = cursor.fetchone()
+            if row is None:
+                return _PROJECT_UNKNOWN
+            return row[0] if row[1] == 'active' else _NOT_READY
+
+        try:
+            return self.context.port.read_catalogue(resolve)
+        except (WriterUnavailable, store_layout.LayoutFault, OSError, sqlite3.Error):
+            return _NOT_READY
+
+    def _foreign_read(self, relay_id, binding, source, project):
+        port = self.context.port
+        receiver = binding.project_id
+
+        def check_receiver():
+            if receiver not in port.served_projects():
+                raise WriterUnavailable('project_not_served')
+
+            def current(conns):
+                if receiver not in port.served_projects():
+                    raise WriterUnavailable('project_not_served')
+                require_current_binding(conns[receiver], binding)
+
+            port.read_declared(store_steps.Declared(None, {receiver: 'read'}), current)
+
+        if isinstance(project, ComponentRefusal):
+            check_receiver()
+            return project
+
+        entered = False
+
+        def read_in_turn(turn):
+            nonlocal entered
+            entered = True
+
+            def reader_address(conn):
+                require_current_binding(conn, binding)
+                return party_address(conn, binding.seat_id)
+
+            address = turn.read_receiver(receiver, 'required', reader_address, route='served')
+            if _route(turn.catalogue, source) != project or project in _stopped(turn.catalogue):
+                return JobOutcome(False, _NOT_READY)
+            try:
+                opened = queries.foreign_read(
+                    turn, relay_id, queries.ForeignReader(receiver, binding.seat_id),
+                    self.context.clock(), release=xproject.release)
+            except queries.ForeignReadRefused:
+                return JobOutcome(False, _RELAY_UNKNOWN)
+            values = project_read(turn.sender, relay_id, opened, receiver=address)
+            candidate = ReadCandidate(dict(values, body_base64=''), len(opened.body))
+            check_candidate(_registry(), candidate)
+            return JobOutcome(True, values)
+
+        try:
+            outcome = port.submit_transfer(TransferJob(project, read_in_turn))
+        except (WriterUnavailable, store_layout.LayoutFault, OSError, sqlite3.Error):
+            if not entered:
+                check_receiver()
+            raise
+        if outcome.fault in ('turn_violation', 'sender_not_opened'):
+            return _HANDLER_FAULT
+        if outcome.fault is not None or outcome.indeterminate:
+            return _NOT_READY
+        if outcome.commit and isinstance(outcome.value, Mapping):
+            self._queue_note(binding)
+        return outcome.value
 
     def inbox(self, args: Mapping) -> Mapping | ComponentRefusal:
         try:

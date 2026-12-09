@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from relay_engine import api_client, api_platform, api_registry, api_service, api_wire
 from relay_engine import jcs, queries, store_layout
+from relay_engine.api_relay_reads_service import RelayReadsService
 from relay_engine.tests import relay_reads_fixtures as f
 from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store, wait_for_served
 from relay_engine.tests.test_api_sessions import replace_on_connection
@@ -162,6 +163,18 @@ class RelayReadTests(unittest.TestCase):
         self.assertIsNotNone(opened[0])
         self.success(self.read(client, rid))
         self.assertEqual(self.markers(rid)[0], opened)
+
+    def test_read_self_selection_keeps_local_wire_answer_and_skips_transfer(self):
+        self.start()
+        self.assertIsInstance(self.service.operation_ports['relay.read'].reads, RelayReadsService)
+        reader, relay = self.simple()
+        rid = relay['relay_id']
+        previous = self.success(self.read(reader, rid))
+        with patch.object(self.service.writer, 'submit_transfer') as transfer:
+            selected = self.success(reader.call(
+                'relay.read', {'relay_id': rid, 'source_project': 'project'}))
+        self.assertEqual(jcs.jcs_encode(selected), jcs.jcs_encode(previous))
+        transfer.assert_not_called()
 
     def test_read_review_pointers_readable(self):
         self.start()

@@ -27,6 +27,7 @@ from relay_engine.seal_files import ExclusionKilled, ExclusionStopped
 from relay_engine.api_compose import ApiComponent
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal
+from relay_engine.api_relay_reads_service import RelayReadsService
 from relay_engine.api_submit import ServiceContext
 from relay_engine.api_terminal import register_port_acts
 from relay_engine.api_writer import JoinPort, StoreWriter, UndeclaredFile, WriterHooks, WriterUnavailable
@@ -1643,6 +1644,11 @@ class ApiService:
                 pass
             raise
         self._stop_supervisor(supervisor_attempt)
+        port = getattr(self, 'operation_ports', {}).get('relay.read')
+        reads = getattr(port, 'reads', None)
+        if isinstance(reads, RelayReadsService):
+            note_deadline = deadline if deadline is not None else _StopAttempt(time.monotonic()).work
+            reads.close(note_deadline)
         writer_settled = self.writer is None
         try:
             if attempt is not None:

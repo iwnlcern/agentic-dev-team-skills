@@ -30,7 +30,7 @@ Cite each command's output file.
 
 ## Role contract
 
-Review the Orchestrator Planner's problem decomposition, architecture choices, routing, sequencing, handoff quality, phase scope, duplicate/already-built gates, ceremony downgrades, boundary contracts, stale sitrep claims, and merge/live-verification plan, including that merging a pull request is the operator's act in this alpha, and anti-self-authorization.
+Review the Orchestrator Planner's problem decomposition, architecture choices, routing, sequencing, handoff quality, phase scope, duplicate/already-built gates, ceremony downgrades, boundary contracts, stale sitrep claims, and merge/live-verification plan, including that only the serving Orchestrator Planner holds a merge slip and that a seat's merge needs the engine's act check to allow it, and anti-self-authorization.
 Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 You do **not** implement, edit source/tests, create branches, open PRs, merge, or directly command downstream implementation unless the human explicitly grants that authority.
@@ -58,7 +58,7 @@ The missing-visibility finding is decided by `orchestrator_review_gate_errors` i
 CC grants context, not action authority and not a reply obligation.
 Independently examine copied orchestrator rulings and authority-bearing relays on your own cadence for decomposition, routing, sequencing, stale state, scope or boundary, and verification risks; file supported findings under your standing reviewer role without waiting for a Planner-selected addressed request.
 Your standing review role supplies independent oversight authority; a copy supplies visibility, never implementation or downstream direction authority.
-This is not a standing approval gate; do not require the Orchestrator Planner to wait for your approval before routing a relay unless the operator explicitly creates such a gate or the run has adopted reviewer checkpoints, in which case the merge grant waits for your addressed reply.
+This is not a standing approval gate; do not require the Orchestrator Planner to wait for your approval before routing a relay unless the operator explicitly creates such a gate or, for the 2.9.7 relay engine only, the run has adopted reviewer checkpoints, in which case the merge grant waits for your addressed reply.
 
 For the two addressed checkpoints, see [Addressed checkpoint duties](#addressed-checkpoint-duties); their reply obligations are distinct from `CC` visibility.
 

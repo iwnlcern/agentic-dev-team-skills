@@ -39,7 +39,8 @@ def reads_definitions() -> d.DefinitionGraph:
             r'(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?',
             0, 4 * ((MAX_RELAY_BODY_BYTES + 2) // 3)),
             (d.CanonicalBase64(ref('RelayBodyBase64'), MAX_RELAY_BODY_BYTES),)),
-        record('RelayReadArgs', (('relay_id', 'OpaqueId'),)),
+        record('RelayReadArgs', (('relay_id', 'OpaqueId'),),
+               optional=(('source_project', 'OpaqueId'),)),
         record('RelayEnvelope', (
             ('handle', 'UInt64'), ('kind', 'OpaqueId'), ('sender', 'OpaqueId'),
             ('to', 'RelayParties'), ('cc', 'RelayParties'), ('subject', 'RelaySubject'),

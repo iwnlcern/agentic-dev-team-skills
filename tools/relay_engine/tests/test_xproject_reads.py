@@ -3,11 +3,14 @@ import base64
 from contextlib import closing
 from dataclasses import replace
 import sqlite3
+import threading
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 from uuid import UUID
 
-from relay_engine import api_keys, api_protocol, api_sessions, api_submit, api_wire, api_writer
+from relay_engine import api_keys, api_protocol, api_service, api_sessions, api_submit, api_wire, api_writer
 from relay_engine import queries, store_layout, xproject
 from relay_engine import api_relay_reads_service as reads
 from relay_engine.api_relay_reads_service import RelayReadsService
@@ -19,10 +22,10 @@ from relay_engine.tests.test_submit import draft
 P, Q = admission.P, admission.Q
 
 
-def remote_binding(fixture, clock, host_session):
+def remote_binding(fixture, clock, host_session, *, seat=Q):
     def provision(conn):
-        conn.execute("UPDATE seats SET state='vacant' WHERE id=?", (Q,)).close()
-        return api_writer.JobOutcome(True, api_keys.issue_occupant_key(conn, Q, clock()))
+        conn.execute("UPDATE seats SET state='vacant' WHERE id=?", (seat,)).close()
+        return api_writer.JobOutcome(True, api_keys.issue_occupant_key(conn, seat, clock()))
 
     writer = fixture.writer
     key_id, secret = writer.submit(Q, Job(provision, frozenset({writer.ledger_file(Q)}))).value
@@ -47,8 +50,17 @@ class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
     admitted = admission.CrossProjectAdmission.admitted
     write = admission.CrossProjectAdmission.write
 
-    def make_relay(self, *, delivered=True):
-        self.seed()
+    def make_relay(self, *, delivered=True, reader_seat=Q):
+        self.seed(seat=reader_seat == Q)
+        if reader_seat != Q:
+            def add_reader(conn):
+                conn.execute("INSERT INTO seats(id,team_instance_id,role,state)"
+                             " VALUES (?,'remote-team','implementer','occupied')",
+                             (reader_seat,)).close()
+                return api_writer.JobOutcome(True, None)
+
+            job = Job(add_reader, frozenset({self.writer.ledger_file(Q)}))
+            self.assertTrue(self.writer.submit(Q, job).commit)
         if delivered:
             self.write(lambda conn: conn.execute(
                 "INSERT INTO cross_project_allows(receiver_project_id,revision,granted_at,granted_by)"
@@ -78,6 +90,340 @@ class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
         self.assertEqual(again.envelope, with_meta.envelope)
         self.assertIsNone(again.meta)
         self.assertEqual(self.opened(relay), [(20000,)])
+
+    def test_service_foreign_read_checks_receiver_and_opens_once(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-read')
+        service = RelayReadsService(self.context)
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        args = {'relay_id': relay, 'source_project': 'project'}
+        stale = replace(binding, generation=binding.generation + 1)
+        with mock.patch.object(self.writer, 'submit', wraps=self.writer.submit) as notes:
+            self.assertEqual(service.read(args, stale),
+                             api_protocol.ComponentRefusal('E_API_AUTH', 'session_not_current'))
+            notes.assert_not_called()
+        self.assertIsNone(getattr(service, '_note_thread', None))
+        self.assertEqual(self.opened(relay), [(None,)])
+        result = service.read(args, binding)
+        self.assertIsInstance(result, dict, result)
+        self.assertEqual(result['relay_id'], relay)
+        self.assertEqual(result['envelope']['to'], ['remote.implementer@receiver'])
+        expected = self.durable('SELECT body FROM bodies WHERE relay_id=?', (relay,))[0][0]
+        self.assertEqual(base64.b64decode(result['body_base64']), expected)
+        opening = self.opened(relay)
+        self.assertIsNotNone(opening[0][0])
+        self.assertEqual(service.read(args, binding), result)
+        self.assertEqual(self.opened(relay), opening)
+
+    def test_service_unbound_source_checks_receiver_before_refusal(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-route')
+        service = RelayReadsService(self.context)
+        args = {'relay_id': relay, 'source_project': 'missing'}
+        stale = replace(binding, generation=binding.generation + 1)
+        self.assertEqual(service.read(args, stale),
+                         api_protocol.ComponentRefusal('E_API_AUTH', 'session_not_current'))
+        self.assertEqual(service.read(args, binding),
+                         api_protocol.ComponentRefusal('E_API_NOT_FOUND', 'project_unknown'))
+
+    def test_service_rechecks_route_and_preserves_open_on_refusal(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-moved')
+        service = RelayReadsService(self.context)
+        transfer = self.writer.submit_transfer
+
+        def moved(job):
+            with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+                conn.execute("UPDATE project_routes SET name='moved' WHERE project_id=?",
+                             (P,)).close()
+            return transfer(job)
+
+        with mock.patch.object(self.writer, 'submit_transfer', side_effect=moved):
+            self.assertEqual(service.read({'relay_id': relay, 'source_project': 'project'}, binding),
+                             reads._NOT_READY)
+        self.assertEqual(self.opened(relay), [(None,)])
+
+    def test_service_distinguishes_release_sql_and_other_faults(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-release')
+        service = RelayReadsService(self.context)
+        args = {'relay_id': relay, 'source_project': 'project'}
+        unknown = api_protocol.ComponentRefusal('E_API_NOT_FOUND', 'relay_unknown')
+        for error, expected in ((sqlite3.OperationalError('test fault'), reads._NOT_READY),
+                                (RuntimeError('test fault'), unknown), (None, unknown)):
+            with self.subTest(error=error), mock.patch.object(xproject, 'release',
+                    side_effect=error, return_value=False) as release:
+                self.assertEqual(service.read(args, binding), expected)
+                release.assert_called_once()
+                self.assertEqual(self.opened(relay), [(None,)])
+                self.assertIsNone(service._note_thread)
+
+    def test_service_maps_transfer_faults_without_activity(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-faults')
+        service = RelayReadsService(self.context)
+        args = {'relay_id': relay, 'source_project': 'project'}
+        for fault in ('commit_failed', 'commit_unknown', 'receiver_required',
+                      'job_ended_transaction', 'rollback_failed', 'stop_unwritten',
+                      'turn_violation', 'sender_not_opened'):
+            expected = (reads._HANDLER_FAULT if fault in ('turn_violation', 'sender_not_opened')
+                        else reads._NOT_READY)
+            value = api_writer.ReceiverRequired(Q, 'read_error') if fault == 'receiver_required' else None
+            outcome = api_writer.JobOutcome(False, value, fault == 'commit_unknown', fault)
+            with (self.subTest(fault=fault),
+                  mock.patch.object(self.writer, 'submit_transfer', return_value=outcome) as transfer,
+                  mock.patch.object(self.writer, 'submit') as note):
+                if fault == 'receiver_required':
+                    self.assertEqual(outcome.value.reason, 'read_error')
+                self.assertEqual(service.read(args, binding), expected)
+                transfer.assert_called_once()
+                note.assert_not_called()
+                self.assertIsNone(service._note_thread)
+                self.assertEqual(self.opened(relay), [(None,)])
+
+    def test_service_foreign_relay_misses_use_one_answer(self):
+        relay = self.make_relay(delivered=False)
+        binding = remote_binding(self, lambda: 21000, 'foreign-miss')
+        service = RelayReadsService(self.context)
+        unknown = api_protocol.ComponentRefusal('E_API_NOT_FOUND', 'relay_unknown')
+
+        def read(rid):
+            return service.read({'relay_id': rid, 'source_project': 'project'}, binding)
+
+        with mock.patch.object(xproject, 'release') as release:
+            self.assertEqual(read('missing'), unknown)
+            self.assertEqual(read(relay), unknown)
+            self.write(lambda conn: conn.execute(
+                'INSERT INTO xproject_deliveries VALUES (?,?,?,?)',
+                (relay, Q, '0' * 64, 100)).close())
+            self.assertEqual(read(relay), unknown)
+            self.write(lambda conn: conn.execute(
+                'INSERT INTO cross_project_allows(receiver_project_id,revision,granted_at,granted_by)'
+                " VALUES (?,1,1,'operator')", (Q,)).close())
+            other = self.admitted(self.send(key='other'))
+            self.write(lambda conn: conn.execute(
+                'UPDATE xproject_recipients SET seat_id=? WHERE relay_id=?',
+                ('another-seat', other)).close())
+            self.assertEqual(read(other), unknown)
+            release.assert_not_called()
+        self.assertEqual(self.opened(relay), [(None,)])
+        self.assertEqual(self.opened(other), [(None,)])
+        self.assertIsNone(service._note_thread)
+
+    def test_service_reports_not_ready_for_unserved_or_nonactive_routes(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-state')
+        stale = replace(binding, generation=binding.generation + 1)
+        service = RelayReadsService(self.context)
+        args = {'relay_id': relay, 'source_project': 'project'}
+        not_current = api_protocol.ComponentRefusal('E_API_AUTH', 'session_not_current')
+
+        with mock.patch.object(self.writer, 'submit_transfer',
+                               side_effect=api_writer.WriterUnavailable('project_not_served')):
+            self.assertEqual(service.read(args, stale), not_current)
+            self.assertEqual(service.read(args, binding), reads._NOT_READY)
+
+        with mock.patch.object(self.writer, 'served_projects', return_value={P}):
+            self.assertEqual(service.read(dict(args, source_project='missing'), binding),
+                             reads._NOT_READY)
+
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            conn.execute("UPDATE project_routes SET state='creating' WHERE project_id=?", (P,)).close()
+        with mock.patch.object(self.writer, 'submit_transfer') as transfer:
+            self.assertEqual(service.read(args, stale), not_current)
+            self.assertEqual(service.read(args, binding), reads._NOT_READY)
+            transfer.assert_not_called()
+        self.assertEqual(self.opened(relay), [(None,)])
+        self.assertIsNone(service._note_thread)
+
+    def test_service_rechecks_stopped_source_in_transfer(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-stopped-source')
+        service = RelayReadsService(self.context)
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.record_stop(conn, 'project', P, 'operator')
+        self.assertIn(P, self.writer.served_projects())
+        self.assertEqual(self.opened(relay), [(None,)])
+
+        with (mock.patch.object(self.writer, 'submit_transfer',
+                               wraps=self.writer.submit_transfer) as transfer,
+              mock.patch.object(self.writer, 'submit') as note):
+            result = service.read({'relay_id': relay, 'source_project': 'project'}, binding)
+            self.assertEqual(result, api_protocol.ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready'))
+            transfer.assert_called_once()
+            note.assert_not_called()
+
+        self.assertEqual(self.opened(relay), [(None,)])
+        self.assertIsNone(service._note_thread)
+
+    def test_service_mark_opened_sql_fault_rolls_back_and_leaves_no_note(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-open-sql')
+        service = RelayReadsService(self.context)
+        with mock.patch.object(queries.held_relays, 'mark_opened',
+                               side_effect=sqlite3.OperationalError('test fault')) as opened:
+            self.assertEqual(service.read({'relay_id': relay, 'source_project': 'project'}, binding),
+                             reads._NOT_READY)
+        opened.assert_called_once()
+        self.assertEqual(self.opened(relay), [(None,)])
+        self.assertIsNone(service._note_thread)
+
+    def test_service_failed_commit_rolls_back_and_leaves_no_note(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-commit')
+        service = RelayReadsService(self.context)
+        with mock.patch.object(api_writer, '_commit_sender',
+                               side_effect=OSError('test commit fault')) as commit:
+            self.assertEqual(service.read({'relay_id': relay, 'source_project': 'project'}, binding),
+                             reads._NOT_READY)
+        commit.assert_called_once()
+        self.assertEqual(self.opened(relay), [(None,)])
+        self.assertIsNone(service._note_thread)
+
+    def test_service_notes_after_commit_and_keeps_serving_after_failure(self):
+        reader_seat = 'remote-reader-seat'
+        relay = self.make_relay(reader_seat=reader_seat)
+        clock = lambda: 21000
+        binding = remote_binding(self, clock, 'foreign-note', seat=reader_seat)
+        self.assertEqual((binding.project_id, binding.seat_id), (Q, reader_seat))
+        service = RelayReadsService(replace(self.context, clock=clock))
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        args = {'relay_id': relay, 'source_project': 'project'}
+        self.assertIsNone(getattr(service, '_note_thread', None))
+        original_submit = self.writer.submit
+        entered, release, settled = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        observations = []
+
+        def submit(project, job):
+            observations.append((project, self.opened(relay)))
+            if len(observations) == 1:
+                entered.set()
+                if not release.wait(3):
+                    raise TimeoutError('test did not release note worker')
+                raise RuntimeError('first note fails')
+            try:
+                return original_submit(project, job)
+            finally:
+                settled.set()
+
+        with mock.patch.object(self.writer, 'submit', side_effect=submit):
+            first = service.read(args, binding)
+            self.assertIsInstance(first, dict, first)
+            self.assertTrue(entered.wait(3))
+            self.assertTrue(service._note_thread.daemon)
+            self.assertEqual(service.read(args, binding), first)
+            release.set()
+            self.assertTrue(settled.wait(3))
+
+        def activity(conn):
+            with closing(conn.execute('SELECT seat_id,last_request_at FROM seat_activity')) as cursor:
+                return cursor.fetchall()
+
+        self.assertEqual(self.writer.read(Q, activity), [(reader_seat, 21000)])
+        self.assertEqual(self.opened(relay), [(21000,)])
+        self.assertEqual(observations, [(Q, [(21000,)])] * 2)
+
+    def test_service_drops_note_when_queue_is_full(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-note-full')
+        service = RelayReadsService(self.context)
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        args = {'relay_id': relay, 'source_project': 'project'}
+        entered, release, drained = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        calls = []
+
+        def submit(project, job):
+            calls.append(project)
+            if len(calls) == 1:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError('test did not release note worker')
+            if len(calls) == 65:
+                drained.set()
+            return api_writer.JobOutcome(True, None)
+
+        with mock.patch.object(self.writer, 'submit', side_effect=submit):
+            first = service.read(args, binding)
+            self.assertIsInstance(first, dict, first)
+            self.assertTrue(entered.wait(3))
+            for _ in range(65):
+                self.assertEqual(service.read(args, binding), first)
+            self.assertEqual(calls, [Q])
+            release.set()
+            self.assertTrue(drained.wait(3))
+            service.close(time.monotonic() + 3)
+            self.assertEqual(service.read(args, binding), first)
+        self.assertFalse(service._note_thread.is_alive())
+        self.assertEqual(calls, [Q] * 65)
+
+    def test_service_stop_abandons_queued_note_and_joins_before_writer_settle(self):
+        relay = self.make_relay()
+        binding = remote_binding(self, lambda: 21000, 'foreign-note-stop')
+        service = RelayReadsService(self.context)
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        args = {'relay_id': relay, 'source_project': 'project'}
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        original_submit = self.writer.submit
+        failures, ordering = [], []
+
+        def submit(project, job):
+            ordering.append(('submit', project))
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release note worker')
+            try:
+                return original_submit(project, job)
+            except api_writer.WriterUnavailable as error:
+                failures.append(error)
+                raise
+
+        server = api_service.ApiService(str(self.root), clock=self.context.clock)
+        server.writer = self.writer
+        server.operation_ports = {'relay.read': SimpleNamespace(reads=service)}
+        def supervisor_stop(_):
+            ordering.append('supervisor-stopped')
+            self.writer.fence_for_stop(attempt)
+
+        def release_in_flight():
+            # Let the job enter submit after close abandons the queued job.
+            with service._note_ready:
+                service._note_ready.wait_for(lambda: service._notes_closed, timeout=1)
+            release.set()
+
+        def settle_writer(actual_attempt):
+            self.assertIs(actual_attempt, attempt)
+            self.assertFalse(service._note_thread.is_alive())
+            ordering.append('writer-settle')
+            return actual_settle(actual_attempt)
+
+        actual_settle = self.writer.settle_service_stop
+
+        with mock.patch.object(self.writer, 'submit', side_effect=submit):
+            first = service.read(args, binding)
+            self.assertIsInstance(first, dict, first)
+            self.assertTrue(entered.wait(3))
+            self.assertEqual(service.read(args, binding), first)
+            attempt = api_service._StopAttempt(time.monotonic())
+            signal = threading.Thread(target=release_in_flight, daemon=True)
+            signal.start()
+            try:
+                with (mock.patch.object(server, '_retire_before_writer'),
+                      mock.patch.object(server, '_stop_supervisor', side_effect=supervisor_stop),
+                      mock.patch.object(service, 'close', wraps=service.close) as close,
+                      mock.patch.object(self.writer, '_stop_attempt', return_value=attempt),
+                      mock.patch.object(self.writer, 'settle_service_stop', side_effect=settle_writer)):
+                    server._stop_owned(attempt)
+                    close.assert_called_once_with(attempt.work)
+            finally:
+                release.set()
+                signal.join(3)
+            self.assertLess(time.monotonic(), attempt.work)
+        self.assertEqual(ordering, [('submit', Q), 'supervisor-stopped', 'writer-settle'])
+        self.assertEqual(len(failures), 1)
 
     def test_existing_envelope_unchanged(self):
         relay = self.admitted(self.send(to='platform.implementer'))
