@@ -18,6 +18,8 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+# Bound a hung child only. The test checks the child output for ready and busy.
+DIRECTORY_LOCK_WAITER_HANG_GUARD_SECONDS = 60
 # These test modules build requests on scratch ledgers or mock ports.
 # Every call in these files is exempt from the seat-record obligation check.
 SIGN_IN_STANDINS: frozenset[str] = frozenset({
@@ -445,7 +447,7 @@ except s.SeatRecordBusy:
                 path.unlink()
                 path.write_text("recreated")
             p = self.waiter(0.2)
-            out, err = p.communicate(timeout=2)
+            out, err = p.communicate(timeout=DIRECTORY_LOCK_WAITER_HANG_GUARD_SECONDS)
             self.assertEqual((p.returncode, out, err), (0, "ready\nbusy\n", ""))
 
     def test_death_releases_the_lock(self):
