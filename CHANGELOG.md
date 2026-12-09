@@ -22,6 +22,8 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - In 3.0, tools that read relay files from a project folder find none.
   `adt inbox SEAT_ADDRESS --json` replaces scripts that swept those files.
 - Use `adt lint` before filing and `tools/TESTING.md` for test practice.
+- README Install names the alpha's host hooks, the separate Git hook install, and the checkout limits.
+  Upgrade explains how Git hooks take an update, when to approve changed Codex hooks, and when hook removal is refused.
 - At the release head, rewrite the moved-root warning in `sprint-doc-setup` against the v3 store; its measured 2.9.7 statement remains pinned until then.
 - A seat waiting on a relay well past due may send that seat one nudge, which grants nothing; the pair-planner, pair-implementer and orchestrator-planner skills say when and how.
 - A reply may answer several relays through `ANSWERS`; every role skill says how, and names the four refusals.

@@ -101,6 +101,19 @@ documented in `tools/adapters/README.md`.
 Do not install the canonical `skills/` dirs directly. They are sources, not install artifacts;
 installing them directly ships broken skills (no adjacent `protocol.md`).
 
+### Host and Git hooks
+
+Every plugin tier ships host hooks for `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, `SessionEnd`, `Stop`.
+Install the Kit's Git hooks with `adt hooks install --checkout PATH`.
+Check the current checkout with `adt hooks status`.
+Use `adt hooks status --checkout PATH` to check a different checkout.
+
+See [Authority hooks and their limits](tools/adapters/README.md#authority-hooks-and-their-limits).
+A project whose `core.hooksPath` points to another folder is refused at hook setup, and its commits are not checked until it returns to Git's default hooks folder.
+A checkout where `adt hooks install` has not run has no kit Git hooks, so its commits are not checked; registering a checkout does not install them.
+
+After clearing, branching, or forking a host session, connect again with `adt connect --key PATH`.
+
 ### Migrating existing installs
 
 The rename `agentic-dev-team-skills` → `adt-orchestrator` is content-preserving. Automatic migration
@@ -135,6 +148,15 @@ Install the upgrade.
 - Under macOS's stock `/usr/bin/python3` (3.9) the bind hook exits 0 and records nothing, so put Python 3.11 or newer first on `PATH` before starting sessions.
 
 Then start the engine again with `adt engine run --store-root ROOT --project-id ID` in the operator terminal.
+
+Each Git stub calls `~/.adt/bin/adt hook`, so a Kit update changes Git hook behavior without reinstalling the hooks.
+Changed Codex plugin hooks still need the approval described above.
+
+Remove the Kit's Git hooks with `adt hooks remove --checkout PATH`.
+The command leaves the hooks in place for these two refusals.
+
+- `refused: this checkout is registered, so its hooks stay; the operator unregisters it from their own terminal first`
+- `refused: the engine is not running, so I cannot tell whether this checkout is registered; start it, then run this again`
 
 Recovery from a version mismatch, hook trust and the watcher are covered in [the adapter guide](tools/adapters/README.md).
 
