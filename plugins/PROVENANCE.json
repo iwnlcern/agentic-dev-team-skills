@@ -356,7 +356,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/README.md",
-    "sha256": "03f2e84ac2c7caae203f0d350b89c9e378828bcd1a06a82ce9dcf5e3a8b238bd",
+    "sha256": "2816ef61804a644b337f27e9fc2646fc785b4e6375b5c025af670b4a91001470",
     "source": "tools/adapters/README.md"
   },
   {
@@ -692,7 +692,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_seat_record.py",
-    "sha256": "91eee68b7ebde6e57baa7e203b8fe6c49e33358cbc2fab522d569dc70052fbb1",
+    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {
@@ -11900,7 +11900,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/README.md",
-    "sha256": "03f2e84ac2c7caae203f0d350b89c9e378828bcd1a06a82ce9dcf5e3a8b238bd",
+    "sha256": "2816ef61804a644b337f27e9fc2646fc785b4e6375b5c025af670b4a91001470",
     "source": "tools/adapters/README.md"
   },
   {
@@ -12236,7 +12236,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_seat_record.py",
-    "sha256": "91eee68b7ebde6e57baa7e203b8fe6c49e33358cbc2fab522d569dc70052fbb1",
+    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {
@@ -23348,7 +23348,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/README.md",
-    "sha256": "03f2e84ac2c7caae203f0d350b89c9e378828bcd1a06a82ce9dcf5e3a8b238bd",
+    "sha256": "2816ef61804a644b337f27e9fc2646fc785b4e6375b5c025af670b4a91001470",
     "source": "tools/adapters/README.md"
   },
   {
@@ -23684,7 +23684,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_seat_record.py",
-    "sha256": "91eee68b7ebde6e57baa7e203b8fe6c49e33358cbc2fab522d569dc70052fbb1",
+    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {
