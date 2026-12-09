@@ -5,13 +5,14 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from itertools import repeat
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
 from relay_engine import api_client, api_provisioning_service, identity_import, lifecycle_outbox
-from relay_engine import provisioning_cli, store_layout, submit
+from relay_engine import provisioning_cli, schema, store_layout, submit
 from relay_engine.tests import test_api_relay_read as fixture
 from relay_engine.tests.relay_reads_fixtures import _session
 from relay_engine.tests.test_submit import draft
@@ -252,19 +253,43 @@ class ClaimTests(unittest.TestCase):
     def test_migrated_vacant_top_seat_claimed(self):
         project = submit.new_uuid7(next(self.clock))
 
-        def seed(conn):
-            conn.execute('DELETE FROM projects WHERE id=?', (project,)).close()
-            identity_import.import_identities_step(conn, project_id=project,
-                project_name='project', created_at=1,
-                instances=(identity_import.ImportedTeamInstance(
-                    TEAM, 'claim-team', 'pair', None, 1, None),),
-                seats=(identity_import.ImportedSeat(TOP, TEAM, 'planner'),
-                       identity_import.ImportedSeat(MEMBER, TEAM, 'implementer')),
-                top_seat_id=TOP)
+        def rows(conn, query, args=()):
+            with closing(conn.execute(query, args)) as cursor:
+                return cursor.fetchall()
+
+        with closing(sqlite3.connect(self.base / 'migrated-import.db')) as source:
+            source.execute('PRAGMA foreign_keys=ON').close()
+            schema.init_v3(source)
+            with source:
+                source.execute('BEGIN IMMEDIATE').close()
+                identity_import.import_identities_step(source, project_id=project,
+                    project_name='project', created_at=1,
+                    instances=(identity_import.ImportedTeamInstance(
+                        TEAM, 'claim-team', 'pair', None, 1, None),),
+                    seats=(identity_import.ImportedSeat(TOP, TEAM, 'planner'),
+                           identity_import.ImportedSeat(MEMBER, TEAM, 'implementer')),
+                    top_seat_id=TOP)
+            teams = rows(source, 'SELECT * FROM team_instances WHERE project_id=? ORDER BY id', (project,))
+            seats = rows(source, 'SELECT * FROM seats WHERE team_instance_id=? ORDER BY id', (TEAM,))
+            [(top,)] = rows(source, 'SELECT top_seat_id FROM projects WHERE id=?', (project,))
+
         def prepare(root):
             with closing(store_layout.open_ledger(root, project)) as conn, conn:
                 conn.execute('BEGIN IMMEDIATE').close()
-                seed(conn)
+                conn.executemany('INSERT INTO team_instances VALUES (?,?,?,?,?,?,?,?)', teams).close()
+                conn.executemany('INSERT INTO seats VALUES (?,?,?,?)', seats).close()
+                conn.execute('UPDATE projects SET top_seat_id=? WHERE id=?', (top, project)).close()
+                self.assertEqual(rows(conn, 'SELECT * FROM team_instances WHERE project_id=? ORDER BY id',
+                                      (project,)), teams)
+                self.assertEqual(rows(conn, 'SELECT * FROM seats WHERE team_instance_id=? ORDER BY id',
+                                      (TEAM,)), seats)
+                self.assertEqual(rows(conn, 'SELECT top_seat_id FROM projects WHERE id=?', (project,)),
+                                 [(top,)])
+                self.assertEqual(rows(conn, 'SELECT state FROM seats WHERE team_instance_id=? ORDER BY id',
+                                      (TEAM,)), [('vacant',), ('vacant',)])
+                self.assertEqual(rows(conn, 'SELECT count(*) FROM approval_chains WHERE project_id=?',
+                                      (project,)), [(1,)])
+
         receipt = fixture.admitted_store_fixture(self.root, project,
                                                  project_name='project', seed=prepare).receipt
         with patch.object(fixture, 'PROJECT', project):

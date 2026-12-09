@@ -282,24 +282,35 @@ class TestCreateProject(unittest.TestCase):
         self.assertEqual(self.rows(self.root)[0][2], 'creating')
         self.assertEqual(self.chains(self.root, P), [(chain, None, None)])
 
-    def test_activation_refuses_ledger_with_no_first_chain(self):
+    def pre_chain_restore(self):
         self.fixture(self.root, ledger=True, row=True)
-        root = self.root
-        turns = store_steps.DirectTurns(root)
-        path = store_layout.ledger_path(root, P)
+        path = store_layout.ledger_path(self.root, P)
         old_ledger = Path(self.tmp.name) / 'pre-chain.sqlite3'
         with closing(sqlite3.connect(path)) as live, closing(sqlite3.connect(old_ledger)) as saved:
             live.backup(saved)
+
+        def restore():
+            with closing(sqlite3.connect(old_ledger)) as saved, closing(sqlite3.connect(path)) as live:
+                saved.backup(live)
+
+        return restore
+
+    def test_activation_refuses_ledger_with_no_first_chain(self):
+        restore = self.pre_chain_restore()
+        root = self.root
+        turns = store_steps.DirectTurns(root)
         cut_snapshot = None
 
         class ReplacedAfterStep2:
+            created_turns = 0
+
             def run(self, declared, body, *, fence_project=None):
                 nonlocal cut_snapshot
-                if declared.catalogue == 'written':
-                    # Restore the previously captured ledger, which has no first chain.
-                    with closing(sqlite3.connect(old_ledger)) as saved, closing(sqlite3.connect(path)) as live:
-                        saved.backup(live)
-                    cut_snapshot = snapshot(root)
+                if declared.ledgers.get(P) == 'created':
+                    self.created_turns += 1
+                    if self.created_turns == 2:
+                        restore()
+                        cut_snapshot = snapshot(root)
                 return turns.run(declared, body, fence_project=fence_project)
 
         with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
@@ -307,6 +318,35 @@ class TestCreateProject(unittest.TestCase):
         self.assertEqual(snapshot(self.root), cut_snapshot)
         self.assertEqual(self.rows(self.root)[0][2], 'creating')
         self.assertEqual(seal.folder_state(P), 'absent')
+
+    def test_ledger_replaced_after_pointer_refuses_first_record(self):
+        restore = self.pre_chain_restore()
+        root = self.root
+        turns = store_steps.DirectTurns(root)
+        first_chain = None
+        chains = self.chains
+
+        class ReplacedBeforeActivation:
+            def run(self, declared, body, *, fence_project=None):
+                nonlocal first_chain
+                if declared.catalogue == 'written':
+                    [(first_chain, _, _)] = chains(root, P)
+                    restore()
+                return turns.run(declared, body, fence_project=fence_project)
+
+        finish_creation(ReplacedBeforeActivation(), P)
+        self.assertEqual(seal.current_chain(P), first_chain,
+                         'creation must retain the pointer to its first chain')
+        self.assertEqual(self.rows(root)[0][2], 'active')
+        path = store_layout.ledger_path(root, P)
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute('BEGIN IMMEDIATE').close()
+            with self.assertRaises(approvals.RecordsFault) as refused:
+                approvals.record(conn, P, 'slip-revoked', {'slip_id': 'creation-witness'})
+            self.assertEqual(refused.exception.cause, 'authority.chain-missing')
+            self.assertEqual(database_value(conn, 'SELECT count(*) FROM authority_events'), 0)
+            conn.rollback()
+            self.assertEqual(database_value(conn, 'SELECT count(*) FROM authority_events'), 0)
 
     def test_creation_resumes_across_its_boundaries(self):
         service = seal._installed()
@@ -362,13 +402,20 @@ class TestCreateProject(unittest.TestCase):
         # C1: a duplicate insert prevents resumption at after-2 and before-3.
         cases = [('before-1', 'created'), ('after-1', 'resumed'),
                  ('before-2', 'resumed'), ('after-2', 'resumed'),
-                 ('before-3', 'resumed'), ('after-3', 'active')]
+                 ('before-3', 'resumed'), ('after-3', 'resumed'), ('after-4', 'active')]
         for point, expected in cases:
             with self.subTest(point=point):
                 root = self.fresh(point)
                 first = outcome(lambda: create_project(
                     CrashingTurns(store_steps.DirectTurns(root), point), 'example', now_ms=1000))
                 self.assertIsInstance(first, Crash)
+                committed_chain = None
+                if point in ('after-2', 'before-3', 'after-3', 'after-4'):
+                    project, _, state, _, _ = self.rows(root)[0]
+                    [(committed_chain, _, _)] = self.chains(root, project)
+                    self.assertEqual(state, 'active' if point == 'after-4' else 'creating')
+                    if point in ('after-3', 'after-4'):
+                        self.assertEqual(seal.current_chain(project), committed_chain)
                 second = outcome(lambda: create_project(
                     store_steps.DirectTurns(root), 'example', now_ms=2000))
                 routes = self.rows(root)
@@ -382,6 +429,10 @@ class TestCreateProject(unittest.TestCase):
                 self.assertEqual(second.outcome, expected)
                 self.assertEqual(second.project_id, project)
                 self.assertEqual(routes[0][3], 2000 if point == 'before-1' else 1000)
+                [(chain, _, _)] = self.chains(root, project)
+                if committed_chain is not None:
+                    self.assertEqual(chain, committed_chain)
+                self.assertEqual(seal.current_chain(project), chain)
                 before = snapshot(root)
                 third = outcome(lambda: create_project(
                     store_steps.DirectTurns(root), 'example', now_ms=3000))

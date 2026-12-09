@@ -1,6 +1,6 @@
 """Creation, existing-project team opening and the existing claim path."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 import itertools
 from pathlib import Path
 import sqlite3
@@ -11,14 +11,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from relay_engine import api_client, api_platform, api_provisioning_service, api_writer
-from relay_engine import provisioning_files, store_create, store_layout, store_steps
+from relay_engine import approval_seal, provisioning_files, store_create, store_layout, store_steps
 from relay_engine.submit import new_uuid7
 from relay_engine.tests import test_provisioning_claim as existing
 from relay_engine.tests.test_api_service import admitted_store_fixture
 
 
 class ProvisioningClaimCases(unittest.TestCase):
-    start = existing.ClaimTests.start
     success = existing.ClaimTests.success
     refuse = existing.ClaimTests.refuse
 
@@ -28,6 +27,13 @@ class ProvisioningClaimCases(unittest.TestCase):
         self.root = Path(scratch.name) / 's'
         self.clock = itertools.count(1_700_000_010_000)
         self.keys = {}
+
+    def start(self, **kwargs):
+        seal = self.enterContext(ExitStack())
+        existing.ClaimTests.start(self, **kwargs)
+        seal.enter_context(approval_seal.install_for_root(
+            (self.root.parent / 'served-seal').resolve(),
+            clock_ms=lambda: next(self.clock), report=lambda _: None))
 
     def request(self, project='project', team='new-team', **fields):
         return dict(role='planner', project=project, team=team,
@@ -134,7 +140,11 @@ class ProvisioningClaimCases(unittest.TestCase):
         def seed(root):
             project = self.seed_pending('restored')
             self.prepare_ledger(project)
-            store_create.finish_creation(store_steps.DirectTurns(root), project)
+            with tempfile.TemporaryDirectory(prefix='restore-seal-', dir=root.parent) as scratch:
+                with approval_seal.install_for_root(Path(scratch).resolve(),
+                                                    clock_ms=lambda: next(self.clock),
+                                                    report=lambda _: None):
+                    store_create.finish_creation(store_steps.DirectTurns(root), project)
             projects.append(project)
         admission = admitted_store_fixture(self.root, existing.fixture.PROJECT,
                                            project_name='project', seed=seed)

@@ -80,7 +80,7 @@ def finish_creation(turns: store_steps.TurnRunner, project_id: str) -> None:
                 ledger, 'SELECT 1 FROM approval_chains WHERE project_id=? LIMIT 1', (project_id,)) is None:
             approvals.mint_chain(ledger, project_id, predecessor=None, job_id=None)
 
-    def activate(conns):
+    def bind_pointer(conns):
         catalogue = conns['catalogue']
         row = store_layout._row(
             catalogue, 'SELECT state, held_by_job FROM project_routes WHERE project_id=?',
@@ -102,10 +102,22 @@ def finish_creation(turns: store_steps.TurnRunner, project_id: str) -> None:
             _ensure_first_pointer(project_id, chain, fd)
         finally:
             os.close(fd)
+
+    def activate(conns):
+        catalogue = conns['catalogue']
+        row = store_layout._row(
+            catalogue, 'SELECT state, held_by_job FROM project_routes WHERE project_id=?',
+            (project_id,))
+        if row == ('active', None):
+            return
+        if row != ('creating', None):
+            raise store_layout.ReservationChanged('creation reservation changed')
         store_layout.activate_project(catalogue, project_id)
 
-    turns.run(store_steps.Declared('read', {project_id: 'created'}), insert)
-    turns.run(store_steps.Declared('written', {project_id: 'read'}), activate)
+    created = store_steps.Declared('read', {project_id: 'created'})
+    turns.run(created, insert)
+    turns.run(created, bind_pointer)
+    turns.run(store_steps.Declared('written', {}), activate)
 
 
 def _ensure_first_pointer(project_id: str, chain: str, ledger_fd: int) -> None:
