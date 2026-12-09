@@ -152,7 +152,7 @@ E-AUTHORITY-OPERATOR-ONLY [command]
 E-AUTHORITY-OPERATOR-PENDING [command]
   cause: this merge waits for the operator's go-ahead
   remedy: wait for the operator's answer in the queue
-  explanation: merges into the release branch, every merge during a restore hold, and every merge of a pull request claimed before a restore, need the operator
+  explanation: merges into the release branch, every merge during a restore hold, every merge of a pull request claimed before a restore, and every merge whose claim has no reviewer who can answer, need the operator
 E-AUTHORITY-PLAN-CHANGED [command]
   cause: the working plan differs from its bound approved bytes or cannot be read
   remedy: re-request review of the current plan, then ask the pair Planner for a fresh go

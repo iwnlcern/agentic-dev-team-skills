@@ -179,8 +179,9 @@ class TestErrorRegistry(unittest.TestCase):
             "OPERATOR-PENDING": (
                 "this merge waits for the operator's go-ahead",
                 "wait for the operator's answer in the queue",
-                "merges into the release branch, every merge during a restore hold, and every merge "
-                "of a pull request claimed before a restore, need the operator",
+                "merges into the release branch, every merge during a restore hold, every merge "
+                "of a pull request claimed before a restore, and every merge whose claim has no "
+                "reviewer who can answer, need the operator",
             ),
             "FINDINGS-OPEN": (
                 "the bundle has an open blocking finding",
