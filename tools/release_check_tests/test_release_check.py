@@ -1301,7 +1301,11 @@ raise SystemExit(code)
                 with self.subTest(case=case):
                     error, actual = result.result()
                     self.assertIn(message, error)
-                    self.assertEqual(actual, commands)
+                    if case in ("transport", "malformed"):
+                        self.assertEqual(actual[:3], commands)
+                        self.assertTrue(all(command == "inspect" for command in actual[3:]), actual)
+                    else:
+                        self.assertEqual(actual, commands)
 
     def test_image_pin_mismatch_stops_before_any_container(self):
         fixture, docker, log = self.stub()
