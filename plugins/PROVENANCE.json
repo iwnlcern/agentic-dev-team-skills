@@ -68,7 +68,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/domain-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -98,7 +98,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/domain-reviewer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -134,7 +134,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/master-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -164,7 +164,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/master-reviewer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -200,7 +200,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/orchestrator-planner/handoff-templates.md",
-    "sha256": "f4f49b9110d3536981426bcf08d6cb93ab4695c51327b80c3f1c6472f8800fb8",
+    "sha256": "20417577314e16edf09e9ce238b4e9130638d8e895755e2848cdf016875c8324",
     "source": "skills/orchestrator-planner/handoff-templates.md"
   },
   {
@@ -218,7 +218,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/orchestrator-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -260,7 +260,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/orchestrator-reviewer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -296,7 +296,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/pair-implementer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -326,7 +326,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/pair-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -350,7 +350,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/sprint-doc-setup/SKILL.md",
-    "sha256": "b5edc357b8c57014ccbf289d698a5eac0fca5f0eee6e0637235e641358036aa2",
+    "sha256": "807d8cdfa1a050c387537af66a5bd1dd7638231ee9c5809c105df9b1c1497950",
     "source": "skills/sprint-doc-setup/SKILL.md"
   },
   {
@@ -11744,7 +11744,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/orchestrator-planner/handoff-templates.md",
-    "sha256": "f4f49b9110d3536981426bcf08d6cb93ab4695c51327b80c3f1c6472f8800fb8",
+    "sha256": "20417577314e16edf09e9ce238b4e9130638d8e895755e2848cdf016875c8324",
     "source": "skills/orchestrator-planner/handoff-templates.md"
   },
   {
@@ -11762,7 +11762,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/orchestrator-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -11804,7 +11804,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/orchestrator-reviewer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -11840,7 +11840,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/pair-implementer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -11870,7 +11870,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/pair-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -11894,7 +11894,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/sprint-doc-setup/SKILL.md",
-    "sha256": "b5edc357b8c57014ccbf289d698a5eac0fca5f0eee6e0637235e641358036aa2",
+    "sha256": "807d8cdfa1a050c387537af66a5bd1dd7638231ee9c5809c105df9b1c1497950",
     "source": "skills/sprint-doc-setup/SKILL.md"
   },
   {
@@ -23288,7 +23288,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/skills/pair-implementer/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -23318,7 +23318,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/skills/pair-planner/protocol.md",
-    "sha256": "5a795ad9cb85693ec774d7a34fd8fc1fb78f2ad8ed04164027c5a5cc3f5d8ca2",
+    "sha256": "0c30afcc609e7cef08e191084b6c60165ae27a5f1d2f0359ddfb4bd8fa0d50ac",
     "source": "shared/protocol.md"
   },
   {
@@ -23342,7 +23342,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/skills/sprint-doc-setup/SKILL.md",
-    "sha256": "b5edc357b8c57014ccbf289d698a5eac0fca5f0eee6e0637235e641358036aa2",
+    "sha256": "807d8cdfa1a050c387537af66a5bd1dd7638231ee9c5809c105df9b1c1497950",
     "source": "skills/sprint-doc-setup/SKILL.md"
   },
   {

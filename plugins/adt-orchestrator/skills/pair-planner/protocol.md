@@ -54,7 +54,7 @@ Keep your own author identity; never proxy-author another seat's authority.
 Keep every grant fence-free, including field-form grants; never repeat any header field with a different body value, including noncritical fields.
 A digest acknowledgment is legitimate only in its matching approval or direct-override lineage; a register entry alone is not approval.
 After filing, print your FROM and 3–6 summary lines, then terminal RELAY/TO/CC blocks in filing order, with nothing after them.
-Use the filed header addressees verbatim; omit absent CC; if the receiver cannot access the file, relay or attach its contents.
+Use the filed header addressees verbatim; omit absent CC; if the receiver cannot read the relay, relay or attach its contents.
 Use the real authoring clock; never invent a timestamp.
 Panels report to owners; they do not replace addressed reviewers.
 
@@ -77,7 +77,7 @@ Green tests and review verdicts are not merge grants; never self-authorize.
 
 ## Work in progress
 
-A relay arrival never ends work in progress: read the relay file, then carry on with what you were doing; a seat with nothing in progress and no `TO` relay to act on ends its turn as usual.
+A relay arrival never ends work in progress: read the relay, then carry on with what you were doing; a seat with nothing in progress and no `TO` relay to act on ends its turn as usual.
 A `TO` addressee acts under the relay's own authority, and a seat with nothing in progress acts on it at once.
 For a seat busy on other addressed work, a `TO` relay that names the dispatch, bundle, branch or PR of that work, or that halts it, applies at once and is never turned into a question.
 For that seat, any other `TO` relay waits for its next safe checkpoint: a finished command, a commit, or a filed relay.

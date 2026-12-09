@@ -365,7 +365,7 @@ Inert native offline syntax fixture; never submitted or used as a grant.
         row, = [row for row in read_census() if int(row['line']) == 722]
         self.assertEqual(row['disposition'], 'rewritten')
         duty = 'PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.'
-        self.assertEqual(row['target'], 'skills/sprint-doc-setup/SKILL.md:164 ' + duty)
+        self.assertEqual(row['target'], 'skills/sprint-doc-setup/SKILL.md:179 ' + duty)
         naming = self.canonical_text('skills/sprint-doc-setup/SKILL.md').split('## Naming conventions\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn(duty, naming)
 
