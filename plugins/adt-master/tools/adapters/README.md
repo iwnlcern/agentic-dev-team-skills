@@ -136,7 +136,7 @@ It does not make a host deliver events for unsupported tool paths.
 A project that sets `core.hooksPath` to a folder other than the clone's own `hooks` is refused at setup with `hooks_dir_elsewhere`.
 To use the kit there, return the project to Git's default hooks folder first.
 Until then the kit cannot check an agent's commits in that project; it still refuses an agent's push to a protected branch and still requires the go-ahead for a pull-request merge, as it does everywhere.
-A fresh or unregistered checkout also has no kit Git hooks, so its commits are not checked.
+A checkout where `adt hooks install` has not run has no kit Git hooks, so its commits are not checked; registering a checkout does not install them.
 A non-Git client does not run Git hooks, and the kit detects nothing through those hooks on that path.
 The hook-bypass checks for a push with verification disabled and transient changes to `core.hooksPath` match visible command text for a seat, and a no-seat session passes those checks.
 Persistent writes to `core.hooksPath` are refused for marked sessions where the host sees the write.
