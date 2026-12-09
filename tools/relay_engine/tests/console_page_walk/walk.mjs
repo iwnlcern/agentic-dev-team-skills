@@ -603,6 +603,33 @@ const testAndFix = {
     assert.deepEqual([onLoad, afterPolls, afterUnknown, allowsRequests(requests).length],
       [1, 1, 1, 2], 'allows reads occur only at load and final outcome');
   },
+  async standing_allows_recovery_reads_once(page, requests) {
+    await page.clock.install();
+    await page.goto(launchUrl());
+    const section = page.getByRole('region', { name: 'Allowed always' });
+    await section.getByText(/Origin → Target allowed /).waitFor();
+    const before = allowsRequests(requests).length;
+    const initialSessions = sessions(requests).length;
+    await page.route('**/api/op/queue.revoke', route => route.fulfill({
+      status: 403, json: { error: 'refused' },
+    }));
+    await page.route('**/api/session', route => route.abort(), { times: 1 });
+    await page.route('**/api/op/queue.allows', route => route.fulfill({
+      status: 200, json: { request_id: '1', result: { rows: [], unreadable: [] } },
+    }));
+    await button(section, 'Revoke').first().click();
+    const confirm = section.getByRole('group', { name: 'Confirm revoke' });
+    await button(confirm, 'Revoke').click();
+    await section.getByText(/^v3 hit a fault/).waitFor();
+    await confirm.waitFor({ state: 'hidden' });
+    assert.equal(allowsRequests(requests).length, before, 'a lost page must not read allows');
+    assert.deepEqual(sessions(requests).slice(initialSessions).map(r => r.method()), ['GET']);
+    await stepPoll(page);
+    await section.getByText('No project is allowed to send without asking.').waitFor();
+    await stepPoll(page);
+    assert.equal(allowsRequests(requests).length, before + 1, 'only the first recovered poll reads allows');
+    assert.equal(revokeRequests(requests).length, 1);
+  },
   async standing_allows_refused_rechecks_session(page, requests) {
     await page.clock.install();
     await page.goto(launchUrl());

@@ -752,7 +752,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adt",
-    "sha256": "1e8f6b2c80223c294ce5ab1cbef9c9651d8a7d7260571889fc5f8b1ad45bb576",
+    "sha256": "2fd9ebb7b985cb0d6c7c3f77007c408275b0640d9b867b888ae6b89296deb30e",
     "source": "tools/adt"
   },
   {
@@ -11168,7 +11168,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/console_page/page.js",
-    "sha256": "43b584bb8f9395ed26323a5751a9786a7b23381cfcb2c37ad65aa1ba04e10c04",
+    "sha256": "b0138f48c59b6849a7a8b453819d3ab6f52a29c7d5271f98998fd56c4fbcded1",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -12296,7 +12296,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adt",
-    "sha256": "1e8f6b2c80223c294ce5ab1cbef9c9651d8a7d7260571889fc5f8b1ad45bb576",
+    "sha256": "2fd9ebb7b985cb0d6c7c3f77007c408275b0640d9b867b888ae6b89296deb30e",
     "source": "tools/adt"
   },
   {
@@ -22712,7 +22712,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/console_page/page.js",
-    "sha256": "43b584bb8f9395ed26323a5751a9786a7b23381cfcb2c37ad65aa1ba04e10c04",
+    "sha256": "b0138f48c59b6849a7a8b453819d3ab6f52a29c7d5271f98998fd56c4fbcded1",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {
@@ -23744,7 +23744,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adt",
-    "sha256": "1e8f6b2c80223c294ce5ab1cbef9c9651d8a7d7260571889fc5f8b1ad45bb576",
+    "sha256": "2fd9ebb7b985cb0d6c7c3f77007c408275b0640d9b867b888ae6b89296deb30e",
     "source": "tools/adt"
   },
   {
@@ -34160,7 +34160,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/console_page/page.js",
-    "sha256": "43b584bb8f9395ed26323a5751a9786a7b23381cfcb2c37ad65aa1ba04e10c04",
+    "sha256": "b0138f48c59b6849a7a8b453819d3ab6f52a29c7d5271f98998fd56c4fbcded1",
     "source": "tools/relay_engine/console_page/page.js"
   },
   {

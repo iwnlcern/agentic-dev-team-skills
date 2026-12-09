@@ -264,9 +264,11 @@ class TestQueueTerminalActs(unittest.TestCase):
         for argv, target, expected in (
             (['allows'], 'queue.allows', 'The allows were not read.'),
             (['revoke', short_id, '--yes'], 'queue.revoke', 'The revoke was not sent.'),
+            (['revoke', short_id, '--yes'], 'queue.allows', 'The revoke was not sent.'),
         ):
-            for refused in (True, False):
-                with self.subTest(target=target, refused=refused):
+            checks = (True,) if argv[0] == 'revoke' and target == 'queue.allows' else (True, False)
+            for refused in checks:
+                with self.subTest(command=argv[0], target=target, refused=refused):
                     calls = []
 
                     def call(operation, *_args):
@@ -298,10 +300,59 @@ class TestQueueTerminalActs(unittest.TestCase):
                     self.assertEqual(calls.count(CHALLENGE), 1)
                     self.assertNotIn(ACT, calls)
                     refusal = 'The operator check is missing. Run adt operator install-check.'
-                    self.assertEqual(refusal in (out.getvalue() + err.getvalue()).splitlines(),
-                                     refused)
-                    self.assertEqual(out.getvalue().splitlines()[-1], expected)
+                    tail = [refusal, expected] if refused else [expected]
+                    self.assertEqual(out.getvalue().splitlines()[-len(tail):], tail)
+                    self.assertNotIn(refusal, err.getvalue())
+                    if not refused:
+                        self.assertNotIn(refusal, out.getvalue())
                     self.assertNotIn('v3 hit a fault', out.getvalue())
+
+    def test_console_unsent_challenge_fault_stays_fault(self):
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        confirm = launcher['confirm_with_service']
+        row = dict(sender_project_id='src', receiver_project_id='dst', granted_at='1',
+                   revision='7', restore_job='')
+        short_id = launcher['_allow_short_id'](row)
+        fault = 'v3 hit a fault and did not revoke this allow. Run adt engine status.'
+
+        for argv, purpose, text in (
+            (['allows'], 'queue.allows', 'v3 could not read the allows. Try again later.'),
+            (['revoke', short_id, '--yes'], 'queue.allows', fault),
+            (['revoke', short_id, '--yes'], 'queue.revoke', fault),
+        ):
+            with self.subTest(command=argv[0], purpose=purpose):
+                calls = []
+
+                def call(operation, *_args):
+                    calls.append(operation)
+                    if operation == CHALLENGE:
+                        return ApiErrorValue('E_API_UNAVAILABLE', 'unavailable',
+                                             {'kind': 'runtime_not_ready'}, 'retry_when_ready')
+                    if operation == 'engine.status':
+                        return {'projects': []}
+                    self.fail(f'Unexpected terminal request: {operation}')
+
+                def prove(_message, _line):
+                    self.fail('The operator check ran after the challenge failed.')
+
+                def terminal(client, act, args, **kwargs):
+                    if act != purpose:
+                        self.assertEqual(act, 'queue.allows')
+                        return {'rows': [row], 'unreadable': []}
+                    return confirm(client, act, args, prove=prove, **kwargs)
+
+                client = SimpleNamespace(call=call, close=lambda: None)
+                with patch.object(lifecycle_paths, 'console_target', return_value=
+                        lifecycle_paths.ConsoleTarget('ready.json', client)), patch.dict(
+                        group.__globals__, {'confirm_with_service': terminal}
+                ), redirect_stdout(io.StringIO()) as out:
+                    status = launcher['main'](['console', *argv], groups=(group(),))
+                self.assertEqual(status, 1)
+                self.assertEqual(calls.count(CHALLENGE), 1)
+                self.assertNotIn(ACT, calls)
+                self.assertEqual(out.getvalue().splitlines()[-2:],
+                                 ['E_API_UNAVAILABLE runtime_not_ready', text])
 
     def test_console_allows_lost_answer_stays_failed_read(self):
         from relay_engine.operator_terminal import ActAnswerLost
@@ -359,12 +410,19 @@ class TestQueueTerminalActs(unittest.TestCase):
                        expected_allow_revision='7', expected_restore_job='', apply_key='once')
         noncanonical = base64.urlsafe_b64encode(json.dumps(request).encode()).decode().rstrip('=')
         self.assertNotEqual(noncanonical, launcher['_revoke_token'](request))
-        for token in (noncanonical, 'A' * 13657):
+        over_cap = base64.urlsafe_b64encode(b'x' * 10243).decode().rstrip('=')
+        self.assertGreater(len(over_cap), 13656)
+        self.assertEqual(base64.b64decode(over_cap + '=' * (-len(over_cap) % 4), altchars=b'-_',
+                                         validate=True), b'x' * 10243)
+        for token in (noncanonical, over_cap):
             with self.subTest(length=len(token)), patch.object(
-                    lifecycle_paths, 'console_target') as target, redirect_stdout(io.StringIO()):
+                    lifecycle_paths, 'console_target') as target, patch.object(
+                    base64, 'b64decode', wraps=base64.b64decode) as decode, redirect_stdout(io.StringIO()):
                 status = launcher['main'](['console', 'revoke', '--retry', token], groups=(group(),))
                 self.assertEqual(status, 2)
                 target.assert_not_called()
+                if token == over_cap:
+                    decode.assert_not_called()
 
     def test_console_revoke_non_applied_terminal_text(self):
         launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))

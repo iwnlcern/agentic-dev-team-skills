@@ -598,6 +598,16 @@ def _console_granted_label(raw):
     return str(raw)
 
 
+def _console_unsent_result(error, not_sent, fault):
+    from relay_engine.operator_terminal import OperatorCheckRefused
+
+    if error.line is not None:
+        print(error.line)
+    # Only errors raised by the operator check are refused or cancelled acts.
+    print(not_sent if isinstance(error.__cause__, (OperatorCheckRefused, KeyboardInterrupt)) else fault)
+    return 1
+
+
 def _console_revoke_result(result, token, sender, receiver):
     cause = result.cause.get('kind') if isinstance(result, ApiErrorValue) else None
     if result is None or cause == 'revoke_unavailable':
@@ -647,10 +657,9 @@ def _console_allows_or_revoke(args):
             try:
                 listing = confirm_with_service(client, 'queue.allows', {}, act_line='Read the current allows.')
             except ActNotSent as error:
-                if error.line is not None:
-                    print(error.line)
-                print('The allows were not read.' if args.console_command == 'allows' else 'The revoke was not sent.')
-                return 1
+                if args.console_command == 'allows':
+                    return _console_unsent_result(error, 'The allows were not read.', _ALLOWS_FAILED)
+                return _console_unsent_result(error, 'The revoke was not sent.', _REVOKE_FAULT)
             except ActAnswerLost:
                 listing = None
             if isinstance(listing, ApiErrorValue) and listing.code == 'E_API_UNAVAILABLE' and (
@@ -709,10 +718,7 @@ def _console_allows_or_revoke(args):
             result = confirm_with_service(client, 'queue.revoke', request,
                                           act_line=f'Revoke the allow from {sender} to {receiver}.')
         except ActNotSent as error:
-            if error.line is not None:
-                print(error.line)
-            print('The revoke was not sent.')
-            return 1
+            return _console_unsent_result(error, 'The revoke was not sent.', _REVOKE_FAULT)
         except ActAnswerLost:
             result = None
         return _console_revoke_result(result, token, sender, receiver)

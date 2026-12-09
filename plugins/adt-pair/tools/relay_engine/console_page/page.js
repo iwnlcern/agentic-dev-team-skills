@@ -21,7 +21,7 @@ const state = {
   message: '',
   request: 0,
 };
-const allows = { listing: null, failed: false, confirm: null, message: '', read: 0, initialRead: false };
+const allows = { listing: null, failed: false, confirm: null, message: '', read: 0, readPending: true };
 let allowsKey = '';
 let viewKey = '';
 let noticeKey = '';
@@ -638,7 +638,8 @@ function revokeMessage(result, confirm) {
 }
 
 async function refreshAllows() {
-  if (!state.csrf || state.signedOut || state.lost || state.sending) return;
+  if (!allows.readPending || !state.csrf || state.signedOut || state.lost || state.sending) return;
+  allows.readPending = false;
   const requestId = ++allows.read;
   const csrf = state.csrf;
   let listing;
@@ -685,7 +686,10 @@ async function sendRevoke() {
     }
   } finally {
     state.sending = false;
-    if (final) clearRevoke();
+    if (final) {
+      clearRevoke();
+      allows.readPending = true;
+    }
     render();
     if (final) await refreshAllows();
   }
@@ -843,10 +847,7 @@ async function refresh() {
     state.snapshot = next;
     state.sessionRechecked = false;
     state.lost = false;
-    if (!allows.initialRead) {
-      allows.initialRead = true;
-      void refreshAllows();
-    }
+    void refreshAllows();
     void namesRead.then(result => {
       if (requestId !== state.request || state.scope !== scope || state.itemId !== itemId
           || state.signedOut || state.csrf !== csrf || state.snapshot !== next) return;
