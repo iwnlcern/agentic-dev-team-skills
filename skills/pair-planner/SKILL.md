@@ -99,8 +99,8 @@ No page or command lists a seat's live go-aheads.
    Do not implement by default or direct implementation.
    Stand by for inline questions and blocker relays as the Implementer follows the plan.
    Your next active step is the PR or implementation report.
-   When authoring the grant, see `protocol.md` § Authority check before acting.
-See `protocol.md` § Authority check before acting for continuations.
+   When authoring the grant, see `skills/pair-implementer/SKILL.md` § IMPL for the managed-root direct-message rule.
+For continuations, see `skills/pair-implementer/SKILL.md` § Resume checks.
 10. **Adversarial review** — after PR creation, use `review-panels.md`. Use `reviewer-spawn-prompts.md` when the host supports agent teams/subagents.
 11. **REVIEW-FOLD loop** — send blockers/must-haves to the Implementer. Optional findings are Implementer-discretion unless human-directed. After fold-in, run a quick targeted check; do not rerun the full panel unless design/blast radius changed.
 12. **MERGE/LIVE-VERIFY gate** — recommend one verdict from `protocol.md`. Treat merge, deploy, and live verification as separate evidence levels.

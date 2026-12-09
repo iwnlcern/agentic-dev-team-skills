@@ -54,6 +54,14 @@ INVENTORY = {
         "The interrupted first start created this Store, and it has no active project. "
         "Remove only the new Store folder at {path}. "
         "Run adt engine run --initialize again with a new project ID."),
+    "engine-birth-store-reverted-remedy": (
+        "This computer already holds an approval record for project ID {project} from another Store. "
+        "Remove only the new Store folder at {path}. "
+        "Run adt engine run --initialize again with a new project ID."),
+    "engine-isolated-birth-store-reverted-remedy": (
+        "This computer already holds an approval record for project ID {project} from another Store. "
+        "Remove only the new Store folder at {path}. "
+        "Start the isolated Store again with a new project ID."),
     "engine-status-line": "{line}",
     "engine-status-store-record-line": "{line}",
     "engine-status-json": "{result}",
@@ -791,6 +799,14 @@ _VALIDATORS[('engine-cut-first-birth-remedy', 'path')] = (
     lambda value: isinstance(value, str) and value.startswith('/')
     and len(value) <= 1024 and value.isprintable()
 )
+
+
+_PROJECT_ID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+for _key in ('engine-birth-store-reverted-remedy',
+             'engine-isolated-birth-store-reverted-remedy'):
+    _VALIDATORS[(_key, 'project')] = (
+        lambda value: isinstance(value, str) and _PROJECT_ID.fullmatch(value) is not None)
+    _VALIDATORS[(_key, 'path')] = _VALIDATORS[('engine-cut-first-birth-remedy', 'path')]
 
 
 def render(key, /, **params):

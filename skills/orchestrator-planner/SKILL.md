@@ -68,7 +68,7 @@ If its old occupancy still blocks the claim, ask the operator to unseat it or ru
 
 Do not spawn seats.
 Use [Managed-root setup](../sprint-doc-setup/SKILL.md#managed-root-setup) for the provisioning reference.
-If the operator chose a hand-authored root, use that root's file-first conventions instead.
+For the 2.9.7 relay engine only, if the operator chose a hand-authored root, use that root's file-first conventions instead.
 
 ## Orchestration lifecycle
 

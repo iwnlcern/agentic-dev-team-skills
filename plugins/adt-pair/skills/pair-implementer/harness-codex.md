@@ -24,7 +24,10 @@ Claude Code is this kit's default harness and has no such file.
 
 ## Relay lint
 
-The procedure in `protocol.md` § Authority check before acting is the same on Codex and does not depend on hooks.
+If `PreToolUse` fails to start, Codex lets the tool call through.
+Input to an existing shell through `write_stdin` does not trigger `PreToolUse` again.
+Git hooks still run for marked commits and pushes when installed and invoked by Git.
+See `protocol.md` § Authority check before acting for the binding points and guide.
 
 - Plugin-route installs ship the relay-write adapter through `hooks/hooks.json`; Codex asks to approve the hook when it or its script bytes are first encountered and again whenever they change, which includes every kit update.
 - Manual installs and users who decline that prompt run the linter before every handoff: `<skills-root>/tools/relay lint <absolute-draft-path>`, where `<skills-root>` is the directory the skills were installed into.

@@ -23,6 +23,28 @@ class TestDeliveryState(unittest.TestCase):
     def publish(self, version, state, instance, reason=None):
         return self.state.publish_report('p', 'session', version, state, reason, instance, self.now)
 
+    def test_first_wait_flag_per_instance(self):
+        self.assertTrue(self.publish(2, 'armed', 'A'))
+        take = self.state.take_first_wait
+        self.assertFalse(take('p', 'session', 'B'))
+        self.assertTrue(take('p', 'session', 'A'))
+        self.assertFalse(take('p', 'session', 'A'))
+        self.assertTrue(self.publish(3, 'armed', 'A'))
+        self.assertFalse(self.publish(1, 'off', 'A'))
+        self.assertFalse(take('p', 'session', 'A'))
+        self.assertTrue(self.publish(4, 'off', 'A'))
+        self.assertTrue(self.publish(5, 'armed', 'A'))
+        self.assertTrue(take('p', 'session', 'A'))
+        self.assertFalse(take('p', 'session', 'A'))
+        self.assertTrue(self.publish(6, 'armed', 'B'))
+        self.assertTrue(self.publish(7, 'armed', 'B'))
+        self.assertFalse(self.publish(5, 'off', 'B'))
+        self.assertTrue(take('p', 'session', 'B'))
+        self.assertFalse(take('p', 'session', 'B'))
+        self.state.session_ended('p', 'session')
+        self.assertFalse(self.publish(8, 'armed', 'C'))
+        self.assertFalse(take('p', 'session', 'C'))
+
     def test_claim_compare_and_set(self):
         first = self.claim()
         self.state.take('p', first)

@@ -20,7 +20,7 @@ import time
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from relay_engine import approval_seal, errors, jcs, lifecycle_paths, operator_terminal, store_layout, strings
+from relay_engine import approval_seal, approvals, errors, jcs, lifecycle_paths, operator_terminal, store_layout, strings
 
 
 _WINDOW_NS = 120_000_000_000
@@ -43,6 +43,10 @@ class StartupRefused(ValueError):
 
 class _InitializeStoreExists(StartupRefused):
     """The valid initialize selection targets an existing Store path."""
+
+
+class _BirthStoreReverted(StartupRefused):
+    """The first pointer cannot bind the new Store to this project ID."""
 
 
 class NativeIdentity(NamedTuple):
@@ -1002,6 +1006,16 @@ def _report_cut_first_birth(root, show):
         return
 
 
+def _materialize_selected_birth(guard, armed, selection, *, now_ms):
+    try:
+        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=now_ms)
+    except approvals.RecordsFault as error:
+        # Only the first-pointer step can report this cause during materialization.
+        if error.cause != 'authority.store-reverted':
+            raise
+        raise _BirthStoreReverted('birth-store-reverted') from error
+
+
 def production_birth(selection, consume):
     """Use the separately reviewed Store provider when the joined package contains it."""
     if getattr(store_layout.IncumbentGuard, 'ACCEPTS_PRODUCTION_BIRTH', False) is not True:
@@ -1026,7 +1040,7 @@ def production_birth(selection, consume):
                 owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
                 _retain_first_birth(guard, idle, owner)
                 armed = guard.arm(idle, owner)
-                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=clock_ms())
+                _materialize_selected_birth(guard, armed, selection, now_ms=clock_ms())
         except approval_seal.SealUnusable as error:
             raise StartupRefused('birth-seal-unusable') from error
         except RuntimeError as error:
@@ -1057,7 +1071,7 @@ def _isolated_birth(selection, store):
                 owner = store_layout._IncumbentOwner(str(uuid4()), *native,
                                                      str(selection.root.parent), 'off')
                 armed = guard.arm(idle, owner)
-                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=clock_ms())
+                _materialize_selected_birth(guard, armed, selection, now_ms=clock_ms())
         except approval_seal.SealUnusable as error:
             raise StartupRefused('birth-seal-unusable') from error
         except RuntimeError as error:
@@ -1262,7 +1276,12 @@ def run_owner(root, project, *, initialize, project_name, bridge_port, authorize
                 stop.require_running()
                 attempt.consume_production_birth(canonical_root, store, project, parent_identity)
 
-            frame = birth_provider(selection, consume)
+            try:
+                frame = birth_provider(selection, consume)
+            except _BirthStoreReverted:
+                show(strings.render('engine-birth-store-reverted-remedy',
+                                    project=selection.project, path=str(selection.root)))
+                return 1
             idle = _checked_receipt(selection, frame, retain=True)
         stop.require_running()
         frame, witness = _run_child(attempt, frame, idle, launch, stop)
@@ -1494,7 +1513,12 @@ def run_isolated(root, project, *, seal_root, initialize, project_name, launch, 
         if initialize:
             with _receipt_directory(selection.root):
                 pass
-            frame = _isolated_birth(selection, str(uuid4()))
+            try:
+                frame = _isolated_birth(selection, str(uuid4()))
+            except _BirthStoreReverted:
+                show(strings.render('engine-isolated-birth-store-reverted-remedy',
+                                    project=selection.project, path=str(selection.root)))
+                return 1
         else:
             frame, _ = _isolated_restart(selection)
         idle = _prepare_isolated_launch(selection, frame, retain=initialize)

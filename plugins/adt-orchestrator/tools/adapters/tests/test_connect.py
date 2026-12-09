@@ -22,6 +22,9 @@ from adapters import resolver, seat_record, window_record
 from relay_engine import api_client
 
 
+# This guard only bounds a hung child; the test checks its exit signal and files.
+KILLED_CONNECT_CHILD_TIMEOUT_SECONDS = 60
+
 HOST = "codex"
 HOST_SESSION = "root-session"
 THREAD = "stable-thread"
@@ -1824,7 +1827,7 @@ connect.run_connect(argparse.Namespace(key=str(home/'key'), switch=False),
                 if initial is not None:
                     marker.write_text(initial)
                 result = subprocess.run([sys.executable, "-c", child, str(home), phase],
-                                        capture_output=True, timeout=4)
+                                        capture_output=True, timeout=KILLED_CONNECT_CHILD_TIMEOUT_SECONDS)
                 self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr.decode())
                 record = seat_record.read(HOST, "host", home=home)
                 self.assertEqual((record.seat_id if record else None,

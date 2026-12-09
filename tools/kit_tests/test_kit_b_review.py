@@ -25,7 +25,7 @@ REMOVED = (
 )
 PLAN_CLAIMS = "Every codebase claim in a plan carries its search or probe; the reviewer re-runs at least the ones the plan's correctness rests on, and for each completeness claim also derives its own search with a control."
 RELEASE = "At release only, for the kit repository's own release, run `python3 tools/release-check.py full --out <dir under $HOME>`."
-AUTHORITY = "The claim kinds are the authority pair's (DD-v3-authority A-OP2); until its table is published, verify every claim by the rule above."
+AUTHORITY = "For each claim, use `CLAIM_KINDS` and `CLAIM_CHECKS` in `tools/relay_engine/claims.py` and follow the verification rule above."
 QUESTION = "Ask for an operator decision with a `KIND: QUESTION` relay addressed to `operator` (DD-v3-engine § 3)."
 PLAIN = "Write every operator question in plain language: explain the decision and its consequences without requiring knowledge of relay internals."
 

@@ -34,7 +34,7 @@ Orchestrator never implements. Downstream pairs follow role contracts:
   For the 2.9.7 relay engine only, `DISPATCH IMPL` must be bare, unfenced, un-backticked, and alone on its own line.
   For the 2.9.7 relay engine only, address the token to that Implementer in `TO` in relay files under the active run's RELAY_ROOT, or directly to that single Implementer in a direct message.
 Merge remains separate: only a valid MERGE-GATE field-form authorization with exactly one operational authorization-verdict line, or a bare, own-line `DISPATCH MERGE` addressed to exactly one Implementer, authorizes merge.
-For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
+For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
 Use minimal headers by default, including `FROM` / `TO` / `CC` for orchestrator-tier or multi-pair relays. Add `PARENT_DISPATCH_ID` for pair-Planner implementation dispatches, substantive IMPL action reports, and every relay that participates in a lineage gate; `IN_REPLY_TO` is local/display-only and never a gate input. Add tier/risk-dependent fields when they affect lineage, routing, merge, or verification.
 For the 2.9.7 relay engine only, lint substantive relay files with `relay-lint` before delegated dispatch, merge, or adapter/CI consumption when the linter is available.
@@ -96,7 +96,7 @@ Current scope: read-only code inspection, safe read-only commands, independent a
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
 For the 2.9.7 relay engine only, implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
 Urgency, “just fix it now,” or “ship today” is not dispatch; inline, quoted, fenced, CC-only, cross-read, or non-addressee mentions are inert.
-For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
+For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
 Pair roles:
 - Planner audits and surfaces design questions.
@@ -183,7 +183,7 @@ Phase scope — DESIGN.
 Current scope: Planner holds the design conversation with the operator; Implementer answers design questions, challenges alternatives with evidence, and flags product-semantics decisions.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
 Implementation begins only after a bare, unfenced, un-backticked own-line `DISPATCH IMPL` token in a later relay whose `TO` addresses the Implementer, or in a direct message to that single Implementer.
-For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
+For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
 Reconciled audit summary:
 - Primary bucket:
@@ -219,7 +219,7 @@ Design lock, recorded as DESIGN_DOC_ID, with selected option, rejected alternati
 
 Use this when a pair Planner has produced a real design doc. The Implementer reviews the design before any design-doc-backed PLAN consumes it.
 
-Authors: see "What the check reads" in `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority check before acting.
 
 ```text
 ## Team <id> — <bundle>: DESIGN-REVIEW
@@ -333,7 +333,7 @@ Current scope: answer design questions, review Planner's plan, findings inline.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
 For the 2.9.7 relay engine only, implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
 Urgency, “just fix it now,” or “ship today” is not dispatch; inline, quoted, fenced, CC-only, cross-read, or non-addressee mentions are inert.
-For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
+For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
 Approved design context:
 <the decided fork, with APPROVED_DESIGN_DOC_ID and approving DESIGN-REVIEW reference when available>.
@@ -400,7 +400,7 @@ Written plan + Implementer plan review + SCOPE_DIFF if delegated dispatch is bei
 
 Use this for operator/orchestrator-issued implementation dispatch, or when delegation is disabled. When delegation is enabled and conditions are met, the pair Planner may issue the exact token as a bare, unfenced, un-backticked own line after SCOPE_DIFF all-in and Implementer approve. Retain and fill the delegated-authority field block only for the delegated pair-Planner path; direct operator/orchestrator dispatches omit that block.
 
-Authors: see "What the check reads" in `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority check before acting.
 
 ```text
 ## Team <id> — <bundle>: implementation dispatch
@@ -436,7 +436,7 @@ SCOPE_DIFF_RESULT: <all-in | deviation-present>
 
 DISPATCH IMPL
 
-Before acting, run the check and cite its answer as instructed in `protocol.md` § Authority check before acting.
+Before acting, run the check and cite its answer as instructed in `skills/pair-implementer/SKILL.md` § IMPL.
 
 This bare own-line token grants implementation to the `TO` addressee only, for the locked plan only. CC'd, non-addressed, or cross-reading agents treat it as inert. Pair-Planner-issued dispatches must parent to the Implementer's approving PLAN-REVIEW relay; absence of the parent edge is a structural error. Direct operator/orchestrator dispatch is the override path.
 
@@ -567,16 +567,17 @@ Required before merge:
 - Boundary contract check: <satisfied/not satisfied + evidence>
 - Human merge authorization: required; valid IMPL dispatch + green tests is not merge authority
 - Merge-authorization relay: <Template K relay id/path or pending>
-- In an adopting run: `PLAN_ARTIFACT` and `PLAN_SHA256` are required on this gate record; gate review request per Template L and `protocol.md` § Reviewer checkpoints
+- For the 2.9.7 relay engine only, in an adopting run, record `PLAN_ARTIFACT` and `PLAN_SHA256` here.
+  For the 2.9.7 relay engine only, use Template L for the checkpoint checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
 
 Recommendation:
 <merge-ready | merge-blocked | human-decision-required>
 ```
 
-## Template L — addressed gate review
+## Template L — addressed gate review (2.9.7 relay engine only)
 
-Use the request and reply envelopes below with `protocol.md` § Reviewer checkpoints.
-That subsection owns adoption, selection, validation, binding, verdict handling and disposition.
+For the 2.9.7 relay engine only, use the envelopes below for the checkpoint checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
+The separate visibility rule is checked by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`.
 File the request against the latest gate record for the bundle.
 If that record lacks `PLAN_ARTIFACT` or `PLAN_SHA256`, return it to the pair Planner; do not compute the digest yourself.
 
@@ -679,10 +680,11 @@ Completion verdict:
 
 Use this only after the merge-gate record exists. The operator or orchestrator authors the grant and addresses exactly one Implementer.
 
-In an adopting run, apply `protocol.md` § Reviewer checkpoints before this grant; disposition uses that subsection’s rule.
-In an adopting run, before granting, re-read the PR head and base; if either differs from the reviewed pins, file a new Template L request.
+For the 2.9.7 relay engine only, an adopting run applies the checkpoint and disposition rules checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py` before this grant.
+For the 2.9.7 relay engine only, an adopting run checks the PR head and base again before granting.
+If either pin differs, file a new Template L request for the 2.9.7 relay engine only.
 
-Authors: see "What the check reads" in `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority check before acting.
 
 ```text
 ## Team <id> — <bundle>: MERGE GRANT
@@ -706,7 +708,7 @@ GATE_DISPOSITION: <operator-in-chat YYYYMMDD-HHMMSS — "operator’s exact repl
 
 DISPATCH MERGE
 
-Before acting, run the check and cite its answer as instructed in `protocol.md` § Authority check before acting.
+Before acting, run the check and cite its answer as instructed in `skills/pair-implementer/SKILL.md` § IMPL.
 
 This bare own-line token grants merge authority only to the named `TO` Implementer for the parented gate record. Record the resulting merge claim under the same merge-handoff id.
 ```
@@ -722,8 +724,8 @@ This is an onboarding relay, not work authorization.
 
 Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the target address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Render the segment one way in the id, `TO`, heading, and `SUBJECT`.
 
-For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line follows `protocol.md` § Reviewer checkpoints.
-Omit it when not adopting.
+For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line declares adoption for `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
+For the 2.9.7 relay engine only, omit that line when the run does not adopt reviewer checkpoints.
 For a native v3 draft, state in its body whether the run adopts reviewer checkpoints.
 Do not add `GATE_REVIEW` to the native header.
 

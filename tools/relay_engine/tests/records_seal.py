@@ -128,10 +128,10 @@ def bind_existing_ledger(case, conn):
         path = next(row[2] for row in files if row[1] == "main")
     if not path:
         raise ValueError("bound fixture needs a named ledger file")
-    return _bind_file(binding, conn, path)
+    return _bind_file(binding, conn, path, reuse_existing=True)
 
 
-def _bind_file(binding, conn, path):
+def _bind_file(binding, conn, path, *, reuse_existing=False):
     with closing(conn.execute("SELECT id FROM projects ORDER BY id")) as cursor:
         projects = cursor.fetchall()
     fd = os.open(path, os.O_RDONLY)
@@ -139,7 +139,16 @@ def _bind_file(binding, conn, path):
         for project, in projects:
             conn.execute("BEGIN IMMEDIATE").close()
             try:
-                chain = approvals.mint_chain(conn, project, predecessor=None, job_id=None)
+                chain = None
+                if reuse_existing and (approval_seal.folder_state(project) == 'absent'
+                                       or approval_seal.current_chain(project) is None):
+                    try:
+                        chain = approvals._current_chain(conn, project)
+                    except approvals.RecordsFault as error:
+                        if error.cause != 'authority.chain-missing':
+                            raise
+                if chain is None:
+                    chain = approvals.mint_chain(conn, project, predecessor=None, job_id=None)
                 conn.commit()
             finally:
                 if conn.in_transaction:

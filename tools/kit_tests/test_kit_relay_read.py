@@ -1,5 +1,6 @@
 """Unit 3 seat documentation checks for relay reads and submissions."""
 
+import ast
 import re
 
 from test_kit_stage_a import KitTreeCase, ROOT
@@ -14,6 +15,19 @@ ROLES = (
 LEGACY_RING = re.compile(r"at most 20 on connect|ring(?:s)? at connect", re.I)
 ARRIVAL = "relay: <relay_id> from <sender>: <subject> — read it with adt read <relay_id>"
 
+
+def _unlabelled_lines(text, directive, allowed=()):
+    legacy_section = False
+    fenced = False
+    label = re.compile(r"2[.]9[.]7(?: relay engine)? only")
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("```"):
+            fenced = not fenced
+        if not fenced and re.match(r"^#{1,6} ", line):
+            legacy_section = bool(label.search(line))
+        if (directive.search(line) and line not in allowed
+                and not label.search(line) and not legacy_section):
+            yield f"{number}: {line}"
 
 class TestRelayRead(KitTreeCase):
     def test_relay_read_lines(self):
@@ -87,26 +101,13 @@ class TestRelayRead(KitTreeCase):
         def copies(path):
             return {"canonical": self.canonical_text(path), **self.installed_texts(path)}
 
-        def unlabelled_lines(text, directive, allowed=()):
-            legacy_section = False
-            fenced = False
-            label = re.compile(r"2[.]9[.]7(?: relay engine)? only")
-            for number, line in enumerate(text.splitlines(), 1):
-                if line.startswith("```"):
-                    fenced = not fenced
-                if not fenced and re.match(r"^#{1,6} ", line):
-                    legacy_section = bool(label.search(line))
-                if (directive.search(line) and line not in allowed
-                        and not label.search(line) and not legacy_section):
-                    yield f"{number}: {line}"
-
         legacy_vocabulary = r"hand-authored|relay files|RELAY_ROOT"
         readme_directive = re.compile(r"file-first handoff|" + legacy_vocabulary, re.I)
         readme = copies("README.md")
         for where, text in readme.items():
             with self.subTest(document="README", where=where):
                 self.assertNotIn(".relays/", text, "README scaffolds a relay substrate")
-                self.assertEqual(list(unlabelled_lines(text, readme_directive)), [],
+                self.assertEqual(list(_unlabelled_lines(text, readme_directive)), [],
                                  "unlabelled legacy README directive")
 
         path = "shared/protocol.md"
@@ -128,7 +129,7 @@ class TestRelayRead(KitTreeCase):
                                      f"boot template still has {field}")
             with self.subTest(document="templates", where=where):
                 directive = re.compile(r"\.relays/|\bINDEX\b|--admits-against|" + legacy_vocabulary, re.I)
-                self.assertEqual(list(unlabelled_lines(text, directive)), [],
+                self.assertEqual(list(_unlabelled_lines(text, directive)), [],
                                  "unlabelled legacy template directive")
             for section, needs_parent in (("Native v3 boot draft", False),
                                           ("Native v3 boot acknowledgment", True)):
@@ -163,7 +164,7 @@ class TestRelayRead(KitTreeCase):
         self.assertEqual(set(setup), {"canonical", "adt-master", "adt-orchestrator", "adt-pair"})
         for where, text in setup.items():
             with self.subTest(document="setup legacy labels", where=where):
-                self.assertEqual(list(unlabelled_lines(text, instructions, (no_files,))), [],
+                self.assertEqual(list(_unlabelled_lines(text, instructions, (no_files,))), [],
                                  "unlabelled sprint-doc-setup directive")
             with self.subTest(document="setup v3 valid case", where=where):
                 self.assertEqual(text.splitlines().count(no_files), 1,
@@ -171,3 +172,48 @@ class TestRelayRead(KitTreeCase):
                 paragraph = text.split(no_files, 1)[0].rsplit("\n\n", 1)[-1]
                 for command in ("`adt submit`", "`adt read`"):
                     self.assertIn(command, paragraph)
+
+    def test_orchestrator_planner_legacy_root_is_labelled(self):
+        path = "skills/orchestrator-planner/SKILL.md"
+        directive = re.compile(r"hand-authored|file-first", re.I)
+        copies = self.installed_texts(path)
+        self.assertEqual(set(copies), {"adt-master", "adt-orchestrator"})
+        for where, text in {"canonical": self.canonical_text(path), **copies}.items():
+            with self.subTest(where=where):
+                self.assertEqual(list(_unlabelled_lines(text, directive)), [],
+                                 "unlabelled Orchestrator Planner root mode")
+
+    def test_legacy_reviewer_checkpoint_pointers(self):
+        path = "skills/orchestrator-planner/handoff-templates.md"
+        removed_pointer = re.compile(r"protocol[.]md`?\s*§\s*Reviewer checkpoints")
+        texts = self.shipped_text_files()
+        texts["README.md"] = self.canonical_text("README.md")
+        obsolete = [
+            (where, number) for where, text in texts.items()
+            for number, line in enumerate(text.splitlines(), 1) if removed_pointer.search(line)
+        ]
+        self.assertEqual(obsolete, [], "obsolete Reviewer checkpoints pointer")
+        rules = "tools/relay_engine/rules.py"
+        definitions = {node.name for node in ast.parse(self.canonical_text(rules)).body
+                       if isinstance(node, ast.FunctionDef)}
+        functions = {"gate_checkpoint_findings", "orchestrator_review_gate_errors"}
+        self.assertTrue(functions <= definitions)
+        copies = self.installed_texts(path)
+        self.assertEqual(set(copies), {"adt-master", "adt-orchestrator"})
+        for where, text in {"canonical": self.canonical_text(path), **copies}.items():
+            with self.subTest(where=where):
+                lines = [line for line in text.splitlines()
+                         if f"`{rules}`" in line
+                         and "`gate_checkpoint_findings`" in line]
+                self.assertEqual(len(lines), 4)
+                self.assertIn(f"The separate visibility rule is checked by `orchestrator_review_gate_errors` in `{rules}`.", text)
+                self.assertTrue(all("For the 2.9.7 relay engine only" in line for line in lines))
+                self.assertIn("## Template L — addressed gate review (2.9.7 relay engine only)", text)
+
+    def test_no_unshipped_lint_directives(self):
+        forbidden = re.compile(r"\bRELAY_LINT\b|Stop on a hand-authored governing relay lint error")
+        texts = self.shipped_text_files()
+        texts["README.md"] = self.canonical_text("README.md")
+        findings = [(where, number, line) for where, text in texts.items()
+                    for number, line in enumerate(text.splitlines(), 1) if forbidden.search(line)]
+        self.assertEqual(findings, [], "unshipped hand-authored lint directive")

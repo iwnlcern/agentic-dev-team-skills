@@ -46,6 +46,8 @@ class AdmissionFixture:
 
 
 def admitted_store_fixture(root, project_id, *, project_name, seed=None):
+    from relay_engine import approval_seal
+
     store_id = str(uuid4())
     guard, birth = store_layout.IncumbentGuard._create_new(root, store_id, project_id)
     with guard:
@@ -53,7 +55,10 @@ def admitted_store_fixture(root, project_id, *, project_name, seed=None):
         birth_id, boot = lifecycle_paths._native_identity(os.getpid())
         owner = store_layout._IncumbentOwner(str(uuid4()), os.getpid(), birth_id, boot, 'fixture', 'off')
         armed = guard.arm(idle, owner)
-        guard._materialize_birth(armed, project_name=project_name, now_ms=1)
+        with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=Path(root).parent) as scratch:
+            with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 1,
+                                                report=lambda _: None):
+                guard._materialize_birth(armed, project_name=project_name, now_ms=1)
         if seed is not None:
             seed(root)
         proof = guard._retirement_proof(armed, b'disposable fixture Store handles closed')
@@ -5607,7 +5612,7 @@ class EngineServeSealSetupTests(unittest.TestCase):
         receipt = store_layout._decode_idle_receipt(frame)
         ledger = store_layout.ledger_path(root, P)
         # Use the Authority fixtures for seats, repositories and draft context.
-        # Copy only this project's rows, and mint a scratch first chain on its real ledger.
+        # Copy only this project's rows, and use the first chain from birth.
         fixture = test_merges.TestMergeClaims('test_merge_claim_files_request')
         self.addCleanup(fixture.doCleanups)
         SlipStore.setUp(fixture)
@@ -5625,20 +5630,11 @@ class EngineServeSealSetupTests(unittest.TestCase):
                 conn.execute(f'INSERT INTO main.{table} SELECT * FROM fixture.{table} WHERE {condition}',
                              (P,)).close()
             conn.commit()
-            conn.execute('BEGIN IMMEDIATE').close()
-            chain = approvals.mint_chain(conn, P, predecessor=None, job_id=None)
-            conn.commit()
+            chain = approvals._current_chain(conn, P)
             old = ledger.with_name('old.sqlite3')
             with closing(sqlite3.connect(old)) as snapshot:
                 conn.backup(snapshot)
         records_seal.retire(fixture)
-        with approval_seal.install_for_root(seal_root, clock_ms=lambda: fixture.clock,
-                                            report=lambda _entry: None):
-            fd = os.open(ledger, os.O_RDONLY)
-            try:
-                approval_seal.set_current(P, chain, ledger_fd=fd, expected=None, bind='first')
-            finally:
-                os.close(fd)
 
         def start(admission):
             service = api_service.ApiService(str(root), clock=lambda: fixture.clock,

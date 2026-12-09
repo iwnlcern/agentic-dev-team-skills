@@ -42,7 +42,7 @@ def installed_key(path, _stat):
 
 def synthetic_birth(selection, consume, *, incomplete=False):
     """Use the checked production-kind reservation with a synthetic selection."""
-    from relay_engine import store_layout
+    from relay_engine import approval_seal, store_layout
     guard, enrollment = store_layout.IncumbentGuard._create_new(
         selection.root, selection.store, selection.project, kind='production',
         consume_production_birth=consume)
@@ -54,7 +54,10 @@ def synthetic_birth(selection, consume, *, incomplete=False):
         armed = guard.arm(idle, owner)
         if incomplete:
             raise store_layout.LayoutFault('synthetic-birth-unsettled')
-        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=1)
+        with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=selection.root.parent) as scratch:
+            with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 1,
+                                                report=lambda _: None):
+                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=1)
         proof = guard._retirement_proof(armed, b'synthetic birth settled')
         idle = guard.retire(armed, proof)
         return store_layout._encode_idle_receipt(idle, proof)
@@ -962,6 +965,193 @@ class OwnerStartTests(unittest.TestCase):
             self.base / 'store', STORE, PROJECT, project_name='Example', initialize=True, bridge_port=0)
         self.owner = self.startup.NativeIdentity.current()
 
+    def _reused_project_birth_entry(self, *, isolated, scope=None):
+        from relay_engine import adt_cli, api_client, approval_seal, approvals, store_layout
+
+        enter = self.enterContext if scope is None else scope.enter_context
+        workspace = Path(enter(tempfile.TemporaryDirectory(dir=self.base))).resolve()
+        old_root = workspace / 'original-store'
+        root = workspace / 'new Store'
+        seal_root = workspace / 'approval seal'
+        project = str(uuid4())
+        enter(patch.dict(os.environ, TMPDIR=str(workspace), XDG_RUNTIME_DIR=''))
+        previous = self.startup.isolated_selection(
+            old_root, project, seal_root=seal_root, initialize=True, project_name='Original')
+        self.startup._isolated_birth(previous, str(uuid4()))
+        repo = Path(__file__).resolve().parents[3]
+
+        if isolated:
+            runner = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'))
+
+            def invoke(selected):
+                # The mirror preserves the source bytes but does not have .git.
+                # Stub only the two checkout identity reads, not startup or birth.
+                argv = ['--candidate', str(repo), '--head', 'a' * 40,
+                        '--interpreter', str(Path(sys.executable).absolute()),
+                        '--workspace', str(workspace), '--root', str(root),
+                        '--seal-root', str(seal_root), '--project', selected,
+                        '--initialize', '--project-name', 'New']
+                with patch.object(subprocess, 'check_output', side_effect=['a' * 40 + '\n', b'']):
+                    return runner['main'](argv)
+        else:
+            cli = runpy.run_path(str(repo / 'tools' / 'adt'))
+            enter(patch.object(store_layout, 'production_root', return_value=root))
+            enter(patch.object(approval_seal, 'production_root', return_value=seal_root))
+
+            def authorize(selection):
+                return self.startup.authorize_owner_start(
+                    selection, self.owner, prove=self.sign, show=lambda _: None)
+
+            enter(patch.dict(cli['_run_selected_owner'].__globals__,
+                                        {'confirm_owner_start': authorize}))
+
+            def invoke(selected):
+                return adt_cli.main(['engine', 'run', '--initialize', '--store-root', str(root),
+                                     '--project-id', selected, '--project-name', 'New'],
+                                    groups=(cli['_engine_owner_group'](),))
+
+        def capture(selected):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            popen = subprocess.Popen
+            children, ready_count, observers = [], [], []
+
+            def observe(line, child):
+                ready = api_client.read_ready_file(line)
+                self.assertEqual(ready.pid, child.pid)
+                ready_count.append(ready)
+                child.send_signal(signal.SIGTERM)
+
+            class IsolatedOutput(io.StringIO):
+                def write(self, line):
+                    if Path(line).name == 'ready.json':
+                        observe(line, children[-1])
+                    return super().write(line)
+
+            if isolated:
+                stdout = IsolatedOutput()
+
+            def production_observer(child):
+                try:
+                    self.assertTrue(select.select([child.stdout], [], [], 10)[0],
+                                    'production recovery did not publish readiness')
+                    line = child.stdout.readline().strip()
+                    self.assertTrue(line, 'production recovery exited before readiness')
+                    observe(line, child)
+                finally:
+                    if child.poll() is None and not ready_count:
+                        child.terminate()
+
+            child_script = '''
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from relay_engine import adt_cli, approval_seal, operator_terminal, store_layout
+from relay_engine.tests.test_owner_start import installed_key
+
+root, seal, pub, *args = sys.argv[1:]
+with (patch.object(store_layout, 'production_root', return_value=Path(root)),
+      patch.object(approval_seal, 'production_root', return_value=Path(seal)),
+      patch.object(operator_terminal, '_installed_key', return_value=installed_key(Path(pub), None))):
+    raise SystemExit(adt_cli.main(args))
+'''
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                def capture_child(command, **options):
+                    if not any(Path(arg) == repo / 'tools' / 'adt' for arg in command[:5]):
+                        return popen(command, **options)
+                    if not isolated:
+                        command = [sys.executable, '-B', '-c', child_script, str(root),
+                                   str(seal_root), str(self.pub), *command[2:]]
+                        options['stdout'] = subprocess.PIPE
+                        options['text'] = True
+                    child = popen(command, **options)
+                    children.append(child)
+                    if not isolated:
+                        observers.append(pool.submit(production_observer, child))
+                    return child
+
+                try:
+                    with (patch.object(subprocess, 'Popen', side_effect=capture_child),
+                          redirect_stdout(stdout), redirect_stderr(stderr)):
+                        try:
+                            status = invoke(selected)
+                        except approvals.RecordsFault as error:
+                            # Preserve the unmapped isolated exception for the line assertion.
+                            status = 1
+                            print(repr(error), file=stderr)
+                    for observer in observers:
+                        observer.result(timeout=12)
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait(timeout=5)
+                        if child.stdout is not None:
+                            child.stdout.close()
+            return status, stdout.getvalue(), stderr.getvalue(), len(ready_count)
+
+        return root, project, capture
+
+    def test_birth_reused_project_prints_store_reverted(self):
+        root, project, invoke = self._reused_project_birth_entry(isolated=False)
+        status, stdout, stderr, ready = invoke(project)
+        self.assertEqual((status, ready), (1, 0))
+        self.assertIn(
+            f'This computer already holds an approval record for project ID {project} from another Store. '
+            f'Remove only the new Store folder at {root}. '
+            'Run adt engine run --initialize again with a new project ID.',
+            stderr,
+        )
+        self.assertEqual(stdout, '')
+
+    def test_isolated_birth_reused_project_prints_store_reverted(self):
+        root, project, invoke = self._reused_project_birth_entry(isolated=True)
+        status, stdout, stderr, ready = invoke(project)
+        self.assertEqual((status, ready), (1, 0))
+        output = stdout + stderr
+        self.assertIn(f'This computer already holds an approval record for project ID {project} from another Store.',
+                      output)
+        self.assertIn(f'Remove only the new Store folder at {root}.', output)
+        self.assertIn('with a new project ID', output)
+        self.assertNotIn('adt engine run --initialize', output)
+        self.assertNotIn('choose a new Store path', output)
+
+    def _follow_reused_project_remedy(self, root, invoke, response):
+        from contextlib import closing
+        from relay_engine import store_layout
+        import shutil
+
+        self.assertIn(f'Remove only the new Store folder at {root}.', response)
+        self.assertIn('with a new project ID', response)
+        shutil.rmtree(root)
+        replacement = str(uuid4())
+        status, stdout, stderr, ready = invoke(replacement)
+        self.assertEqual((status, ready), (0, 1), stdout + stderr)
+        with closing(store_layout.open_ledger(root, replacement)) as ledger:
+            self.assertEqual(ledger.execute('SELECT project_id FROM approval_chains').fetchall(),
+                             [(replacement,)])
+
+    def test_birth_reused_project_line_step_starts(self):
+        for isolated in (False, True):
+            with self.subTest(isolated=isolated):
+                # Restore fixture patches before issuing the other boot kind.
+                with ExitStack() as scope:
+                    root, project, invoke = self._reused_project_birth_entry(
+                        isolated=isolated, scope=scope)
+                    status, stdout, stderr, ready = invoke(project)
+                    self.assertEqual((status, ready), (1, 0))
+                    self._follow_reused_project_remedy(root, invoke, stdout + stderr)
+
+    def test_birth_reused_project_then_remedy_starts(self):
+        root, project, invoke = self._reused_project_birth_entry(isolated=False)
+        status, stdout, stderr, ready = invoke(project)
+        self.assertEqual((status, ready), (1, 0))
+        self.assertIn(f'already holds an approval record for project ID {project}', stdout + stderr)
+        status, stdout, stderr, ready = invoke(project)
+        self.assertEqual((status, ready), (1, 0))
+        self.assertIn('The interrupted first start created this Store, and it has no active project.',
+                      stdout + stderr)
+        self._follow_reused_project_remedy(root, invoke, stdout + stderr)
+
     def test_isolated_runner_scrubs_environment(self):
         repo = Path(__file__).resolve().parents[3]
         runner = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'))
@@ -1243,7 +1433,7 @@ class OwnerStartTests(unittest.TestCase):
 import sys, time
 from pathlib import Path
 from unittest.mock import patch
-from relay_engine import adt_cli, operator_terminal, store_layout
+from relay_engine import adt_cli, approval_seal, operator_terminal, store_layout
 from relay_engine.tests.test_owner_start import installed_key
 
 mode, root, pub, delay, *command = sys.argv[1:]
@@ -1252,6 +1442,8 @@ time.sleep(int(delay))
 if mode == 'isolated':
     raise SystemExit(adt_cli.main(command))
 with (patch.object(store_layout, 'production_root', return_value=Path(root)),
+      patch.object(approval_seal, 'production_root',
+                   return_value=(Path(root).parent / 'served-seal').resolve()),
       patch.object(operator_terminal, '_installed_key', return_value=installed_key(Path(pub), None))):
     raise SystemExit(adt_cli.main(command))
 '''
@@ -1528,11 +1720,13 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
 
 
     def test_production_birth_invokes_the_real_provider_with_a_single_checked_claim(self):
-        from relay_engine import store_layout
+        from relay_engine import approval_seal, store_layout
 
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve() / 'store'
             with (patch.object(store_layout, 'production_root', return_value=root),
+                  patch.object(approval_seal, 'production_root',
+                               return_value=(root.parent / 'birth-seal').resolve()),
                   patch.object(self.startup, '_clock_ns', return_value=ISSUED)):
                 selection = self.startup.StartSelection.checked(
                     root, STORE, PROJECT, initialize=True, project_name='Example', bridge_port=None)

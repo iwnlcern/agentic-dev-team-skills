@@ -1,6 +1,6 @@
 """S16 project creation through the service writer."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import os
 from pathlib import Path
 import signal
@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_service, api_writer, store_create, store_layout, store_steps, submit
+from relay_engine import api_service, api_writer, approval_seal, store_create, store_layout, store_steps, submit
 from relay_engine.tests import test_api_service as service_tests
 from relay_engine.tests import test_api_writer as writer_tests
 
@@ -24,8 +24,26 @@ NAME = 'creation-request'
 NOW = 1000
 
 
+def creation_seal(base):
+    return approval_seal.install_for_root(
+        (base / 'create-seal').resolve(), clock_ms=lambda: NOW, report=lambda _: None)
+
+
+class _CreationService(api_service.ApiService):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.creation_scope = ExitStack()
+
+    def stop(self, *, exit_status=None):
+        try:
+            return super().stop(exit_status=exit_status)
+        finally:
+            self.creation_scope.close()
+
+
 class CreateRequestTests(writer_tests.ProjectWriterFixture):
     def start_writer(self, **kwargs):
+        self.enterContext(creation_seal(self.root.parent))
         writer = api_writer.StoreWriter(self.root, runtime_instance_id='s16')
         self.addCleanup(writer.close)
         writer.start(mode='service', **kwargs)
@@ -46,7 +64,8 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         files = frozenset({str(store_layout.ledger_path(root, project).absolute())})
         self.assertTrue(writer.submit(project, writer_tests.Job(self.success, files)).commit)
 
-    def guarded_service(self, *, project_join=None, before_joins=None, seed=None):
+    def guarded_service(self, *, project_join=None, before_joins=None, seed=None,
+                        with_seal=True, scope=None):
         scratch = tempfile.TemporaryDirectory(prefix='s16-', dir='/tmp')
         self.addCleanup(scratch.cleanup)
         base = Path(scratch.name)
@@ -55,9 +74,8 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         env.start()
         self.addCleanup(env.stop)
         fixture = service_tests.admitted_store_fixture(root, P, project_name='first', seed=seed)
-        service = api_service.ApiService(str(root), clock=lambda: NOW,
-                                         admission=fixture.receipt, project_join=project_join)
-        self.addCleanup(service.stop)
+        service = self.creation_service(root, admission=fixture.receipt,
+                                        project_join=project_join, with_seal=with_seal, scope=scope)
         if before_joins is None:
             service.start()
             service_tests.wait_for_served(service, P)
@@ -66,6 +84,13 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
                 service.start()
         self.assertIsNotNone(service._owned_arm)
         return root, service
+
+    def creation_service(self, root, *, with_seal=True, scope=None, **kwargs):
+        service = _CreationService(str(root), clock=lambda: NOW, **kwargs)
+        (self.addCleanup if scope is None else scope.callback)(service.stop)
+        if with_seal:
+            service.creation_scope.enter_context(creation_seal(root.parent))
+        return service
 
     def route(self, writer, name):
         return writer.read_catalogue(lambda c: c.execute(
@@ -93,9 +118,8 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         with mock.patch.object(guard, 'runtime_create', side_effect=materialize):
             answer = self.create(writer)
         self.assert_answer(answer, answer.project_id, 'created', 'served')
-        self.assertEqual(len(created), 1)
-        self.assertEqual(created[0][0], answer.project_id)
-        self.assertEqual(created[0][1], observe(arm, answer.project_id, phase='connected'))
+        members = observe(arm, answer.project_id, phase='connected')
+        self.assertEqual(created, [(answer.project_id, members)] * 2)
         self.assert_job_admitted(writer, answer.project_id, root=root)
 
     def test_request_project_create_resumes(self):
@@ -222,7 +246,7 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
         with mock.patch.object(service._guard, 'runtime_create', side_effect=before_created_open):
             answer = self.create(writer)
         self.assert_answer(answer, project, 'resumed', 'served')
-        self.assertEqual(settled, [project])
+        self.assertEqual(settled, [project, project])
         with closing(store_layout._immutable_incumbent_read(path)) as ledger:
             self.assertEqual(ledger.execute('SELECT id FROM projects').fetchall(), [(project,)])
 
@@ -234,11 +258,11 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
 
     def test_runtime_create_settle_close_failure_fences(self):
         for handoff_fails in (False, True):
-            with self.subTest(handoff_fails=handoff_fails):
-                self._assert_settle_close_failure_fences(handoff_fails)
+            with self.subTest(handoff_fails=handoff_fails), ExitStack() as scope:
+                self._assert_settle_close_failure_fences(handoff_fails, scope)
 
-    def _assert_settle_close_failure_fences(self, handoff_fails):
-        root, service = self.guarded_service()
+    def _assert_settle_close_failure_fences(self, handoff_fails, scope):
+        root, service = self.guarded_service(scope=scope)
         writer = service.writer
         project, path = self._creating_route(root)
         self._kill_during_ledger_open(path, 'wal')
@@ -381,8 +405,8 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
 
     def test_request_project_create_guarded_refusals(self):
         for kind in ('hold', 'store', 'project', 'job'):
-            with self.subTest(kind=kind):
-                root, service = self.guarded_service()
+            with self.subTest(kind=kind), ExitStack() as scope:
+                root, service = self.guarded_service(scope=scope)
                 writer = service.writer
                 project = writer_tests.Q
                 holder = submit.new_uuid7(NOW)
@@ -404,7 +428,6 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
                     self.assert_answer(result, project, 'resumed',
                                        'held' if kind == 'hold' else 'stopped')
                 self.assertFalse(store_layout.ledger_path(root, project).exists())
-                service.stop()
 
     def test_request_project_create_stop_during_insert(self):
         root, service = self.guarded_service()
@@ -432,9 +455,7 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
                 release.set()
             self.assert_answer(future.result(5), project, 'created', 'stopped')
         service.stop()
-        resumed = api_service.ApiService(str(root), clock=lambda: NOW,
-                                         admission=service._retired_admission)
-        self.addCleanup(resumed.stop)
+        resumed = self.creation_service(root, admission=service._retired_admission)
         resumed.start()
         self.assert_answer(self.create(resumed.writer), project, 'resumed', 'served')
 
@@ -648,8 +669,8 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
         second_name = NAME + '-queued'
         real_create, real_wait = store_create.create_project, api_writer._CreateReply.wait
         for admitted in (False, True):
-            with self.subTest(admitted_before_close=admitted):
-                root, service = self.guarded_service()
+            with self.subTest(admitted_before_close=admitted), ExitStack() as scope:
+                root, service = self.guarded_service(scope=scope)
                 writer = service.writer
                 entered, release, posted, second_entered, second_release = (
                     threading.Event() for _ in range(5))
@@ -698,7 +719,6 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
                         store_layout.catalogue_path(root))) as cat:
                     self.assertIsNone(cat.execute(
                         'SELECT project_id FROM project_routes WHERE name=?', (second_name,)).fetchone())
-                service.stop()
 
     def test_request_project_create_commit_unknown_answers_indeterminate(self):
         _, service = self.guarded_service()
@@ -764,6 +784,35 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
         with closing(store_layout.open_catalogue_readonly(root)) as conn:
             self.assertEqual(list(conn.iterdump()), before)
         self.assertEqual(tuple(self.route(writer, NAME)), (project, 'creating'))
+
+    def test_served_create_sets_first_pointer(self):
+        root, service = self.guarded_service(with_seal=False)
+        scratch_seal = (root.parent / 'create-seal').resolve()
+        with approval_seal.install_for_root(scratch_seal, clock_ms=lambda: NOW,
+                                            report=lambda _: None):
+            answer = self.create(service.writer)
+            project = answer.project_id
+            self.assert_answer(answer, project, 'created', 'served')
+            self.assertEqual(tuple(self.route(service.writer, NAME)), (project, 'active'))
+            with closing(store_layout.open_ledger_readonly(root, project)) as ledger:
+                chains = ledger.execute(
+                    'SELECT chain_id, predecessor_chain_id FROM approval_chains WHERE project_id=?',
+                    (project,)).fetchall()
+            [(chain, predecessor)] = chains
+            self.assertIsNone(predecessor)
+            self.assertEqual(approval_seal.current_chain(project), chain)
+
+    def test_served_create_without_seal_stays_creating(self):
+        _, service = self.guarded_service(with_seal=False)
+        writer = service.writer
+        with mock.patch.object(writer, 'join_project', wraps=writer.join_project) as join:
+            with self.assertRaisesRegex(RuntimeError, '^seal_not_installed$'):
+                self.create(writer)
+            project, state = tuple(self.route(writer, NAME))
+            self.assertIsNotNone(project)
+            self.assertEqual(state, 'creating')
+            self.assertNotIn(project, writer.served_projects())
+            join.assert_not_called()
 
     def test_request_project_create_serves(self):
         root, service = self.guarded_service()
@@ -833,8 +882,8 @@ with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True,
 
     def test_request_project_create_admission_race(self):
         for state in ('stopping', 'starting', 'closed', 'open'):
-            with self.subTest(state=state):
-                root, service = self.guarded_service()
+            with self.subTest(state=state), ExitStack() as scope:
+                root, service = self.guarded_service(scope=scope)
                 writer = service.writer
                 name = 'race-' + state
                 initial = self.create(writer, name)

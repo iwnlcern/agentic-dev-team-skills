@@ -1,8 +1,9 @@
 """Delta 8: project creation and crash-safe completion through declared turns."""
 from dataclasses import dataclass
+import os
 from typing import Literal
 
-from relay_engine import store_layout, store_steps, submit
+from relay_engine import approval_seal, approvals, store_layout, store_steps, submit
 
 
 @dataclass(frozen=True)
@@ -69,10 +70,68 @@ def finish_creation(turns: store_steps.TurnRunner, project_id: str) -> None:
             (project_id,))
         if row is None or row[3] is not None or row[1] not in ('creating', 'active'):
             raise store_layout.ReservationChanged('creation reservation changed')
-        conns[project_id].execute(
+        if row[1] == 'active':
+            return
+        ledger = conns[project_id]
+        ledger.execute(
             'INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?) '
             'ON CONFLICT(id) DO NOTHING', (project_id, row[0], row[2])).close()
+        if store_layout._row(
+                ledger, 'SELECT 1 FROM approval_chains WHERE project_id=? LIMIT 1', (project_id,)) is None:
+            approvals.mint_chain(ledger, project_id, predecessor=None, job_id=None)
 
-    turns.run(store_steps.Declared('read', {project_id: 'created'}), insert)
-    turns.run(store_steps.Declared('written', {}),
-              lambda conns: store_layout.activate_project(conns['catalogue'], project_id))
+    def bind_pointer(conns):
+        catalogue = conns['catalogue']
+        row = store_layout._row(
+            catalogue, 'SELECT state, held_by_job FROM project_routes WHERE project_id=?',
+            (project_id,))
+        if row == ('active', None):
+            return
+        if row != ('creating', None):
+            raise store_layout.ReservationChanged('creation reservation changed')
+        ledger = conns[project_id]
+        try:
+            chain = approvals._current_chain(ledger, project_id)
+        except approvals.RecordsFault as error:
+            if error.cause != 'authority.chain-missing':
+                raise
+            raise approvals.RecordsFault('authority.store-reverted') from error
+        _, _, path = store_layout._row(ledger, 'PRAGMA database_list')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            _ensure_first_pointer(project_id, chain, fd)
+        finally:
+            os.close(fd)
+
+    def activate(conns):
+        catalogue = conns['catalogue']
+        row = store_layout._row(
+            catalogue, 'SELECT state, held_by_job FROM project_routes WHERE project_id=?',
+            (project_id,))
+        if row == ('active', None):
+            return
+        if row != ('creating', None):
+            raise store_layout.ReservationChanged('creation reservation changed')
+        store_layout.activate_project(catalogue, project_id)
+
+    created = store_steps.Declared('read', {project_id: 'created'})
+    turns.run(created, insert)
+    turns.run(created, bind_pointer)
+    turns.run(store_steps.Declared('written', {}), activate)
+
+
+def _ensure_first_pointer(project_id: str, chain: str, ledger_fd: int) -> None:
+    try:
+        current = (None if approval_seal.folder_state(project_id) == 'absent'
+                   else approval_seal.current_chain(project_id))
+        if current is None:
+            approval_seal.set_current(project_id, chain, ledger_fd=ledger_fd,
+                                      expected=None, bind='first')
+        elif current != chain or not approval_seal.ledger_matches(project_id, chain, ledger_fd):
+            raise approvals.RecordsFault('authority.store-reverted')
+    except approval_seal.PointerMoved as error:
+        raise approvals.RecordsFault('authority.store-reverted') from error
+    except approval_seal.SealUnusable as error:
+        if error.cause not in ('pointer_damaged', 'counter_unusable', 'high_water_unusable'):
+            raise
+        raise approvals.RecordsFault('authority.store-reverted') from error

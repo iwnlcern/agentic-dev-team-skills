@@ -153,7 +153,10 @@ Each Git stub calls `~/.adt/bin/adt hook`, so a Kit update changes Git hook beha
 Changed Codex plugin hooks still need the approval described above.
 
 Remove the Kit's Git hooks with `adt hooks remove --checkout PATH`.
-The command leaves the hooks in place for these two refusals.
+The two registration refusals below leave the hooks in place.
+Other checks that refuse before removal begins also leave the hooks in place.
+These include the checkout path, Git resolution, checkout lock, moved-checkout, and registration-file checks.
+After a `refused: could not access the checkout` or `error:` line, run `adt hooks status --checkout PATH` to see which hooks remain.
 
 - `refused: this checkout is registered, so its hooks stay; the operator unregisters it from their own terminal first`
 - `refused: the engine is not running, so I cannot tell whether this checkout is registered; start it, then run this again`
