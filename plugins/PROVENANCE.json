@@ -620,7 +620,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_connect.py",
-    "sha256": "5b48f338f657bc2855000145294de6da006aad020ae57e5e64fa534f995743fc",
+    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
@@ -12164,7 +12164,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_connect.py",
-    "sha256": "5b48f338f657bc2855000145294de6da006aad020ae57e5e64fa534f995743fc",
+    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
@@ -23612,7 +23612,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_connect.py",
-    "sha256": "5b48f338f657bc2855000145294de6da006aad020ae57e5e64fa534f995743fc",
+    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
