@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_batch import batch, rc
+from relay_engine import approval_seal
 
 
 TIP = "a" * 40
@@ -37,6 +38,8 @@ def mask(value):
 
 class OrdinaryBatchTests(unittest.TestCase):
     def setUp(self):
+        # The fold test classes share this setup. Restore the mask after fixture cleanup.
+        self.enterContext(mask(0o022))
         area = tempfile.TemporaryDirectory(prefix="obh-", dir=TMP)
         self.addCleanup(area.cleanup)
         self.root = Path(area.name)
@@ -186,10 +189,12 @@ class OrdinaryBatchTests(unittest.TestCase):
                     "linux": ["relay_engine.tests.test_demo"], "mac": ["test-adapter.sh"]}
             output = self.root / "out"
             release = SimpleNamespace(stopped=lambda: False, selected_steps=rc._selected_steps,
-                                      steps=rc.step_table, exclusions=())
+                                      steps=rc.step_table, exclusions=(), seal_guard=rc.seal_guard,
+                                      seal_error=rc.SetupError, seal_difference=rc.SealDifference)
             scratch = batch.ordinary_scratch
             with patch.object(batch.sys, "platform", "linux"), \
                  patch.object(batch.Path, "home", return_value=self.root), \
+                 patch.object(approval_seal, "production_root", return_value=self.root / "fixture-seal"), \
                  patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
                  patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"):
                 self.assertEqual(batch.run_ordinary(release, self.repo, output, plan,
@@ -449,11 +454,13 @@ class FoldContracts(unittest.TestCase):
 
     def run_fixture_stage(self, tip, source, stage, output, *, claimed=False, test_args=None):
         plan = {"tip": tip, "linux": ["fixture"], "mac": ["fixture"]}
-        release = SimpleNamespace(stopped=lambda: False)
+        release = SimpleNamespace(stopped=lambda: False, seal_guard=rc.seal_guard,
+                                  seal_error=rc.SetupError, seal_difference=rc.SealDifference)
         scratch = batch.ordinary_scratch
         argv = [sys.executable, "-B", "-c", source]
         with mask(0o022), patch.object(batch.sys, "platform", "darwin" if stage == "mac-witness" else "linux"), \
              patch.object(batch.Path, "home", return_value=self.root), \
+             patch.object(approval_seal, "production_root", return_value=self.root / "fixture-seal"), \
              patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
              patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"), \
              patch.object(batch, "ordinary_power", side_effect=lambda _: batch._without_power()), \
@@ -474,6 +481,27 @@ class FoldContracts(unittest.TestCase):
     def test_fake_linux_stage_seals_pass(self):
         _, tip = self.make_checkout()
         self.check_passed_fixture_stage(tip, "debianhome", self.root / "out")
+
+    def test_mac_witness_reports_upstream_seal_stop_as_incomplete(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        root = self.root / "fixture-seal"
+        root.mkdir()
+        source = f'from pathlib import Path; Path({str(root / "changed")!r}).touch()'
+        code, record = self.run_fixture_stage(tip, source, "debianhome", out)
+        self.assertEqual((code, record["stop"]["kind"]), (2, "seal-difference"))
+        code, record = self.run_fixture_stage(tip, "raise AssertionError('not run')", "mac-witness", out)
+        self.assertEqual((code, record["stop"]["kind"], record["stop"].get("upstream_kind"), record["steps"]),
+                         (2, "incomplete-run", "seal-difference", []))
+
+    def test_ordinary_keeps_seal_stop_alongside_step_failure(self):
+        _, tip = self.make_checkout()
+        root = self.root / "fixture-seal"
+        root.mkdir()
+        source = f'from pathlib import Path; Path({str(root / "changed")!r}).touch(); raise SystemExit(3)'
+        code, record = self.run_fixture_stage(tip, source, "debianhome", self.root / "out")
+        self.assertEqual((code, record["stop"]["kind"]), (2, "driver-error"))
+        self.assertEqual(record["seal_stop"]["kind"], "seal-difference")
 
     def test_fake_mac_stage_reads_passed_linux_stage_and_seals_pass(self):
         _, tip = self.make_checkout()

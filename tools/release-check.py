@@ -15,6 +15,7 @@ Exit: 0 all green, 1 any step failed or unfinished, 2 setup error.
 
 import argparse
 import concurrent.futures
+from contextlib import contextmanager
 import dataclasses
 import datetime
 import errno
@@ -27,6 +28,7 @@ import re
 import shutil
 import signal
 import statistics
+import stat
 import subprocess
 import sys
 import tempfile
@@ -88,6 +90,190 @@ STOP = threading.Event()
 
 class SetupError(Exception):
     """A leg could not start: exit 2."""
+
+
+class SealDifference(SetupError):
+    """The before and after seal metadata differ."""
+
+
+def _seal_path():
+    from relay_engine import approval_seal
+
+    return approval_seal.production_root()
+
+
+def seal_record():
+    """Record seal metadata without opening a file or following a seal entry."""
+    path = _seal_path()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def fields(info, *, owner=False, size=False):
+        row = {"type": stat.S_IFMT(info.st_mode), "mode": stat.S_IMODE(info.st_mode),
+               "mtime_ns": info.st_mtime_ns}
+        if owner:
+            row.update(uid=info.st_uid, gid=info.st_gid)
+        if size:
+            row["size"] = info.st_size
+        return row
+
+    def directory(name, expected, parent=None):
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if not os.path.samestat(info, expected):
+                raise SetupError("approval seal directory changed during the metadata read")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {"exists": False}
+    except OSError as error:
+        raise SetupError(f"cannot stat approval seal folder: {error}") from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise SetupError("approval seal path is not a directory")
+    try:
+        top = directory(path, info)
+        try:
+            entries = {name: os.lstat(name, dir_fd=top) for name in sorted(os.listdir(top))}
+            record = {"exists": True, "folder": fields(info, owner=True),
+                      "entries": {name: fields(row, owner=True, size=True) for name, row in entries.items()}}
+            if "projects" in entries and stat.S_ISDIR(entries["projects"].st_mode):
+                projects = directory("projects", entries["projects"], top)
+                try:
+                    record["projects"] = {name: fields(os.lstat(name, dir_fd=projects))
+                                          for name in sorted(os.listdir(projects))}
+                finally:
+                    os.close(projects)
+            return record
+        finally:
+            os.close(top)
+    except OSError as error:
+        raise SetupError(f"cannot list approval seal metadata: {error}") from error
+
+
+def seal_records_equal(before, after):
+    return before == after
+
+
+def _seal_output(out):
+    path = _seal_path()
+    if (Path(os.path.abspath(out)).is_relative_to(path)
+            or Path(out).resolve().is_relative_to(path.parent.resolve() / path.name)):
+        raise SetupError("approval seal evidence output must be outside the seal folder")
+
+
+def _seal_snapshot(out, phase):
+    try:
+        record = seal_record()
+    except SetupError as error:
+        _write_json(out / f"seal-{phase}.json", {"error": str(error)})
+        raise
+    _write_json(out / f"seal-{phase}.json", record)
+    return record
+
+
+def _seal_finish(out, before):
+    if not seal_records_equal(before, _seal_snapshot(out, "after")):
+        raise SealDifference("approval seal metadata changed")
+
+
+@contextmanager
+def seal_guard(out, outcome=None):
+    """Retain both observations and record seal errors without masking run failures."""
+    def record(error):
+        if outcome is not None:
+            outcome.update(kind="seal-difference" if isinstance(error, SealDifference) else "seal-read",
+                           message=str(error))
+
+    try:
+        _seal_output(out)
+        before = _seal_snapshot(out, "before")
+    except (OSError, SetupError) as error:
+        record(error)
+        raise
+    try:
+        yield
+    except BaseException:
+        try:
+            _seal_finish(out, before)
+        except (OSError, SetupError) as error:
+            record(error)
+            print(f"release-check: {error}", file=sys.stderr)
+        raise
+    else:
+        try:
+            _seal_finish(out, before)
+        except (OSError, SetupError) as error:
+            record(error)
+            raise
+
+
+def _bounded_child(command, environ, pending):
+    if pending:
+        return None
+    with subprocess.Popen(command, env=environ, start_new_session=True) as child:
+        while not pending:
+            try:
+                code = child.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                continue
+            if not pending:
+                return code
+        _signal(child.pid, pending[0], group=True)
+        try:
+            return child.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            _signal(child.pid, signal.SIGKILL, group=True)
+            return child.wait()
+
+
+def _run_bounded(args, parser, environ):
+    command = args.argv
+    if not command or command[0] != "--" or len(command) < 2:
+        parser.error("guarded requires -- followed by a command")
+    command = command[1:]
+    out = Path(args.out)
+    code, error = None, None
+    seal_stop = {}
+    pending = []
+    try:
+        _seal_output(out)
+        out.mkdir(mode=0o700, parents=True)
+    except (OSError, SetupError) as problem:
+        print(f"release-check guarded: {problem}", file=sys.stderr)
+        return 2
+    def request(signum, _):
+        if not pending:
+            pending.append(signum)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {sig: signal.signal(sig, request) for sig in STOP_SIGNALS}
+    try:
+        try:
+            with seal_guard(out, seal_stop):
+                code = _bounded_child(command, environ, pending)
+        except (OSError, SetupError) as problem:
+            error = str(problem)
+            print(f"release-check guarded: {error}", file=sys.stderr)
+        signum = pending[0] if pending else None
+        result = (2 if error is not None else 128 + signum if signum is not None
+                  else code if code >= 0 else 128 - code)
+        receipt = {"argv": command, "command_exit": code, "exit": result,
+                   "error": error, "seal_difference": seal_stop.get("kind") == "seal-difference"}
+        if seal_stop:
+            receipt["seal_stop"] = seal_stop
+        if signum is not None:
+            receipt["signal"] = signum
+        _write_json(out / "result.json", receipt)
+        return result
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 class Stopped(Exception):
@@ -846,11 +1032,15 @@ def _publish_leg_result(path, results, sampler, sampler_note):
 
 
 def run_leg(leg, steps, workers, cap_seconds, out, *, repo=REPO, environ=None, exclusions=EXCLUSIONS,
-            leg_dir=None, exact_exclusions=False):
+            leg_dir=None, exact_exclusions=False, check_seal=False):
     """Run one leg's steps under the cap; write out/<leg>/results.json and one log per step."""
     environ = dict(os.environ if environ is None else environ)
     repo = Path(repo)
     leg_out = Path(leg_dir) if leg_dir is not None else Path(out) / leg
+    if check_seal:
+        _seal_output(leg_out)
+        leg_out.mkdir(parents=True, exist_ok=True)
+        seal_before = _seal_snapshot(leg_out, "before")
     logs = leg_out / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     engine_results = leg_out / "engine-results"
@@ -930,6 +1120,11 @@ def run_leg(leg, steps, workers, cap_seconds, out, *, repo=REPO, environ=None, e
         results["unattributed"] = _unattributed(since, (repo, leg_out))
     except Exception as error:  # noqa: BLE001
         errors.append(f"unattributed scan: {type(error).__name__}: {error}")
+    if check_seal:
+        try:
+            _seal_finish(leg_out, seal_before)
+        except (SetupError, OSError) as error:
+            errors.append(str(error))
     results["error"] = "; ".join(errors) or None
 
     results["steps"] = [rows[s.id] for s in active]
@@ -1342,9 +1537,13 @@ def _run_in_container(args, repo, environ):
         print(f"release-check: the container's tree lacks steps {missing}", flush=True)
         return 2
     exclusions = tuple(Exclusion(**e) for e in plan["exclusions"])
-    return run_leg("linux", [table[i] for i in plan["step_ids"]], args.workers, args.cap_seconds, out,
-                   repo=repo, environ=environ, exclusions=exclusions, leg_dir=out,
-                   exact_exclusions=plan.get("exact_exclusions", False)).exit
+    try:
+        return run_leg("linux", [table[i] for i in plan["step_ids"]], args.workers, args.cap_seconds, out,
+                       repo=repo, environ=environ, exclusions=exclusions, leg_dir=out,
+                       exact_exclusions=plan.get("exact_exclusions", False), check_seal=True).exit
+    except SetupError as error:
+        print(f"release-check: linux leg setup error: {error}", file=sys.stderr)
+        return 2
 
 
 def _labelled(docker, label):
@@ -1619,6 +1818,9 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
                       help="release-head run: require the reviewed exact exclusion policy")
     full.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
     full.add_argument("--image", type=_parse_image_id, help="pin the resolved image by immutable ID")
+    bounded = commands.add_parser("guarded", help="run one command with an approval seal metadata guard")
+    bounded.add_argument("--out", required=True, help="new evidence directory")
+    bounded.add_argument("argv", nargs=argparse.REMAINDER)
     stage_r = commands.add_parser("stage-r", help="run named Stage R rows")
     stage_r.add_argument("--rows", required=True, help="comma-separated row names, or all")
     for name, subcommand in (("stage-r", stage_r), *(
@@ -1661,6 +1863,9 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
     build.add_argument("--out", required=True, help="new directory under $HOME for build records")
     args = parser.parse_args(argv)
 
+    if args.command == "guarded":
+        return _run_bounded(args, parser, environ)
+
     STOP.clear()
     previous = {}
     if threading.current_thread() is threading.main_thread():
@@ -1672,9 +1877,12 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             release = argparse.Namespace(_pin_validator=_pin_validator,
                                          _docker_binary=_docker_binary,
                                          stopped=STOP.is_set, steps=step_table, uncovered=uncovered,
-                                         selected_steps=_selected_steps, exclusions=exclusions)
+                                         selected_steps=_selected_steps, exclusions=exclusions,
+                                         seal_guard=seal_guard, seal_error=SetupError,
+                                         seal_difference=SealDifference)
             aliases = {"admission": "host-image-admission", "mac": "mac-checks", "full": "full-ordinary"}
             try:
+                _seal_output(args.out)
                 if not _under_home(args.out, environ):
                     raise release_check_batch.Refusal("batch output must be under HOME")
                 if args.stage in release_check_batch.ORDINARY_STAGES:
@@ -1715,6 +1923,9 @@ def _guarded(leg, function, *args, **kwargs):
     """A leg that raises is a runner error: exit 2, with the traceback on stderr."""
     try:
         return function(*args, **kwargs)
+    except SetupError as error:
+        print(f"release-check: {leg} leg setup error: {error}", file=sys.stderr)
+        return LegResult(leg, 2)
     except Exception:  # noqa: BLE001
         traceback.print_exc()
         print(f"release-check: {leg} leg runner error", file=sys.stderr)
@@ -1757,6 +1968,11 @@ def _run_host(args, repo, environ, exclusions, history):
             print(f"release-check: refusing to start: {problem}", file=sys.stderr)
         return 2
     out = Path(args.out)
+    try:
+        _seal_output(out)
+    except SetupError as error:
+        print(f"release-check: {error}", file=sys.stderr)
+        return 2
     out.mkdir(parents=True, exist_ok=True)
     legs = ("mac", "linux") if args.leg == "both" else (args.leg,)
     legs_run = {}
@@ -1771,7 +1987,7 @@ def _run_host(args, repo, environ, exclusions, history):
                 mac_environ[PIN_ENV] = args.image
             legs_run["mac"] = _guarded("mac", run_leg, "mac", steps, args.workers, args.cap_seconds, out,
                                        repo=repo, environ=mac_environ, exclusions=exclusions,
-                                       **selection_options)
+                                       check_seal=True, **selection_options)
         if linux is not None:
             # Polled, so the main thread keeps taking signals while the linux leg runs.
             while not linux.done():

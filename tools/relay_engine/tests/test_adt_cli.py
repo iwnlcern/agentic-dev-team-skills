@@ -29,6 +29,27 @@ CHILD_START_S = 30
 CHILD_REFUSAL_S = 30
 
 
+class ScratchSealRefused(BaseException):
+    """Stop at install_for_root without entering the CLI error handlers."""
+
+
+SEAL_GUARD_REFUSAL = 'fixture seal guard refused a non-scratch root'
+
+
+def guard_scratch_seal_install(scratch_root):
+    from relay_engine import approval_seal
+
+    install = approval_seal.install_for_root
+
+    def checked(root, **kwargs):
+        # Compare the selected path without resolving or opening it.
+        if Path(root) != scratch_root:
+            raise ScratchSealRefused(SEAL_GUARD_REFUSAL)
+        return install(root, **kwargs)
+
+    return patch.object(approval_seal, 'install_for_root', side_effect=checked)
+
+
 def forbidden_sign_in(source):
     found = []
     for node in ast.walk(ast.parse(source)):
@@ -109,6 +130,220 @@ class OwnerLauncherTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertEqual(output.getvalue().strip(),
                                  'adt engine run: This package does not contain the checked production Store provider.')
+
+
+class PrCommandTests(unittest.TestCase):
+    repository_id = '27514c75-d9b1-48e4-8568-9e586df3d9bd'
+    other_id = '8b804e05-6080-4f74-a451-9ce66c4800af'
+    head = 'a' * 40
+
+    def invoke(self, *, route=None, gh='ok', head=None, slip=None, pr='21',
+               gh_environment=None, claim_outcome='claimed'):
+        from relay_engine import api_client
+
+        source = Path(__file__).resolve().parents[2] / 'adt'
+        run = subprocess.run
+        route = dict({'registered': 'true', 'open_on_inode': 'true',
+                      'repository': 'project-short-name', 'repository_id': self.repository_id},
+                     **(route or {}))
+        calls, launches = [], []
+        out, err = io.StringIO(), io.StringIO()
+
+        class Service:
+            closed = False
+
+            def call(client, operation, args, **kwargs):
+                calls.append((operation, args))
+                return {
+                    'checkout.route': route,
+                    'session.resume': {'session_id': 'stub-session'},
+                    'authority.pr-claim': ({'outcome': 'claimed', 'claim_id': 'claim-id'}
+                                           if claim_outcome == 'claimed' else {'outcome': claim_outcome}),
+                    'authority.pr-slip-request': slip,
+                }[operation]
+
+            def close(client):
+                client.closed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                            clear=True):
+                run(['git', 'init', '-q', str(root)], check=True, capture_output=True)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            receipt = root / 'gh-receipt'
+            if gh != 'absent':
+                payload = json.dumps({'headRefName': 'topic', 'baseRefName': 'v3',
+                                      'headRefOid': head or self.head})
+                result = {
+                    'ok': ('', payload, 0),
+                    'signed-out': ('not logged into any GitHub hosts', '', 4),
+                    'failed': ('remote does not name a GitHub repository', '', 1),
+                    'invalid': ('', 'not json', 0),
+                    'timeout': ('', payload, 0),
+                    'missing-field': ('', '{"headRefName":"topic"}', 0),
+                }[gh]
+                failure, answer, status = result
+                stub = bin_dir / 'gh'
+                stub.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "$PWD" "$@" > "$ADT_TEST_GH_RECEIPT"\n'
+                    f"printf '%s\\n' '{answer}'\n"
+                    f"printf '%s\\n' '{failure}' >&2\n"
+                    f'exit {status}\n')
+                stub.chmod(0o755)
+
+            def launch(argv, **kwargs):
+                if argv[0] != 'gh':
+                    return run(argv, **kwargs)
+                launches.append((tuple(argv), kwargs.get('timeout')))
+                if gh_environment is not None:
+                    gh_environment.update({name: kwargs['env'][name]
+                                           for name in ('CLICOLOR_FORCE', 'GH_FORCE_TTY', 'NO_COLOR')
+                                           if name in kwargs['env']})
+                if gh == 'timeout':
+                    raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+                if gh == 'absent':
+                    raise FileNotFoundError('gh')
+                return run(argv, **kwargs)
+
+            command = (['request-slip', '--claim', 'claim-id'] if slip is not None else
+                       ['claim', '--repository', self.repository_id, '--pr', pr, '--head', self.head])
+            flags = {'ADT_KEY_FILE': str(root / 'stub-key'), 'ADT_SESSION_ID': 'stub-session',
+                     'ADT_READY_FILE': str(root / 'stub-ready'), 'ADT_TEST_GH_RECEIPT': str(receipt),
+                     'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']}
+            before = os.getcwd()
+            service = Service()
+            try:
+                os.chdir(root)
+                with (patch.dict(os.environ, flags), patch.object(sys, 'argv', [str(source), 'pr', *command]),
+                      patch.object(subprocess, 'run', side_effect=launch),
+                      patch.object(api_client, 'read_ready_file', return_value=object()),
+                      patch.object(api_client, 'read_key_file',
+                                   return_value=SimpleNamespace(key_id='key', key_secret='stub-secret')),
+                      patch.object(api_client.ApiClient, 'open', return_value=service),
+                      redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as ended):
+                    runpy.run_path(str(source), run_name='__main__')
+            finally:
+                os.chdir(before)
+            record = receipt.read_text().splitlines() if receipt.exists() else []
+            return ended.exception.code, out.getvalue(), err.getvalue(), calls, launches, record, str(root)
+
+    def check_refusal(self, result, line, *, launched=False):
+        code, out, err, calls, launches, _, root = result
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out)
+        self.assertIn(line, err)
+        self.assertEqual(calls, [('checkout.route', {'git_common_dir': root + '/.git'})])
+        self.assertEqual(bool(launches), launched)
+
+    def test_wrong_checkout_id_refuses_before_gh(self):
+        result = self.invoke(route={'repository_id': self.other_id})
+        self.check_refusal(result, self.repository_id)
+        self.assertIn(self.other_id, result[2])
+
+    def test_checkout_must_be_open(self):
+        self.check_refusal(self.invoke(route={'open_on_inode': 'false'}), 'registered checkout')
+
+    def test_checkout_must_be_registered(self):
+        self.check_refusal(self.invoke(route={'registered': 'false'}), 'registered checkout')
+
+    def test_exact_id_with_a_different_short_name_reaches_gh(self):
+        code, out, err, calls, launches, record, root = self.invoke()
+        command = ['gh', 'pr', 'view', '21', '--json', 'headRefName,baseRefName,headRefOid']
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('claimed', out)
+        self.assertIn('claim-id', out)
+        self.assertEqual(launches, [(tuple(command), 30)])
+        self.assertEqual(record, [root, *command[1:]])
+        self.assertEqual(calls, [
+            ('checkout.route', {'git_common_dir': root + '/.git'}),
+            ('session.resume', {'session_id': 'stub-session', 'key_id': 'key', 'key_secret': 'stub-secret'}),
+            ('authority.pr-claim', {'pr': '21', 'repository_id': self.repository_id,
+                                    'head': self.head, 'head_branch': 'topic', 'target_branch': 'v3'}),
+        ])
+
+    def test_gh_clears_forced_color_and_tty(self):
+        environment = {}
+        with patch.dict(os.environ, {'CLICOLOR_FORCE': '1', 'GH_FORCE_TTY': '1'}):
+            code, _, err, _, launches, _, _ = self.invoke(gh_environment=environment)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(environment['NO_COLOR'], '1')
+        self.assertNotIn('CLICOLOR_FORCE', environment)
+        self.assertNotIn('GH_FORCE_TTY', environment)
+
+    def test_pr_number_matches_authoritys_signed_limit(self):
+        maximum = str((1 << 63) - 1)
+        code, _, err, calls, launches, _, _ = self.invoke(pr=maximum)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(launches[0][0][3], maximum)
+        self.assertEqual(calls[-1][0], 'authority.pr-claim')
+        self.assertEqual(calls[-1][1]['pr'], maximum)
+
+        code, out, err, calls, launches, record, _ = self.invoke(pr=str(1 << 63))
+        self.assertNotEqual(code, 0)
+        self.assertEqual((out, calls, launches, record), ('', [], [], []))
+        self.assertIn(f'1 to {maximum}', err)
+
+    def test_nonclaimed_pr_outcome_exits_one(self):
+        code, out, err, calls, launches, _, _ = self.invoke(claim_outcome='not-planner')
+        self.assertEqual((code, err), (1, ''))
+        self.assertIn('not-planner', out)
+        self.assertEqual(calls[-1][0], 'authority.pr-claim')
+        self.assertEqual(len(launches), 1)
+
+    def test_request_slip_refusals_exit_one(self):
+        for answer in ({'decision': 'deny', 'code': 'authority.denied', 'remedy': 'ask the operator'},
+                       {'outcome': 'unknown-claim'}):
+            with self.subTest(answer=answer):
+                code, out, err, calls, launches, record, _ = self.invoke(slip=answer)
+                self.assertEqual((code, err), (1, ''))
+                for value in answer.values():
+                    self.assertIn(value, out)
+                self.assertEqual(calls[-1], ('authority.pr-slip-request', {'claim_id': 'claim-id'}))
+                self.assertEqual((launches, record), ([], []))
+
+    def test_other_head_refuses_without_authority(self):
+        other_head = 'b' * 40
+        result = self.invoke(head=other_head)
+        self.check_refusal(result, 'PR may belong to another repository', launched=True)
+        self.assertIn(self.head, result[2])
+        self.assertIn(other_head, result[2])
+
+    def test_gh_failures_have_distinct_diagnostics_and_no_authority_call(self):
+        for mode, line in (
+            ('absent', 'gh is not installed'),
+            ('signed-out', 'gh is not signed in'),
+            ('timeout', 'gh did not answer within 30 seconds'),
+            ('failed', 'gh pr view failed'),
+            ('invalid', 'gh returned an invalid PR reply'),
+            ('missing-field', 'gh returned an invalid PR reply'),
+        ):
+            with self.subTest(mode=mode):
+                result = self.invoke(gh=mode)
+                self.check_refusal(result, line, launched=True)
+                self.assertEqual(result[4][0][1], 30)
+
+    def test_request_slip_uses_the_claim_id_and_does_not_call_gh(self):
+        for answer, status in (
+            ({'decision': 'allow', 'code': 'authority.allowed', 'remedy': None, 'slip_id': 'slip-id'}, 0),
+            ({'decision': 'held', 'code': 'authority.operator-pending', 'remedy': 'wait'}, 0),
+            ({'decision': 'deny', 'code': 'authority.denied', 'remedy': 'ask the operator'}, 1),
+            ({'outcome': 'unknown-claim'}, 1),
+        ):
+            with self.subTest(answer=answer):
+                code, out, err, calls, launches, record, _ = self.invoke(slip=answer)
+                self.assertEqual((code, err), (status, ''))
+                for value in answer.values():
+                    if value is not None:
+                        self.assertIn(value, out)
+                self.assertEqual(calls, [
+                    ('session.resume', {'session_id': 'stub-session', 'key_id': 'key', 'key_secret': 'stub-secret'}),
+                    ('authority.pr-slip-request', {'claim_id': 'claim-id'}),
+                ])
+                self.assertEqual((launches, record), ([], []))
 
 
 class AdtTests(unittest.TestCase):
@@ -1100,22 +1335,35 @@ assert err == '', err
                               r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 
-    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None):
-        from relay_engine import api_service, store_layout
+    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None,
+                                   guard_seal=False):
+        from relay_engine import api_service, approval_seal, store_layout
 
         record = self.root / store_layout._INCUMBENT
         original = record.read_bytes()
         argv = ['engine', 'serve', '--store-root', str(spelling)]
         if seal_root is not None:
             argv.extend(['--seal-root', str(seal_root)])
+        scratch_seal = self.base.resolve() / 'refusal-seal'
+        seal_guard = guard_scratch_seal_install(scratch_seal) if guard_seal else nullcontext()
+        seal_route = (patch.object(approval_seal, 'production_root', return_value=scratch_seal)
+                      if guard_seal else nullcontext())
+        if guard_seal:
+            self.assertFalse(scratch_seal.exists())
         with fixture.private_idle(self.admitted) as (fd, environment):
             environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
             with patch.dict(os.environ, environment), patch.object(
                 store_layout, 'production_root', return_value=canonical
             ), patch.object(api_service.ApiService, 'arm_foreground'), patch.object(
                 store_layout.IncumbentGuard, 'arm', side_effect=store_layout.LayoutFault('test-arm-reached')
-            ) as arm, patch.object(api_service.StoreWriter, 'start') as writer:
-                status, output, error = self.run_command(argv)
+            ) as arm, patch.object(api_service.StoreWriter, 'start') as writer, seal_route, seal_guard as install:
+                try:
+                    status, output, error = self.run_command(argv)
+                except ScratchSealRefused as refusal:
+                    self.fail(str(refusal))
+        if guard_seal:
+            install.assert_called_once()
+            self.assertTrue(scratch_seal.is_dir())
         self.assertEqual((status, output), (1, ''))
         self.assertIn(reason, error)
         arm.assert_not_called()
@@ -1123,7 +1371,7 @@ assert err == '', err
         self.assertEqual(record.read_bytes(), original)
 
     def test_child_refuses_receipt_only_production_before_open(self):
-        self._assert_production_refusal(self.root, self.root, 'startup-unverified')
+        self._assert_production_refusal(self.root, self.root, 'startup-unverified', guard_seal=True)
 
     def test_canonical_production_inode_cannot_use_isolated_intake(self):
         actual = self.root.resolve()
@@ -1134,7 +1382,7 @@ assert err == '', err
             return original_lstat(actual if path == canonical else path)
 
         with patch.object(Path, 'lstat', case_insensitive_lstat):
-            self._assert_production_refusal(actual, canonical, 'startup-unverified')
+            self._assert_production_refusal(actual, canonical, 'startup-unverified', guard_seal=True)
 
     def _mark_fixture_production(self):
         import sqlite3
@@ -1186,9 +1434,10 @@ from pathlib import Path
 import runpy
 import sys
 from unittest.mock import patch
-from relay_engine import adt_cli, api_service, operator_terminal, owner_start, store_layout
+from relay_engine import adt_cli, api_service, approval_seal, operator_terminal, owner_start, store_layout
+from relay_engine.tests.test_adt_cli import ScratchSealRefused, guard_scratch_seal_install
 from relay_engine.tests.test_owner_start import installed_key
-root, project, pub, clock, expiry_cut = sys.argv[1:]
+root, project, pub, clock, expiry_cut, scratch_seal = sys.argv[1:]
 current = [int(clock)]
 
 create_runtime = api_service.ApiService._create_runtime
@@ -1210,8 +1459,16 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
       patch.object(api_service.ApiService, '_create_runtime', at_runtime),
       patch.object(owner_start, 'witness_child_epoch', at_witness),
       patch.object(store_layout.IncumbentGuard, 'arm',
-                   side_effect=store_layout.LayoutFault('checked-startup-gate'))):
-    raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', root]))
+                   side_effect=store_layout.LayoutFault('checked-startup-gate')),
+      patch.object(approval_seal, 'production_root', return_value=Path(scratch_seal)),
+      guard_scratch_seal_install(Path(scratch_seal)) as install):
+    try:
+        status = adt_cli.main(['engine', 'serve', '--store-root', root])
+    except ScratchSealRefused as refusal:
+        print(refusal, file=sys.stderr)
+        raise SystemExit(1) from None
+    install.assert_called_once()
+    raise SystemExit(status)
 """
         with (patch.object(store_layout, 'production_root', return_value=root),
               patch.object(operator_terminal, '_installed_key', return_value=raw_key),
@@ -1225,13 +1482,15 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                      (EXPIRES - 1, 'no-ack', False, 'startup_witness'))
             for now, expiry_cut, expect_witness, reason in cases:
                 with self.subTest(now=now, expiry_cut=expiry_cut):
+                    scratch_seal = self.base.resolve() / f'expiry-seal-{now}-{expiry_cut}'
+                    self.assertFalse(scratch_seal.exists())
                     attempt = owner_start.authorize_owner_start(selection, owner, prove=prove, show=lambda _: None)
                     with owner_start.startup_listener() as (listener, path):
                         with fixture.private_idle(self.admitted) as (fd, environment):
                             environment['ADT_PRIVATE_START_SOCKET'] = str(path)
                             child = attempt.spawn(lambda: subprocess.Popen(
                                 [sys.executable, '-c', child_script, str(root), fixture.P, str(public_key), str(now),
-                                 expiry_cut],
+                                 expiry_cut, str(scratch_seal)],
                                 env=environment, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True))
                         try:
@@ -1240,17 +1499,20 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                                 if expect_witness:
                                     owner_start.read_child_epoch(peer, child, deadline=deadline, idle=self.admitted.idle)
                                 output, error = child.communicate(timeout=6)
-                            self.assertEqual((child.returncode, output), (1, ''))
+                            self.assertEqual((child.returncode, output), (1, ''), error)
+                            self.assertNotIn(SEAL_GUARD_REFUSAL, error)
                             self.assertIn(reason, error)
                         except owner_start.StartupRefused as failure:
                             if child.poll() is None:
                                 raise
                             output, error = child.communicate(timeout=5)
+                            self.assertNotIn(SEAL_GUARD_REFUSAL, error)
                             self.fail(f'{failure.reason}: {child.returncode} {output} {error}')
                         finally:
                             if child.poll() is None:
                                 child.kill()
                                 child.communicate(timeout=5)
+                    self.assertTrue(scratch_seal.is_dir())
                     self.assertEqual(record.read_bytes(), original)
 
     def test_serve_missing_console_page_names_roster_entry(self):

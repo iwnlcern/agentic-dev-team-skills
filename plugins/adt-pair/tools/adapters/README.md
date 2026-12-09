@@ -176,7 +176,7 @@ It does not find an operation name hidden in a payload or variable.
 It recognizes `seat_record.transaction(…)` and the unaliased bare `transaction(…)` imported from `tools.adapters.seat_record`, and it does not follow other aliases.
 An earlier write is a line-order check inside the transaction's `with` block, using the bound name's `.write(…)` or `seat_record.write(…)`; it is not a check of execution order.
 The census checks no sign-in call in a file listed in `SIGN_IN_STANDINS`, including any stand-in added by Task 3, so it would not see a real client added to one.
-The current stand-in files under `tools/relay_engine/tests/` are `relay_reads_fixtures.py`, `test_adt_cli.py`, `test_adt_reads_cli.py`, `test_api_client.py`, `test_api_protocol.py`, `test_api_relay_inbox.py`, `test_api_relay_read.py`, `test_api_sessions.py`, `test_api_service.py`, `test_api_settings.py`, `test_api_submit.py`, `test_operator_daemon_join.py`, and `test_xproject_reads.py`.
+The stand-in files are the paths in `SIGN_IN_STANDINS` in `tools/adapters/tests/test_seat_record.py`, with the reason for each entry beside it.
 In `tools/relay_engine/api_protocol.py` only the calls inside `_session_sign_in` itself are excused, so the census would not see that function sign in a host session itself.
 It also exempts the direct call inside `ApiClient.sign_in`, but counts callers of that method.
 The removal census checks `unlink`, `remove`, `rmtree`, `rename`, and `replace` calls on paths it classifies as session records.

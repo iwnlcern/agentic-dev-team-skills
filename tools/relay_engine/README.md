@@ -123,3 +123,18 @@ Active reconciliation reports readable unsubmitted relay files as `unadmitted` w
 It does not add rows, and `status` reports the unadmitted file count.
 Dot directories are skipped; only legacy migration imports hand-authored records.
 Hand rows remain readable as history but are refused as authority evidence with `authority.not-admitted`.
+
+## Pull request claims and slips
+
+From a registered checkout, run `adt pr claim --repository ID --pr N --head SHA`.
+Use the opaque repository ID, not its short name.
+If the requested ID differs from the checkout's repository ID, the command reports both IDs and stops before running `gh`.
+The command runs `gh pr view` in the checkout and compares the returned head with the requested head before it asks Authority to record the claim.
+If the heads differ, check which repository contains the PR and use its exact head.
+Install and sign in to `gh` before you make a claim.
+The command reports a timeout, failed execution or invalid reply without calling Authority.
+
+Run `adt pr request-slip --claim ID` with the returned claim ID.
+This command does not use `gh`.
+The commands report the Authority result, including its code and remedy when present.
+They exit successfully for a recorded claim or an allow or held decision.

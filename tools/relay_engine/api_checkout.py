@@ -119,6 +119,7 @@ def _route(args, _principal, port):
     return {'registered': checkout_route.wire_bool(catalogue.registered),
             'open_on_inode': checkout_route.wire_bool(catalogue.project_id is not None),
             'project': catalogue.project_name, 'repository': repository_name,
+            'repository_id': catalogue.repository_id if catalogue.registered else None,
             'pending': checkout_route.wire_bool(catalogue.pending),
             'repository_name_unread': checkout_route.wire_bool(name_unread),
             'repository_state': state}
@@ -133,6 +134,7 @@ def checkout_component() -> api_compose.ApiComponent:
 
     types = (
         d.TypeDef('CheckoutOptionalText', d.Nullable(ref('Utf8'))),
+        d.TypeDef('CheckoutOptionalRepositoryId', d.Nullable(ref('OpaqueId'))),
         d.TypeDef('CheckoutRouteFlag', d.LiteralSet(('true', 'false'))),
         d.TypeDef('CheckoutRepositoryState', d.LiteralSet(('known', 'new', 'new_unservable'))),
         d.TypeDef('CheckoutOptionalRepositoryState', d.Nullable(ref('CheckoutRepositoryState'))),
@@ -142,6 +144,7 @@ def checkout_component() -> api_compose.ApiComponent:
         d.TypeDef('CheckoutRouteResult', fields(
             ('registered', 'CheckoutRouteFlag'), ('open_on_inode', 'CheckoutRouteFlag'),
             ('project', 'CheckoutOptionalText'), ('repository', 'CheckoutOptionalText'),
+            ('repository_id', 'CheckoutOptionalRepositoryId'),
             ('pending', 'CheckoutRouteFlag'), ('repository_name_unread', 'CheckoutRouteFlag'),
             ('repository_state', 'CheckoutOptionalRepositoryState'))),
     )
