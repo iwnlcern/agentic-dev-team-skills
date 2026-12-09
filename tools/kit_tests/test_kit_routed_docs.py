@@ -6,14 +6,14 @@ from test_kit_stage_a import KitTreeCase, PLUGINS, ROOT
 
 
 PAIR_LINES: tuple[str, ...] = (
-    "When a relay you are waiting on from another seat is well past when it was due by your pair's own pace, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on.",
+    "When a relay you are waiting on from another seat is well past when it was due by your pair's own pace, after you count the project's delivery interval, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on.",
     "Copy the Orchestrator Planner in an orchestrated run, and the silent seat's pair Planner when that is not you.",
     "First check that the seat is not just waiting its turn behind other work.",
     "Send one nudge per wait; if it brings nothing, say so to the Orchestrator Planner, or to the operator in a standalone run.",
     "A nudge grants nothing, changes no grant and starts no work, and it is no reason to act for the silent seat or to read its worktree.",
 )
 ORCHESTRATOR_LINES: tuple[str, ...] = (
-    "**Silent seats.** When a seat owes you a relay and it is well past when it was due, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on; copy its pair Planner.",
+    "**Silent seats.** When a seat owes you a relay and it is well past when it was due, after you count the project's delivery interval, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on; copy its pair Planner.",
     "First check that the seat is not just waiting its turn behind other work.",
     "Send one nudge per wait, from waits you already know of; this is not a reason to poll.",
     "When a nudge, yours or a pair's, brings nothing, tell the operator.",

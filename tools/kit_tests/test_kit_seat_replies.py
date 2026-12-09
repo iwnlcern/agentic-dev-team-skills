@@ -5,12 +5,21 @@ from unittest.mock import patch
 
 from test_kit_stage_a import KitTreeCase, PLUGINS, ROOT
 
+DELIVERY_HOLD = "The service can hold an ordinary relay for up to one project delivery interval, but it does not hold the operator's relays."
+NUDGE_INTERVAL_CLAUSE = ", after you count the project's delivery interval, send "
+NUDGE_ANCHORS = {
+    "pair-planner": "## Silent counterpart",
+    "pair-implementer": "## Silent counterpart",
+    "orchestrator-planner": "**Silent seats.**",
+}
+
 REPLY_BODY: tuple[str, ...] = (
     "A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.",
     "Do not list the parent in `ANSWERS` as well.",
     "The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).",
     "A relay already answered by a reply naming it as `PARENT` or listing it in `ANSWERS` needs no new act when its arrival line comes again.",
     "A second reply to a relay already answered is noise, not an unsafe act.",
+    DELIVERY_HOLD,
 )
 REPLY_LEAD = "**Replies.** "
 # Unit 3 keeps delivery guidance adjacent to the existing reply block.
@@ -143,7 +152,7 @@ class TestSeatReplies(KitTreeCase):
                             self._assert_placement(role, text + "Trailing material.\n")
 
         text = self.canonical_text("skills/pair-planner/SKILL.md")
-        already_answered, noise = REPLY_BODY[-2:]
+        already_answered, noise = REPLY_BODY[-3:-1]
         no_already_answered = text.replace(already_answered + "\n", "")
         self.assertNotIn(already_answered, no_already_answered)
         self.assertIn(noise, no_already_answered)
@@ -154,6 +163,20 @@ class TestSeatReplies(KitTreeCase):
             with self.subTest(protocol=path.relative_to(ROOT)):
                 self.assertNotIn("ANSWERS", path.read_text(encoding="utf-8"))
 
+
+    def test_silent_counterpart_delivery_interval(self):
+        for role, anchor in NUDGE_ANCHORS.items():
+            for copy, text in self._role_copies(role):
+                with self.subTest(role=role, copy=copy):
+                    lines = text.splitlines()
+                    if anchor.startswith("## "):
+                        at = lines.index(anchor)
+                        self.assertEqual(lines[at + 1], "")
+                        nudge = lines[at + 2]
+                    else:
+                        nudge, = (line for line in lines if line.startswith(anchor + " "))
+                    self.assertIn(NUDGE_INTERVAL_CLAUSE, nudge)
+                    self.assertNotRegex(nudge, r"(?i)\b(?:minutes?|seconds?)\b")
 
     def test_live_go_ahead_line(self):
         for copy, text in self._role_copies("pair-planner"):

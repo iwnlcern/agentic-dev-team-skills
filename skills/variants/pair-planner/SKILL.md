@@ -136,10 +136,11 @@ Do not list the parent in `ANSWERS` as well.
 The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).
 A relay already answered by a reply naming it as `PARENT` or listing it in `ANSWERS` needs no new act when its arrival line comes again.
 A second reply to a relay already answered is noise, not an unsafe act.
+The service can hold an ordinary relay for up to one project delivery interval, but it does not hold the operator's relays.
 
 ## Silent counterpart
 
-When a relay you are waiting on from another seat is well past when it was due by your pair's own pace, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on.
+When a relay you are waiting on from another seat is well past when it was due by your pair's own pace, after you count the project's delivery interval, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on.
 Copy the Orchestrator Planner in an orchestrated run, and the silent seat's pair Planner when that is not you.
 First check that the seat is not just waiting its turn behind other work.
 Send one nudge per wait; if it brings nothing, say so to the Orchestrator Planner, or to the operator in a standalone run.
