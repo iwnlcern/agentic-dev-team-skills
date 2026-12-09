@@ -586,8 +586,8 @@ class TestDelivery(unittest.TestCase):
     def test_operator_relay_ends_the_interval(self):
         self.hold_start()
         self.hold_time(5_000)
-        self.admit(1)
-        self.hold_empty()
+        operator = self.hold_operator(1)
+        self.hold_rows(self.wait(), [operator])
 
     def test_operator_relay_ends_the_interval_visible(self):
         self.hold_start()
@@ -721,8 +721,25 @@ class TestDelivery(unittest.TestCase):
     def test_drain_clears_an_earlier_interval(self):
         self.hold_start()
         self.hold_time(5_000)
-        self.admit(1)
+        first = self.admit(1)
+        self.hold_time(10_000)
+        operator = self.hold_operator(2)
+        ordinary = [self.admit(i) for i in range(3, 26)]
+        initial = [first, operator] + ordinary[:18]
+        self.hold_rows(self.wait(), initial, more="5")
+        self.hold_ack(initial)
+        self.hold_time(11_000)
+        final = ordinary[18:]
+        self.hold_rows(self.wait(), final)
+        self.hold_ack(final)
+
+        self.hold_time(12_000)
+        later = self.admit(26)
         self.hold_empty()
+        self.hold_time(310_999)
+        self.hold_empty()
+        self.hold_time(311_000)
+        self.hold_rows(self.wait(), [later])
 
     def test_drain_clears_an_earlier_interval_overflow_control(self):
         self.hold_start()
