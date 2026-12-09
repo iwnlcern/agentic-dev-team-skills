@@ -1164,11 +1164,26 @@ raise SystemExit(code)
         with self.timings(*timings):
             return fixture.run_legs("linux", environ={**os.environ, "DOCKER": str(docker)}, extra=args)
 
-    def image_build(self, fixture, docker, *, statement=True, timings=()):
+    def image_build(self, fixture, docker, *, statement=True, timings=(), first_window=None):
         argv = ["image", "build", "--out", str(fixture.out)]
         if statement:
             argv += ["--operator-verified-absent"]
-        with self.timings(*timings), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with self.timings(*timings), contextlib.ExitStack() as stack:
+            if first_window is not None:
+                resolve_image = rc.resolve_image
+                first_lookup = True
+
+                def resolve(*args, **kwargs):
+                    nonlocal first_lookup
+                    if first_lookup:
+                        first_lookup = False
+                        with mock.patch.object(rc, "WINDOW_SECONDS", first_window):
+                            return resolve_image(*args, **kwargs)
+                    return resolve_image(*args, **kwargs)
+
+                stack.enter_context(mock.patch.object(rc, "resolve_image", resolve))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             return rc.main(argv, repo=fixture.repo, environ={**os.environ, "DOCKER": str(docker)})
 
     def image_record(self, fixture):
@@ -1269,7 +1284,7 @@ raise SystemExit(code)
         )
 
         def lookup(kwargs):
-            _, docker, log = self.stub(start_delay=1.0, **kwargs)
+            _, docker, log = self.stub(start_delay=0.5, **kwargs)
             try:
                 platform = rc.native_platform(str(docker))
                 rc.pinned(rc.resolve_image(str(docker), platform), None)
@@ -1316,7 +1331,7 @@ raise SystemExit(code)
                 fixture, docker, log = self.stub(inspect=inspect)
                 if case == "unresolved":
                     with self.post_build_answer(docker, self.IMAGE + " linux/arm64"):
-                        status = self.image_build(fixture, docker, timings=(0.8,))
+                        status = self.image_build(fixture, docker, first_window=0.8)
                 else:
                     status = self.image_build(fixture, docker, statement=statement)
                 self.assertEqual(status, expected)
@@ -1414,9 +1429,11 @@ raise SystemExit(code)
                 with contextlib.ExitStack() as stack:
                     if case == "foreign":
                         stack.enter_context(self.post_build_answer(docker, self.OTHER + " linux/amd64"))
-                    elif case == "stopped":
-                        stack.enter_context(self.stop_on(log, "build"))
-                    status = self.image_build(fixture, docker, timings=(0.8,))
+                        status = self.image_build(fixture, docker, first_window=0.8)
+                    else:
+                        if case == "stopped":
+                            stack.enter_context(self.stop_on(log, "build"))
+                        status = self.image_build(fixture, docker, timings=(0.8,))
                 self.assertEqual(status, 1)
                 before = json.loads((fixture.out / "before.json").read_text())
                 self.assertTrue(before["operator_verified_absent"])
