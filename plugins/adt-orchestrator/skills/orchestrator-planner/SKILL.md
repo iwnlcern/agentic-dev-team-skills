@@ -116,7 +116,7 @@ Once `PROCEED-TO-PLAN` is dispatched and the pair has the approved design contex
 - a sitrep arrives that requires reconciliation;
 - the merge report arrives — then run the MERGE/LIVE-VERIFY gate.
 
-**Silent seats.** When a seat owes you a relay and it is well past when it was due, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on; copy its pair Planner.
+**Silent seats.** When a seat owes you a relay and it is well past when it was due, after you count the project's delivery interval, send that seat one short relay saying what you are waiting for and the last relay you saw from it, and asking it to report or to say it cannot go on; copy its pair Planner.
 First check that the seat is not just waiting its turn behind other work.
 Send one nudge per wait, from waits you already know of; this is not a reason to poll.
 When a nudge, yours or a pair's, brings nothing, tell the operator.
@@ -144,6 +144,7 @@ Do not list the parent in `ANSWERS` as well.
 The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).
 A relay already answered by a reply naming it as `PARENT` or listing it in `ANSWERS` needs no new act when its arrival line comes again.
 A second reply to a relay already answered is noise, not an unsafe act.
+The service can hold an ordinary relay for up to one project delivery interval, but it does not hold the operator's relays.
 
 ## Ready work and real dependencies
 

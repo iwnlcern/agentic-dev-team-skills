@@ -9,6 +9,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- Explain the project delivery hold and the operator exception, and count the delivery interval before nudging a seat.
 - Label the legacy root and reviewer checkpoint instructions, remove unshipped lint directives, and clarify hook removal refusals.
 - Document the shipped authority hook boundaries and direct reviewers to the engine claim checks.
 - The README, setup skill, and handoff templates distinguish v3 relay instructions from the `tools/relay` 2.9.7 relay tree, and the rulebook drops the obsolete file wording.
