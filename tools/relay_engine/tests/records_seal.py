@@ -140,7 +140,8 @@ def _bind_file(binding, conn, path, *, reuse_existing=False):
             conn.execute("BEGIN IMMEDIATE").close()
             try:
                 chain = None
-                if reuse_existing:
+                if reuse_existing and (approval_seal.folder_state(project) == 'absent'
+                                       or approval_seal.current_chain(project) is None):
                     try:
                         chain = approvals._current_chain(conn, project)
                     except approvals.RecordsFault as error:

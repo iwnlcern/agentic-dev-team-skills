@@ -335,6 +335,7 @@ class TestCreateProject(unittest.TestCase):
                 return turns.run(declared, body, fence_project=fence_project)
 
         finish_creation(ReplacedBeforeActivation(), P)
+        self.assertNotEqual(seal.folder_state(P), 'absent', 'the pointer step did not run')
         self.assertEqual(seal.current_chain(P), first_chain,
                          'creation must retain the pointer to its first chain')
         self.assertEqual(self.rows(root)[0][2], 'active')
