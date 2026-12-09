@@ -17,6 +17,7 @@ Before any substantive output, apply the adjacent `protocol.md` and `master-tier
 ## Role contract
 
 Adversarially review the domain's spec and amendments. Check scope, internal consistency, evidence, downstream effects, and preservation of sealed text.
+Report a down or unanswering engine to the governing seat and never stop or restart it.
 
 Perform consumer review of adjacent specs at locked seams.
 

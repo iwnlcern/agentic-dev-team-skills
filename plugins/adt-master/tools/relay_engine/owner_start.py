@@ -20,7 +20,7 @@ import time
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from relay_engine import jcs, lifecycle_paths, operator_terminal, store_layout
+from relay_engine import approval_seal, errors, jcs, lifecycle_paths, operator_terminal, store_layout, strings
 
 
 _WINDOW_NS = 120_000_000_000
@@ -39,6 +39,10 @@ class StartupRefused(ValueError):
         super().__init__(reason)
         self.reason = reason
         self.detail = detail
+
+
+class _InitializeStoreExists(StartupRefused):
+    """The valid initialize selection targets an existing Store path."""
 
 
 class NativeIdentity(NamedTuple):
@@ -77,8 +81,10 @@ class StartSelection:
                             initialize, project_name, bridge_port)
             _selection_args(selection)
             if initialize and (root.exists() or root.is_symlink()):
-                raise StartupRefused('startup_selection')
+                raise _InitializeStoreExists('startup_selection')
             return selection
+        except _InitializeStoreExists:
+            raise
         except (OSError, ValueError, RuntimeError) as error:
             raise StartupRefused('startup_selection') from error
 
@@ -643,19 +649,13 @@ def read_child_epoch(channel: socket.socket, child, *, deadline: float,
 
 
 @contextmanager
-def _receipt_directory(root):
+def _receipt_directory(root, *, create=False):
     home = root.parent
     try:
         with ExitStack() as stack:
             home_fd = os.open(home, store_layout._DIRECTORY)
             stack.callback(os.close, home_fd)
             ids = [(None, home, home_fd, store_layout._inode(os.fstat(home_fd)))]
-            for name in ('.adt-owner', 'receipts'):
-                parent = ids[-1][2]
-                fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
-                stack.callback(os.close, fd)
-                identity = store_layout._owned_inode(os.fstat(fd), directory=True)
-                ids.append((parent, name, fd, identity))
 
             def check():
                 for parent, name, fd, expected in ids:
@@ -665,6 +665,28 @@ def _receipt_directory(root):
                             or not stat.S_ISDIR(info.st_mode)
                             or store_layout._inode(info) != expected or not os.path.samestat(opened, info)):
                         raise StartupRefused('receipt-directory-unproved')
+
+            for name in ('.adt-owner', 'receipts'):
+                parent = ids[-1][2]
+                created = False
+                try:
+                    fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    check()
+                    try:
+                        os.mkdir(name, mode=0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    else:
+                        created = True
+                    fd = os.open(name, store_layout._DIRECTORY, dir_fd=parent)
+                stack.callback(os.close, fd)
+                identity = store_layout._owned_inode(os.fstat(fd), directory=True)
+                if created:
+                    os.fchmod(fd, 0o700)
+                ids.append((parent, name, fd, identity))
 
             check()
             yield ids[-1][2], check
@@ -873,19 +895,105 @@ def retain_child_retirement(selection, frame, witness):
         raise StartupRefused('retirement-unproved') from error
 
 
+def _first_birth_marker(record, owner):
+    witness = ChildEpochWitness(record.root, record.lock, record.store, record.project, owner)
+    return b'adt-first-birth-v1:' + sha256(jcs.jcs_encode(_epoch_frame(witness))).hexdigest().encode()
+
+
+def _retain_first_birth(guard, idle, owner):
+    # _create_new consumed the production claim before it created this lock.
+    # Persist the epoch-bound witness before arm, without adding a Store member.
+    guard._current(idle)
+    fd = guard._lock_fd
+    marker = _first_birth_marker(idle, owner)
+    if os.fstat(fd).st_size or os.pwrite(fd, marker, 0) != len(marker):
+        raise StartupRefused('birth-unproved')
+    os.fsync(fd)
+
+
+def _no_active_birth_project(guard, frame):
+    from relay_engine import catalogue
+
+    path = store_layout.catalogue_path(guard._path)
+    try:
+        identity = store_layout._sidecar_free_member(guard._root_fd, path.name)
+    except FileNotFoundError:
+        return guard._root_members() == {store_layout._INCUMBENT, store_layout._INCUMBENT_LOCK}
+    with closing(store_layout._immutable_incumbent_read(path)) as conn:
+        catalogue._require_matching(conn)
+        if store_layout._row(conn, 'SELECT store_id, kind FROM catalogue_identity WHERE id=1') != (
+                frame.store, 'production'):
+            return False
+        active = any(route.state == 'active' for route in store_layout.project_routes(conn))
+    return not active and store_layout._sidecar_free_member(guard._root_fd, path.name) == identity
+
+
+def _no_birth_restart_receipt(root, frame):
+    with _receipt_directory(root) as (directory, check):
+        names = set(os.listdir(directory))
+        for name in names:
+            if name.endswith('.pending'):
+                return False
+            if name.endswith('.receipt'):
+                data, _ = _read_receipt(directory, name)
+                idle, _ = store_layout._decode_idle_receipt(data)
+                if idle.store == frame.store or idle.root == frame.root:
+                    return False
+        check()
+        return names == set(os.listdir(directory))
+
+
+def _report_cut_first_birth(root, show):
+    try:
+        with store_layout.IncumbentGuard.acquire(root) as guard:
+            frame = guard.read()
+            if frame.phase != 'armed':
+                return
+            marker = _first_birth_marker(frame, frame.owner)
+            if os.pread(guard._lock_fd, len(marker) + 1, 0) != marker:
+                return
+            if not _no_active_birth_project(guard, frame) or not _no_birth_restart_receipt(root, frame):
+                return
+            guard._current(frame)
+            # A cut before birth returns may leave empty receipt directories.
+            # The next initialization can reuse them. Name only the Store.
+            show(strings.render('engine-cut-first-birth-remedy', path=str(root)))
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, store_layout.LayoutFault, errors.EngineError):
+        # Incomplete, unreadable or changing state cannot justify removal.
+        return
+
+
 def production_birth(selection, consume):
     """Use the separately reviewed Store provider when the joined package contains it."""
     if getattr(store_layout.IncumbentGuard, 'ACCEPTS_PRODUCTION_BIRTH', False) is not True:
         raise StartupRefused('birth-provider-unavailable')
+    def clock_ms():
+        return time.time_ns() // 1_000_000
+
+    def discard_report(_report):
+        # Only the serving service has a report consumer.
+        pass
+
     create = store_layout.IncumbentGuard._create_new
-    guard, enrollment = create(selection.root, selection.store, selection.project, kind='production',
-                               consume_production_birth=consume)
-    with guard:
-        idle, _ = guard.enroll_new(enrollment)
-        native = NativeIdentity.current()
-        owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
-        armed = guard.arm(idle, owner)
-        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=time.time_ns() // 1_000_000)
+    with ExitStack() as guard_lifetime:
+        try:
+            with approval_seal.install_for_root(approval_seal.production_root(),
+                                                clock_ms=clock_ms, report=discard_report):
+                guard, enrollment = create(selection.root, selection.store, selection.project, kind='production',
+                                           consume_production_birth=consume)
+                guard_lifetime.enter_context(guard)
+                idle, _ = guard.enroll_new(enrollment)
+                native = NativeIdentity.current()
+                owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
+                _retain_first_birth(guard, idle, owner)
+                armed = guard.arm(idle, owner)
+                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=clock_ms())
+        except approval_seal.SealUnusable as error:
+            raise StartupRefused('birth-seal-unusable') from error
+        except RuntimeError as error:
+            if error.args != ('seal_already_installed',):
+                raise
+            raise StartupRefused('birth-seal-unusable') from error
         proof = guard._retirement_proof(armed, b'guarded first birth settled')
         idle = guard.retire(armed, proof)
         return store_layout._encode_idle_receipt(idle, proof)
@@ -1077,14 +1185,18 @@ def run_owner(root, project, *, initialize, project_name, bridge_port, authorize
     store_layout._canonical_id(project)
     with _owner_stop() as stop:
         if initialize:
-            with _receipt_directory(root):
+            with _receipt_directory(root, create=True):
                 pass
             store = str(uuid4())
         else:
             frame = _read_selected_receipt(root, project)
             store = store_layout._decode_idle_receipt(frame)[0].store
-        selection = StartSelection.checked(root, store, project, initialize=initialize,
-                                           project_name=project_name, bridge_port=bridge_port)
+        try:
+            selection = StartSelection.checked(root, store, project, initialize=initialize,
+                                               project_name=project_name, bridge_port=bridge_port)
+        except _InitializeStoreExists:
+            _report_cut_first_birth(root, show)
+            raise
         if not initialize:
             idle = _checked_receipt(selection, frame)
         stop.require_running()

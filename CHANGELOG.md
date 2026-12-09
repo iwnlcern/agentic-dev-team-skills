@@ -9,6 +9,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- The README documents the attended alpha engine commands and optional desktop notifications, and the role skills direct agents to report a down or unanswering engine.
 - The Kit now states that only the operator merges pull requests in this alpha because no engine command requests a merge slip.
 - The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
   The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.
@@ -34,6 +35,10 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - An operator stop could exit 75 instead of 0 if notifier shutdown observed the writer close before the gate published its outcome.
 - Three shipped statements were wrong: moving an engine-managed sprint root does break its engine record; a relay filename's role comes from the `ROLE` header; Codex re-approval of kit hooks recurs after every kit update.
 - A relative link in the derived pair-planner skill no longer dies one directory deeper.
+
+### Known limitations
+
+- The README documents the alpha migration commands and their refusals, and defers whole-store restore.
 
 ## [3.0.0-alpha.1]
 

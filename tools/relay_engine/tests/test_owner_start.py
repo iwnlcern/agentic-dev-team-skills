@@ -1,6 +1,6 @@
 """Exercise signed cold startup with a test signer and native process peers."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import ctypes
 from dataclasses import replace
 import importlib
@@ -13,6 +13,7 @@ import runpy
 import select
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -593,6 +594,148 @@ class OwnerStartupBoundaryTests(unittest.TestCase):
                 with patch.object(store_layout, 'IncumbentGuard', provider):
                     with self.assertRaisesRegex(owner_start.StartupRefused, 'birth-provider-unavailable'):
                         owner_start.production_birth(None, None)
+
+class InitializeReceiptDirectoriesTests(unittest.TestCase):
+    class BirthReached(Exception):
+        pass
+
+    def setUp(self):
+        from relay_engine import owner_start, store_layout
+
+        self.startup = owner_start
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.home / '.adt'
+        self.owner_dir = self.home / '.adt-owner'
+        self.receipts = self.owner_dir / 'receipts'
+        self.enterContext(patch.object(store_layout, 'production_root', return_value=self.root))
+        self.authorize = Mock(side_effect=lambda selection: SimpleNamespace(selection=selection))
+        self.birth = Mock(side_effect=self.BirthReached)
+        self.launch = Mock()
+
+    def run_owner(self, *, initialize=True):
+        self.startup.run_owner(self.root, PROJECT, initialize=initialize,
+                               project_name='Example' if initialize else None,
+                               bridge_port=None, authorize=self.authorize,
+                               launch=self.launch, birth_provider=self.birth, show=Mock())
+
+    def assert_refused(self, *, initialize=True):
+        with self.assertRaisesRegex(self.startup.StartupRefused, '^receipt-directory-unproved$'):
+            self.run_owner(initialize=initialize)
+        self.authorize.assert_not_called()
+        self.birth.assert_not_called()
+        self.launch.assert_not_called()
+        self.assertFalse(self.root.exists())
+
+    @contextmanager
+    def receipt_umask(self, mask):
+        previous = os.umask(mask)
+        try:
+            yield
+        finally:
+            os.umask(previous)
+
+    @staticmethod
+    def remove_created_directory(path):
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+
+    def test_initialize_creates_owner_receipt_folders(self):
+        for mask in (0o022, 0o277):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask), ExitStack() as cleanup:
+                cleanup.callback(self.remove_created_directory, self.owner_dir)
+                cleanup.callback(self.remove_created_directory, self.receipts)
+                self.birth.reset_mock()
+                with self.assertRaises(self.BirthReached):
+                    self.run_owner()
+                self.birth.assert_called_once()
+                self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+                self.launch.assert_not_called()
+
+    def test_initialize_creates_receipts_under_existing_owner_folder(self):
+        self.owner_dir.mkdir(mode=0o700)
+        before = self.owner_dir.stat()
+        for mask in (0o022, 0o277):
+            with self.subTest(mask=oct(mask)), self.receipt_umask(mask), ExitStack() as cleanup:
+                cleanup.callback(self.remove_created_directory, self.receipts)
+                self.birth.reset_mock()
+                with self.assertRaises(self.BirthReached):
+                    self.run_owner()
+                self.birth.assert_called_once()
+                self.assertTrue(os.path.samestat(before, self.owner_dir.stat()))
+                self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o700)
+
+    def test_initialize_keeps_existing_receipts_mode(self):
+        self.owner_dir.mkdir(mode=0o700)
+        self.receipts.mkdir(mode=0o700)
+        self.receipts.chmod(0o500)
+        before = self.receipts.stat()
+        with self.assertRaises(self.BirthReached):
+            self.run_owner()
+        self.birth.assert_called_once()
+        after = self.receipts.stat()
+        self.assertTrue(os.path.samestat(before, after))
+        self.assertEqual(stat.S_IMODE(after.st_mode), 0o500)
+
+    def test_initialize_reuses_receipts_made_by_another_creator(self):
+        self.owner_dir.mkdir(mode=0o700)
+        native_mkdir = os.mkdir
+        competitor = []
+
+        def mkdir(name, mode=0o777, *, dir_fd=None):
+            if name == 'receipts' and dir_fd is not None:
+                native_mkdir(name, 0o500, dir_fd=dir_fd)
+                competitor.append(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+            native_mkdir(name, mode, dir_fd=dir_fd)
+
+        with (self.receipt_umask(0o022),
+              patch.object(os, 'mkdir', side_effect=mkdir),
+              self.assertRaises(self.BirthReached)):
+            self.run_owner()
+        self.birth.assert_called_once()
+        self.assertEqual(len(competitor), 1)
+        self.assertTrue(os.path.samestat(competitor[0], self.receipts.stat()))
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o500)
+
+    def test_initialize_refuses_symlinked_owner_folders(self):
+        target = self.home / 'target'
+        target.mkdir(mode=0o700)
+        self.owner_dir.symlink_to(target, target_is_directory=True)
+        self.assert_refused()
+        self.assertEqual(list(target.iterdir()), [])
+        self.owner_dir.unlink()
+        self.owner_dir.mkdir(mode=0o700)
+        self.receipts.symlink_to(target, target_is_directory=True)
+        self.assert_refused()
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_initialize_refuses_loose_owner_folder_modes(self):
+        self.owner_dir.mkdir(mode=0o700)
+        self.owner_dir.chmod(0o755)
+        self.assert_refused()
+        self.assertEqual(stat.S_IMODE(self.owner_dir.stat().st_mode), 0o755)
+        self.assertFalse(self.receipts.exists())
+        self.owner_dir.chmod(0o700)
+        self.receipts.mkdir(mode=0o700)
+        self.receipts.chmod(0o755)
+        self.assert_refused()
+        self.assertEqual(stat.S_IMODE(self.receipts.stat().st_mode), 0o755)
+
+    def test_initialize_unsafe_home_creates_nothing(self):
+        self.home.chmod(0o770)
+        self.assert_refused()
+        self.assertFalse(self.owner_dir.exists())
+        self.assertFalse(self.receipts.exists())
+
+    def test_restart_never_creates_owner_folders(self):
+        self.assert_refused(initialize=False)
+        self.assertFalse(self.owner_dir.exists())
+        self.owner_dir.mkdir(mode=0o700)
+        self.assert_refused(initialize=False)
+        self.assertFalse(self.receipts.exists())
+
 
 class OwnerStartTests(unittest.TestCase):
     @classmethod
@@ -1196,6 +1339,104 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 self.assertEqual((idle.store, idle.project, proof.kind), (STORE, PROJECT, 'retirement'))
                 with self.assertRaisesRegex(store_layout.LayoutFault, 'birth-unproved'):
                     attempt.consume_production_birth(root, STORE, PROJECT, selection.identity)
+
+    def test_birth_installs_seal_for_arm_and_materialize(self):
+        from relay_engine import approval_seal, store_layout
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.base)))
+        root, seal_root = home / 'store', home / 'seal'
+        self.enterContext(patch.object(store_layout, 'production_root', return_value=root))
+        self.enterContext(patch.object(approval_seal, 'production_root', return_value=seal_root))
+        selection = self.startup.StartSelection.checked(
+            root, STORE, PROJECT, initialize=True, project_name='Example')
+        guard_type = store_layout.IncumbentGuard
+        arm, materialize = guard_type.arm, guard_type._materialize_birth
+        observations = []
+
+        def observe_arm(guard, *args):
+            observations.append(('arm', approval_seal._service))
+            return arm(guard, *args)
+
+        def observe_materialize(guard, *args, **kwargs):
+            observations.append(('materialize', approval_seal._service))
+            return materialize(guard, *args, **kwargs)
+
+        self.assertIsNone(approval_seal._service)
+        with (patch.object(guard_type, 'arm', observe_arm),
+              patch.object(guard_type, '_materialize_birth', observe_materialize)):
+            self.startup.production_birth(selection, lambda *_: None)
+        self.assertEqual([phase for phase, _ in observations], ['arm', 'materialize'])
+        self.assertIsInstance(observations[0][1], approval_seal.SealService)
+        self.assertIs(observations[0][1], observations[1][1])
+        self.assertEqual(observations[0][1].folder.root, seal_root)
+        self.assertIsNone(approval_seal._service)
+
+    def test_birth_seal_error_mapping(self):
+        from relay_engine import approval_seal, store_layout
+        for failure, expected in (
+            (approval_seal.SealUnusable('fixture', None), 'birth-seal-unusable'),
+            (RuntimeError('seal_already_installed'), 'birth-seal-unusable'),
+            (RuntimeError('unrelated'), 'unrelated'),
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                root = Path(tmp) / 'store'
+                with (patch.object(store_layout, 'production_root', return_value=root),
+                      patch.object(approval_seal, 'install', side_effect=failure),
+                      patch.object(store_layout.IncumbentGuard, '_materialize_birth', autospec=True,
+                                   side_effect=store_layout.IncumbentGuard._materialize_birth) as materialize):
+                    selection = self.startup.StartSelection.checked(
+                        root, STORE, PROJECT, initialize=True, project_name='Example')
+                    outcome = RuntimeError if expected == 'unrelated' else self.startup.StartupRefused
+                    consume = Mock()
+                    with self.assertRaisesRegex(outcome, '^' + expected + '$') as raised:
+                        self.startup.production_birth(selection, consume)
+                    if outcome is RuntimeError:
+                        self.assertIs(raised.exception, failure)
+                    materialize.assert_not_called()
+                    consume.assert_not_called()
+                    self.assertFalse(root.exists())
+
+    def test_seal_root_rule_refuses_without_writing(self):
+        from relay_engine import approval_seal, store_layout
+        resolve = approval_seal.resolve_seal_root
+        with tempfile.TemporaryDirectory(dir=self.base) as tmp:
+            home = Path(tmp)
+            production, prod_seal = home / 'production', home / 'production-seal'
+            isolated, seal = home / 'isolated', home / 'isolated-seal'
+            alias = home / 'alias'
+            alias.symlink_to(prod_seal)
+            with (patch.object(store_layout, 'production_root', return_value=production),
+                  patch.object(approval_seal, 'production_root', return_value=prod_seal)):
+                self.assertEqual(resolve(production), prod_seal)
+                self.assertEqual(resolve(isolated, seal), seal)
+                for requested in (None, 'relative', isolated, prod_seal, alias,
+                                  isolated / 'nested-seal', isolated.parent,
+                                  home / 'absent' / '..' / 'bad'):
+                    with self.subTest(requested=requested):
+                        with self.assertRaisesRegex(ValueError, '^seal_root_required$'):
+                            resolve(isolated, requested)
+                with self.assertRaisesRegex(ValueError, '^seal_root_not_allowed$'):
+                    resolve(production, seal)
+            self.assertEqual(list(home.iterdir()), [alias])
+
+    def test_install_helper_installs_fresh_service_and_releases_it(self):
+        from relay_engine import approval_seal
+        root = self.base / 'unused-seal'
+        clock, report = Mock(return_value=913), Mock()
+        runtime_ids = []
+        for _ in range(2):
+            with approval_seal.install_for_root(root, clock_ms=clock, report=report) as service:
+                self.assertIs(approval_seal._installed(), service)
+                self.assertEqual(service.folder.root, root)
+                self.assertIs(service.clock_ms, clock)
+                self.assertIs(service.report, report)
+                runtime_ids.append(service.runtime_instance_id)
+                with self.assertRaisesRegex(RuntimeError, '^seal_already_installed$'):
+                    with approval_seal.install_for_root(root, clock_ms=clock, report=report):
+                        self.fail('nested install succeeded')
+                self.assertIs(approval_seal._installed(), service)
+            self.assertIsNone(approval_seal._service)
+        self.assertNotEqual(*runtime_ids)
+        self.assertFalse(root.exists())
 
     def test_owner_birth_consume_matches_signed_parent_and_leaf(self):
         from relay_engine import store_layout

@@ -123,11 +123,18 @@ Manual installs migrate by renaming the skill dirs (skill-dir names now equal ro
 
 Install a kit update once, at a point where every seat can restart, then work through these in order.
 
+Before you upgrade, stop the engine with `adt engine stop` and approve the stop in the terminal.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+Install the upgrade.
+
 - A running session keeps the plugin version it started with, so restart a root's seat sessions before restarting that root's daemon; a daemon on the newer kit refuses older seats with `E-VERSION-MISMATCH`.
 - `codex plugin add` deletes the previous version's cache while running Codex seats still use it, whereas Claude Code keeps each version folder that a running session still uses, marking it with per-session files in that folder's `.in_use` directory; restart Codex seats as soon as Codex is updated.
 - Codex holds every kit hook after every kit update ("plugin contents changed; hook approval required"); approve them again with `/hooks` in each Codex seat.
 - A resumed Codex session runs no hook until its first turn, so type once in it before expecting its relay watch to re-arm.
 - Under macOS's stock `/usr/bin/python3` (3.9) the bind hook exits 0 and records nothing, so put Python 3.11 or newer first on `PATH` before starting sessions.
+
+Then start the engine again with `adt engine run --store-root ROOT --project-id ID` in the operator terminal.
 
 Recovery from a version mismatch, hook trust and the watcher are covered in [the adapter guide](tools/adapters/README.md).
 
@@ -196,6 +203,134 @@ implementation into governance seats.
 4. Until Authority's guard is built, an agent already working as another seat is not stopped from running `adt seat claim`.
 5. Any program running as your account can read a seat's key file, an agent included.
 
+## Running the engine
+
+Before the first start, run `adt operator install-check` once to install the kit's password check.
+Use your own password if the installation asks for one.
+Your account must be an administrator.
+
+In the operator terminal, run `adt engine run --store-root ROOT --project-id ID`.
+Use your home folder's `.adt` directory for `ROOT`.
+Use your own account password when the kit's check asks for it.
+Keep that terminal open while the engine serves.
+On the first run for a new store, add `--initialize --project-name NAME`.
+
+Run `adt engine status` to read the engine state.
+Add `--store-root PATH` to select a store other than the default.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+Run `adt engine stop` to record a stop and stop serving if the engine is running.
+Stopping the engine is the operator's own act.
+Approve the stop in the terminal when prompted.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+Run `adt engine start` to clear a recorded engine stop when the status tells you to.
+Approve the change in the terminal when prompted.
+This command does not start a down engine in the alpha.
+Use the attended run command printed for an eligible project.
+If the engine is already running, it reports “The engine is running. Nothing changed.”
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+Run `adt console open` to open the operator page for a serving store.
+If the selected store is unavailable, check the operator launch terminal for the refusal.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+If a lifecycle command refuses and refers you to this section, check the reason it printed.
+
+- If sudo does not ask for a password, the kit cannot tell that you asked for the action.
+  Use a sudo rule that requires a password for the kit's check.
+- Your account is not allowed to run the kit's password check with sudo.
+  Your account's sudo rule must allow the helper.
+- The kit's password check runs a Python that an account other than root can change, or its first line cannot be read.
+  Run `adt operator install-check` again; it selects a safe Python, and if it finds none it lists each candidate path and why it failed.
+  If it lists a path, make that path owned by root and not writable by group or others, or install or update the system Python, then run it again.
+  The first line of `/opt/adt-operator/operator-check` names the Python the check uses.
+- The store's machine database could not be opened.
+  The command cannot stop or start the engine in this case.
+  Nothing changed.
+
+The status command distinguishes five states.
+
+- **Running.** “The engine is running (process {pid}).”
+  It can also report that the store is held.
+  Follow the printed remedy for that hold.
+- **Stopped.** “The engine is stopped since {time}.”
+  Follow the printed start instruction to clear the recorded stop, then use the attended run command.
+- **Down.** “The engine is not running.”
+  Use the printed attended run command if the store has a project that can start it.
+  If the state could not be established, repeat the status command.
+- **Not answering.** “The engine (process {pid}) is not answering.”
+  This status does not give a start command.
+- **Busy.** The store is in use or the engine is still starting.
+  Repeat the status command after the delay or after the process finishes, as the status tells you.
+
+This alpha has no start at login.
+This alpha has no command that starts an engine for a store outside your home's .adt folder.
+
+## Stores and restores
+
+Never put a store file or a project's approval folder back by hand, whether the engine is running or stopped; to go back to an earlier copy, stop the engine and restore through the restore steps, which report what the restore removed.
+In this alpha the restore steps are not available; they come with the full release.
+
+- To record a project and its 2.9.7 roots for migration, run `adt store migrate start PROJECT ROOT [ROOT ...]`.
+  Supply the project name and each 2.9.7 root.
+- To continue an existing migration, run `adt store migrate continue JOB`.
+- To put a project back after cutover and before its first v3 write, run `adt store migrate undo JOB`.
+- To put back a stopped project migration before cutover, run `adt store migrate cancel JOB`.
+
+Use the migration job ID for `JOB`.
+These commands accept `--store-root PATH` to select the store.
+
+The migration commands can print these refusals, with the job, project or phase filled in where shown.
+
+- The project name {project} is already reserved.
+- Migration {job} already holds this project.
+- The reservation for project {project} changed before migration could start.
+- Migration {job} has already started moving the project and cannot be rebuilt.
+- The saved legacy folder for migration {job} could not be verified.
+- The Store changed for migration {job}.
+- Undo requires a completed cutover, not {phase}.
+
+If an engine holds the store, the migration command prints “Stop the engine first: adt engine stop”.
+If you run adt engine status, stop or start, or adt console open, at the very moment the engine is starting, it can once give a wrong answer or fail; run it again after the engine has started.
+
+A cancellation refusal or retry can print these lines.
+
+- This job cannot be put back with migration cancel. The store restore comes with the full release.
+- Run adt store migrate cancel {job} again; if it stops again the same way, the store restore comes with the full release.
+- There is no migration job {job}.
+- Migration {job} has not begun moving the project, so there is nothing to cancel.
+- Migration {job} has finished moving the project; use adt store migrate undo {job} instead.
+- Migration {job} was already cancelled.
+- Migration {job} was already undone; there is nothing to cancel.
+- Cancellation of {job} has started; run adt store migrate cancel {job} again.
+- Project {project} has v3 work since the move, so cancel cannot put it back.
+- Once the cause above is cleared, run adt store migrate cancel {job} again.
+- Settle or wait out these items, then run adt store migrate cancel {job} again.
+- Migration {job} cannot be cancelled while {other} holds {scope}.
+- Migration {job} cannot be put back safely from its current state.
+- Undo of {job} has nearly finished; run adt store migrate undo {job} again to finish it.
+- Cutover of {job} has nearly finished; run adt store migrate continue {job} again to finish it.
+
+If a folder changed, the refusal names its path and the reason it could not be put back.
+The reason can be “The original folder could not be verified.”
+
+If a source cannot be set aside safely, the refusal names its path and the reason.
+The reason can be one of these lines.
+
+- It is not an ordinary file.
+- It is owned by another user.
+- A destination name is already taken.
+- It is on a different file system.
+- Permission to read or verify the file was denied.
+- It could not be verified.
+
+Nothing was changed in either case.
+
+Restoring a whole store from a backup comes with the full release.
+`adt store unmark JOB` refuses in the alpha with “No completed restore offers to put back the 2.9.7 folders for job {job}.”
+No restore report exists in this alpha to offer the legacy folders.
+
 ## Requirements
 
 - **Superpowers is not needed.** Each role skill states the practices it relies on, and the Planner skills read a trimmed brainstorming reference vendored with the kit.
@@ -204,10 +339,10 @@ implementation into governance seats.
   The skills can report that optional linting is unavailable; those Python entry points still require the interpreter.
   Install the generated `tools/` directory under your skills root, or point at it however your host resolves skills.
 - **Git 2.47 or newer** — required for the engine's repository and worktree operations.
-- **Desktop notifications are optional.** `adt engine serve` attempts them only when started with `--bridge-port`, and serves without them otherwise.
-  - macOS: the built-in `osascript` at `/usr/bin/osascript`, or a `terminal-notifier` named with `--terminal-notifier PATH`.
+- **Desktop notifications are optional.** The engine attempts them only when started with `adt engine run --store-root ROOT --project-id ID --bridge-port PORT`.
+  - macOS: the built-in `osascript` at `/usr/bin/osascript`.
   - Linux: `notify-send` at `/usr/bin/notify-send`, with a desktop notification service running to show it.
-  - Other operating systems: `adt engine serve` serves without notifications.
+  - Other operating systems: the engine serves without notifications.
 
 ## License
 

@@ -50,6 +50,10 @@ class ExistingTargets:
 
 INVENTORY = {
     "engine-lifecycle-line": "{line}",
+    "engine-cut-first-birth-remedy": (
+        "The interrupted first start created this Store, and it has no active project. "
+        "Remove only the new Store folder at {path}. "
+        "Run adt engine run --initialize again with a new project ID."),
     "engine-status-line": "{line}",
     "engine-status-store-record-line": "{line}",
     "engine-status-json": "{result}",
@@ -780,6 +784,12 @@ for _key in ('p9-notice-unopened-subject', 'p9-notice-idle-subject',
     for _field in _placeholders(INVENTORY[_key]):
         _VALIDATORS[(_key, _field)] = (
             _is_count if _field == 'minutes' else _is_show_text)
+
+
+_VALIDATORS[('engine-cut-first-birth-remedy', 'path')] = (
+    lambda value: isinstance(value, str) and value.startswith('/')
+    and len(value) <= 1024 and value.isprintable()
+)
 
 
 def render(key, /, **params):
