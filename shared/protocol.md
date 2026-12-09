@@ -58,20 +58,20 @@ Panels report to owners; they do not replace addressed reviewers.
 
 ## Authority check before acting
 
-Check the filed grant before implementation, changed-evidence resume or merge; findings grant nothing.
-Run `tools/relay authority check <relay> --seat <own address> --action implement|merge --root <root>`; `_check` in `tools/relay_engine/authority.py` decides permission.
-Require exit 0 and an allowed answer matching relay, seat and action.
-Every nonzero exit stops the act; a denial, a result that could not be evaluated, no result at all, and a client without this command are relayed as blockers to the governing seat.
-Quote the result and nonempty external limits, or stderr and exit status if no result.
-Do not retry into a pass or fall back to reading the relay by eye.
-A command failure never turns a managed root into a hand-authored root.
-Retain every check's command, output or stderr/code and exit status; cite the latest before the act.
-A later allowance proves no earlier permission.
-Before treating a resume as unchanged, apply `skills/pair-implementer/SKILL.md` § Resume checks; unknown needs a new authority check.
-Retain every check's command, output or stderr/code and exit status; cite the latest before the act.
-On a managed root, the sender must file a chat go-ahead before action.
-On hand-authored roots, explain unavailable checks; never invent success.
-Green tests and review verdicts are not merge grants; never self-authorize.
+Check the filed grant, its seat and scope before implementation or merge.
+Recheck stale evidence or a changed resume under `skills/pair-implementer/SKILL.md` § Resume checks.
+See `skills/pair-implementer/SKILL.md` § IMPL for the managed check. Report failed or partial evidence.
+
+- The installed `reference-transaction` hook checks marked callers in `prepared` transactions for new branch tips or `HEAD` without a branch row for the same target.
+  The reachability filter skips a target only if the query shows an existing ref reaches it.
+  The hook refuses unresolved identity and probes a marked caller with no local seat record, who can still be refused.
+- The installed `pre-push` hook checks marked Git pushes to `refs/heads/main`, the shipped protected ref.
+- `PreToolUse` checks visible input for `gh pr merge`, named REST and GraphQL merge or ref writes, repo sync, stack merge, MCP merges and protected-branch writes, skip flags, refused-key paths, operator endpoints, `engine off` and `team open`.
+
+Stop on refusal, hold or an unanswerable check, and never self-authorize from findings or green tests.
+A host hook that fails to start checks nothing.
+This guardrail helps confused seats without universal enforcement, adversarial containment or exactly-once effect.
+See **Authority hooks and their limits** in `tools/adapters/README.md` for all limits.
 
 ## Work in progress
 

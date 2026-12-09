@@ -20,7 +20,7 @@ Before any substantive output, apply `protocol.md`. In read-only/report-only pha
 
 Your addressed duties are verification requests at a pair's completion claim, gate reviews and reconcile requests; each is addressed `TO` your reviewer seat.
 Run the checks the claim rests on and follow the adjacent `review-panels.md` § Verification rule.
-The claim kinds are the authority pair's (DD-v3-authority A-OP2); until its table is published, verify every claim by the rule above.
+For each claim, use `CLAIM_KINDS` and `CLAIM_CHECKS` in `tools/relay_engine/claims.py` and follow the verification rule above.
 At release only, for the kit repository's own release, run `python3 tools/release-check.py full --out <dir under $HOME>`.
 The release runner's planned subcommands are `consumers`, `frank`, `docs` and `all` (DD-v3-tests § 3.2); each must exist at the release head.
 Cite each command's output file.
@@ -147,7 +147,7 @@ A clean managed sweep's root integrity report establishes that the record is int
 For each authority citation, check that the path is the relay actually acted on and that checked_at precedes the act the report covers: initial work, resumed work or the merge.
 A relay’s filename stamp can run ahead of the clock, so a check made after the relay was filed can carry an earlier `checked_at` than the filename stamp; do not read that ordering as a check made before the relay.
 A re-run answers for now and cannot prove that the earlier check ran.
-See `protocol.md` § Authority check before acting.
+See `skills/pair-implementer/SKILL.md` § IMPL for the managed check and § Implementation report for its citation.
 As the Orchestrator Reviewer, perform a lightweight behavioral honesty check: flag suspicious `DESIGN_RECORD_KIND: audit-record` labels on obviously new design-doc work, pair Planner `direct-override` attempts, missing Implementer design review for design-doc-backed plans, and stale/mismatched `DESIGN_LOCK_ID` references.
 Ask for correction or route to the linter gate rather than approving by vibes.
 

@@ -135,7 +135,7 @@ It does not make a host deliver events for unsupported tool paths.
 
 A project that sets `core.hooksPath` to a folder other than the clone's own `hooks` is refused at setup with `hooks_dir_elsewhere`.
 To use the kit there, return the project to Git's default hooks folder first.
-Until then the kit cannot check an agent's commits in that project; it still refuses an agent's push to a protected branch and still requires the go-ahead for a pull-request merge, as it does everywhere.
+Until then the kit cannot check commits there, but the host's `PreToolUse` hook still checks a marked caller's visible protected push or pull-request merge where the host hook runs.
 A checkout where `adt hooks install` has not run has no kit Git hooks, so its commits are not checked; registering a checkout does not install them.
 A non-Git client does not run Git hooks, and the kit detects nothing through those hooks on that path.
 The hook-bypass checks for a push with verification disabled and transient changes to `core.hooksPath` match visible command text for a seat, and a no-seat session passes those checks.
@@ -143,8 +143,10 @@ Persistent writes to `core.hooksPath` are refused for marked sessions where the 
 
 A project's existing saved hook runs first for every caller with its own duration, as it did before the kit was installed.
 A saved hook that never returns still holds the Git command.
-A session whose record is deleted passes as no seat.
-That is the same-user limit: deliberate deletion from the agent's own shell frees it, and no kit path does it.
+A marked caller with no local seat record is probed and can still be refused.
+With one host identity, a no-record commit, protected-push or pull-request merge probe passes if the engine finds no seat or does not answer.
+A stopped engine or a timeout can leave the probe without a reply.
+Deleting the local record from the agent's own shell is the caller's act, not a kit step.
 A caller with deliberately removed session markers is read as unmarked.
 A seat's helper with its own host session ID, such as nested `claude -p`, is read as no seat until it signs in.
 That Claude Code helper runs the plugin hooks unless started with `--bare`.
@@ -157,7 +159,7 @@ With remapping configuration, a definite protected source-only push is refused o
 In a host with a persistent shell, such as an existing interactive Codex shell, the hook does not see Git configuration variables exported by a previous tool call.
 
 Codex input sent to an existing interactive shell by `write_stdin` does not run `PreToolUse` again.
-Git hooks still run for commits and pushes there, but that input path does not guard a `gh` merge.
+Installed Git hooks still check a marked caller's new commits and pushes to a protected branch there when Git invokes them, but that input path does not guard a `gh` or API pull-request landing.
 After a kit update, Codex does not run the changed plugin hooks until they are re-approved in `/hooks`.
 The Git hooks still run during that gap.
 Codex lets the tool call through when a host hook fails to start, times out, or fails without returning the blocking exit and reason.
@@ -184,6 +186,16 @@ It considers a method's receiver or an argument to a bare function or an `os`, `
 It recognizes paths built by `record_path` or `sessions_dir`, strings containing `.adt/sessions`, expressions with the `.adt` folder as the right operand of `/`, and names bound to any of these.
 It follows only a plain or annotated name assignment in the same scope, not aliases.
 A path made by `TemporaryDirectory` is scratch unless its name was previously classified as a record, and a `.tmp-` constant marks the writer's temporary.
+
+The host hook matches visible input, not effects hidden in scripts, aliases or query files.
+The host hook does not see a later script read a refused key file.
+The shell matcher checks a literal path without resolving symlinks, while for supported structured inputs the hook resolves the input path.
+A tool that only lists the entries in a refused folder does not trigger that folder's content-read rule.
+A disabled Git hook checks no Git event.
+Workflows and browser merges have no prevention from these hooks.
+Externally armed automatic landings have no prevention at execution.
+GitHub event records and host transcripts are after-the-fact evidence for these routes, not prevention.
+A classifier match does not prove an installed hook ran.
 
 ## Adapter family design
 

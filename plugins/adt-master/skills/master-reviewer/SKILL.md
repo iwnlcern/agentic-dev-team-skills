@@ -20,7 +20,7 @@ Before any substantive output, apply the adjacent `protocol.md` and `master-tier
 
 Your work is the verification request addressed `TO` your reviewer seat at a pair's completion claim.
 Run the checks the claim rests on and follow the adjacent `review-panels.md` § Verification rule.
-The claim kinds are the authority pair's (DD-v3-authority A-OP2); until its table is published, verify every claim by the rule above.
+For each claim, use `CLAIM_KINDS` and `CLAIM_CHECKS` in `tools/relay_engine/claims.py` and follow the verification rule above.
 At release only, for the kit repository's own release, run `python3 tools/release-check.py full --out <dir under $HOME>`.
 The release runner's planned subcommands are `consumers`, `frank`, `docs` and `all` (DD-v3-tests § 3.2); each must exist at the release head.
 Cite each command's output file.
