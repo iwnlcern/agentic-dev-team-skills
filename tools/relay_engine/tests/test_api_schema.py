@@ -924,6 +924,9 @@ class TestGeneratedConsumers(unittest.TestCase):
                   findings=[dict(handle='1', severity='advisory', status='open',
                                  summary='notice', check=None)])),
         ]
+        operation, args_type, result_type, args, result = rows[-1]
+        rows.append((operation, args_type, result_type,
+                     dict(args, source_project='source'), result))
         cases = []
         for operation, args_type, result_type, args, result in rows:
             bad_args, bad_result = dict(args, extra='no'), dict(result, extra='no')
