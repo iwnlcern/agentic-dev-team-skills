@@ -692,7 +692,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_seat_record.py",
-    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
+    "sha256": "7ad5bbdd40668c07bad392fe56eb5f5ec761c92356015f9a2242392b11502b0e",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {
@@ -12236,7 +12236,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_seat_record.py",
-    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
+    "sha256": "7ad5bbdd40668c07bad392fe56eb5f5ec761c92356015f9a2242392b11502b0e",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {
@@ -23684,7 +23684,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_seat_record.py",
-    "sha256": "defdb4171823bea84da6d69ed3b0fe3bb71405ff2735d005a1e3107f18e22286",
+    "sha256": "7ad5bbdd40668c07bad392fe56eb5f5ec761c92356015f9a2242392b11502b0e",
     "source": "tools/adapters/tests/test_seat_record.py"
   },
   {

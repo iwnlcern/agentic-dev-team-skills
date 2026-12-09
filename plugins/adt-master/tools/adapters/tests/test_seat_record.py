@@ -33,16 +33,21 @@ SIGN_IN_STANDINS: frozenset[str] = frozenset({
     "tools/relay_engine/tests/test_api_act.py",
     # Client tests use a scratch service or a scripted mock peer.
     "tools/relay_engine/tests/test_api_client.py",
+    # Protocol tests dispatch sign-in in process through the codec to a scripted session port.
     "tools/relay_engine/tests/test_api_protocol.py",
+    # Inbox tests dispatch sign-in to a test-owned API service on an isolated temporary store.
     "tools/relay_engine/tests/test_api_relay_inbox.py",
     # Relay-read API tests sign in to a test-owned service on a scratch store.
     "tools/relay_engine/tests/test_api_relay_read.py",
+    # Session API tests dispatch sign-in in process with a test-owned writer on a scratch store.
     "tools/relay_engine/tests/test_api_sessions.py",
+    # Service API tests sign in to a test-owned API service on an admitted scratch store.
     "tools/relay_engine/tests/test_api_service.py",
     # Settings API tests sign in to a test-owned service on a scratch store.
     "tools/relay_engine/tests/test_api_settings.py",
     # Delivery API tests sign in through test_api_submit's helper to a test-owned service on a scratch store.
     "tools/relay_engine/tests/test_api_delivery.py",
+    # Submit API tests dispatch sign-in in process through test-owned service ports on a scratch store.
     "tools/relay_engine/tests/test_api_submit.py",
     # Daemon join tests sign in through a helper against test-owned scratch daemons.
     "tools/relay_engine/tests/test_operator_daemon_join.py",
