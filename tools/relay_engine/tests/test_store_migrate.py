@@ -1075,9 +1075,12 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertEqual(report.unresolved(), ['team needs finished-or-running choice: fixture'])
         self.assertEqual((report.store_id, report.project_id), (attempt['store_id'], attempt['project_id']))
         self.assertEqual(semantic_digest(ledger), expected[0])
+        with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            first_chain = self._staging_first_chain(db, report.project_id)
         receipt = {'size': ledger.stat().st_size, 'sha256': hashlib.sha256(ledger.read_bytes()).hexdigest()}
         self.assertEqual(self.checkpoint(root, job_id),
-                         ('import', {**copied, 'import_attempt': attempt, 'prepared': receipt}))
+                         ('import', {**copied, 'import_attempt': attempt, 'prepared': receipt,
+                                     'first_chain': first_chain}))
         self.assertEqual(set(ledger.parent.iterdir()), {ledger})
         self.assertEqual(source_snapshot(legacy), original)
         self.assertEqual(source_snapshot(job / 'source'), committed)
@@ -1108,14 +1111,31 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 'ORDER BY 1, 2, 3, 4').fetchall()
         return instances, relays, provenance, parties
 
+    def _staging_first_chain(self, db, project_id):
+        with closing(db.execute(
+                'SELECT chain_id, predecessor_chain_id, predecessor_m, settle_job_id '
+                'FROM approval_chains WHERE project_id = ?', (project_id,))) as cursor:
+            rows = cursor.fetchall()
+        self.assertEqual(len(rows), 1, 'staging ledger must have one first chain')
+        chain, predecessor, predecessor_m, settle_job = rows[0]
+        self.assertEqual((predecessor, predecessor_m, settle_job), (None, None, None))
+        with closing(db.execute(
+                'SELECT chain_id FROM authority_events WHERE project_id = ? AND kind = ?',
+                (project_id, 'chain-start'))) as cursor:
+            self.assertEqual([row[0] for row in cursor], [chain])
+        return chain
+
     def _semantic_digest(self, ledger: Path, planned: Sequence[store_import.PlannedRelay], *,
-                         check_meta: bool = True) -> dict[str, list]:
-        excluded = {('relays', 'id'), ('edges', 'id')}
+                         checkpoint: dict, check_meta: bool = True) -> dict[str, list]:
+        excluded = {('relays', 'id'), ('edges', 'id'),
+                    ('approval_chains', 'chain_id'), ('approval_chains', 'minted_at')}
 
         def quoted(identifier):
             return '"' + identifier.replace('"', '""') + '"'
 
         with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            self.assertEqual(self._staging_first_chain(db, checkpoint['project_id']),
+                             checkpoint['first_chain'])
             db.row_factory = sqlite3.Row
             tables = [row['name'] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -1138,6 +1158,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
                     columns = []
                     for column in sorted(row.keys()):
                         if (table, column) in excluded:
+                            continue
+                        if (table == 'authority_events' and row['kind'] == 'chain-start'
+                                and column in ('chain_id', 'at_ms')):
                             continue
                         value = row[column]
                         if column in relay_references and value is not None:
@@ -1185,10 +1208,13 @@ class StoreMigrationCopyTests(unittest.TestCase):
         with mock.patch.object(migrate, '_write_import_batches', side_effect=observe):
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'finished'}).unresolved())
             finished = self._check_projection(job)
-            finished_semantic = self._semantic_digest(ledger, planned)
+            finished_semantic = self._semantic_digest(
+                ledger, planned, checkpoint=self.checkpoint(root, job_id)[1])
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'finished'}).unresolved())
             self.assertEqual(self._check_projection(job), finished)
-            self.assertEqual(self._semantic_digest(ledger, planned), finished_semantic)
+            self.assertEqual(
+                self._semantic_digest(ledger, planned, checkpoint=self.checkpoint(root, job_id)[1]),
+                finished_semantic)
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'running'}).unresolved())
             running = self._check_projection(job)
         self.assertEqual(attempts, [{'fixture': 'finished'}, {'fixture': 'finished'}, {'fixture': 'running'}])
@@ -1310,8 +1336,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
         migrate.import_staging(root, turns, job_id)
         decisions = {'fixture': 'running'}
         self.assertFalse(migrate.decide(root, turns, job_id, decisions).unresolved())
-        expected = self._semantic_digest(ledger, planned)
-        marker = self.checkpoint(root, job_id)[1]['marked_at_ms']
+        _, original = self.checkpoint(root, job_id)
+        expected = self._semantic_digest(ledger, planned, checkpoint=original)
+        marker = original['marked_at_ms']
         real_checkpoint = store_steps.Journal.checkpoint
 
         def generated_ids():
@@ -1344,14 +1371,16 @@ class StoreMigrationCopyTests(unittest.TestCase):
                         writer.assert_not_called()
                         self.assertEqual(hashlib.sha256(ledger.read_bytes()).hexdigest(),
                                          durable['prepared']['sha256'])
-                        self.assertEqual(self._semantic_digest(ledger, planned), expected)
-                        self.assertEqual(self.checkpoint(root, job_id), (boundary, durable))
+                        checkpoint = self.checkpoint(root, job_id)
+                        self.assertEqual(self._semantic_digest(ledger, planned,
+                                                              checkpoint=checkpoint[1]), expected)
+                        self.assertEqual(checkpoint, (boundary, durable))
                     if boundary != 'check':
                         self.assertFalse(migrate.decide(root, turns, job_id, decisions).unresolved())
                         writer.assert_called_once()
                         self.assertEqual(writer.call_args.args[1], durable['import_attempt'])
-                self.assertEqual(self._semantic_digest(ledger, planned), expected)
                 phase, resumed = self.checkpoint(root, job_id)
+                self.assertEqual(self._semantic_digest(ledger, planned, checkpoint=resumed), expected)
                 self.assertEqual(phase, 'check')
                 self.assertEqual(resumed['marked_at_ms'], marker)
                 if boundary != 'check':
@@ -1400,7 +1429,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                                 'JOIN team_instances t ON t.id = s.team_instance_id '
                                 'WHERE p.id = ? AND t.project_id = p.id', (project,)).fetchone(),
                                 ('implementer',))
-                actual = self._semantic_digest(control_ledger, planned,
+                actual = self._semantic_digest(control_ledger, planned, checkpoint=resumed,
                                                check_meta=not name.startswith('meta_'))
                 self.assertNotEqual(actual, expected)
 

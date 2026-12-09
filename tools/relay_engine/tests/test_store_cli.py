@@ -48,6 +48,7 @@ class TestStoreRootDefault(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             account_home = Path(tmp) / 'account-home'
             ambient_home = Path(tmp) / 'ambient-home'
+            seal_root = (Path(tmp) / 'seal').resolve()
             account_home.mkdir()
             ambient_home.mkdir()
             group = store_cli.store_group(None, stdout=io.StringIO())
@@ -60,7 +61,8 @@ class TestStoreRootDefault(unittest.TestCase):
                                             (('--store-root', str(ambient_home)), ambient_home)):
                         with self.subTest(command=command, given=given):
                             held_store.reset_mock()
-                            seal = ('--seal-root', str(ambient_home.with_name('seal')))                                 if given and command[:2] == ('migrate', 'continue') else ()
+                            seal = (('--seal-root', str(seal_root))
+                                    if given and command[:2] == ('migrate', 'continue') else ())
                             self.assertEqual(adt_cli.main(['store', *command, *given, *seal],
                                                           groups=(group,)), 1)
                             held_store.assert_called_once()
@@ -808,6 +810,7 @@ class TestMigrationCommands(unittest.TestCase):
             'm:root-alias': 'Two legacy paths refer to the same folder.',
             'm:root-overlap': 'A legacy folder overlaps the migration job area.',
             'm:root-unique': 'Migration needs unique legacy folder paths.',
+            'm:seal-root-changed': 'The seal root changed for migration {job}.',
             'm:source-counts': 'The counts of original folders, fingerprints and receipts do not match.',
             'm:source-directory-moved': 'The legacy folder {path} moved.',
             'm:source-files-check': 'Could not verify the legacy files before importing.',
@@ -1300,6 +1303,7 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertEqual(out.splitlines().count(alpha), 1)
 
     def test_cancel_refusal_reasons_have_exact_lines(self):
+        from shlex import quote
         from unittest.mock import patch
         from relay_engine import store_cli, store_migrate
 
@@ -1326,7 +1330,9 @@ class TestMigrationCommands(unittest.TestCase):
                               f'Cancel cannot set aside {source} safely. It is not an ordinary file. Nothing was changed.'),
             'unsafe-state': ({}, f'Migration {JOB} cannot be put back safely from its current state.'),
             'undo-release': ({}, f'Undo of {JOB} has nearly finished; run adt store migrate undo {JOB} again to finish it.'),
-            'cutover-release': ({}, f'Cutover of {JOB} has nearly finished; run adt store migrate continue {JOB} again to finish it.'),
+            'cutover-release': ({}, f'Cutover of {JOB} has nearly finished.\n'
+                                f'To continue migration {JOB}, use --store-root {quote(str(root.resolve()))}. '
+                                'Give the seal root this store was started with in --seal-root.'),
         }
         for reason, (details, line) in cases.items():
             with self.subTest(reason=reason):
