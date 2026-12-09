@@ -1154,7 +1154,7 @@ raise SystemExit(code)
         return [row["command"] for row in self.rows(log)]
 
     @contextlib.contextmanager
-    def timings(self, window=1.5, probe=2.5, interval=0.05):
+    def timings(self, window=2.8, probe=2.5, interval=0.05):
         with mock.patch.object(rc, "WINDOW_SECONDS", window, create=True), \
                 mock.patch.object(rc, "PROBE_SECONDS", probe, create=True), \
                 mock.patch.object(rc, "PROBE_INTERVAL_SECONDS", interval, create=True):
@@ -1164,11 +1164,11 @@ raise SystemExit(code)
         with self.timings(*timings):
             return fixture.run_legs("linux", environ={**os.environ, "DOCKER": str(docker)}, extra=args)
 
-    def image_build(self, fixture, docker, *, statement=True):
+    def image_build(self, fixture, docker, *, statement=True, timings=()):
         argv = ["image", "build", "--out", str(fixture.out)]
         if statement:
             argv += ["--operator-verified-absent"]
-        with self.timings(), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with self.timings(*timings), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return rc.main(argv, repo=fixture.repo, environ={**os.environ, "DOCKER": str(docker)})
 
     def image_record(self, fixture):
@@ -1235,7 +1235,10 @@ raise SystemExit(code)
         ]:
             with self.subTest(case=case):
                 fixture, docker, log = self.stub(**kwargs)
-                timings = {"timeout": (3.0, 0.5, 0.05), "info": (0.8, 0.35, 0.05)}.get(case, ())
+                timings = {
+                    "timeout": (3.0, 0.5, 0.05), "info": (0.8, 0.35, 0.05),
+                    "transport": (0.8,), "malformed": (0.8,),
+                }.get(case, ())
                 status, err = self.full(fixture, docker, timings=timings)
                 self.assertTrue({"build", "pull", "run"}.isdisjoint(self.commands(log)), self.rows(log))
                 self.assertEqual(status, 2, err)
@@ -1277,7 +1280,7 @@ raise SystemExit(code)
         # Each lookup has its own stub and log. Share the timing patches so the
         # four delays overlap without changing the CLI's global state in threads.
         rc.STOP.clear()
-        with self.timings(window=2.8), ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        with self.timings(), ThreadPoolExecutor(max_workers=len(cases)) as pool:
             results = [pool.submit(lookup, kwargs) for _, kwargs, _, _ in cases]
             for (case, _, message, commands), result in zip(cases, results, strict=True):
                 with self.subTest(case=case):
@@ -1293,14 +1296,14 @@ raise SystemExit(code)
         self.assertIn(self.OTHER, err)
         self.assertNotIn("run", self.commands(log))
         rc.STOP.clear()
-        with self.timings():
-            for state in ("present", "unresolved"):
-                inspected = None if state == "present" else [self.MISS]
-                _, probe, _ = self.stub(inspect=inspected)
+        for state, timings in (("present", ()), ("unresolved", (0.8,))):
+            inspected = None if state == "present" else [self.MISS]
+            _, probe, _ = self.stub(inspect=inspected)
+            with self.timings(*timings):
                 record = rc.resolve_image(str(probe), "linux/arm64")
-                self.assertEqual(record.result, state)
-                with self.assertRaises(rc.SetupError):
-                    rc.pinned(record, self.OTHER)
+            self.assertEqual(record.result, state)
+            with self.assertRaises(rc.SetupError):
+                rc.pinned(record, self.OTHER)
 
     def test_image_build_needs_the_statement_and_refuses_a_resolving_tag(self):
         for case, inspect, statement, expected in [
@@ -1313,7 +1316,7 @@ raise SystemExit(code)
                 fixture, docker, log = self.stub(inspect=inspect)
                 if case == "unresolved":
                     with self.post_build_answer(docker, self.IMAGE + " linux/arm64"):
-                        status = self.image_build(fixture, docker)
+                        status = self.image_build(fixture, docker, timings=(0.8,))
                 else:
                     status = self.image_build(fixture, docker, statement=statement)
                 self.assertEqual(status, expected)
@@ -1413,7 +1416,7 @@ raise SystemExit(code)
                         stack.enter_context(self.post_build_answer(docker, self.OTHER + " linux/amd64"))
                     elif case == "stopped":
                         stack.enter_context(self.stop_on(log, "build"))
-                    status = self.image_build(fixture, docker)
+                    status = self.image_build(fixture, docker, timings=(0.8,))
                 self.assertEqual(status, 1)
                 before = json.loads((fixture.out / "before.json").read_text())
                 self.assertTrue(before["operator_verified_absent"])
