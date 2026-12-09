@@ -1,13 +1,17 @@
 """Terminal purpose registration and dispatch through a running isolated service."""
 import base64
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
+import io
 import json
 from pathlib import Path
+import runpy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_platform, api_protocol, api_service, api_wire, jcs
+from relay_engine import api_platform, api_protocol, api_service, api_wire, api_xproject, jcs, lifecycle_paths
+from relay_engine.api_client import ApiErrorValue
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.operator_queue import component, records
 from relay_engine.tests import test_api_service
@@ -18,7 +22,27 @@ ACT = 'operator.terminal-act'
 PURPOSES = {
     'queue.answer', 'queue.open', 'queue.dismiss', 'queue.dismiss_all',
     'queue.go_ahead_without_review', 'queue.waive_verification',
+    'queue.allows', 'queue.revoke',
 }
+
+
+def standing_allow_frame_over_cap():
+    template = dict(sender_project_id='src', receiver_project_id='0000',
+                    granted_at='1', revision='1', restore_job='')
+    limit = 65536
+    frame = {'rows': [], 'unreadable': []}
+    overhead = len(jcs.jcs_encode(frame))
+    row_bytes = len(jcs.jcs_encode(template)) + 1
+    frame['rows'] = [dict(template, receiver_project_id=f'{index:04d}')
+                     for index in range((limit - overhead) // row_bytes - 1)]
+    padding = limit + 1 - len(jcs.jcs_encode(frame)) - 2
+    assert 1 <= padding <= 256
+    frame['unreadable'] = ['p' * padding]
+    assert len(jcs.jcs_encode(frame)) == limit + 1
+    rows = tuple(api_xproject.AllowRow('src', row['receiver_project_id'], 1, 1, '')
+                 for row in frame['rows'])
+    producer = api_xproject.CurrentAllows(rows, tuple(frame['unreadable']))
+    return frame, producer
 
 
 class TestQueueTerminalActs(unittest.TestCase):
@@ -112,7 +136,7 @@ class TestQueueTerminalActs(unittest.TestCase):
         self.assertEqual((response.get('code'), response.get('cause', {}).get('kind')),
                          ('E_QUEUE_INVALID', 'choice_not_allowed'))
 
-    def test_six_registered(self):
+    def test_queue_purposes_registered(self):
         registrations = {}
         register = component.QueueService.terminal_registrations
 
@@ -128,9 +152,172 @@ class TestQueueTerminalActs(unittest.TestCase):
         claimed = registrations[queue]
         acts = service.operation_ports[ACT]._acts
         self.assertEqual({purpose for purpose, _, _ in claimed}, PURPOSES)
+        bounds = {purpose: bound for purpose, _, bound in claimed}
+        self.assertEqual(bounds['queue.allows'], 65536)
+        self.assertEqual(bounds['queue.revoke'], 2048)
         for purpose, handler, limit in claimed:
             with self.subTest(purpose=purpose):
                 self.assertEqual(acts.handler(purpose), (handler, limit))
+
+    def test_new_terminal_purposes_require_signer_and_registration(self):
+        from relay_engine import operator_terminal, xproject
+
+        service = self.start()
+        terminal = service.operation_ports[ACT]
+        for purpose, args in (
+            ('queue.allows', {}),
+            ('queue.revoke', dict(sender_project_id='s', receiver_project_id='r',
+                 expected_allow_revision='1', expected_restore_job='', apply_key='one')),
+        ):
+            with self.subTest(purpose=purpose), patch.object(
+                api_xproject, 'current_allows', return_value=api_xproject.CurrentAllows((), ())
+            ) as read, patch.object(api_xproject, 'xproject_revoke',
+                return_value=xproject.ApplyOutcome('applied', 'receipt', None)
+            ) as revoke:
+                challenge = self.dispatch(service, CHALLENGE, {})['result']
+                unsigned = dict(challenge_id=challenge['challenge_id'], purpose=purpose,
+                    args_base64=base64.b64encode(jcs.jcs_encode(args)).decode('ascii'),
+                    signature_base64='')
+                self.assertIn('error', self.dispatch(service, ACT, unsigned))
+                with patch.object(terminal, '_verify', side_effect=operator_terminal.OperatorCheckRefused(
+                        'bad_signature')):
+                    challenge = self.dispatch(service, CHALLENGE, {})['result']
+                    bad = dict(unsigned, challenge_id=challenge['challenge_id'], signature_base64='eA==')
+                    denied = self.dispatch(service, ACT, bad)['error']
+                    self.assertEqual(denied['cause']['kind'], 'bad_signature')
+                handlers = {key: value for key, value in terminal._acts._handlers.items()
+                            if key != purpose}
+                with patch.object(terminal._acts, '_handlers', handlers):
+                    self.assertEqual(self.act(service, purpose, args)['cause']['kind'],
+                                     'purpose_unhandled')
+                read.assert_not_called()
+                revoke.assert_not_called()
+                if purpose == 'queue.allows':
+                    self.assertEqual(self.act(service, purpose, args), {'rows': [], 'unreadable': []})
+                    read.assert_called_once()
+                else:
+                    self.assertEqual(self.act(service, purpose, args), {'kind': 'applied'})
+                    revoke.assert_called_once()
+                    self.assertEqual(revoke.call_args.kwargs['surface'], 'terminal')
+
+    def test_console_revoke_confirmation_and_retry(self):
+        from relay_engine.operator_terminal import ActAnswerLost
+
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        row = dict(sender_project_id='src', receiver_project_id='dst', granted_at='1',
+                   revision='7', restore_job='restore-4')
+        short_id = launcher['_allow_short_id'](row)
+        client = SimpleNamespace(close=lambda: None, call=lambda *_a: {'projects': []})
+        invocations = []
+        revoked = []
+
+        def terminal(_client, purpose, args, **_kwargs):
+            invocations.append(purpose)
+            if purpose == 'queue.allows':
+                return {'rows': [row] if not revoked else [], 'unreadable': []}
+            revoked.append(dict(args))
+            if len(revoked) == 1:
+                raise ActAnswerLost('test')
+            return {'kind': 'applied'}
+
+        def run(*argv, tty=True, answer='n'):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output), patch(
+                    'sys.stdin.isatty', return_value=tty), patch('builtins.input', return_value=answer):
+                status = launcher['main'](['console', 'revoke', *argv], groups=(group(),))
+            return status, output.getvalue()
+
+        with patch.object(lifecycle_paths, 'console_target', return_value=lifecycle_paths.ConsoleTarget(
+                'ready.json', client)), patch.dict(group.__globals__, {'confirm_with_service': terminal}):
+            self.assertEqual(run(short_id)[0], 0)
+            self.assertEqual(run(short_id, tty=False)[0], 2)
+            self.assertEqual(run('unknown', '--yes')[0], 2)
+            self.assertEqual(run('--retry', 'garbage')[0], 2)
+            self.assertEqual(invocations, ['queue.allows'] * 3)
+            status, output = run(short_id, '--yes', tty=False)
+            self.assertEqual(status, 3)
+            unknown, retry = output.splitlines()[-2:]
+            self.assertEqual(unknown, 'v3 did not confirm the revoke. It may have gone through. '
+                             'A revoke that went through is not done twice.')
+            prefix = 'To send the same revoke again, run adt console revoke --retry '
+            self.assertTrue(retry.startswith(prefix))
+            token = retry[len(prefix):]
+            self.assertEqual(invocations[-2:], ['queue.allows', 'queue.revoke'])
+            self.assertEqual(revoked[0]['expected_allow_revision'], '7')
+            self.assertEqual(revoked[0]['expected_restore_job'], 'restore-4')
+            invocations.clear()
+            self.assertEqual(run('--retry', token, tty=False)[0], 0)
+            self.assertEqual(invocations, ['queue.revoke'])
+            self.assertEqual(revoked, [revoked[0]] * 2)
+
+    def test_console_revoke_non_applied_terminal_text(self):
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        for result, expected in (
+            ({'kind': 'stale', 'stale_pin': 'allow_changed'},
+             'This allow changed after it was listed. Nothing was revoked. '
+             'Run adt console allows to see the allows now.'),
+            ({'kind': 'stale', 'stale_pin': 'source_restored'},
+             "Origin's store was put back from a backup after the allow was listed. Nothing was revoked. "
+             'Run adt console allows to see the allows now.'),
+            ({'kind': 'refused', 'code': 'subject-unknown'},
+             'This allow is no longer in force. Nothing was revoked. '
+             'Run adt console allows to see the allows now.'),
+        ):
+            with self.subTest(result=result), redirect_stdout(io.StringIO()) as output:
+                status = launcher['_console_revoke_result'](result, 'token', 'Origin', 'Target')
+                self.assertEqual(status, 1)
+                self.assertEqual(output.getvalue(), expected + '\n')
+
+    def test_console_allows_prints_unformattable_time_and_printable_name(self):
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        raw = str((1 << 63) - 1)
+        row = dict(sender_project_id='src', receiver_project_id='dst', granted_at=raw,
+                   revision='7', restore_job='')
+        client = SimpleNamespace(close=lambda: None, call=lambda *_a: {
+            'projects': [{'project_id': 'src', 'name': 'Origin\nproject'}],
+        })
+        with patch.object(lifecycle_paths, 'console_target', return_value=lifecycle_paths.ConsoleTarget(
+                'ready.json', client)), patch.dict(group.__globals__, {'confirm_with_service': lambda *a, **kw: {
+                    'rows': [row], 'unreadable': [],
+                }}), redirect_stdout(io.StringIO()) as output:
+            status = launcher['main'](['console', 'allows'], groups=(group(),))
+        self.assertEqual(status, 0)
+        short_id = launcher['_allow_short_id'](row)
+        self.assertEqual(output.getvalue(), f'{short_id}  Origin project → dst allowed {raw}\n')
+
+    def test_terminal_allows_one_byte_over_cap(self):
+        service = self.start()
+        frame, producer = standing_allow_frame_over_cap()
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        invocations = []
+
+        def terminal(_client, purpose, args, **_kwargs):
+            invocations.append((purpose, args))
+            self.assertEqual(purpose, 'queue.allows')
+            error = self.act(service, purpose, args)
+            self.assertEqual(error.get('code'), 'E_API_UNAVAILABLE')
+            self.assertEqual(error['cause'], {'kind': 'allows_too_large'})
+            self.assertEqual(error['remedy'], 'use_the_page')
+            return ApiErrorValue(error['code'], error['class'], error['cause'], error['remedy'])
+
+        with patch.object(api_xproject, 'current_allows', return_value=producer), patch.object(
+                lifecycle_paths, 'console_target', return_value=lifecycle_paths.ConsoleTarget(
+                    'ready.json', SimpleNamespace(close=lambda: None, call=lambda *_a: {}))), patch.dict(
+                group.__globals__, {'confirm_with_service': terminal}):
+            for argv in (['allows'], ['revoke', '01', '--yes']):
+                with self.subTest(argv=argv):
+                    output = io.StringIO()
+                    with redirect_stdout(output), redirect_stderr(output):
+                        status = launcher['main'](['console', *argv], groups=(group(),))
+                    self.assertEqual(status, 1)
+                    self.assertEqual(output.getvalue(), 'There are too many allows to list in the '
+                                     'terminal. Use the Allowed always section of the page.\n')
+            response = self.dispatch(service, 'queue.allows', {}, OperatorPrincipal('page'))
+            self.assertEqual(response.get('result'), frame)
+        self.assertEqual(invocations, [('queue.allows', {}), ('queue.allows', {})])
 
     def test_answer_purpose_refuses_waiver_choice(self):
         service = self.start()

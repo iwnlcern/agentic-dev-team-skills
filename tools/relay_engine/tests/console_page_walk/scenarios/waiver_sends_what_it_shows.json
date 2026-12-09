@@ -1,0 +1,376 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "merge_go_ahead",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "raised_at_ms": "1793787120000",
+              "raised_position": "1",
+              "answer_to": null,
+              "texts": "{\"subject\": \"Merge review\", \"body\": \"Question body.\", \"sentence\": \"Merge review\"}",
+              "pins": "{\"repository_id\": \"payments-repo\", \"pr\": 72, \"head\": \"4be1c9a\", \"target_branch\": \"release\", \"claim_id\": \"merge-claim-72\", \"verification_state\": \"objected\", \"blocking_findings\": [\"F-17\", \"F-24\"], \"reviewer\": \"assigned\"}",
+              "condition_key": "{}",
+              "choices": null,
+              "popup_text": null,
+              "fields": null
+            },
+            {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "kind": "verification_held",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "raised_at_ms": "1793787120000",
+              "raised_position": "2",
+              "answer_to": null,
+              "texts": "{\"subject\": \"Held verification\", \"body\": \"Question body.\", \"sentence\": \"Held verification\"}",
+              "pins": "{\"claim_relay_id\": \"claim-44\", \"claim_kind\": \"plan\", \"expected_request_relay_id\": \"request-44\"}",
+              "condition_key": "{}",
+              "choices": null,
+              "popup_text": null,
+              "fields": null,
+              "actor_address": "payments.reviewer"
+            }
+          ],
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999",
+          "continuation": null
+        }
+      }
+    }
+  ],
+  "queue.get": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000001",
+            "kind": "merge_go_ahead",
+            "state": "pending",
+            "revision": "7",
+            "project_id": "payments",
+            "raised_at_ms": "1793787120000",
+            "raised_position": "1",
+            "answer_to": null,
+            "texts": "{\"subject\": \"Merge review\", \"body\": \"Question body.\", \"sentence\": \"Merge review\"}",
+            "pins": "{\"repository_id\": \"payments-repo\", \"pr\": 72, \"head\": \"4be1c9a\", \"target_branch\": \"release\", \"claim_id\": \"merge-claim-72\", \"verification_state\": \"objected\", \"blocking_findings\": [\"F-17\", \"F-24\"], \"reviewer\": \"assigned\"}",
+            "condition_key": "{}",
+            "choices": null,
+            "popup_text": null,
+            "fields": null
+          },
+          "events": [],
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999",
+          "continuation": null
+        }
+      }
+    },
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000002",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000002",
+            "kind": "verification_held",
+            "state": "pending",
+            "revision": "7",
+            "project_id": "payments",
+            "raised_at_ms": "1793787120000",
+            "raised_position": "2",
+            "answer_to": null,
+            "texts": "{\"subject\": \"Held verification\", \"body\": \"Question body.\", \"sentence\": \"Held verification\"}",
+            "pins": "{\"claim_relay_id\": \"claim-44\", \"claim_kind\": \"plan\", \"expected_request_relay_id\": \"request-44\"}",
+            "condition_key": "{}",
+            "choices": null,
+            "popup_text": null,
+            "fields": null,
+            "actor_address": "payments.reviewer"
+          },
+          "events": [],
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999",
+          "continuation": null
+        }
+      }
+    }
+  ],
+  "queue.answer": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "expected_revision": "7",
+        "operation_key": "00000000000040008000000000000001",
+        "answer": {
+          "choice": "go_ahead_without_review",
+          "text": "Pinned findings accepted."
+        }
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item_id": "22222222-2222-7222-8222-000000000001",
+          "revision": "8",
+          "state": "applying",
+          "receipt": "receipt",
+          "replayed": "false",
+          "answer_id": "recorded"
+        }
+      },
+      "after": {
+        "queue.list": [
+          {
+            "args": {
+              "scope": "machine",
+              "state": "pending",
+              "page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "items": [
+                  {
+                    "item_id": "22222222-2222-7222-8222-000000000002",
+                    "kind": "verification_held",
+                    "state": "pending",
+                    "revision": "7",
+                    "project_id": "payments",
+                    "raised_at_ms": "1793787120000",
+                    "raised_position": "2",
+                    "answer_to": null,
+                    "texts": "{\"subject\": \"Held verification\", \"body\": \"Question body.\", \"sentence\": \"Held verification\"}",
+                    "pins": "{\"claim_relay_id\": \"claim-44\", \"claim_kind\": \"plan\", \"expected_request_relay_id\": \"request-44\"}",
+                    "condition_key": "{}",
+                    "choices": null,
+                    "popup_text": null,
+                    "fields": null,
+                    "actor_address": "payments.reviewer"
+                  }
+                ],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          }
+        ],
+        "queue.get": [
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000001",
+                  "kind": "merge_go_ahead",
+                  "state": "superseded",
+                  "revision": "8",
+                  "project_id": "payments",
+                  "raised_at_ms": "1793787120000",
+                  "raised_position": "1",
+                  "answer_to": null,
+                  "texts": "{\"subject\": \"Merge review\", \"body\": \"Question body.\", \"sentence\": \"Merge review\"}",
+                  "pins": "{\"repository_id\": \"payments-repo\", \"pr\": 72, \"head\": \"4be1c9a\", \"target_branch\": \"release\", \"claim_id\": \"merge-claim-72\", \"verification_state\": \"objected\", \"blocking_findings\": [\"F-17\", \"F-24\"], \"reviewer\": \"assigned\"}",
+                  "condition_key": "{}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": null,
+                  "outcome": "{\"status\": \"stale\", \"stale_pin\": \"findings_changed\"}"
+                },
+                "events": [],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          },
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000002",
+                  "kind": "verification_held",
+                  "state": "pending",
+                  "revision": "7",
+                  "project_id": "payments",
+                  "raised_at_ms": "1793787120000",
+                  "raised_position": "2",
+                  "answer_to": null,
+                  "texts": "{\"subject\": \"Held verification\", \"body\": \"Question body.\", \"sentence\": \"Held verification\"}",
+                  "pins": "{\"claim_relay_id\": \"claim-44\", \"claim_kind\": \"plan\", \"expected_request_relay_id\": \"request-44\"}",
+                  "condition_key": "{}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": null,
+                  "actor_address": "payments.reviewer"
+                },
+                "events": [],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000002",
+        "expected_revision": "7",
+        "operation_key": "00000000000040008000000000000002",
+        "answer": {
+          "choice": "waive",
+          "text": "Pinned claim accepted."
+        }
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item_id": "22222222-2222-7222-8222-000000000002",
+          "revision": "8",
+          "state": "applying",
+          "receipt": "receipt",
+          "replayed": "false",
+          "answer_id": "recorded"
+        }
+      },
+      "after": {
+        "queue.list": [
+          {
+            "args": {
+              "scope": "machine",
+              "state": "pending",
+              "page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "items": [],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          }
+        ],
+        "queue.get": [
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000001",
+                  "kind": "merge_go_ahead",
+                  "state": "superseded",
+                  "revision": "8",
+                  "project_id": "payments",
+                  "raised_at_ms": "1793787120000",
+                  "raised_position": "1",
+                  "answer_to": null,
+                  "texts": "{\"subject\": \"Merge review\", \"body\": \"Question body.\", \"sentence\": \"Merge review\"}",
+                  "pins": "{\"repository_id\": \"payments-repo\", \"pr\": 72, \"head\": \"4be1c9a\", \"target_branch\": \"release\", \"claim_id\": \"merge-claim-72\", \"verification_state\": \"objected\", \"blocking_findings\": [\"F-17\", \"F-24\"], \"reviewer\": \"assigned\"}",
+                  "condition_key": "{}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": null,
+                  "outcome": "{\"status\": \"stale\", \"stale_pin\": \"findings_changed\"}"
+                },
+                "events": [],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          },
+          {
+            "args": {
+              "item_id": "22222222-2222-7222-8222-000000000002",
+              "history_page_size": "100"
+            },
+            "status": 200,
+            "body": {
+              "request_id": "1",
+              "result": {
+                "item": {
+                  "item_id": "22222222-2222-7222-8222-000000000002",
+                  "kind": "verification_held",
+                  "state": "superseded",
+                  "revision": "8",
+                  "project_id": "payments",
+                  "raised_at_ms": "1793787120000",
+                  "raised_position": "2",
+                  "answer_to": null,
+                  "texts": "{\"subject\": \"Held verification\", \"body\": \"Question body.\", \"sentence\": \"Held verification\"}",
+                  "pins": "{\"claim_relay_id\": \"claim-44\", \"claim_kind\": \"plan\", \"expected_request_relay_id\": \"request-44\"}",
+                  "condition_key": "{}",
+                  "choices": null,
+                  "popup_text": null,
+                  "fields": null,
+                  "actor_address": "payments.reviewer",
+                  "outcome": "{\"status\": \"stale\", \"stale_pin\": \"verification_changed\"}"
+                },
+                "events": [],
+                "store_id": "test-store",
+                "observed_revision": "999",
+                "queue_event_position": "999",
+                "continuation": null
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

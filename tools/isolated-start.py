@@ -31,6 +31,7 @@ def _arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('candidate', 'interpreter', 'workspace', 'root'):
         parser.add_argument(f'--{name}', required=True, type=Path)
+    parser.add_argument('--seal-root', required=True, metavar='PATH')
     parser.add_argument('--head', required=True)
     parser.add_argument('--project', required=True)
     parser.add_argument('--initialize', action='store_true')
@@ -54,7 +55,8 @@ def main(argv=None):
         _private_directory(workspace)
         if not root.is_absolute() or root.parent != workspace:
             raise ValueError('root must be a direct child of the owned workspace')
-        owner_start.isolated_selection(root, args.project, initialize=args.initialize,
+        owner_start.isolated_selection(root, args.project, seal_root=args.seal_root,
+                                       initialize=args.initialize,
                                        project_name=args.project_name)
         if re.fullmatch(r'[0-9a-f]{40}', args.head) is None:
             raise ValueError('head must be the full granted commit')
@@ -94,7 +96,8 @@ def main(argv=None):
             return subprocess.Popen(child_argv, cwd=candidate, env=child_env, pass_fds=pass_fds, stdout=stdout,
                                     stdin=subprocess.DEVNULL, start_new_session=start_new_session)
 
-        return owner_start.run_isolated(root, args.project, initialize=args.initialize,
+        return owner_start.run_isolated(root, args.project, seal_root=args.seal_root,
+                                       initialize=args.initialize,
                                        project_name=args.project_name, launch=launch,
                                        show=lambda line: print(line, flush=True))
     except (ValueError, OSError, store_layout.LayoutFault, subprocess.SubprocessError) as error:

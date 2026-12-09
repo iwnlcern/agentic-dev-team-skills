@@ -17,6 +17,14 @@ class PageOperationRegistryTests(unittest.TestCase):
         self.assertIn('project.settings.set', api_operator_bridge._PAGE_OPERATIONS)
         self.assertNotIn('project.settings.get', api_operator_bridge._PAGE_OPERATIONS)
 
+    def test_standing_allows_require_the_page_post_route(self):
+        registry = api_platform.build_platform().registry
+        for name in ('queue.allows', 'queue.revoke'):
+            with self.subTest(name=name):
+                self.assertIn(name, api_operator_bridge._PAGE_OPERATIONS)
+                self.assertNotIn(name, api_operator_bridge._PAGE_READS)
+                self.assertEqual(registry.operation(name).principal, 'operator')
+
     def test_every_page_operation_is_registered(self):
         registry = api_platform.build_platform().registry
         for name in sorted(api_operator_bridge._PAGE_OPERATIONS):

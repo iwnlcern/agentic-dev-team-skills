@@ -25,6 +25,7 @@ The flag does not prevent Python from reading a cache.
 The ordinary checkout guard refuses untracked or ignored bytecode to keep it out of the test inputs.
 
 The summary must read `OK` with no `skipped=` count; the release check fails a module that skips a test or runs none.
+The release check runs `relay_engine.tests.test_act_hook_binding` only on Linux because the test requires a store-free account.
 On a Linux host, also set `RELAY_ENGINE_ACL_DIR` to a folder on a file system that accepts a default ACL (the release image uses `/var/tmp`); the ACL tests fail, never skip, without it.
 
 The engine suite's `test_api_schema` compiles the generated Rust and TypeScript bindings, so it needs three pinned toolchains: rustc, node, and TypeScript with its native package for the platform.

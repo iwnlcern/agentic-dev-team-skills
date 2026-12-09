@@ -63,7 +63,7 @@ class TestExport(unittest.TestCase):
         old_digest = '9445baeef11240763072427eee4f9f629979f0a3cc03a6951428dc005784044a'
         artifact = self.export()
         self.assertNotEqual(artifact.digest, old_digest)
-        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 78)
+        self.assertEqual(len(json.loads(artifact.canonical_bytes)['$defs']['ApiError']['oneOf']), 80)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(load_generator().main(['--check']), 0)
 
@@ -87,7 +87,7 @@ class TestExport(unittest.TestCase):
             'protocol_window_v1', 'schema_payload_v1', 'negotiated_schema_v1'})
         scopes = [(rule.get('type_ref', rule.get('array_ref', rule.get('operation'))), rule['kind']) for rule in rules]
         self.assertEqual(scopes, sorted(set(scopes)))
-        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 78)
+        self.assertEqual(len(doc['$defs']['ApiError']['oneOf']), 80)
         for item in doc['$defs'].values():
             if item.get('type') == 'object':
                 self.assertIs(item['additionalProperties'], False)
@@ -103,7 +103,9 @@ class TestExport(unittest.TestCase):
         expected = {
             'queue.raise': ('service', 'catalogue_write', 'operation_key', 'none'),
             'queue.withdraw': ('seat_session', 'catalogue_write', 'operation_key', 'none'),
+            'queue.allows': ('operator', 'pure_observation', 'read_repeat', 'none'),
             'queue.answer': ('operator', 'catalogue_write', 'operation_key', 'none'),
+            'queue.revoke': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.dismiss': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.open': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.dismiss-all': ('operator', 'catalogue_write', 'operation_key', 'none'),
@@ -143,6 +145,8 @@ class TestExport(unittest.TestCase):
 
     def _assert_terminal_purpose(self, document):
         purposes = document['$defs']['TerminalPurpose']['enum']
+        self.assertIn('queue.allows', purposes)
+        self.assertIn('queue.revoke', purposes)
         self.assertIn('queue.dismiss_all', purposes)
         self.assertNotIn('queue.dismiss-all', purposes)
         self.assertNotIn('queue.dismiss_all', {row['name'] for row in document['x-adt']['operations']})
@@ -618,6 +622,11 @@ def consumer_scenarios():
                 condition_key='{"generation":7,"seat_id":"s-a"}',
                 raised_position='1', raised_at_ms='10', events_position='2')
     queue_rows = (
+        ('queue.allows', {}, {'rows': [dict(sender_project_id='p', receiver_project_id='q',
+            granted_at='100', revision='1', restore_job='')], 'unreadable': ['r']}),
+        ('queue.revoke', dict(sender_project_id='p', receiver_project_id='q',
+            expected_allow_revision='1', expected_restore_job='', apply_key='revoke'),
+         {'kind': 'stale', 'stale_pin': 'allow_changed'}),
         ('queue.answer', dict(action, answer={'text': 'Yes'}),
          dict(action_result, state='applying', answer_id='answer')),
         ('queue.dismiss', action, action_result),
@@ -1091,9 +1100,9 @@ class TestGeneratedConsumers(unittest.TestCase):
             'delivery.acknowledge', 'delivery.claim', 'delivery.list', 'delivery.wait',
             'engine.project-start', 'engine.project-stop', 'engine.status', 'engine.stop',
             'operator.terminal-act', 'operator.terminal-challenge',
-            'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema', 'queue.answer', 'queue.dismiss',
+            'project.settings.get', 'project.settings.set', 'protocol.connect', 'protocol.schema', 'queue.allows', 'queue.answer', 'queue.dismiss',
             'queue.dismiss-all', 'queue.get', 'queue.list', 'queue.open', 'queue.raise',
-            'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit',
+            'queue.revoke', 'queue.withdraw', 'relay.inbox', 'relay.inbox-foreign', 'relay.read', 'relay.submit',
             'seat.claim', 'seat.find', 'seat.identify', 'seat.issue', 'seat.replace', 'seat.replace-top', 'session.doorbell-state', 'session.end',
             'session.is-open', 'session.resume', 'session.sign-in',
         ])

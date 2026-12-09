@@ -227,7 +227,8 @@ class AdtTests(unittest.TestCase):
         before = receiver_file.read_bytes()
 
         with fixture.private_idle(admission) as (fd, env), subprocess.Popen(
-            [*cli, 'engine', 'serve', '--store-root', str(self.root)], stdin=subprocess.DEVNULL,
+            [*cli, 'engine', 'serve', '--store-root', str(self.root),
+             '--seal-root', str(self.base / 'seal')], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, pass_fds=(fd,),
         ) as engine:
             try:
@@ -601,7 +602,8 @@ def unexpected(*_, **_kwargs):
 api_writer.StoreWriter.join_project = unexpected
 api_service.StoreWriter = unexpected
 api_service.ApiService._publish_locator = unexpected
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
+                              '--seal-root', sys.argv[1] + '-seal']))
 """
         status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
         self.assertEqual((status, out, err, phase), (0, '', '', 'idle'))
@@ -627,7 +629,8 @@ def unexpected(*_, **_kwargs):
 api_writer.StoreWriter.join_project = unexpected
 api_service.StoreWriter = unexpected
 api_service.ApiService._publish_locator = unexpected
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
+                              '--seal-root', sys.argv[1] + '-seal']))
 """
         status, out, err, receipt, phase = self._start_with_retirement_channel(self.root, self.admitted, script)
         self.assertEqual((status, out, phase), (75, '', 'idle'), err)
@@ -651,7 +654,8 @@ api_service.ApiService._publish_locator = unexpected
 cause = {cause}
 api_writer.StoreWriter.wait_started = lambda _: api_writer.StartResult(
     'held', (cause,), api_writer._FaultedPort(cause, RuntimeError('fixture open fault')))
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]]))
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
+                              '--seal-root', sys.argv[1] + '-seal']))
 """
         for cause in ('start_fault', 'catalogue_unopenable'):
             with self.subTest(cause=cause):
@@ -696,7 +700,7 @@ from unittest.mock import patch
 
 from relay_engine import adt_cli, api_platform, api_service, api_writer, store_layout
 
-argv = ['engine', 'serve', '--store-root', sys.argv[1]]
+argv = ['engine', 'serve', '--store-root', sys.argv[1], '--seal-root', sys.argv[1] + '-seal']
 
 if site == 'register':
     def register(_):
@@ -815,7 +819,8 @@ if cause == 'member-unproved':
 else:
     api_writer.StoreWriter.wait_started = lambda _: api_writer.StartResult(
         'held', (cause,), api_writer._FaultedPort(cause, RuntimeError('fixture open fault')))
-raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1]],
+raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
+                              '--seal-root', sys.argv[1] + '-seal'],
                              stop_report=report))
 """
         for cause in ('start_fault', 'catalogue_unopenable', 'member-unproved'):
@@ -875,7 +880,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
 """
         with fixture.private_idle(self.admitted) as (idle_fd, environment):
             proc = subprocess.Popen([sys.executable, '-c', code, mode, str(tools / 'adt'),
-                                     'engine', 'serve', '--store-root', str(self.root)],
+                                     'engine', 'serve', '--store-root', str(self.root),
+                                     '--seal-root', str(self.base / 'seal')],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, env=environment,
                                     pass_fds=(idle_fd,))
@@ -943,7 +949,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         tool = Path(__file__).resolve().parents[2] / 'adt'
         absent = self.base / 'absent-for-installed-serve'
         child = subprocess.run([sys.executable, str(tool), 'engine', 'serve',
-                                '--store-root', str(absent)],
+                                '--store-root', str(absent), '--seal-root', str(self.base / 'seal')],
                                capture_output=True, text=True, timeout=CHILD_START_S)
         self.assertEqual(
             (child.returncode, child.stdout, child.stderr),
@@ -960,7 +966,9 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                 with patch.dict(os.environ, environment), patch.object(
                     api_service.ApiService, 'serve_forever'
                 ) as served, patch.object(resource, 'setrlimit') as adjust:
-                    status, out, err = self.run_command(['engine', 'serve', '--store-root', str(self.root)])
+                    status, out, err = self.run_command(
+                        ['engine', 'serve', '--store-root', str(self.root),
+                         '--seal-root', str(self.base / 'seal')])
             served.assert_called_once()
             adjust.assert_not_called()
             self.assertEqual(status, 0, err)
@@ -1072,7 +1080,8 @@ assert err == '', err
         tools = Path(__file__).resolve().parents[2]
         with fixture.private_idle(self.admitted) as (idle_fd, environment):
             proc = subprocess.Popen([sys.executable, str(tools / 'adt'), 'engine', 'serve',
-                '--store-root', str(self.root)], stdin=subprocess.DEVNULL,
+                '--store-root', str(self.root),
+                '--seal-root', str(self.base / 'seal')], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 env=environment, pass_fds=(idle_fd,))
         def finish():
@@ -1091,12 +1100,14 @@ assert err == '', err
                               r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 
-    def _assert_production_refusal(self, spelling, canonical, reason):
+    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None):
         from relay_engine import api_service, store_layout
 
         record = self.root / store_layout._INCUMBENT
         original = record.read_bytes()
         argv = ['engine', 'serve', '--store-root', str(spelling)]
+        if seal_root is not None:
+            argv.extend(['--seal-root', str(seal_root)])
         with fixture.private_idle(self.admitted) as (fd, environment):
             environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
             with patch.dict(os.environ, environment), patch.object(
@@ -1138,7 +1149,18 @@ assert err == '', err
         self._mark_fixture_production()
         alias = self.base / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)
-        self._assert_production_refusal(alias, self.base / 'original-production-root', 'wrong-kind')
+        self._assert_production_refusal(
+            alias, self.base / 'original-production-root', 'wrong-kind',
+            seal_root=self.base / 'seal',
+        )
+
+    def test_production_alias_without_seal_root_refuses_before_catalogue(self):
+        self._mark_fixture_production()
+        alias = self.base / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self._assert_production_refusal(
+            alias, self.base / 'original-production-root', 'seal_root_required',
+        )
 
     def test_production_child_checks_expiry_under_original_lock(self):
         from relay_engine import operator_terminal, owner_start, store_layout
@@ -1241,7 +1263,8 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
               patch.object(version, 'fingerprint',
                            side_effect=version.FingerprintError('missing-member')) as fingerprint):
             status, out, err = self.run_command(
-                ['engine', 'serve', '--store-root', str(self.root), '--bridge-port', '0'])
+                ['engine', 'serve', '--store-root', str(self.root),
+                 '--seal-root', str(self.base / 'seal'), '--bridge-port', '0'])
         self.assertEqual((status, out), (1, ''))
         self.assertEqual(err, f'adt engine serve: this install cannot serve the store at {self.root} '
                               '(console_page_unavailable: relay_engine/console_page/page.js); '
@@ -1280,6 +1303,62 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 control = (patch.object(api_service.ApiService, 'start', side_effect=error)
                            if error is not None else nullcontext())
                 with control:
-                    status, out, err = self.run_command(['engine', 'serve', '--store-root', str(root)])
+                    status, out, err = self.run_command(
+                        ['engine', 'serve', '--store-root', str(root),
+                         '--seal-root', str(self.base / 'seal')])
                 self.assertEqual((status, out), (1, ''))
                 self.assertEqual(err, expected)
+
+
+class EngineServeSealRootTests(unittest.TestCase):
+    def test_refuses_wrong_root_before_constructing_service(self):
+        from relay_engine import adt_cli, store_layout
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            production = base / 'production'
+            isolated = base / 'isolated'
+            production.mkdir()
+            isolated.mkdir()
+            for root, extra, reason in (
+                (production, ['--seal-root', str(base / 'seal')], 'seal_root_not_allowed'),
+                (isolated, [], 'seal_root_required'),
+                (isolated, ['--seal-root', 'relative'], 'seal_root_required'),
+                (isolated, ['--seal-root', str(isolated / 'seal')], 'seal_root_required'),
+            ):
+                with self.subTest(root=root, extra=extra):
+                    err = io.StringIO()
+                    with (patch.object(store_layout, 'production_root', return_value=production),
+                          patch.object(adt_cli.api_service, 'ApiService') as service,
+                          redirect_stderr(err)):
+                        result = adt_cli.main(['engine', 'serve', '--store-root', str(root), *extra])
+                    self.assertEqual(result, 1)
+                    self.assertIn(reason, err.getvalue())
+                    self.assertNotIn('reinstall', err.getvalue())
+                    service.assert_not_called()
+                    self.assertEqual(list(root.iterdir()), [])
+
+    def test_passes_selected_root_to_service(self):
+        from relay_engine import adt_cli, approval_seal, store_layout
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            canonical_store = base / 'production'
+            canonical_seal = base / 'production-seal'
+            isolated_store = base / 'isolated'
+            isolated_seal = base / 'isolated-seal'
+            for root, explicit, selected in (
+                (canonical_store, None, canonical_seal),
+                (isolated_store, isolated_seal, isolated_seal),
+            ):
+                with self.subTest(root=root):
+                    argv = ['engine', 'serve', '--store-root', str(root)]
+                    if explicit is not None:
+                        argv.extend(['--seal-root', str(explicit)])
+                    with (patch.object(store_layout, 'production_root', return_value=canonical_store),
+                          patch.object(approval_seal, 'production_root', return_value=canonical_seal),
+                          patch.object(adt_cli.api_service, 'ApiService') as service):
+                        service.return_value.start.return_value = None
+                        self.assertEqual(adt_cli.main(argv), 0)
+                    self.assertEqual(service.call_args.kwargs['seal_root'], selected)
+                    service.return_value.stop.assert_called_once()

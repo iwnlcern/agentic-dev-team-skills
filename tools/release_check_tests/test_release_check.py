@@ -2062,8 +2062,12 @@ class RealTree(unittest.TestCase):
         by_id = {s.id: s for s in steps}
         self.assertEqual(by_id[module].legs, rc.MAC)
         self.assertEqual(by_id[module].covers, ("tools/relay_engine/tests/test_pdc_consumer.py",))
-        self.assertEqual([s.id for s in steps if s.id.startswith("relay_engine.tests.")
-                          and s.legs != rc.BOTH], [module])
+        act_module = "relay_engine.tests.test_act_hook_binding"
+        self.assertEqual({s.id: s.legs for s in steps if s.id.startswith("relay_engine.tests.")
+                          and s.legs != rc.BOTH}, {module: rc.MAC, act_module: rc.LINUX})
+        self.assertEqual(by_id[act_module].legs, rc.LINUX)
+        self.assertEqual(by_id[act_module].covers,
+                         ("tools/relay_engine/tests/test_act_hook_binding.py",))
         with tempfile.TemporaryDirectory() as name:
             linux = json.loads(rc.write_container_plan(name, steps, "linux", rc.EXCLUSIONS)
                                .read_text())["step_ids"]
@@ -2071,6 +2075,8 @@ class RealTree(unittest.TestCase):
         self.assertIn("relay_engine.tests.test_header", linux)
         self.assertIn(module, [s.id for s in steps if "mac" in s.legs
                                and not rc._excluded(s, rc.EXCLUSIONS)])
+        self.assertIn(act_module, linux)
+        self.assertNotIn(act_module, [s.id for s in rc._selected_steps(steps, "mac", rc.EXCLUSIONS)])
 
 
 TESTING_MD = REPO / "tools" / "TESTING.md"

@@ -3,7 +3,9 @@
 const root = document.getElementById('console');
 const notice = element('div');
 const view = element('div');
-root.append(notice, view);
+const allowsPanel = element('section', undefined, 'allows');
+allowsPanel.setAttribute('aria-labelledby', 'allowed-always-heading');
+root.append(notice, view, allowsPanel);
 
 const state = {
   csrf: null,
@@ -19,6 +21,8 @@ const state = {
   message: '',
   request: 0,
 };
+const allows = { listing: null, failed: false, confirm: null, message: '', read: 0 };
+let allowsKey = '';
 let viewKey = '';
 let noticeKey = '';
 let activeRead = null;
@@ -94,9 +98,15 @@ async function session(launch) {
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
   if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
+  if (launch) clearRevoke();
 }
 
 function signOut() {
+  clearRevoke();
+  allows.listing = null;
+  allows.failed = false;
+  allows.message = '';
+  ++allows.read;
   state.csrf = null;
   state.signedOut = true;
   state.snapshot = null;
@@ -392,6 +402,117 @@ function answerStatus(item) {
   return '';
 }
 
+const goAheadStates = new Set(['pending', 'objected', 'approved']);
+const waiverLimit = 'a browser extension with access to the v3 web page could do anything on it in your name, including the two waiver answers. use a browser profile without extensions for the v3 page.';
+
+function authorityPins(item) {
+  const pins = parsed(item.pins);
+  if (item.kind === 'merge_go_ahead' && pins &&
+      ['repository_id', 'head', 'target_branch', 'claim_id'].every(
+        name => typeof pins[name] === 'string' && pins[name]) &&
+      Number.isSafeInteger(pins.pr) && pins.pr >= 0 && pins.pr < 10 ** 15 &&
+      goAheadStates.has(pins.verification_state) &&
+      Array.isArray(pins.blocking_findings) &&
+      pins.blocking_findings.every(id => typeof id === 'string' && id) &&
+      (pins.reviewer === 'assigned' || pins.reviewer === 'absent')) return pins;
+  if (item.kind === 'verification_held' && pins &&
+      typeof pins.claim_relay_id === 'string' && pins.claim_relay_id &&
+      (pins.claim_kind === 'design' || pins.claim_kind === 'plan') &&
+      (pins.expected_request_relay_id === null ||
+        (typeof pins.expected_request_relay_id === 'string' && pins.expected_request_relay_id)))
+    return pins;
+  return null;
+}
+
+function waiverWait(raisedAtMs) {
+  if (!/^(?:0|[1-9][0-9]{0,14})$/.test(raisedAtMs)) return 'Unavailable';
+  // The verification has already waited 15 minutes when the queue item is raised.
+  const elapsedMinutes = Math.floor(Math.max(0, Date.now() - Number(raisedAtMs)) / 60000);
+  const totalMinutes = 15 + elapsedMinutes;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const minuteText = minutes + (minutes === 1 ? ' minute' : ' minutes');
+  return hours ? hours + (hours === 1 ? ' hour ' : ' hours ') + minuteText : minuteText;
+}
+
+function authorityRecord(rows) {
+  const list = element('dl', undefined, 'authority-record');
+  for (const [label, text] of rows) list.append(element('dt', label), element('dd', text));
+  return list;
+}
+
+function waiverAction(item, label, choice, description) {
+  const group = element('div', undefined, 'waiver-action');
+  group.append(element('p', description));
+  const title = element('label', 'Why, optional');
+  const reason = element('textarea');
+  reason.id = 'answer-text';
+  reason.value = state.draft;
+  reason.addEventListener('input', () => { state.draft = reason.value; });
+  title.htmlFor = reason.id;
+  group.append(title, reason, button(label, () => {
+    const text = reason.value;
+    sendAnswer(text.trim() ? { choice, text } : { choice }, item);
+  }, 'waiver-button'), element('p', waiverLimit, 'hint'));
+  return group;
+}
+
+function authorityDetail(item) {
+  const content = element('div', undefined, 'authority-answer');
+  const pins = authorityPins(item);
+  if (!pins) {
+    content.append(element('p', 'This item does not have a complete record. No answer can be sent.', 'hint'));
+    return content;
+  }
+  if (item.kind === 'merge_go_ahead') {
+    content.append(authorityRecord([
+      ['Repository', pins.repository_id], ['Pull request', String(pins.pr)], ['Head', pins.head],
+      ['Target', pins.target_branch], ['Claim', pins.claim_id],
+    ]), element('p', 'Verification state: ' + pins.verification_state));
+    content.append(element('h2', 'Open blocking findings'));
+    const findings = element('ul', undefined, 'authority-findings');
+    findings.setAttribute('aria-label', 'Open blocking findings');
+    for (const id of pins.blocking_findings) findings.append(element('li', id));
+    if (pins.blocking_findings.length) content.append(findings);
+    else content.append(element('p', 'No open blocking findings.'));
+    if (item.state === 'pending') {
+      if (pins.reviewer === 'assigned') {
+        const normal = element('div', undefined, 'go-ahead-action');
+        normal.append(element('p', "This go-ahead waits for the reviewer's check of the head shown."),
+          button('Go ahead', () => sendAnswer({ choice: 'go_ahead' }, item), 'primary'));
+        content.append(normal);
+      }
+      content.append(waiverAction(item, 'Go ahead without review', 'go_ahead_without_review',
+        'This records your go-ahead without waiting for a review of the head shown.'));
+    }
+  } else {
+    const reviewer = pins.expected_request_relay_id === null ? 'no reviewer' :
+      (typeof item.actor_address === 'string' && item.actor_address || 'reviewer unavailable');
+    content.append(authorityRecord([
+      ['Claim', pins.claim_relay_id], ['Kind', pins.claim_kind], ['Reviewer', reviewer],
+      ['Wait', waiverWait(item.raised_at_ms)],
+    ]), element('p', 'No verification result yet.'));
+    if (item.state === 'pending') content.append(waiverAction(item, 'Waive this one verification', 'waive',
+      'Work can continue without this verification. The waiver is recorded as yours.'));
+  }
+  return content;
+}
+
+function authorityAnswerStatus(item) {
+  if (item.state === 'applying') return 'Your answer is recorded and is being applied.';
+  if (item.state === 'resolved') return 'Your answer was applied.';
+  const outcome = parsed(item.outcome);
+  if (item.state === 'superseded') {
+    const reason = outcome?.stale_pin;
+    return 'Your answer no longer applies.' + (typeof reason === 'string' ? ' ' + reason : '');
+  }
+  if (item.state === 'refused') {
+    return 'The engine refused your answer.' + (typeof outcome?.code === 'string' ? ' ' + outcome.code : '');
+  }
+  if (item.state === 'faulted') return 'The engine could not apply your answer.';
+  return '';
+}
+
 const hostNames = new Map([
   ['codex', 'Codex'],
   ['claude-code', 'Claude Code'],
@@ -447,9 +568,10 @@ function detailView({ item, events, projectNames }) {
     element('p', lines.slice(1).join('\n'), 'message'),
   ]));
   const isQuestion = item.kind === 'question';
-  const status = isQuestion ? answerStatus(item) : '';
+  const isAuthority = item.kind === 'merge_go_ahead' || item.kind === 'verification_held';
+  const status = isQuestion ? answerStatus(item) : isAuthority ? authorityAnswerStatus(item) : '';
   if (status) {
-    const warning = item.state === 'refused' || item.state === 'faulted';
+    const warning = ['refused', 'faulted', 'superseded'].includes(item.state);
     const line = element('p', status, warning ? 'status warning' : 'status');
     line.setAttribute('role', 'status');
     section.append(line);
@@ -466,8 +588,10 @@ function detailView({ item, events, projectNames }) {
   }
   if (isQuestion && item.state === 'pending' && item.answer_to) section.append(answerForm(item));
   if (isQuestion && item.state === 'pending' && !item.answer_to) {
-    section.append(element('p', 'No answer can be sent: the agent that asked this has left its team.', 'hint'));
+    section.append(element('p', 'No answer can be sent: the agent that asked this has left its team.', 'hint'),
+      button('Dismiss', () => dismissUnroutableQuestion(item)));
   }
+  if (isAuthority) section.append(authorityDetail(item));
   if (events.length) {
     const history = element('ol', undefined, 'history');
     for (const event of events) {
@@ -482,8 +606,164 @@ function detailView({ item, events, projectNames }) {
   return section;
 }
 
+function clearRevoke() {
+  allows.confirm = null;
+}
+
+const revokeUnknown = 'v3 did not confirm the revoke. It may have gone through. Press Revoke to send ' +
+  'the same revoke again; a revoke that went through is not done twice.';
+const revokeFault = 'v3 hit a fault and did not revoke this allow. Run adt engine status.';
+
+function revokeMessage(result, confirm) {
+  if (result?.kind === 'applied') {
+    return 'Revoked the allow from ' + confirm.sender + ' to ' + confirm.receiver +
+      '. The list below shows any allow now in force.';
+  }
+  if (result?.kind === 'stale' && result.stale_pin === 'allow_changed') {
+    return 'This allow changed after the page read it. Nothing was revoked. The list is read again.';
+  }
+  if (result?.kind === 'stale' && result.stale_pin === 'source_restored') {
+    return confirm.sender + "'s store was put back from a backup after the page read it. " +
+      'Nothing was revoked. The list is read again.';
+  }
+  if (result?.kind === 'refused') {
+    if (result.code === 'subject-unknown') {
+      return 'This allow is no longer in force. Nothing was revoked. The list is read again.';
+    }
+    return 'v3 refused the revoke: ' + result.code + '. Nothing was revoked.';
+  }
+  return revokeFault;
+}
+
+async function refreshAllows() {
+  if (!state.csrf || state.signedOut || state.itemId || state.sending) return;
+  const requestId = ++allows.read;
+  const csrf = state.csrf;
+  let listing;
+  try {
+    listing = await api.act('queue.allows', {});
+    if (!Array.isArray(listing?.rows) || !Array.isArray(listing?.unreadable)) listing = null;
+  } catch {
+    listing = null;
+  }
+  if (requestId !== allows.read || csrf !== state.csrf) return;
+  allows.listing = listing;
+  allows.failed = !listing;
+  render();
+}
+
+async function sendRevoke() {
+  const confirm = allows.confirm;
+  if (!canAct() || !confirm) return;
+  // Keep the same canonical request even if a new read no longer has this row.
+  confirm.request ??= {
+    apply_key: newOperationKey(),
+    expected_allow_revision: confirm.row.revision,
+    expected_restore_job: confirm.row.restore_job,
+    receiver_project_id: confirm.row.receiver_project_id,
+    sender_project_id: confirm.row.sender_project_id,
+  };
+  state.sending = true;
+  allows.message = '';
+  ++allows.read;
+  ++state.request;
+  render();
+  let final = false;
+  try {
+    const answer = await api.act('queue.revoke', confirm.request);
+    allows.message = revokeMessage(answer, confirm);
+    final = true;
+  } catch (failure) {
+    if (failure.kind === 'network' || failure.error?.cause?.kind === 'revoke_unavailable') {
+      allows.message = revokeUnknown;
+    } else {
+      allows.message = revokeFault;
+      final = true;
+    }
+  } finally {
+    state.sending = false;
+    if (final) clearRevoke();
+    render();
+    if (final) await refreshAllows();
+  }
+}
+
+function renderAllows() {
+  const visible = Boolean(state.snapshot && !state.signedOut && !state.itemId);
+  allowsPanel.hidden = !visible;
+  if (!visible) {
+    if (allowsKey) allowsPanel.replaceChildren();
+    allowsKey = '';
+    return;
+  }
+  const names = state.snapshot.projectNames;
+  const { listing, failed, confirm, message } = allows;
+  const key = JSON.stringify([listing, failed, confirm, message, names]);
+  if (key !== allowsKey) {
+    allowsKey = key;
+    const heading = element('h2', 'Allowed always');
+    heading.id = 'allowed-always-heading';
+    allowsPanel.replaceChildren(heading);
+    if (message) {
+      const status = element('p', message);
+      status.setAttribute('role', 'status');
+      allowsPanel.append(status);
+    }
+    if (listing) {
+      for (const row of listing.rows) {
+        const sender = projectLabel(row.sender_project_id, names);
+        const receiver = projectLabel(row.receiver_project_id, names);
+        const line = element('div', undefined, 'allow-row');
+        line.append(element('span', sender + ' → ' + receiver + ' allowed ' + formatTime(row.granted_at, 'ms')));
+        const revoke = button('Revoke', () => {
+          if (!canAct() || allows.confirm) return;
+          allows.confirm = { row, sender, receiver, request: null };
+          allows.message = '';
+          render();
+        });
+        revoke.dataset.allowControl = 'open';
+        line.append(revoke);
+        allowsPanel.append(line);
+      }
+      for (const id of listing.unreadable) {
+        allowsPanel.append(element('p', 'Could not read ' + projectLabel(id, names) + "'s allows. Try again later."));
+      }
+      if (!listing.rows.length && !listing.unreadable.length) {
+        allowsPanel.append(element('p', 'No project is allowed to send without asking.'));
+      }
+    } else if (failed) {
+      allowsPanel.append(element('p', 'v3 could not read the allows. Try again later.'));
+    }
+    if (confirm) {
+      const step = element('div', undefined, 'allow-confirm');
+      step.setAttribute('role', 'group');
+      step.setAttribute('aria-label', 'Confirm revoke');
+      step.append(
+        element('p', 'Stop allowing ' + confirm.sender + ' to send to ' + confirm.receiver + ' without asking?'),
+        element('p', 'Relays not yet delivered will wait for your answer again.'),
+        element('p', 'Relays already delivered stay delivered.'),
+      );
+      const actions = element('div', undefined, 'actions');
+      const keep = button('Keep', () => {
+        if (!canAct() || allows.confirm?.request) return;
+        clearRevoke();
+        render();
+      });
+      keep.dataset.allowControl = 'keep';
+      actions.append(button('Revoke', sendRevoke, 'primary'), keep);
+      step.append(actions);
+      allowsPanel.append(step);
+    }
+  }
+  for (const control of allowsPanel.querySelectorAll('button')) {
+    control.disabled = !canAct() || (control.dataset.allowControl === 'open' && Boolean(confirm)) ||
+      (control.dataset.allowControl === 'keep' && Boolean(confirm?.request));
+  }
+}
+
 function render() {
   renderNotice();
+  renderAllows();
   const snapshot = state.snapshot;
   const key = JSON.stringify([state.signedOut, state.scope, snapshot]);
   if (key !== viewKey) {
@@ -529,6 +809,7 @@ async function refresh() {
     const csrf = state.csrf;
     // Status supplies labels only. It must not delay or fail the queue read.
     const namesRead = api.read('engine.status').catch(() => null);
+    void refreshAllows();
     const list = await pages('queue.list', { scope, state: 'pending', page_size: '100' },
       'continuation', 'items');
     const items = list.values.filter(item => item.state === 'pending')
@@ -632,8 +913,8 @@ function newOperationKey() {
   return crypto.randomUUID().replaceAll('-', '');
 }
 
-async function noticeAction(act, itemId = null) {
-  if (!canAct() || state.itemId !== null) return;
+async function noticeAction(act, itemId = null, fromItem = null) {
+  if (!canAct() || state.itemId !== fromItem) return;
   state.sending = true;
   ++state.request; // Ignore any poll that began before the deliberate action.
   state.message = '';
@@ -647,7 +928,9 @@ async function noticeAction(act, itemId = null) {
     } else if (failure.kind === 'typed') {
       state.message = errorText(failure.error);
     } else {
-      state.message = 'Could not tell whether the notice action was recorded. Checking again.';
+      state.message = fromItem
+        ? 'Could not tell whether the question was dismissed. Checking again.'
+        : 'Could not tell whether the notice action was recorded. Checking again.';
       state.lost = true;
     }
   } finally {
@@ -679,6 +962,25 @@ function actOnNotice(item, open) {
   }, open ? item.item_id : null);
 }
 
+function isCurrentPendingItem(item) {
+  const current = state.snapshot?.item;
+  // Polls can replace an unchanged snapshot without rebuilding its controls.
+  return item && current?.kind === item.kind && current.item_id === item.item_id &&
+    state.itemId === item.item_id && current.revision === item.revision &&
+    current.state === 'pending' && item.state === 'pending';
+}
+
+function dismissUnroutableQuestion(item) {
+  if (!isCurrentPendingItem(item) || item.kind !== 'question' || item.answer_to) return;
+  return noticeAction(async () => {
+    await api.act('queue.dismiss', {
+      expected_revision: item.revision, item_id: item.item_id, operation_key: newOperationKey(),
+    });
+    state.itemId = null;
+    return 'Question dismissed.';
+  }, null, item.item_id);
+}
+
 function dismissNotices(scope, bound) {
   return noticeAction(async () => {
     let result;
@@ -697,9 +999,19 @@ function dismissNotices(scope, bound) {
   });
 }
 
-async function sendAnswer(answer) {
-  const item = state.snapshot?.item;
-  if (!canAct() || item?.kind !== 'question' || item.state !== 'pending' || !item.answer_to) return;
+async function sendAnswer(answer, item = state.snapshot?.item) {
+  if (!canAct() || !isCurrentPendingItem(item)) return;
+  if (item.kind === 'question') {
+    if (!item.answer_to) return;
+  } else {
+    const pins = authorityPins(item);
+    if (!pins) return;
+    const allowed = item.kind === 'merge_go_ahead'
+      ? (answer.choice === 'go_ahead_without_review' ||
+        (answer.choice === 'go_ahead' && pins.reviewer === 'assigned'))
+      : item.kind === 'verification_held' && answer.choice === 'waive';
+    if (!allowed) return;
+  }
   state.sending = true;
   ++state.request; // A read started before this action cannot replace its result.
   state.message = '';

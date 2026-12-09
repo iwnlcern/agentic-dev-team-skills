@@ -105,3 +105,42 @@ textarea { display: block; width: 100%; min-height: 80px; margin: 4px 0 8px; }
 .status.warning { border-color: var(--warn); }
 .status button { margin-left: 8px; }
 code { background: var(--chip); padding: 1px 4px; border-radius: 4px; }
+
+.allows:not([hidden]) { margin-top: 24px; }
+.allow-row {
+  align-items: center;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+.allow-confirm {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+.allow-confirm p { margin: 6px 0; }
+
+.authority-answer { margin: 12px 0; }
+.authority-record {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, 3fr);
+  gap: 4px 12px;
+  margin: 0 0 10px;
+}
+.authority-record dt { color: var(--muted); }
+.authority-record dd { margin: 0; overflow-wrap: anywhere; }
+.authority-findings { margin: 4px 0 10px; padding-left: 22px; overflow-wrap: anywhere; }
+.waiver-action {
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+}
+.waiver-action label { display: block; margin-top: 8px; }
+.waiver-action .hint { margin-top: 6px; }
+.waiver-button { border-color: var(--warn); font-weight: 600; }
+.go-ahead-action { margin-top: 10px; }
+.go-ahead-action button { margin-top: 4px; }

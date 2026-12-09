@@ -11,4 +11,4 @@ class BridgeReadAllowlistTests(unittest.TestCase):
         self.assertEqual(api_operator_bridge._PAGE_OPERATIONS,
                          {'queue.answer', 'queue.dismiss', 'queue.open', 'queue.dismiss-all',
                           'project.settings.set', 'engine.stop', 'engine.project-stop',
-                          'engine.project-start'})
+                          'engine.project-start', 'queue.allows', 'queue.revoke'})

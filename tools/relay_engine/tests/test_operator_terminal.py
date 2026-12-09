@@ -116,6 +116,7 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
 
         service = {
             'authority.release_restore', 'queue.answer', 'queue.open',
+            'queue.allows', 'queue.revoke',
             'queue.dismiss', 'queue.dismiss_all', 'queue.go_ahead_without_review',
             'queue.waive_verification', 'seat_replace_top',
             'engine_stop', 'project_stop', 'project_start',

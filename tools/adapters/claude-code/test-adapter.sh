@@ -961,7 +961,7 @@ else
 fi
 cat "$hook_files_log" >&2
 
-if ! (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_relay_monitor tools.adapters.tests.test_shell_lex tools.adapters.tests.test_scope_proof tools.adapters.tests.test_window tools.adapters.tests.test_hostlogs tools.adapters.tests.test_seat_record tools.adapters.tests.test_delivery_interface tools.adapters.tests.test_window_record tools.adapters.tests.test_pending_ends 2>"$tmp/unittest.err"); then
+if ! (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_authority_hooks tools.adapters.tests.test_pre_tool_use tools.adapters.tests.test_act_contract tools.adapters.tests.test_relay_monitor tools.adapters.tests.test_shell_lex tools.adapters.tests.test_scope_proof tools.adapters.tests.test_window tools.adapters.tests.test_hostlogs tools.adapters.tests.test_seat_record tools.adapters.tests.test_delivery_interface tools.adapters.tests.test_window_record tools.adapters.tests.test_pending_ends 2>"$tmp/unittest.err"); then
   echo "FAIL relay-monitor unittest" >&2; cat "$tmp/unittest.err" >&2; fail=1
 else
   echo "PASS relay-monitor unittest"

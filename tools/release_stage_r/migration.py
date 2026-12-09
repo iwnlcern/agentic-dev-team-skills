@@ -389,12 +389,14 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                 self._run('stop synthetic fixture producer after refusal',
                           (*command, 'daemon', 'stop', *args), area, socket=socket)
 
-    def _service_cycle(self, area, store, anchor, *, initialize=False):
+    def _service_cycle(self, area, store, anchor, *, seal_root, initialize=False):
         self.scope.check_target('isolated Store workspace', area)
         self.scope.check_target('isolated Store root', store)
+        self.scope.check_target('isolated seal root', seal_root)
         argv = (sys.executable, '-s', '-E', '-B', str(self.repo / 'tools/isolated-start.py'),
                 '--candidate', str(self.repo), '--interpreter', sys.executable,
-                '--workspace', str(area), '--root', str(store), '--project', anchor, '--head', self.head)
+                '--workspace', str(area), '--root', str(store), '--seal-root', str(seal_root),
+                '--project', anchor, '--head', self.head)
         if initialize:
             argv += ('--initialize', '--project-name', 'R10 anchor')
         transcript = area / ('service-initialize.log' if initialize else 'service-restart.log')
@@ -497,11 +499,12 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
     def _fixtures(self):
         area = self._area('fixture')
         store = area / 'store'
+        seal_root = area / 'approval-seal'
         anchor = str(uuid4())
-        self._service_cycle(area, store, anchor, initialize=True)
+        self._service_cycle(area, store, anchor, seal_root=seal_root, initialize=True)
         with self._legacy(area, 'r10fixture') as (work, notice):
             job, data, source = self._move(store, work, 'r10-fixture', notice=notice)
-        self._service_cycle(area, store, anchor)
+        self._service_cycle(area, store, anchor, seal_root=seal_root)
         retained = self._retain(area, store, work, job, data, source)
         self._unmark(store, work, retained, job)
         with self._legacy(area, 'r10undo') as (undo_root, notice):
@@ -601,13 +604,14 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
                 with closing(ledger.execute('SELECT rendered_path FROM relays ORDER BY seq')) as cursor:
                     paths = [row[0] for row in cursor]
             store = area / 'store'
+            seal_root = area / 'approval-seal'
             anchor = str(uuid4())
-            self._service_cycle(area, store, anchor, initialize=True)
+            self._service_cycle(area, store, anchor, seal_root=seal_root, initialize=True)
             def refused(job, data):
                 self._real_report(area, store, job, data, reference, paths, pin)
 
             job, data, _ = self._move(store, work, 'r10-real-root', on_refusal=refused)
-            self._service_cycle(area, store, anchor)
+            self._service_cycle(area, store, anchor, seal_root=seal_root)
             retained = self._retain(area, store, work, job, data, reference, private_copy=True)
             self._real_report(area, store, job, data, reference, paths, pin)
             self._unmark(store, work, retained, job)

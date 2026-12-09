@@ -24,7 +24,7 @@ from relay_engine.adt_cli import main
 TOOLS = Path(__file__).resolve().parents[2]
 LAUNCHER = TOOLS / 'adt'
 BASE_GROUPS = ('console', 'operator', 'engine-run', 'sign-in', 'connect',
-               'lint', 'hooks', 'seat', 'store', 'authority')
+               'lint', 'hooks', 'hook', 'seat', 'store', 'authority')
 ARGS = '--effect commit --checkout /checkout --ref refs/heads/v3 --host codex --host-session session --no-record'.split()
 SEAT = dict(kind='seat', seat_id='seat-id', seat_address='platform.implementer',
             project_id='project-id', project_name='Project')

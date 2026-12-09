@@ -356,7 +356,7 @@ class TestErrorCatalog(unittest.TestCase):
             ('schema_digest', 'Digest', False),
         ])
         registry = p.discovery_registry()
-        self.assertEqual(len(registry.error_arms()), 78)
+        self.assertEqual(len(registry.error_arms()), 80)
         expected = {
             'code': 'E_API_UNAVAILABLE', 'class': 'unavailable',
             'cause': {'kind': 'held_identity_unavailable', 'runtime_instance_id': 'held-runtime',
@@ -431,6 +431,8 @@ class TestErrorCatalog(unittest.TestCase):
                 ('E_API_UNAVAILABLE', 'unavailable', 'authority_unavailable', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_not_stored', 'retry_same_submission'),
                 ('E_API_UNAVAILABLE', 'unavailable', 'admission_unknown', 'retry_same_submission'),
+            ('E_API_UNAVAILABLE', 'unavailable', 'allows_too_large', 'use_the_page'),
+            ('E_API_UNAVAILABLE', 'unavailable', 'revoke_unavailable', 'retry_same_revoke'),
                 ('E_API_PROTOCOL', 'wire', 'malformed_frame', 'resend_valid_request'),
                 ('E_API_PROTOCOL', 'wire', 'malformed_json', 'resend_valid_request'),
                 ('E_API_PROTOCOL', 'wire', 'invalid_envelope', 'resend_valid_request'),
@@ -879,7 +881,7 @@ class TestCompile(unittest.TestCase):
                 with self.assertRaises(self.r.RegistryCompileError) as caught:
                     self.compile(graph)
                 self.assertIn(caught.exception.reason, self.r.COMPILE_REASONS)
-        self.assertEqual(len(self.compile().error_arms()), 78)
+        self.assertEqual(len(self.compile().error_arms()), 80)
 
     def test_compile_refuses_branch_defects(self):
         from dataclasses import replace
@@ -962,7 +964,7 @@ class TestCompile(unittest.TestCase):
 
     def test_error_arms_are_complete_records(self):
         registry = self.compile()
-        self.assertEqual(len(registry.error_arms()), 78)
+        self.assertEqual(len(registry.error_arms()), 80)
         for arm in registry.error_arms():
             leaf = registry.types[arm.cause_type.name].shape
             kind = registry.types[leaf.fields[0].type_ref.name].shape.values[0]

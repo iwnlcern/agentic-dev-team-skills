@@ -97,12 +97,50 @@ def _production_root():
 @dataclass(frozen=True)
 class IsolatedSelection:
     root: Path
+    seal_root: Path
     project: str
     initialize: bool
     project_name: str | None
 
 
-def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSelection:
+def _isolated_seal_root(value, root, workspace_fd):
+    raw = os.fspath(value)
+    seal_root = Path(raw)
+    production = approval_seal.production_root()
+    production_paths = (production, production.resolve())
+    if (not seal_root.is_absolute() or raw != str(seal_root) or seal_root.parent != root.parent
+            or seal_root.name in ('', '.', '..') or seal_root == root or not raw.isprintable()
+            or len(os.fsencode(seal_root)) > 1024
+            or any(seal_root.is_relative_to(prod) or prod.is_relative_to(seal_root)
+                   for prod in production_paths)):
+        raise StartupRefused('startup_selection')
+    try:
+        leaf = os.stat(seal_root.name, dir_fd=workspace_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        if any(approval_seal._case_variant_leaf(seal_root, other)
+               for other in (root, *production_paths)):
+            raise StartupRefused('startup_selection') from None
+        return seal_root
+    if stat.S_ISLNK(leaf.st_mode):
+        raise StartupRefused('startup_selection')
+    for prod in production_paths:
+        try:
+            identity = prod.lstat()
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(leaf, identity):
+            raise StartupRefused('startup_selection')
+    try:
+        store = os.stat(root.name, dir_fd=workspace_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        if os.path.samestat(leaf, store):
+            raise StartupRefused('startup_selection')
+    return seal_root
+
+
+def isolated_selection(root, project, *, seal_root, initialize, project_name) -> IsolatedSelection:
     try:
         raw = os.fspath(root)
         root = Path(raw)
@@ -146,13 +184,14 @@ def isolated_selection(root, project, *, initialize, project_name) -> IsolatedSe
                 else:
                     if identity == production_identity:
                         raise StartupRefused('startup_selection')
+            seal_root = _isolated_seal_root(seal_root, root, fd)
             if not os.path.samestat(workspace, root.parent.lstat()) or root.resolve() != root:
                 raise StartupRefused('startup_selection')
         finally:
             os.close(fd)
     except (OSError, ValueError, RuntimeError, TypeError, store_layout.LayoutFault) as error:
         raise StartupRefused('startup_selection') from error
-    return IsolatedSelection(root, project, initialize, project_name)
+    return IsolatedSelection(root, seal_root, project, initialize, project_name)
 
 
 def _selection_identity(root: Path, initialize: bool):
@@ -1000,17 +1039,31 @@ def production_birth(selection, consume):
 
 
 def _isolated_birth(selection, store):
-    try:
-        guard, enrollment = store_layout.IncumbentGuard._create_new(
-            selection.root, store, selection.project, kind='isolated')
-    except FileExistsError as error:
-        raise StartupRefused('startup_selection') from error
-    with guard:
-        idle, _ = guard.enroll_new(enrollment)
-        native = NativeIdentity.current()
-        owner = store_layout._IncumbentOwner(str(uuid4()), *native, str(selection.root.parent), 'off')
-        armed = guard.arm(idle, owner)
-        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=time.time_ns() // 1_000_000)
+    def clock_ms():
+        return time.time_ns() // 1_000_000
+
+    with ExitStack() as guard_lifetime:
+        try:
+            with approval_seal.install_for_root(selection.seal_root, clock_ms=clock_ms,
+                                                report=lambda *_: None):
+                try:
+                    guard, enrollment = store_layout.IncumbentGuard._create_new(
+                        selection.root, store, selection.project, kind='isolated')
+                except FileExistsError as error:
+                    raise StartupRefused('startup_selection') from error
+                guard_lifetime.enter_context(guard)
+                idle, _ = guard.enroll_new(enrollment)
+                native = NativeIdentity.current()
+                owner = store_layout._IncumbentOwner(str(uuid4()), *native,
+                                                     str(selection.root.parent), 'off')
+                armed = guard.arm(idle, owner)
+                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=clock_ms())
+        except approval_seal.SealUnusable as error:
+            raise StartupRefused('birth-seal-unusable') from error
+        except RuntimeError as error:
+            if error.args != ('seal_already_installed',):
+                raise
+            raise StartupRefused('birth-seal-unusable') from error
         proof = guard._retirement_proof(armed, b'guarded first birth settled')
         idle = guard.retire(armed, proof)
         return store_layout._encode_idle_receipt(idle, proof)
@@ -1396,7 +1449,8 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
             ready_read, ready_write = os.pipe()
             ready_writer.callback(os.close, ready_write)
             pipes.callback(os.close, ready_read)
-            child = launch(['engine', 'serve', '--store-root', str(selection.root)], env=environment,
+            child = launch(['engine', 'serve', '--store-root', str(selection.root),
+                            '--seal-root', str(selection.seal_root)], env=environment,
                            stdout=ready_write, pass_fds=(idle_read, retire_write), start_new_session=True)
 
         def reap_if_running():
@@ -1432,8 +1486,9 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
             raise _isolated_failure(child, retire_read, data, error, stop, observations) from error
 
 
-def run_isolated(root, project, *, initialize, project_name, launch, show):
-    selection = isolated_selection(root, project, initialize=initialize, project_name=project_name)
+def run_isolated(root, project, *, seal_root, initialize, project_name, launch, show):
+    selection = isolated_selection(root, project, seal_root=seal_root, initialize=initialize,
+                                   project_name=project_name)
     with _owner_stop() as stop:
         stop.require_running()
         if initialize:

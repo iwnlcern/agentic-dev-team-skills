@@ -563,6 +563,20 @@ def check_monitors_declaration() -> None:
         expect(not any('relay-monitor.py" bind' in c for c in commands("PostToolUse")), f"{plugin} still has a bind hook")
         expect(any('relay-monitor.py" drain --host auto' in c for c in commands("Stop")), f"{plugin} lacks the drain hook")
         expect(not any("relay-monitor.py" in c for c in commands("PostToolUseFailure")), f"{plugin} must not run relay-monitor on PostToolUseFailure")
+        pre_tool_use = hooks.get("PreToolUse")
+        expect(isinstance(pre_tool_use, list) and len(pre_tool_use) == 1,
+               f"{plugin} must declare exactly one PreToolUse matcher group")
+        group = pre_tool_use[0]
+        expect(group.get("matcher") == "*", f"{plugin} PreToolUse must match every tool")
+        handlers = group.get("hooks")
+        expect(isinstance(handlers, list) and len(handlers) == 1,
+               f"{plugin} must declare exactly one PreToolUse handler")
+        handler = handlers[0]
+        expect(handler.get("type") == "command" and handler.get("command") ==
+               'python3 "${CLAUDE_PLUGIN_ROOT}/tools/adapters/authority-hook.py" pre-tool-use --host auto',
+               f"{plugin} PreToolUse must run the plugin's authority hook with --host auto")
+        expect(handler.get("onFailure") == "block", f"{plugin} PreToolUse must declare onFailure=block")
+        expect(handler.get("timeout") == 15, f"{plugin} PreToolUse must declare timeout=15")
 
 
 def check_no_bytecode_artifacts() -> None:

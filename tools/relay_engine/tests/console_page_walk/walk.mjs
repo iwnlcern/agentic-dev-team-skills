@@ -24,7 +24,10 @@ const open = async page => {
 };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const sessions = requests => requests.filter(request => new URL(request.url()).pathname === '/api/session');
-const acts = requests => requests.filter(request => new URL(request.url()).pathname.startsWith('/api/op/'));
+const acts = requests => requests.filter(request => {
+  const path = new URL(request.url()).pathname;
+  return path.startsWith('/api/op/') && path !== '/api/op/queue.allows';
+});
 
 const timezoneId = process.env.ADT_PAGE_WALK_TZ === 'America/Los_Angeles'
   ? 'America/Los_Angeles' : 'UTC';
@@ -136,6 +139,7 @@ const oldNotice = '22222222-2222-7222-8222-000000000001';
 const newNotice = '22222222-2222-7222-8222-000000000002';
 const keys = ['00000000000040008000000000000001', '00000000000040008000000000000002'];
 const actNames = requests => acts(requests).map(r => new URL(r.url()).pathname.slice('/api/op/'.length));
+const fixtureActs = snapshot => snapshot.requests.filter(request => request.operation !== 'queue.allows');
 const actLookups = snapshot => snapshot.lookups.filter(op =>
   ['queue.open', 'queue.dismiss', 'queue.dismiss-all', 'queue.dismiss_all'].includes(op));
 async function fixOperationKeys(page) {
@@ -153,10 +157,10 @@ async function dismissAllWalk(page, requests, n) {
   await page.goto(launchUrl());
   await queueReady(page, 1);
   const before = await evidence();
-  assert.deepEqual(before.requests, []);
+  assert.deepEqual(fixtureActs(before), []);
   const dismissAll = button(page, 'Dismiss all notices');
   const [response] = await Promise.all([
-    page.waitForResponse(r => new URL(r.url()).pathname.startsWith('/api/op/')),
+    page.waitForResponse(r => new URL(r.url()).pathname === '/api/op/queue.dismiss-all'),
     dismissAll.click(),
   ]);
   if (!response.ok()) {
@@ -169,9 +173,9 @@ async function dismissAllWalk(page, requests, n) {
   const expected = Array.from({ length: n }, () => 'queue.dismiss-all');
   const result = await evidence();
   assert.deepEqual(actNames(requests), expected, 'wrong operation or unexpected third request');
-  assert.deepEqual(result.requests.map(request => request.operation), expected);
+  assert.deepEqual(fixtureActs(result).map(request => request.operation), expected);
   assert.deepEqual(actLookups(result), expected);
-  assert.deepEqual(result.requests.map(request => request.body), keys.slice(0, n).map(key => ({
+  assert.deepEqual(fixtureActs(result).map(request => request.body), keys.slice(0, n).map(key => ({
     scope: 'machine', up_to_event_position: '999999999999998', operation_key: key,
   })));
 }
@@ -213,7 +217,7 @@ const task5 = {
     await page.goto(launchUrl() + '&item=' + oldNotice);
     await heading(page, 'Old notice.').waitFor();
     assert.deepEqual(actNames(requests), [], 'a notice deep link must never post');
-    assert.deepEqual((await evidence()).requests, []);
+    assert.deepEqual(fixtureActs(await evidence()), []);
     await button(page, 'Back to the list').click();
     await queueReady(page, 2);
     assert.deepEqual(actNames(requests), [], 'a notice list must never post');
@@ -228,7 +232,7 @@ const task5 = {
     const result = await evidence();
     assert.deepEqual(actNames(requests), ['queue.open', 'queue.dismiss']);
     assert.deepEqual(actLookups(result), ['queue.open', 'queue.dismiss']);
-    assert.deepEqual(result.requests.map(request => request.body),
+    assert.deepEqual(fixtureActs(result).map(request => request.body),
       [oldNotice, newNotice].map((id, i) => ({
         expected_revision: '7', item_id: id, operation_key: keys[i],
       })));
@@ -241,9 +245,277 @@ const task5 = {
   },
 };
 
+const task4Id = i => '22222222-2222-7222-8222-00000000000' + i;
+const task4Keys = [...keys, '00000000000040008000000000000003'];
+const task4Choices = {
+  plain: 'Go ahead',
+  without: 'Go ahead without review',
+  waive: 'Waive this one verification',
+};
+const task4Limit = 'a browser extension with access to the v3 web page could do anything on it in your name, including the two waiver answers';
+const task4Advice = 'use a browser profile without extensions for the v3 page';
+
+async function task4OperationKeys(page) {
+  await page.addInitScript(values => {
+    const real = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => {
+      const n = Number(sessionStorage.getItem('task4-operation-index') ?? '0');
+      sessionStorage.setItem('task4-operation-index', String(n + 1));
+      return values[n] ?? real();
+    };
+  }, task4Keys.map(key => key.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')));
+}
+async function task4Open(page, i, title, first = false) {
+  await page.goto((first ? launchUrl() + '&' : origin + '/#') + 'item=' + task4Id(i));
+  if (!first) await page.reload();
+  await heading(page, title).waitFor({ timeout: 5000 });
+}
+async function task4Click(page, name, operation = 'queue.answer', http = 200) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === origin + '/api/op/' + operation, { timeout: 5000 }),
+    button(page, name).click({ timeout: 5000 }),
+  ]);
+  assert.equal(response.status(), http);
+  return response.json();
+}
+function task4Body(i, j, answer) {
+  const body = { item_id: task4Id(i), expected_revision: '7', operation_key: task4Keys[j - 1] };
+  return answer ? { ...body, answer } : body;
+}
+async function task4Acts(requests, expected) {
+  assert.deepEqual(acts(requests).map(r => ({
+    operation: new URL(r.url()).pathname.slice('/api/op/'.length),
+    body: r.postDataJSON(),
+  })), expected, 'browser act bodies');
+  assert.deepEqual(fixtureActs(await evidence()).map(({ operation, body }) => ({ operation, body })),
+    expected, 'fixture act bodies');
+}
+function task4Finding(page, text) {
+  return page.locator('.detail').getByText(text, { exact: true });
+}
+async function task4Record(page) {
+  const findings = page.locator('.detail').getByRole('list', { name: 'Open blocking findings' });
+  await findings.waitFor({ timeout: 5000 });
+  assert.deepEqual(await findings.getByRole('listitem').allTextContents(), ['F-17', 'F-24']);
+  await task4Finding(page, 'Verification state: objected').waitFor({ timeout: 5000 });
+  for (const value of ['payments-repo', '72', '4be1c9a', 'release', 'merge-claim-72'])
+    assert.equal(await task4Finding(page, value).count(), 1);
+  assert.ok(await findings.evaluate((node, name) => {
+    const act = [...document.querySelectorAll('button')].find(button => button.textContent === name);
+    return act && Boolean(node.compareDocumentPosition(act) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }, task4Choices.without), 'findings must come before the control');
+}
+const task4 = {
+  async answer_choice(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    assert.deepEqual(await page.locator('form .choices button').allTextContents(),
+      ['release first', 'test first']);
+    assert.equal(await page.getByRole('textbox', { name: 'Your answer' }).count(), 1);
+    await task4Acts(requests, []);
+    await task4Click(page, 'release first');
+    await status(page, 'Your answer is recorded and being delivered.').waitFor({ timeout: 5000 });
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'release first' }) }]);
+  },
+  async answer_text_kept_on_refusal(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    const draft = page.getByRole('textbox', { name: 'Your answer' });
+    await draft.fill('Keep this draft.');
+    const refused = await task4Click(page, 'Send answer', 'queue.answer', 409);
+    assert.equal(refused.error.cause.kind, 'revision_mismatch');
+    await heading(page, 'Question at revision eight').waitFor({ timeout: 5000 });
+    assert.equal(await draft.inputValue(), 'Keep this draft.');
+    assert.equal(await page.getByRole('heading', { name: 'Recorded answer' }).count(), 0);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { text: 'Keep this draft.' }) }]);
+  },
+  async answer_outcomes(page, requests) {
+    for (const [i, label] of ['Answer delivered.', 'Answer delivery refused. answer_unroutable',
+      'Answer delivery faulted.'].entries()) {
+      await task4Open(page, i + 1, 'Task 4 question', i === 0);
+      await status(page, label).waitFor({ timeout: 5000 });
+      assert.equal(await send(page).count(), 0);
+      assert.equal(await page.getByText(/superseded/i).count(), 0);
+    }
+    await task4Acts(requests, []);
+  },
+  async question_without_answer_to(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    await task4Finding(page, 'No answer can be sent: the agent that asked this has left its team.')
+      .waitFor({ timeout: 5000 });
+    assert.equal(await page.locator('.detail form').count(), 0);
+    await task4Click(page, 'Dismiss', 'queue.dismiss');
+    await queueReady(page, 0);
+    await task4Acts(requests, [{ operation: 'queue.dismiss', body: task4Body(1, 1) }]);
+  },
+  async go_ahead_without_review_findings_first(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Merge review', true);
+    await task4Record(page);
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.without);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'go_ahead_without_review' }) }]);
+  },
+  async waiver_record_first(page, requests) {
+    const raisedAt = 1793787120000; // The waiver_record_first fixture's raised_at_ms.
+    await page.clock.setFixedTime(new Date(raisedAt + 3 * 60 * 60 * 1000));
+    await task4OperationKeys(page);
+    await task4Open(page, 2, 'Held verification', true);
+    await task4Finding(page, 'no reviewer').waitFor({ timeout: 5000 });
+    await task4Open(page, 1, 'Held verification');
+    for (const value of ['claim-44', 'plan', 'payments.reviewer', '3 hours 15 minutes',
+      'No verification result yet.']) {
+      await task4Finding(page, value).waitFor({ timeout: 5000 });
+      assert.ok(await task4Finding(page, value).evaluate((node, name) => {
+        const act = [...document.querySelectorAll('button')].find(button => button.textContent === name);
+        return act && Boolean(node.compareDocumentPosition(act) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }, task4Choices.waive), 'the waiver record must come before the control');
+    }
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.waive);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'waive' }) }]);
+  },
+  async waiver_sends_what_it_shows(page, requests) {
+    await task4OperationKeys(page);
+    const expected = [];
+    for (const [i, title, label, choice, text, stale] of [
+      [1, 'Merge review', task4Choices.without, 'go_ahead_without_review',
+        'Pinned findings accepted.', 'findings_changed'],
+      [2, 'Held verification', task4Choices.waive, 'waive',
+        'Pinned claim accepted.', 'verification_changed'],
+    ]) {
+      await task4Open(page, i, title, i === 1);
+      if (i === 1) await task4Record(page);
+      else await task4Finding(page, 'claim-44').waitFor({ timeout: 5000 });
+      await page.getByRole('textbox', { name: 'Why, optional' }).fill(text, { timeout: 5000 });
+      const received = page.waitForResponse(async r => {
+        if (!r.url().startsWith(origin + '/api/read/queue.get?')) return false;
+        const reply = await r.json();
+        return reply.result?.item?.state === 'superseded';
+      }, { timeout: 5000 });
+      await task4Click(page, label);
+      const reply = await (await received).json();
+      assert.equal(JSON.parse(reply.result.item.outcome).stale_pin, stale);
+      await status(page, stale).waitFor({ timeout: 5000 });
+      assert.equal(await button(page, label).count(), 0);
+      expected.push({ operation: 'queue.answer', body: task4Body(i, i, { choice, text }) });
+      await task4Acts(requests, expected);
+    }
+  },
+  async extension_limit_beside_waivers(page, requests) {
+    for (const [i, title, label] of [[1, 'Merge review', task4Choices.without],
+      [2, 'Held verification', task4Choices.waive]]) {
+      await task4Open(page, i, title, i === 1);
+      const control = button(page, label);
+      await control.waitFor({ timeout: 5000 });
+      const sameGroup = control.locator('..');
+      assert.equal(await sameGroup.getByText(task4Limit + '. ' + task4Advice + '.',
+        { exact: true }).count(), 1);
+    }
+    await task4Acts(requests, []);
+  },
+  async go_ahead_reviewer_absent_one_choice(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Merge review', true);
+    await task4Record(page);
+    assert.equal(await button(page, task4Choices.plain).count(), 0);
+    const expected = [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { choice: 'go_ahead_without_review' }) }];
+    await task4Acts(requests, []);
+    await task4Click(page, task4Choices.without);
+    await task4Acts(requests, expected);
+    await task4Open(page, 2, 'Merge review');
+    assert.equal(await button(page, task4Choices.without).count(), 1);
+    const refused = await task4Click(page, task4Choices.plain, 'queue.answer', 400);
+    assert.equal(refused.error.cause.kind, 'choice_not_allowed');
+    await status(page, 'choice_not_allowed').waitFor({ timeout: 5000 });
+    await button(page, task4Choices.plain).waitFor({ state: 'detached', timeout: 5000 });
+    assert.equal(await button(page, task4Choices.without).count(), 1);
+    expected.push({ operation: 'queue.answer', body: task4Body(2, 2, { choice: 'go_ahead' }) });
+    await task4Acts(requests, expected);
+    await task4Open(page, 3, 'Merge review');
+    assert.equal(await button(page, task4Choices.plain).count(), 1);
+    await task4Click(page, task4Choices.without);
+    expected.push({ operation: 'queue.answer',
+      body: task4Body(3, 3, { choice: 'go_ahead_without_review' }) });
+    await task4Acts(requests, expected);
+  },
+};
+
 const walks = new Map(Object.entries({
+  ...task4,
   ...task5,
   ...task3,
+  async standing_allows(page, requests) {
+    await fixOperationKeys(page);
+    const section = page.getByRole('region', { name: 'Allowed always' });
+    const confirm = section.getByRole('group', { name: 'Confirm revoke' });
+    const revokeRows = section.getByRole('button', { name: 'Revoke', exact: true });
+    const reads = () => requests.filter(request => new URL(request.url()).pathname === '/api/op/queue.allows');
+    await page.goto(launchUrl());
+    await section.getByText(/Origin → Target allowed /).waitFor();
+    await section.getByText(/Target → Origin allowed /).waitFor();
+    assert.equal(await revokeRows.count(), 2);
+    assert.equal(reads()[0].method(), 'POST');
+    assert.ok(await reads()[0].headerValue('X-ADT-CSRF'));
+    await revokeRows.first().click();
+    await confirm.getByText('Stop allowing Origin to send to Target without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Keep' }).click();
+    assert.deepEqual(actNames(requests), []);
+
+    const revokes = () => requests.filter(request => request.method() === 'POST' &&
+      new URL(request.url()).pathname === '/api/op/queue.revoke');
+    let calls = 0;
+    await page.route('**/api/op/queue.revoke', async route => {
+      if ([1, 3].includes(++calls)) {
+        const answer = await route.fetch();
+        assert.equal(answer.status(), 200);
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    await revokeRows.first().click();
+    const screenshot = process.env.ADT_ALLOWS_SCREENSHOT;
+    if (screenshot) await section.screenshot({ path: screenshot });
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText(/^v3 did not confirm the revoke/).waitFor();
+    await confirm.getByText('Stop allowing Origin to send to Target without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText('Revoked the allow from Origin to Target. The list below shows any allow now in force.').waitFor();
+    const sent = revokes();
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].postData(), sent[1].postData());
+
+    // Lose the answer for the other direction. Reload must read, not replay.
+    await section.getByText(/Origin → Target allowed /).waitFor({ state: 'hidden' });
+    await section.getByText(/Target → Origin allowed /).waitFor();
+    await revokeRows.click();
+    await confirm.getByText('Stop allowing Target to send to Origin without asking?').waitFor();
+    await confirm.getByRole('button', { name: 'Revoke', exact: true }).click();
+    await section.getByText(/^v3 did not confirm the revoke/).waitFor();
+    assert.equal(revokes().slice(sent.length).length, 1);
+    const freshAllows = page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/op/queue.allows' && response.ok());
+    await page.reload();
+    await freshAllows;
+    await section.getByText('No project is allowed to send without asking.').waitFor();
+    assert.equal(await confirm.count(), 0);
+    assert.equal(await revokeRows.count(), 0);
+    assert.equal(revokes().slice(sent.length).length, 1, 'reload sent a revoke without an operator press');
+    await page.route('**/api/op/queue.allows', route => route.fulfill({
+      status: 503, json: { request_id: '1', error: { code: 'E_API_UNAVAILABLE' } },
+    }));
+    await page.reload();
+    await section.getByText('v3 could not read the allows. Try again later.').waitFor();
+    assert.equal(await revokeRows.count(), 0);
+    assert.equal(await section.getByText('No project is allowed to send without asking.').count(), 0);
+  },
   async smoke(page) {
     await page.goto(origin);
     assert.equal(await page.locator('#smoke').count(), 1);
@@ -293,7 +565,7 @@ const walks = new Map(Object.entries({
     const before = await evidence();
     assert.equal(before.seq, '1');
     assert.ok(before.lookups.includes('queue.get'));
-    assert.deepEqual(before.requests, []);
+    assert.deepEqual(fixtureActs(before), []);
     assert.notEqual(await restart(), initialLaunch, 'fixture did not rotate the launch URL');
     const refused = page.waitForResponse(response => response.url() === origin + '/api/op/queue.answer');
     await page.getByRole('button', { name: 'release first', exact: true }).click();

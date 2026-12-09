@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
+import time
+
+_GIT_LAUNCH_STARTED = time.monotonic()
+
 import argparse
 import base64
 from collections.abc import Callable, Mapping, Sequence
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -14,11 +19,10 @@ import socket
 import stat
 import subprocess
 import sys
-import time
 import threading
 import uuid
 
-from relay_engine import lifecycle_paths, store_layout, strings
+from relay_engine import jcs, lifecycle_paths, store_layout, strings
 from relay_engine.adt_cli import CommandGroup, _bridge_port, main
 from relay_engine.api_client import ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal, read_ready_file
 from relay_engine.api_service import _poll_ready
@@ -526,6 +530,189 @@ def _console_open_selected(args: argparse.Namespace) -> int:
                             item_id=args.item, client=target.client)
 
 
+_ALLOWS_FAILED = 'v3 could not read the allows. Try again later.'
+_ALLOWS_TOO_LARGE = ('There are too many allows to list in the terminal. '
+                    'Use the Allowed always section of the page.')
+_REVOKE_UNKNOWN = ('v3 did not confirm the revoke. It may have gone through. '
+                   'A revoke that went through is not done twice.')
+_REVOKE_FAULT = 'v3 hit a fault and did not revoke this allow. Run adt engine status.'
+
+
+def _allow_short_id(row):
+    subject = [row['sender_project_id'], row['receiver_project_id']]
+    return hashlib.sha256(jcs.jcs_encode(subject)).hexdigest()[:12]
+
+
+def _revoke_token(request):
+    return base64.urlsafe_b64encode(jcs.jcs_encode(request)).decode('ascii').rstrip('=')
+
+
+def _revoke_request(token):
+    if not token or len(token) > 13656:
+        return None
+    keys = {'sender_project_id', 'receiver_project_id', 'expected_allow_revision',
+            'expected_restore_job', 'apply_key'}
+    try:
+        raw = base64.b64decode(token + '=' * (-len(token) % 4), altchars=b'-_', validate=True)
+        request = json.loads(raw)
+        if (not isinstance(request, dict) or set(request) != keys
+                or any(type(value) is not str or '\0' in value for value in request.values())
+                or _revoke_token(request) != token):
+            return None
+        for key in keys - {'expected_allow_revision', 'expected_restore_job'}:
+            if not 1 <= len(request[key].encode('utf-8')) <= 256:
+                return None
+        if len(request['expected_restore_job']) > 256:
+            return None
+        revision = request['expected_allow_revision']
+        if (not 1 <= len(revision) <= 20 or not revision.isascii() or not revision.isdecimal()
+                or str(int(revision)) != revision or int(revision) > 2**64 - 1):
+            return None
+    except (TypeError, UnicodeError, ValueError, RecursionError):
+        return None
+    return request
+
+
+def _console_project_names(client):
+    try:
+        result = client.call('engine.status', {})
+    except (LocalRefusal, EndpointUnavailable):
+        return {}
+    if not isinstance(result, Mapping):
+        return {}
+    return {entry['project_id']: entry['name'] for entry in result.get('projects', ())
+            if entry.get('name')}
+
+
+def _console_project_label(names, project):
+    return ''.join(char if char.isprintable() else ' ' for char in names.get(project, project))
+
+
+def _console_granted_label(raw):
+    try:
+        local = time.localtime(int(raw) // 1000)
+        if 1 <= local.tm_year <= 9999:
+            return time.strftime('%Y-%m-%d %H:%M', local)
+    except (OverflowError, OSError, ValueError):
+        pass
+    return str(raw)
+
+
+def _console_revoke_result(result, token, sender, receiver):
+    cause = result.cause.get('kind') if isinstance(result, ApiErrorValue) else None
+    if result is None or cause == 'revoke_unavailable':
+        print(_REVOKE_UNKNOWN)
+        print(f'To send the same revoke again, run adt console revoke --retry {token}')
+        return 3
+    if not isinstance(result, Mapping) or result.get('kind') not in {'applied', 'stale', 'refused'}:
+        print(_REVOKE_FAULT)
+        return 1
+    if result['kind'] == 'applied':
+        print(f'Revoked the allow from {sender} to {receiver}. '
+              'Run adt console allows to see any allow now in force.')
+        return 0
+    if result['kind'] == 'stale':
+        if result.get('stale_pin') == 'allow_changed':
+            print('This allow changed after it was listed. Nothing was revoked. '
+                  'Run adt console allows to see the allows now.')
+        elif result.get('stale_pin') == 'source_restored':
+            print(f"{sender}'s store was put back from a backup after the allow was listed. "
+                  'Nothing was revoked. Run adt console allows to see the allows now.')
+        else:
+            print(_REVOKE_FAULT)
+    elif result.get('code') == 'subject-unknown':
+        print('This allow is no longer in force. Nothing was revoked. '
+              'Run adt console allows to see the allows now.')
+    else:
+        print(f"v3 refused the revoke: {result['code']}. Nothing was revoked.")
+    return 1
+
+
+def _console_allows_or_revoke(args):
+    from relay_engine.operator_terminal import ActAnswerLost, ActNotSent
+
+    retry = getattr(args, 'retry', None)
+    request = _revoke_request(retry) if retry is not None else None
+    if retry is not None and request is None:
+        print('That retry token is not valid.')
+        return 2
+    root = args.store_root if args.store_root is not None else str(store_layout.production_root())
+    target = lifecycle_paths.console_target(root, keep_client=True)
+    if isinstance(target, lifecycle_paths.ConsoleTargetUnavailable):
+        print(_ALLOWS_FAILED if retry is None else _REVOKE_FAULT)
+        return 1
+    client = target.client
+    try:
+        if request is None:
+            try:
+                listing = confirm_with_service(client, 'queue.allows', {}, act_line='Read the current allows.')
+            except (ActNotSent, ActAnswerLost):
+                listing = None
+            if isinstance(listing, ApiErrorValue) and listing.code == 'E_API_UNAVAILABLE' and (
+                    listing.cause.get('kind') == 'allows_too_large'):
+                print(_ALLOWS_TOO_LARGE)
+                return 1
+            if not isinstance(listing, Mapping) or 'rows' not in listing or 'unreadable' not in listing:
+                print(_ALLOWS_FAILED)
+                return 1
+            rows, unreadable = listing['rows'], listing['unreadable']
+            names = _console_project_names(client)
+            if args.console_command == 'allows':
+                for row in rows:
+                    sender, receiver = row['sender_project_id'], row['receiver_project_id']
+                    granted = _console_granted_label(row['granted_at'])
+                    print(f"{_allow_short_id(row)}  {_console_project_label(names, sender)} → "
+                          f"{_console_project_label(names, receiver)} allowed {granted}")
+                for project in unreadable:
+                    print(f"Could not read {_console_project_label(names, project)}'s allows. Try again later.")
+                if not rows and not unreadable:
+                    print('No project is allowed to send without asking.')
+                return 0
+            selected = [row for row in rows if _allow_short_id(row) == args.id]
+            if len(selected) != 1:
+                print('No allow has that id. Run adt console allows.')
+                return 2
+            row = selected[0]
+            sender = _console_project_label(names, row['sender_project_id'])
+            receiver = _console_project_label(names, row['receiver_project_id'])
+            print(f'Stop allowing {sender} to send to {receiver} without asking?')
+            print('Relays not yet delivered will wait for your answer again.')
+            print('Relays already delivered stay delivered.')
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    return 2
+                try:
+                    answer = input('Revoke? [y/N] ')
+                except (EOFError, KeyboardInterrupt):
+                    answer = ''
+                if answer != 'y':
+                    print('Kept.')
+                    return 0
+            request = {
+                'sender_project_id': row['sender_project_id'],
+                'receiver_project_id': row['receiver_project_id'],
+                'expected_allow_revision': row['revision'],
+                'expected_restore_job': row['restore_job'],
+                'apply_key': str(uuid.uuid4()),
+            }
+        else:
+            names = _console_project_names(client)
+            sender = _console_project_label(names, request['sender_project_id'])
+            receiver = _console_project_label(names, request['receiver_project_id'])
+        token = retry if retry is not None else _revoke_token(request)
+        try:
+            result = confirm_with_service(client, 'queue.revoke', request,
+                                          act_line=f'Revoke the allow from {sender} to {receiver}.')
+        except ActNotSent:
+            print(_REVOKE_FAULT)
+            return 1
+        except ActAnswerLost:
+            result = None
+        return _console_revoke_result(result, token, sender, receiver)
+    finally:
+        client.close()
+
+
 def console_group(extra: Sequence[Callable[[argparse._SubParsersAction], None]] = ()) -> CommandGroup:
     def build(commands):
         console = commands.add_parser('console')
@@ -537,6 +724,16 @@ def console_group(extra: Sequence[Callable[[argparse._SubParsersAction], None]] 
         launch.add_argument('--item')
         launch.add_argument('--print', dest='print_only', action='store_true')
         launch.set_defaults(handler=_console_open_selected)
+        allows = nested.add_parser('allows')
+        allows.add_argument('--store-root')
+        allows.set_defaults(handler=_console_allows_or_revoke)
+        revoke = nested.add_parser('revoke')
+        source = revoke.add_mutually_exclusive_group(required=True)
+        source.add_argument('id', nargs='?')
+        source.add_argument('--retry')
+        revoke.add_argument('--yes', action='store_true')
+        revoke.add_argument('--store-root')
+        revoke.set_defaults(handler=_console_allows_or_revoke)
         for extend in extra:
             extend(nested)
     return CommandGroup('console', build)
@@ -853,6 +1050,7 @@ if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         _, _, configured, gate_fd, channel_fd, epoch = sys.argv
         raise SystemExit(_custodian(int(gate_fd), int(channel_fd), epoch, configured))
+    from adapters.authority_hooks import HOOK_GROUP, git_hook_group
     from adapters.connect import CONNECT_GROUP
     from adapters.hooks_cli import HOOKS_GROUP
     from adapters.resolver import adapter_resolver
@@ -863,8 +1061,9 @@ if __name__ == '__main__':
     from relay_engine.seat_cli import seat_group
     from relay_engine.store_cli import store_group
 
+    hooks = git_hook_group(_GIT_LAUNCH_STARTED) if sys.argv[1:2] == ["hook"] else HOOK_GROUP
     raise SystemExit(main(sys.argv[1:], groups=(console_group(), operator_group(), _engine_owner_group(),
-                                               SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP, HOOKS_GROUP,
+                                               SIGN_IN_GROUP, CONNECT_GROUP, LINT_GROUP, HOOKS_GROUP, hooks,
                                                seat_group(resolver=adapter_resolver, confirm=confirm_with_service),
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service),

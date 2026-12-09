@@ -14,21 +14,23 @@ import unittest
 from unittest.mock import patch
 
 from relay_engine import api_compose, api_platform, api_protocol, api_schema, api_submit, api_wire
-from relay_engine import api_writer, store_layout, store_steps
+from relay_engine import api_writer, api_xproject, store_layout, store_steps, xproject
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.operator_queue import ingest, kinds, operations, records, saga
 from relay_engine.tests.test_catalogue import P, Q
-from relay_engine.tests import test_queue_ingest, test_queue_records
+from relay_engine.tests import test_api_xproject, test_queue_ingest, test_queue_records
 from relay_engine.tests.writer_support import serve_for_test
 
 
 QUEUE_OPS = (
-    'queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
+    'queue.allows', 'queue.revoke', 'queue.answer', 'queue.dismiss', 'queue.dismiss-all', 'queue.get',
     'queue.list', 'queue.open', 'queue.raise', 'queue.withdraw',
 )
 PAGE = OperatorPrincipal('page')
 ENGINE = ServicePrincipal('engine_liveness')
 AUTHORITY = ServicePrincipal('authority_service')
+REVOKE_ARGS = dict(sender_project_id=P, receiver_project_id=Q, expected_allow_revision='7',
+                   expected_restore_job='', apply_key='revoke-once')
 LIST_ARGS = dict(scope='machine', state_filter=None, kind_filter=None, page_size='100',
                  continuation=None)
 
@@ -77,12 +79,197 @@ class RegistryTests(unittest.TestCase):
         args = dict(doorbell(), **changes)
         return self.call('queue.raise', args, ENGINE)['result']
 
+    def test_queue_allows_denied(self):
+        result = api_xproject.CurrentAllows((), ())
+        with patch.object(self.port, 'store_port', object(), create=True), patch.object(
+                api_xproject, 'current_allows', return_value=result) as read:
+            for principal, cause in (
+                (None, 'not_signed_in'),
+                (ENGINE, 'not_signed_in'),
+                (OperatorPrincipal('frank_panel'), 'surface_not_allowed'),
+            ):
+                with self.subTest(principal=principal):
+                    response = self.call('queue.allows', {}, principal)
+                    self.assertEqual(response['error']['cause']['kind'], cause)
+                    self.assertNotIn('result', response)
+            read.assert_not_called()
+            for principal in (PAGE, OperatorPrincipal('terminal')):
+                self.assertEqual(self.call('queue.allows', {}, principal)['result'],
+                                 {'rows': [], 'unreadable': []})
+            self.assertEqual(read.call_count, 2)
+
+    def test_queue_allows_lists_rows(self):
+        fixture = test_api_xproject.CurrentAllowsTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        writer = fixture.pair_with_allows()
+        self.service.port = self.component.PlatformJobPort.over_port(writer)
+        first = dict(sender_project_id=P, receiver_project_id=Q, granted_at='11',
+                     revision='1', restore_job='')
+        second = dict(sender_project_id=Q, receiver_project_id=P, granted_at='12',
+                      revision='1', restore_job='')
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'),
+                         {'rows': [first, second], 'unreadable': []})
+
+        read = writer.read
+
+        def miss(project, fn):
+            if project == P:
+                raise api_writer.WriterUnavailable('project_not_served')
+            return read(project, fn)
+
+        with patch.object(writer, 'read', side_effect=miss):
+            self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'),
+                             {'rows': [second], 'unreadable': [P]})
+
+    def test_queue_allows_store_fault(self):
+        for fault in (
+            api_writer.WriterUnavailable('store_held'),
+            store_layout.LayoutFault('missing'),
+            api_writer.UndeclaredFile(),
+            sqlite3.OperationalError('read failed'),
+        ):
+            with self.subTest(fault=type(fault)), patch.object(
+                self.port, 'store_port', object(), create=True
+            ), patch.object(api_xproject, 'current_allows', side_effect=fault):
+                response = self.call('queue.allows', {}, PAGE)
+                self.assertEqual(response['error']['code'], 'E_API_UNAVAILABLE')
+                self.assertNotIn('result', response)
+
+    def projection_store(self):
+        fixture = test_api_xproject.ProjectionTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        writer = fixture.sealed_pair()
+        self.service.port = self.component.PlatformJobPort.over_port(writer)
+        fixture.add_pending(writer, [Q, Q, Q])
+        self.assertEqual(fixture.authority_answer(writer, 'relay-1', 'always', stopped=True).status,
+                         'applied')
+        row, = self.call('queue.allows', {}, PAGE)['result']['rows']
+        request = dict(sender_project_id=row['sender_project_id'],
+                       receiver_project_id=row['receiver_project_id'],
+                       expected_allow_revision=row['revision'],
+                       expected_restore_job=row['restore_job'], apply_key='revoke-integration')
+        return fixture, writer, request
+
+    def test_queue_revoke_applies(self):
+        fixture, writer, request = self.projection_store()
+        self.assertEqual(self.call('queue.revoke', request, PAGE).get('result'),
+                         {'kind': 'applied'})
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'),
+                         {'rows': [], 'unreadable': []})
+        self.assertTrue(fixture.project(writer).committed)
+        self.assertIn('relay-1', [item.pins['relay_id'] for item in fixture.open_items(writer)])
+        self.assertIn((Q, 'held', None), fixture.states(writer))
+
+    def test_queue_writes_no_row_and_revoke_replay(self):
+        fixture, writer, request = self.projection_store()
+
+        def snapshot():
+            return tuple(fixture.catalogue(writer, f'SELECT * FROM {table} ORDER BY rowid')
+                         for table in ('queue_items', 'queue_receipts', 'queue_events', 'queue_answers'))
+
+        before = snapshot()
+        expected = {'kind': 'applied'}
+        self.assertEqual(self.call('queue.revoke', request, PAGE).get('result'), expected)
+        self.assertEqual(self.call('queue.revoke', request, PAGE).get('result'), expected)
+        self.assertEqual(snapshot(), before)
+        fresh = fixture.authority_answer(writer, 'relay-2', 'always', stopped=True, revision=2)
+        self.assertEqual(fresh.status, 'applied')
+        before = self.call('queue.allows', {}, PAGE).get('result')
+        self.assertEqual(before['rows'][0]['revision'], '3')
+        self.assertEqual(self.call('queue.revoke', request, PAGE).get('result'), expected)
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'), before)
+
+    def test_queue_revoke_stale_and_refused(self):
+        fixture, writer, request = self.projection_store()
+        listing = self.call('queue.allows', {}, PAGE)['result']
+        old_revision = dict(request, expected_allow_revision='0', apply_key='stale-revision')
+        self.assertEqual(self.call('queue.revoke', old_revision, PAGE).get('result'),
+                         {'kind': 'stale', 'stale_pin': 'allow_changed'})
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'), listing)
+
+        backup = fixture.root.parent / 'revoke-backup.sqlite'
+        fixture.backup_to(writer, backup)
+        writer = fixture.restore_released_p(writer, backup)
+        self.service.port = self.component.PlatformJobPort.over_port(writer)
+        missing = dict(request, apply_key='after-restore')
+        self.assertEqual(self.call('queue.revoke', missing, PAGE).get('result'),
+                         {'kind': 'refused', 'code': 'subject-unknown'})
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'),
+                         {'rows': [], 'unreadable': []})
+        outcome = fixture.authority_answer(writer, 'relay-2', 'always', stopped=True,
+                                           revision=2, restore_job='restore-p')
+        self.assertEqual(outcome.status, 'applied')
+        before = self.call('queue.allows', {}, PAGE)['result']
+        old_restore = dict(request, apply_key='stale-restore')
+        self.assertEqual(self.call('queue.revoke', old_restore, PAGE).get('result'),
+                         {'kind': 'stale', 'stale_pin': 'source_restored'})
+        self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'), before)
+
+    def test_queue_revoke_surface(self):
+        with patch.object(api_xproject, 'xproject_revoke') as revoke:
+            for principal, cause in (
+                (None, 'not_signed_in'),
+                (ENGINE, 'not_signed_in'),
+                (OperatorPrincipal('frank_panel'), 'surface_not_allowed'),
+            ):
+                with self.subTest(principal=principal):
+                    response = self.call('queue.revoke', REVOKE_ARGS, principal)
+                    self.assertEqual(response['error']['cause']['kind'], cause)
+            revoke.assert_not_called()
+
+    def test_queue_revoke_forwards_pins_and_outcomes(self):
+        with patch.object(self.port, 'store_port', object(), create=True) as store, patch.object(
+                api_xproject, 'xproject_revoke') as revoke:
+            for surface in ('page', 'terminal'):
+                principal = OperatorPrincipal(surface)
+                for outcome, result in (
+                    (xproject.ApplyOutcome('applied', 'r', None), {'kind': 'applied'}),
+                    (xproject.ApplyOutcome('stale', 'r', 'allow_changed'),
+                     {'kind': 'stale', 'stale_pin': 'allow_changed'}),
+                    (xproject.ApplyOutcome('stale', 'r', 'source_restored'),
+                     {'kind': 'stale', 'stale_pin': 'source_restored'}),
+                ):
+                    with self.subTest(surface=surface, result=result):
+                        revoke.reset_mock()
+                        revoke.return_value = outcome
+                        response = self.call('queue.revoke', REVOKE_ARGS, principal)
+                        self.assertEqual(response.get('result'), result)
+                        revoke.assert_called_once_with(store, P, Q, 'operator', 1000,
+                            surface=surface, apply_key='revoke-once',
+                            expected_allow_revision=7, expected_restore_job='')
+            revoke.side_effect = xproject.ApplyRefused('subject-unknown')
+            self.assertEqual(self.call('queue.revoke', REVOKE_ARGS, PAGE).get('result'),
+                             {'kind': 'refused', 'code': 'subject-unknown'})
+
+    def test_queue_revoke_transient(self):
+        with patch.object(self.port, 'store_port', object(), create=True), patch.object(
+                api_xproject, 'xproject_revoke') as revoke:
+            for fault, code, cause in (
+                (api_writer.WriterUnavailable('store_unavailable'), 'E_API_UNAVAILABLE',
+                 'revoke_unavailable'),
+                (api_xproject.AnswerIndeterminate('key', 'fault'), 'E_API_UNAVAILABLE',
+                 'revoke_unavailable'),
+                (api_xproject.AnswerNotWritten('key', 'fault'), 'E_API_UNAVAILABLE',
+                 'revoke_unavailable'),
+                (sqlite3.Error('cleanup'), 'E_API_UNAVAILABLE', 'revoke_unavailable'),
+                (ValueError('bad'), 'E_API_INTERNAL', 'handler_fault'),
+            ):
+                with self.subTest(fault=type(fault)):
+                    revoke.side_effect = fault
+                    response = self.call('queue.revoke', REVOKE_ARGS, PAGE)
+                    self.assertEqual(response['error']['code'], code)
+                    self.assertEqual(response['error']['cause']['kind'], cause)
+
     def test_component_composes(self):
         composition = self.build.composition
         expected = {
             'queue.raise': ('service', 'catalogue_write', 'operation_key', 'none'),
             'queue.withdraw': ('seat_session', 'catalogue_write', 'operation_key', 'none'),
             'queue.answer': ('operator', 'catalogue_write', 'operation_key', 'none'),
+            'queue.allows': ('operator', 'pure_observation', 'read_repeat', 'none'),
+            'queue.revoke': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.dismiss': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.open': ('operator', 'catalogue_write', 'operation_key', 'none'),
             'queue.dismiss-all': ('operator', 'catalogue_write', 'operation_key', 'none'),

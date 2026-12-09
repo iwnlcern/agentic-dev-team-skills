@@ -419,6 +419,20 @@ class TestGuardrail(unittest.TestCase):
             self.assertEqual(self.effect(f"cat {path}", "key-file-read").path, REFUSED[0])
         self.assertIsNone(self.command('cat /keys/"ordinary.key"'))
 
+    def test_push_match_marks_source_only_refspec(self):
+        for refspec in ("topic", "+topic"):
+            with self.subTest(refspec=refspec):
+                match = self.effect("git push origin " + refspec, "protected-push")
+                self.assertEqual(match.ref, "topic")
+                self.assertEqual(match.flags, frozenset({"source-only"}))
+
+    def test_push_match_keeps_explicit_destinations_distinct(self):
+        for refspec in ("HEAD:topic", "topic:topic", ":topic"):
+            with self.subTest(refspec=refspec):
+                match = self.effect("git push origin " + refspec, "protected-push")
+                self.assertEqual(match.ref, "topic")
+                self.assertEqual(match.flags, frozenset())
+
     def test_multiple_push_targets(self):
         for command in ("git push origin HEAD:main HEAD:topic",
                         "git push origin HEAD:topic; git push origin HEAD:main"):
@@ -513,7 +527,7 @@ class TestGuardrail(unittest.TestCase):
         self.assertEqual(set(table["effects"]), set(g.EFFECT_CLASSES))
         self.assertEqual(table["effects"]["commit"]["slip_kind"], "implement")
         self.assertEqual(table["effects"]["pr-merge"]["slip_kind"], "merge")
-        self.assertEqual(set(table["flags"]["values"]), {"pinned", "auto", "admin", "unparsed", "compound"})
+        self.assertEqual(set(table["flags"]["values"]), {"pinned", "auto", "admin", "unparsed", "compound", "source-only"})
         self.assertEqual(table["flags"]["unresolved_target"], "refuse-or-resolve")
         self.assertEqual(table["operator_commands"],
                          {"stop": [["adt", "engine", "stop"]],

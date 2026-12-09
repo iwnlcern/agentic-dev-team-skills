@@ -11,6 +11,9 @@ import shlex
 BRIDGE_OPERATION_PREFIX: str = "/api/op/"
 LAUNCH_FRAGMENT: str = "#launch="
 LAUNCH_PAGE: str = "open.html"
+GIT_PUSH_CONFIG_OVERRIDE = re.compile(
+    r"GIT_(?:DIR|COMMON_DIR|WORK_TREE|CONFIG_(?:PARAMETERS|COUNT|KEY_[0-9]+|GLOBAL|SYSTEM|NOSYSTEM))"
+)
 
 EFFECT_CLASSES = (
     "commit", "protected-push", "pr-merge", "api-ref-write", "hook-bypass",
@@ -72,6 +75,7 @@ class Match:
     head: str | None = None
     flags: frozenset[str] = frozenset()
     path: str | None = None
+    push_cwd: str | None = None
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,7 @@ def table() -> dict:
         "protected_refs": ["refs/heads/main"],
         "refused_paths": ["frank operator key", "prompt-hook key", "other seat keys", "approval-seal folder"],
         "refused_path_shapes": {"console launch page": f"<base>/<16 lowercase hex>/{LAUNCH_PAGE}"},
-        "flags": {"values": ["pinned", "auto", "admin", "unparsed", "compound"],
+        "flags": {"values": ["pinned", "auto", "admin", "unparsed", "compound", "source-only"],
                   "unresolved_target": "refuse-or-resolve"},
         # Platform's final names retain distinct stop and restart-request semantics.
         "operator_commands": {"stop": [["adt", "engine", "stop"]],
@@ -755,6 +759,18 @@ def _command(words: list[str], paths: Sequence[str], depth: int,
             if not ref or ref in ("HEAD", "@") or any(char in ref for char in "*?["):
                 ref = None
             flags = frozenset({"unparsed"}) if ref is None else frozenset()
+            if ref and ":" not in refs[0]:
+                # These can change Git's effective push configuration independently of cwd.
+                keys = (item.partition("=")[0] for item in configuration)
+                if ({"-c", "--config-env", "--git-dir", "--work-tree"} & global_options.keys()
+                        or any(key in {"HOME", "XDG_CONFIG_HOME"} or GIT_PUSH_CONFIG_OVERRIDE.fullmatch(key)
+                               for key in keys)):
+                    return Match("protected-push", flags=frozenset({"unparsed"}))
+                push_cwd = cwd
+                for directory in global_options.get("-C", ()):
+                    if directory:
+                        push_cwd = os.path.join(push_cwd or "", directory)
+                return Match("protected-push", ref=ref, flags=flags | {"source-only"}, push_cwd=push_cwd)
             return Match("protected-push", ref=ref, flags=flags)
     if program == "gh":
         globals_map = {"--repo": "repo", "-R": "repo", "--hostname": "host"}
