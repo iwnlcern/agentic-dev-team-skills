@@ -6,9 +6,10 @@ from importlib import import_module
 from importlib.util import find_spec
 import sqlite3
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from relay_engine import api_writer, approvals, held_relays, queries, restore_cancel, store_layout, strings, xproject
+from relay_engine import api_writer, approvals, errors, held_relays, queries, restore_cancel, store_layout, strings, submit, xproject
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.operator_queue import component, kinds, records, saga
 from relay_engine.tests import records_seal, test_api_writer, test_schema
@@ -1160,3 +1161,449 @@ class ProjectionTests(test_api_writer.ProjectWriterFixture):
         self.assertEqual(self.inbox(writer), delivered)
         target = queries.ForeignReadTarget('relay-2', DIGEST, P, Q, 'receiver-seat', 'to')
         self.assertTrue(writer.read(P, lambda conn: xproject.release(conn, target)))
+
+
+class NoticeTests(test_api_writer.ProjectWriterFixture):
+    principal = ProjectionTests.principal
+    select = staticmethod(ProjectionTests.select)
+    write_ledger = ProjectionTests.write_ledger
+    inbox = ProjectionTests.inbox
+    catalogue = ProjectionTests.catalogue
+    backup_to = ProjectionTests.backup_to
+    sealed_pair = ProjectionTests.sealed_pair
+    restore_released_p = ProjectionTests.restore_released_p
+    queue = ProjectionTests.queue
+    seat = SweepTests.seat
+    allow = SweepTests.allow
+
+    @staticmethod
+    def relay_id(handle):
+        return f'00000000-0000-7000-8000-{handle:012x}'
+
+    def seed(self, writer, count=1, *, decision='held', first=None, receiver=Q, name='receiver',
+             missing_recipient=None):
+        def insert(conn):
+            conn.execute(
+                "INSERT OR IGNORE INTO team_instances (id,project_id,name,level,opened_at,opened_by)"
+                " VALUES ('sender-team',?,'sender','pair',1,'operator')", (P,),
+            ).close()
+            conn.execute(
+                "INSERT OR IGNORE INTO seats (id,team_instance_id,role,state)"
+                " VALUES ('sender-seat','sender-team','planner','vacant')"
+            ).close()
+            rows = self.select(conn, 'SELECT coalesce(max(handle),0)+1 FROM relays')
+            start = rows[0][0] if first is None else first
+            for handle in range(start, start + count):
+                relay = self.relay_id(handle)
+                test_schema.Store.relay(self, conn, relay, handle, sender='sender-seat',
+                                        body_sha=DIGEST, project=P)
+                recipients = () if handle == missing_recipient else (
+                    held_relays.Recipient('receiver-seat', f'receiver.implementer@{name}', 'to'),
+                )
+                held_relays.admit(conn, relay, receiver, DIGEST, recipients, decision,
+                                  held_relays.ReceiverFacts('active', False, 'present'), 1)
+        self.write_ledger(writer, insert)
+
+    @property
+    def module(self):
+        return import_module('relay_engine.api_xproject')
+
+    def notices(self, writer):
+        return writer.read(P, lambda conn: self.select(conn,
+            'SELECT n.event_id,r.kind,r.sender_special,r.parent_id,a.seat_id,a.role,r.subject,b.body '
+            'FROM xproject_notices n JOIN relays r ON r.id=n.notice_relay_id '
+            'JOIN recipients a ON a.relay_id=r.id JOIN bodies b ON b.relay_id=r.id ORDER BY n.event_id'))
+
+    def ids(self, writer):
+        return [row[0] for row in self.notices(writer)]
+
+    def phase(self, writer, cursor=0, *, stop=None):
+        run = getattr(self.module, 'xproject_notice_phase', None)
+        self.assertIsNotNone(run, 'The sender notice phase is absent')
+        return run(writer, P, cursor, stop=Event() if stop is None else stop)
+
+    def sweep(self, writer, *, stop=None):
+        return self.module.xproject_sweep_pass(writer, None, 50, principal=self.principal,
+                                              stop=Event() if stop is None else stop,
+                                              make_queue=self.queue)
+
+    def test_notice_row_1_delivered_and_projected_once(self):
+        writer = self.writer_pair()
+        self.seed(writer, decision='allowed')
+        relay = self.relay_id(1)
+        self.assertEqual(self.inbox(writer), [])
+        self.assertEqual(self.sweep(writer).projections[P].inbox_inserted, 1)
+        self.assertEqual([r[0] for r in self.inbox(writer)], [relay])
+        self.assertEqual(self.notices(writer), [
+            (1, 'SITREP', 'system', relay, 'sender-seat', 'to',
+             f'Cross-project relay {relay} to receiver: delivered',
+             f'Your relay {relay} was delivered to receiver.\n'.encode()),
+        ])
+        self.sweep(writer)
+        self.assertEqual(self.ids(writer), [1])
+
+    def test_notice_row_10_stop_after_projection(self):
+        writer = self.writer_pair()
+        self.seed(writer, decision='allowed')
+        stop = Event()
+        project = self.module.xproject_project_pass
+
+        def cut(*args, **kwargs):
+            result = project(*args, **kwargs)
+            stop.set()
+            return result
+
+        phase = getattr(self.module, 'xproject_notice_phase', None)
+        with patch.object(self.module, 'xproject_project_pass', side_effect=cut), \
+                patch.object(self.module, 'xproject_notice_phase', wraps=phase, create=True) as notice:
+            report = self.sweep(writer, stop=stop)
+        notice.assert_not_called()
+        self.assertTrue(report.stopped)
+        self.assertEqual(report.projections[P].inbox_inserted, 1)
+        self.assertEqual(self.ids(writer), [])
+        self.sweep(writer)
+        self.assertEqual(self.ids(writer), [1])
+        self.sweep(writer)
+        self.assertEqual(self.ids(writer), [1])
+
+    def test_notice_row_11_restore_reuses_event_id(self):
+        writer = self.sealed_pair()
+        self.seat(writer)
+        self.allow(writer)
+        self.seed(writer, first=1)
+        self.assertEqual(self.phase(writer).filed, 1)
+        path = self.root.parent / 'notice-pre-delivery.sqlite'
+        self.backup_to(writer, path)
+        self.sweep(writer)
+        self.assertEqual(self.ids(writer), [1, 2])
+        live_delivery = self.notices(writer)[-1]
+        self.assertIn(b'was delivered', live_delivery[-1])
+        writer = self.restore_released_p(writer, path)
+        self.assertEqual(self.ids(writer), [1])
+        # A restored ledger may fence prior allows. Use the same Store
+        # transition that the transfer turn applies once the allow is proved.
+        self.write_ledger(writer, lambda conn: held_relays.step(
+            conn, self.relay_id(1), Q, 'allowed',
+            held_relays.ReceiverFacts('active', False, 'present'), 120))
+        self.sweep(writer)
+        self.assertEqual(self.notices(writer)[-1], live_delivery)
+        self.assertEqual(self.ids(writer), [1, 2])
+        self.sweep(writer)
+        self.assertEqual(self.ids(writer), [1, 2])
+
+    def test_notice_row_12_per_event_rollback_and_pages(self):
+        writer = self.writer()
+        self.seed(writer, 130)
+        file_notice, write = submit.file_xproject_notice, writer.submit
+        pages = []
+        refused = 1
+
+        def page(project, job):
+            pages.append([])
+            return write(project, job)
+
+        def fail_after_write(conn, project, event_id, *args, **kwargs):
+            pages[-1].append(event_id)
+            result = file_notice(conn, project, event_id, *args, **kwargs)
+            if event_id == refused:
+                raise ValueError('fixture refusal after a write')
+            return result
+
+        with patch.object(writer, 'submit', side_effect=page), \
+                patch.object(submit, 'file_xproject_notice', side_effect=fail_after_write):
+            report = self.phase(writer)
+        self.assertEqual(pages, [list(range(1, 65)), list(range(65, 129)), [129, 130]])
+        self.assertEqual((report.filed, report.cursor, report.failures), (129, 130, ()))
+        self.assertEqual([(r.event_id, r.kind) for r in report.per_event], [(1, 'per_event')])
+        self.assertEqual(self.ids(writer), list(range(2, 131)))
+        refused = None
+        pages.clear()
+        with patch.object(writer, 'submit', side_effect=page), \
+                patch.object(submit, 'file_xproject_notice', side_effect=fail_after_write):
+            retry = self.phase(writer)
+        self.assertEqual(retry.filed, 1)
+        self.assertEqual(pages, [[1]])
+        self.assertEqual(self.ids(writer), list(range(1, 131)))
+
+        # A refusal in mid-page must not discard a successful earlier event.
+        refused = 132
+        self.seed(writer, 3)
+        with patch.object(writer, 'submit', side_effect=page), \
+                patch.object(submit, 'file_xproject_notice', side_effect=fail_after_write):
+            middle = self.phase(writer)
+        self.assertEqual(middle.filed, 2)
+        self.assertEqual([(r.event_id, r.kind) for r in middle.per_event], [(132, 'per_event')])
+        self.assertEqual(self.ids(writer), list(range(1, 132)) + [133])
+
+    def test_notice_preparation_faults_refuse_only_the_event(self):
+        writer = self.writer()
+        self.seed(writer, 3, missing_recipient=2)
+        report = self.phase(writer)
+        self.assertEqual(self.ids(writer), [1, 3])
+        self.assertEqual([(r.event_id, r.kind) for r in report.per_event], [(2, 'per_event')])
+        self.assertEqual((report.filed, report.failures), (2, ()))
+
+        self.seed(writer, 2, first=6)
+        render = strings.render
+
+        def refuse(key, **fields):
+            if key == 'xproject-notice-subject' and fields.get('relay') == self.relay_id(6):
+                raise ValueError('fixture invalid notice field')
+            return render(key, **fields)
+
+        with patch.object(strings, 'render', side_effect=refuse):
+            report = self.phase(writer, cursor=3)
+        self.assertEqual(self.ids(writer), [1, 3, 5])
+        self.assertEqual([(r.event_id, r.kind) for r in report.per_event], [(4, 'per_event')])
+        self.assertEqual((report.filed, report.failures), (1, ()))
+
+        with self.subTest(fault='sqlite3.Error during destination lookup'):
+            self.seed(writer, 3, first=128)
+            destination = self.module._notice_destination
+
+            def fail(conn, relay_id, receiver):
+                if relay_id == self.relay_id(129):
+                    raise sqlite3.OperationalError('fixture notice destination read failure')
+                return destination(conn, relay_id, receiver)
+
+            with patch.object(self.module, '_notice_destination', side_effect=fail):
+                report = self.phase(writer, cursor=5)
+            self.assertEqual([(f.event_range, f.kind) for f in report.failures],
+                             [((6, 8), 'after_select')])
+            self.assertEqual((report.filed, report.per_event), (0, ()))
+            self.assertEqual(self.ids(writer), [1, 3, 5])
+
+    def test_sweep_reports_notice_refusals_and_failed_pages(self):
+        writer = self.writer_pair()
+        self.seed(writer, 3)
+        file_notice = submit.file_xproject_notice
+
+        def refuse(conn, project, event_id, *args, **kwargs):
+            if event_id == 1:
+                raise ValueError('fixture refusal')
+            if event_id == 2:
+                raise RuntimeError('fixture page failure')
+            return file_notice(conn, project, event_id, *args, **kwargs)
+
+        with patch.object(submit, 'file_xproject_notice', side_effect=refuse):
+            report = self.sweep(writer)
+        self.assertEqual([(sender, r.event_id, r.kind) for sender, r in report.notice_refusals],
+                         [(P, 1, 'per_event')])
+        self.assertEqual([(sender, f.event_range, f.kind) for sender, f in report.notice_failures],
+                         [(P, (1, 3), 'after_select')])
+        self.assertEqual(self.ids(writer), [])
+
+    def test_notice_stop_during_first_job_prevents_more_pages(self):
+        writer = self.writer()
+        self.seed(writer, 130)
+        stop = Event()
+        file_notice = submit.file_xproject_notice
+
+        def cut(conn, project, event_id, *args, **kwargs):
+            if event_id == 1:
+                stop.set()
+            return file_notice(conn, project, event_id, *args, **kwargs)
+
+        with patch.object(writer, 'submit', wraps=writer.submit) as write, \
+                patch.object(submit, 'file_xproject_notice', side_effect=cut):
+            report = self.phase(writer, stop=stop)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual((report.filed, report.cursor, report.stopped), (64, 64, True))
+        self.assertEqual(self.ids(writer), list(range(1, 65)))
+
+    def test_notice_horizon_begins_in_first_write_and_does_not_grow(self):
+        writer = self.writer()
+        self.seed(writer, 63)
+        file_notice, write = submit.file_xproject_notice, writer.submit
+        pages = []
+
+        def page(project, job):
+            pages.append([])
+            if len(pages) == 1:
+                with patch.object(writer, 'submit', side_effect=write):
+                    self.seed(writer)
+            return write(project, job)
+
+        def grow_after_select(conn, project, event_id, *args, **kwargs):
+            pages[-1].append(event_id)
+            if event_id == 1:
+                conn.execute(
+                    'INSERT INTO xproject_events (relay_id,receiver_project_id,to_state,at) '
+                    "VALUES (?,?,'held',9)", (self.relay_id(1), Q),
+                ).close()
+            return file_notice(conn, project, event_id, *args, **kwargs)
+
+        with patch.object(writer, 'submit', side_effect=page), \
+                patch.object(submit, 'file_xproject_notice', side_effect=grow_after_select):
+            report = self.phase(writer)
+        self.assertEqual((report.filed, report.cursor), (64, 64))
+        self.assertEqual(pages, [list(range(1, 65))])
+        self.assertEqual(self.phase(writer).filed, 1)
+        self.assertEqual(self.ids(writer), list(range(1, 66)))
+
+    def test_notice_empty_ledger_needs_only_first_job(self):
+        writer = self.writer()
+        with patch.object(writer, 'submit', wraps=writer.submit) as write:
+            report = self.phase(writer)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual((report.filed, report.cursor, report.per_event, report.failures, report.stopped),
+                         (0, 0, (), (), False))
+
+    def test_notice_row_12a_before_and_after_select(self):
+        writer = self.writer()
+        self.seed(writer, 66)
+        with patch.object(writer, 'submit', side_effect=sqlite3.OperationalError('before selection')) as write:
+            before = self.phase(writer, 1)
+        self.assertEqual(write.call_count, 1)
+        self.assertEqual((before.filed, before.cursor), (0, 1))
+        self.assertEqual([failure.kind for failure in before.failures], ['before_select'])
+
+        file_notice = submit.file_xproject_notice
+        attempted = []
+
+        def fail(conn, project, event_id, *args, **kwargs):
+            attempted.append(event_id)
+            result = file_notice(conn, project, event_id, *args, **kwargs)
+            if len(attempted) == 2:
+                raise sqlite3.OperationalError('after selection')
+            return result
+
+        with patch.object(submit, 'file_xproject_notice', side_effect=fail):
+            after = self.phase(writer)
+        self.assertEqual(attempted, [1, 2, 65, 66])
+        self.assertEqual((after.filed, after.cursor, after.per_event), (2, 66, ()))
+        self.assertEqual([(f.kind, f.event_range) for f in after.failures], [('after_select', (1, 64))])
+        self.assertEqual(self.ids(writer), [65, 66])
+        self.assertEqual(self.phase(writer).filed, 64)
+        self.assertEqual(self.ids(writer), list(range(1, 67)))
+
+    def test_notice_row_12b_indeterminate_resolves_by_receipt(self):
+        writer = self.writer()
+        self.seed(writer, 65)
+        file_notice = submit.file_xproject_notice
+        attempted = []
+
+        def end_transaction(conn, project, event_id, *args, **kwargs):
+            attempted.append(event_id)
+            result = file_notice(conn, project, event_id, *args, **kwargs)
+            if event_id == 64:
+                # Model a lost result after a durable commit.
+                conn.execute('COMMIT').close()
+            return result
+
+        with patch.object(submit, 'file_xproject_notice', side_effect=end_transaction):
+            result = self.phase(writer)
+        self.assertEqual(attempted, list(range(1, 66)))
+        self.assertEqual((result.filed, result.cursor, result.per_event), (1, 65, ()))
+        self.assertEqual([(f.kind, f.event_range) for f in result.failures], [('indeterminate', (1, 64))])
+        self.assertEqual(self.ids(writer), list(range(1, 66)))
+        self.assertEqual(self.phase(writer).filed, 0)
+
+        self.seed(writer, 65)
+        attempted.clear()
+
+        def lose_rolled_back_result(conn, project, event_id, *args, **kwargs):
+            attempted.append(event_id)
+            result = file_notice(conn, project, event_id, *args, **kwargs)
+            if event_id == 129:
+                conn.execute('ROLLBACK').close()
+            return result
+
+        with patch.object(submit, 'file_xproject_notice', side_effect=lose_rolled_back_result):
+            result = self.phase(writer)
+        self.assertEqual(attempted, list(range(66, 131)))
+        self.assertEqual((result.filed, result.cursor, result.per_event), (1, 130, ()))
+        self.assertEqual([(f.kind, f.event_range) for f in result.failures],
+                         [('indeterminate', (66, 129))])
+        self.assertEqual(self.ids(writer), list(range(1, 66)) + [130])
+        self.assertEqual(self.phase(writer).filed, 64)
+        self.assertEqual(self.ids(writer), list(range(1, 131)))
+
+    def test_notice_row_18_known_transitions_and_original_destination_name(self):
+        writer = self.writer()
+        self.seed(writer, receiver=R, name='departed')
+        events = (
+            ('allowed', 'held', None), ('held', 'allowed', 'receiver_stopped'),
+            ('allowed', 'delivered', None), ('held', 'denied', None),
+            ('allowed', 'returned', 'destination_not_active'),
+            ('allowed', 'returned', 'recipient_not_found'),
+            ('held', 'allowed', None), ('allowed', 'allowed', 'receiver_unavailable'),
+        )
+        parent = self.relay_id(1)
+        self.write_ledger(writer, lambda conn: conn.executemany(
+            'INSERT INTO xproject_events (relay_id,receiver_project_id,from_state,to_state,reason,at)'
+            ' VALUES (?,?,?,?,?,2)', [(parent, R, *event) for event in events]).close())
+        self.assertEqual(self.phase(writer).filed, 7)
+        rows = self.notices(writer)
+        self.assertEqual([row[0] for row in rows], list(range(1, 8)))
+        self.assertTrue(all(row[1:6] == ('SITREP', 'system', parent, 'sender-seat', 'to') for row in rows))
+        self.assertEqual([row[6] for row in rows], [
+            f'Cross-project relay {parent} to departed: {state}'
+            for state in ('held', 'held', 'allowed', 'delivered', 'denied', 'returned', 'returned')
+        ])
+        clauses = ('is held until', 'withdrew the allow', 'is allowed and waits', 'was delivered',
+                   'operator denied', 'no longer an active project', 'a seat it names in departed is gone')
+        for row, clause in zip(rows, clauses, strict=True):
+            self.assertIn(clause.encode(), row[7])
+        self.assertEqual(self.phase(writer).filed, 0)
+
+    def test_notice_refusal_classes(self):
+        faults = (
+            (errors.error_for('E-ADDRESS', line=2, field='TO', value='sender.planner', reason='vacant'), True),
+            (ValueError('invalid event'), True),
+            (RuntimeError('invalid connection'), False),
+            (sqlite3.OperationalError('worker error'), False),
+        )
+        for fault, refusal in faults:
+            with self.subTest(fault=type(fault).__name__):
+                writer = self.writer()
+                self.seed(writer, 2)
+                first = writer.read(P, lambda conn: self.select(conn,
+                    'SELECT max(event_id)-1 FROM xproject_events')[0][0])
+                file_notice = submit.file_xproject_notice
+
+                def fail(conn, project, event_id, *args, **kwargs):
+                    if event_id == first:
+                        raise fault
+                    return file_notice(conn, project, event_id, *args, **kwargs)
+
+                with patch.object(submit, 'file_xproject_notice', side_effect=fail):
+                    report = self.phase(writer)
+                self.assertEqual(report.filed, int(refusal))
+                self.assertEqual(len(report.per_event), int(refusal))
+                self.assertEqual([(f.kind, f.event_range) for f in report.failures],
+                                 [] if refusal else [('after_select', (first, first + 1))])
+                self.assertEqual(self.phase(writer).filed, 1 if refusal else 2)
+                writer.close()
+
+    def test_notice_row_19_denied_lines_belong_to_authority(self):
+        writer = self.writer()
+        real_error = errors.error_for
+        code = 'E-AUTHORITY-CROSS-PROJECT-DENIED'
+        for expected in (real_error(code), SimpleNamespace(code='Fixture code', cause='Fixture cause',
+                                                           remedy='Fixture remedy')):
+            with self.subTest(code=expected.code):
+                self.seed(writer, decision='denied')
+                with patch.object(errors, 'error_for', side_effect=lambda key, *args, **kwargs:
+                                  expected if key == code else real_error(key, *args, **kwargs)):
+                    self.assertEqual(self.phase(writer).filed, 1)
+                self.assertEqual(self.notices(writer)[-1][-1].decode().splitlines()[-3:],
+                                 [expected.code, expected.cause, expected.remedy])
+
+    def test_notice_row_20_render_calls_and_validators(self):
+        writer = self.writer()
+        self.seed(writer, decision='allowed')
+        relay = self.relay_id(1)
+        with patch.object(strings, 'render', wraps=strings.render) as render:
+            self.assertEqual(self.phase(writer).filed, 1)
+        self.assertEqual([call.args[0] for call in render.call_args_list
+                          if call.args[0].startswith('xproject-notice-')],
+                         ['xproject-notice-subject', 'xproject-notice-delivered'])
+        for key in submit.NOTICE_KINDS | {'xproject-notice-subject'}:
+            params = {'relay': relay, 'project': 'receiver'}
+            if key.endswith('-subject'):
+                params['state'] = 'delivered'
+            self.assertTrue(strings.render(key, **params))
+            for field in params:
+                with self.subTest(key=key, invalid=field), self.assertRaises(ValueError):
+                    strings.render(key, **(params | {field: '\ninvalid'}))

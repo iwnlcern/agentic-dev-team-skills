@@ -1,17 +1,21 @@
 """Cross-project sweep, derived projections, and operator entries."""
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 import sqlite3
 from threading import Event
 from time import time_ns
+from typing import Literal
 
-from relay_engine import api_writer, approvals, held_relays, store_layout, store_steps, strings, submit, xproject
+from relay_engine import (addresses, api_writer, approvals, errors, held_relays,
+                          store_layout, store_steps, strings, submit, xproject)
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.operator_queue import component, records, saga
 
 
 _RECEIVER_PAGE = 32
 _ROW_PAGE = 256
+_NOTICE_PAGE = 64
 _SWEEP_STOP_FAULTS = frozenset({
     'stopped', 'closed', 'store_held', 'catalogue_unopenable',
     'stop_unwritten', 'stop_commit_unknown',
@@ -27,6 +31,8 @@ class SweepReport:
     indeterminate_pages: list[tuple[str, str, int]] = field(default_factory=list)
     stopped: bool = False
     projections: dict[str, 'ProjectionReport'] = field(default_factory=dict)
+    notice_refusals: list[tuple[str, 'NoticeRefusal']] = field(default_factory=list)
+    notice_failures: list[tuple[str, 'NoticeFailure']] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -215,8 +221,182 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
             report.projections[sender] = result
             if result.fault in _SWEEP_STOP_FAULTS:
                 report.stopped = True
+        if not (stop.is_set() or report.stopped):
+            notices = xproject_notice_phase(writer, sender, 0, stop=stop)
+            report.notice_refusals.extend((sender, item) for item in notices.per_event)
+            report.notice_failures.extend((sender, item) for item in notices.failures)
+            report.stopped |= notices.stopped
     report.stopped |= stop.is_set()
     return report
+
+
+@dataclass(frozen=True)
+class NoticeRefusal:
+    event_id: int
+    detail: str
+    kind: Literal['per_event'] = 'per_event'
+
+
+@dataclass(frozen=True)
+class NoticeFailure:
+    kind: Literal['before_select', 'after_select', 'indeterminate']
+    event_range: tuple[int, int] | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class NoticeReport:
+    filed: int
+    per_event: tuple[NoticeRefusal, ...]
+    failures: tuple[NoticeFailure, ...]
+    cursor: int
+    stopped: bool
+
+
+@dataclass(frozen=True)
+class _NoticeJob:
+    files: frozenset[str]
+    run: Callable[[sqlite3.Connection], api_writer.JobOutcome]
+
+
+def _notice_page(conn, after, through):
+    with closing(conn.execute(
+        """WITH classified AS (
+            SELECT e.event_id, e.relay_id, e.receiver_project_id, e.to_state,
+                   CASE
+                     WHEN e.to_state='held' AND e.reason IS NULL AND e.from_state IS NULL
+                       THEN 'xproject-notice-held'
+                     WHEN e.to_state='held' AND e.reason IS NULL AND e.from_state='allowed'
+                       THEN 'xproject-notice-held-again'
+                     WHEN e.to_state='allowed' AND e.reason='receiver_stopped'
+                       THEN 'xproject-notice-waiting-stopped'
+                     WHEN e.to_state='delivered' AND e.reason IS NULL
+                       THEN 'xproject-notice-delivered'
+                     WHEN e.to_state='denied' AND e.reason IS NULL
+                       THEN 'xproject-notice-denied'
+                     WHEN e.to_state='returned' AND e.reason='destination_not_active'
+                       THEN 'xproject-notice-returned-gone'
+                     WHEN e.to_state='returned' AND e.reason='recipient_not_found'
+                       THEN 'xproject-notice-returned-seat'
+                   END AS kind
+            FROM xproject_events e
+            WHERE e.event_id>? AND e.event_id<=?
+              AND NOT EXISTS (SELECT 1 FROM xproject_notices n WHERE n.event_id=e.event_id)
+        )
+        SELECT event_id,relay_id,receiver_project_id,to_state,kind FROM classified
+        WHERE kind IS NOT NULL ORDER BY event_id LIMIT ?""", (after, through, _NOTICE_PAGE),
+    )) as rows:
+        return rows.fetchall()
+
+
+def _notice_destination(conn, relay, receiver):
+    # Admission proved each foreign address against this project. Use the
+    # retained name even if that project no longer has an active route.
+    with closing(conn.execute(
+        'SELECT address FROM xproject_recipients WHERE relay_id=? AND receiver_project_id=?'
+        ' ORDER BY seat_id LIMIT 1', (relay, receiver),
+    )) as rows:
+        row = rows.fetchone()
+    if row is not None:
+        try:
+            project = addresses.parse_address(row[0]).project
+        except addresses.AddressRefused:
+            project = None
+        if project is not None:
+            return project
+    raise RuntimeError('transfer has no qualified recipient address')
+
+
+def _notice_text(kind, relay, project, state):
+    subject = strings.render('xproject-notice-subject', relay=relay, project=project, state=state)
+    fields = dict(relay=relay, project=project)
+    if kind == 'xproject-notice-held':
+        body = (strings.render('xproject-notice-held', **fields),)
+    elif kind == 'xproject-notice-held-again':
+        body = (strings.render('xproject-notice-held-again', **fields),)
+    elif kind == 'xproject-notice-waiting-stopped':
+        body = (strings.render('xproject-notice-waiting-stopped', **fields),)
+    elif kind == 'xproject-notice-delivered':
+        body = (strings.render('xproject-notice-delivered', **fields),)
+    elif kind == 'xproject-notice-denied':
+        error = errors.error_for('E-AUTHORITY-CROSS-PROJECT-DENIED')
+        body = (strings.render('xproject-notice-denied', **fields),
+                error.code, error.cause, error.remedy)
+    elif kind == 'xproject-notice-returned-gone':
+        body = (strings.render('xproject-notice-returned-gone', **fields),)
+    elif kind == 'xproject-notice-returned-seat':
+        body = (strings.render('xproject-notice-returned-seat', **fields),)
+    else:
+        raise RuntimeError('notice selector returned an unknown kind')
+    return subject, body
+
+
+def xproject_notice_phase(writer: api_writer.StorePort, sender: str, cursor: int,
+                          *, stop: Event) -> NoticeReport:
+    """File the sender's unreceipted notices up to the first job's horizon."""
+    horizon = None
+    filed = 0
+    refusals = []
+    failures = []
+    stopped = False
+    while not stop.is_set():
+        selected = None
+        count = 0
+
+        def run(conn):
+            nonlocal horizon, selected, count, cursor
+            if horizon is None:
+                with closing(conn.execute('SELECT max(event_id) FROM xproject_events')) as rows:
+                    horizon, = rows.fetchone()
+                if horizon is None:
+                    return api_writer.JobOutcome(False, None)
+            page = _notice_page(conn, cursor, horizon)
+            if not page:
+                return api_writer.JobOutcome(False, None)
+            selected = page[0][0], page[-1][0]
+            count = len(page)
+            cursor = selected[1]
+
+            written = 0
+            now_ms = time_ns() // 1_000_000
+            for event_id, relay, receiver, state, kind in page:
+                conn.execute('SAVEPOINT platform_xproject_notice').close()
+                try:
+                    try:
+                        project = _notice_destination(conn, relay, receiver)
+                        subject, body = _notice_text(kind, relay, project, state)
+                    except RuntimeError as exc:
+                        # A preparation fault belongs to this event. A runtime
+                        # fault from the filing entry still aborts the page.
+                        raise ValueError(str(exc)) from exc
+                    notice = submit.file_xproject_notice(
+                        conn, sender, event_id, kind, subject, body, now_ms, restore_authorizer=None)
+                except (ValueError, errors.EngineError) as exc:
+                    conn.execute('ROLLBACK TO platform_xproject_notice').close()
+                    refusals.append(NoticeRefusal(event_id, str(exc)))
+                else:
+                    written += notice is not None
+                conn.execute('RELEASE platform_xproject_notice').close()
+            return api_writer.JobOutcome(bool(written), written)
+
+        try:
+            job = _NoticeJob(frozenset({writer.ledger_file(sender)}), run)
+            outcome = writer.submit(sender, job)
+        except api_writer.WriterUnavailable as exc:
+            outcome = api_writer.JobOutcome(False, exc, fault=exc.reason)
+        except (store_layout.LayoutFault, sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+            outcome = api_writer.JobOutcome(False, exc)
+        if outcome.indeterminate:
+            failures.append(NoticeFailure('indeterminate', selected, outcome.fault or str(outcome.value)))
+        elif outcome.commit:
+            filed += outcome.value
+        elif outcome.fault is not None or isinstance(outcome.value, BaseException):
+            kind = 'before_select' if selected is None else 'after_select'
+            failures.append(NoticeFailure(kind, selected, outcome.fault or str(outcome.value)))
+        stopped = outcome.fault in _SWEEP_STOP_FAULTS
+        if stopped or count < _NOTICE_PAGE or cursor >= horizon:
+            break
+    return NoticeReport(filed, tuple(refusals), tuple(failures), cursor, stopped or stop.is_set())
 
 
 def _submit_entry(writer, sender, apply_key, apply):

@@ -527,6 +527,46 @@ def register_inventory(entries, validators):
         _VALIDATORS[pair] = validator
 
 
+_XPROJECT_NOTICE_TEXT = {
+    'xproject-notice-subject': 'Cross-project relay {relay} to {project}: {state}',
+    'xproject-notice-held': (
+        'Your relay {relay} to {project} is held until the operator allows it. It does not time out.'),
+    'xproject-notice-held-again': (
+        'The operator withdrew the allow your relay {relay} to {project} relied on. '
+        'It is held until the operator answers again.'),
+    'xproject-notice-waiting-stopped': (
+        'Your relay {relay} to {project} is allowed and waits because {project} is stopped. '
+        'Delivery is tried again when {project} starts.'),
+    'xproject-notice-delivered': 'Your relay {relay} was delivered to {project}.',
+    'xproject-notice-denied': 'The operator denied your relay {relay} to {project}. It was not delivered.',
+    'xproject-notice-returned-gone': (
+        'Your relay {relay} was returned: {project} is no longer an active project. It was not delivered.'),
+    'xproject-notice-returned-seat': (
+        'Your relay {relay} was returned: a seat it names in {project} is gone. '
+        'It was not delivered; send it again to the seats that remain.'),
+}
+
+
+def _notice_relay(value):
+    return (isinstance(value, str) and
+            re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value) is not None)
+
+
+def _notice_project(value):
+    return isinstance(value, str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', value) is not None
+
+
+def _notice_state(value):
+    return isinstance(value, str) and value in {'held', 'allowed', 'delivered', 'denied', 'returned'}
+
+
+register_inventory(_XPROJECT_NOTICE_TEXT, {
+    **{(key, 'relay'): _notice_relay for key in _XPROJECT_NOTICE_TEXT},
+    **{(key, 'project'): _notice_project for key in _XPROJECT_NOTICE_TEXT},
+    ('xproject-notice-subject', 'state'): _notice_state,
+})
+
+
 INVENTORY.update({
     'store-job-invalid': 'Invalid job ID {job}.',
     'store-engine-running': 'Stop the engine first: adt engine stop',
