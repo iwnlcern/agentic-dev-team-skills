@@ -131,8 +131,6 @@ Do not act under a failed or incomplete check.
 Do not retry into a pass or fall back to reading the relay by eye.
 A command failure never turns a managed root into a hand-authored root.
 On a hand-authored root, state why the authority check is unavailable.
-Stop on a hand-authored governing relay lint error unless the operator waives that error.
-If lint is unavailable, report `RELAY_LINT: unavailable — <reason>` and do not claim a pass.
 The installed `reference-transaction` hook checks a marked caller's new commits as described in `protocol.md` § Authority check before acting.
 A refusal stops the act. Report it to the governing seat.
 

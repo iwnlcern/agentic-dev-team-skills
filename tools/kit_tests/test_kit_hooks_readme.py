@@ -63,3 +63,21 @@ class TestHooksReadme(KitTreeCase):
         ):
             with self.subTest(sentence=sentence):
                 self.assertTrue(sentence in upgrade, f"missing Upgrade line: {sentence}")
+
+    def test_upgrade_distinguishes_refusal_before_removal(self):
+        upgrade = _section(self.canonical_text("README.md"), "## Upgrade")
+        self.assertNotIn("The command leaves the hooks in place for these two refusals.", upgrade)
+        for sentence in (
+            "The two registration refusals below leave the hooks in place.",
+            "Other checks that refuse before removal begins also leave the hooks in place.",
+            "After a `refused: could not access the checkout` or `error:` line, run `adt hooks status --checkout PATH` to see which hooks remain.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, upgrade)
+
+    def test_upgrade_names_other_pre_removal_checks(self):
+        upgrade = _section(self.canonical_text("README.md"), "## Upgrade")
+        self.assertIn(
+            "These include the checkout path, Git resolution, checkout lock, moved-checkout, and registration-file checks.",
+            upgrade,
+        )
