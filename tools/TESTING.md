@@ -20,6 +20,7 @@ Run one engine module from the repository root, with the results environment the
 
     PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B -m unittest relay_engine.tests.<module>
 
+Check out under umask 022 to preserve the tracked file modes Git records, because `generate-plugins.py --check` and `check-generate-plugins.py` refuse mode drift.
 Use `-B` to prevent the test commands from writing bytecode caches.
 The flag does not prevent Python from reading a cache.
 The ordinary checkout guard refuses untracked or ignored bytecode to keep it out of the test inputs.

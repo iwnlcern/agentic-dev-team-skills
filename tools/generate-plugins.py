@@ -575,7 +575,21 @@ def check_tree(expected: Path, actual: Path) -> int:
         elif path not in expected_files:
             differences.append(f"extra: {path}")
         elif expected_files[path] != actual_files[path]:
-            differences.append(f"different: {path}")
+            expected_kind, expected_mode, expected_bytes = expected_files[path]
+            actual_kind, actual_mode, actual_bytes = actual_files[path]
+            hint = ""
+            if (
+                expected_kind == actual_kind == "regular"
+                and expected_bytes == actual_bytes
+                and actual_mode != expected_mode
+                and actual_mode == (expected_mode & ~0o077)
+            ):
+                hint = (
+                    " (group and other permission bits are missing. "
+                    "A checkout or copy under a restrictive mask such as 077 is a likely cause. "
+                    "Check out again under mask 022.)"
+                )
+            differences.append(f"different: {path}{hint}")
     if differences:
         print("plugin generation drift:", file=sys.stderr)
         print("\n".join(differences), file=sys.stderr)
