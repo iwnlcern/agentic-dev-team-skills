@@ -1092,7 +1092,7 @@ class ImageResolution(unittest.TestCase):
     MISS_PLAIN = (0, 1, "\n", f"Error response from daemon: No such image: {TAG}\n")
 
     def stub(self, *, inspect=None, wake=(0, 0, "", ""), info=(0, 0, "aarch64\n", ""),
-             build=(0, 0, "", "")):
+             build=(0, 0, "", ""), start_delay=0):
         fixture = LinuxFixture(self).finish()
         log = fixture.pids / "argv"
         before = fixture.out / "before.json"
@@ -1105,6 +1105,7 @@ import sys
 import time
 from pathlib import Path
 
+time.sleep({start_delay!r})
 argv = sys.argv[1:]
 command = argv[0]
 if command == "image":
@@ -1153,7 +1154,7 @@ raise SystemExit(code)
         return [row["command"] for row in self.rows(log)]
 
     @contextlib.contextmanager
-    def timings(self, window=0.8, probe=0.35, interval=0.05):
+    def timings(self, window=1.5, probe=2.5, interval=0.05):
         with mock.patch.object(rc, "WINDOW_SECONDS", window, create=True), \
                 mock.patch.object(rc, "PROBE_SECONDS", probe, create=True), \
                 mock.patch.object(rc, "PROBE_INTERVAL_SECONDS", interval, create=True):
@@ -1234,7 +1235,7 @@ raise SystemExit(code)
         ]:
             with self.subTest(case=case):
                 fixture, docker, log = self.stub(**kwargs)
-                timings = (3.0, 0.5, 0.05) if case == "timeout" else ()
+                timings = {"timeout": (3.0, 0.5, 0.05), "info": (0.8, 0.35, 0.05)}.get(case, ())
                 status, err = self.full(fixture, docker, timings=timings)
                 self.assertTrue({"build", "pull", "run"}.isdisjoint(self.commands(log)), self.rows(log))
                 self.assertEqual(status, 2, err)
@@ -1248,6 +1249,41 @@ raise SystemExit(code)
                     _, first, *later = self.image_record(fixture)["probes"]
                     self.assertEqual((first["kind"], first["class"]), ("inspect", "timeout"))
                     self.assertTrue(all(row["class"] in ("timeout", "cut") for row in later), later)
+
+    def test_slow_stub_start_keeps_resolution_outcomes(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        cases = (
+            ("wake", {"wake": (0, 1, "", "wake refused\n"), "inspect": [self.MISS]},
+             "wake failed: wake refused", ["info", "ps"]),
+            ("transport", {"inspect": [(0, 1, "", "Cannot connect to the Docker daemon at "
+                                        "unix:///var/run/docker.sock. Is the docker daemon running?\n")]},
+             "unresolved", ["info", "ps", "inspect"]),
+            ("malformed", {"inspect": [(0, 0, "not an image record\n", "")]},
+             "unresolved", ["info", "ps", "inspect"]),
+            ("foreign", {"inspect": [(0, 0, self.OTHER + " linux/amd64\n", "")]},
+             "foreign", ["info", "ps", "inspect"]),
+        )
+
+        def lookup(kwargs):
+            _, docker, log = self.stub(start_delay=1.0, **kwargs)
+            try:
+                platform = rc.native_platform(str(docker))
+                rc.pinned(rc.resolve_image(str(docker), platform), None)
+            except rc.SetupError as error:
+                return str(error), self.commands(log)
+            return "image resolved", self.commands(log)
+
+        # Each lookup has its own stub and log. Share the timing patches so the
+        # four delays overlap without changing the CLI's global state in threads.
+        rc.STOP.clear()
+        with self.timings(window=2.8), ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            results = [pool.submit(lookup, kwargs) for _, kwargs, _, _ in cases]
+            for (case, _, message, commands), result in zip(cases, results, strict=True):
+                with self.subTest(case=case):
+                    error, actual = result.result()
+                    self.assertIn(message, error)
+                    self.assertEqual(actual, commands)
 
     def test_image_pin_mismatch_stops_before_any_container(self):
         fixture, docker, log = self.stub()
