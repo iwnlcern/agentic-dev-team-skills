@@ -309,7 +309,10 @@ def gate_violations(paths):
                         not ((module == "strings" and
                               fn in {"_make_emitter", "emit"}) or
                              (module == "cli" and fn == "cmd_show") or
-                             (module == "adt_cli" and fn == "read_command"))):
+                             (module == "adt_cli" and fn == "read_command") or
+                             (module == "act_cli" and fn == "_write_result" and
+                              parents.get(owner) is tree and
+                              node.attr in {"stdout", "__stdout__"}))):
                     violations.append((module, node.lineno, "raw sys sink"))
     return violations
 
@@ -485,6 +488,29 @@ class TestGate(unittest.TestCase):
                 "def _append_diagnostic():\n    os.write(other_fd, b'x')\n",
                 encoding="utf-8")
             self.assertEqual(gate_violations([path]), [("cli", 2, "raw os sink")])
+
+    def test_act_cli_stdout_allowance_is_site_bound(self):
+        for function, stream, expected in (
+            ("_write_result", "stdout", []),
+            ("_write_result", "__stdout__", []),
+            ("_write_result", "stderr", [("act_cli", 3, "raw sys sink")]),
+            ("other", "stdout", [("act_cli", 3, "raw sys sink")]),
+            ("other", "__stdout__", [("act_cli", 3, "raw sys sink")]),
+            ("other", "stderr", [("act_cli", 3, "raw sys sink")]),
+        ):
+            with self.subTest(function=function, stream=stream), tempfile.TemporaryDirectory() as scratch:
+                path = Path(scratch) / "act_cli.py"
+                path.write_text(f"import sys\ndef {function}():\n    sys.{stream}.write('x')\n",
+                                encoding="utf-8")
+                self.assertEqual(gate_violations([path]), expected)
+
+    def test_act_cli_rejects_from_sys_stdout_even_at_allowed_site(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "act_cli.py"
+            path.write_text("def _write_result():\n"
+                            "    from sys import stdout as stream\n"
+                            "    stream.write('x')\n", encoding="utf-8")
+            self.assertEqual(gate_violations([path]), [("act_cli", 3, "raw sys sink")])
 
     def test_production_tree_uses_only_keyed_output(self):
         self.assertEqual(gate_violations(self.production_paths()), [])

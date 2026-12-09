@@ -652,6 +652,23 @@ def file_system_relay(conn, ctx, data):
 def file_system_review_request(conn, ctx, *, bundle, to, subject, body_lines,
                                restore_authorizer) -> Admitted:
     """File one review in the caller's writer transaction without committing it."""
+    return _file_system_request(
+        conn, ctx, kind="REVIEW", needs="review", bundle=bundle, to=to,
+        subject=subject, body_lines=body_lines, restore_authorizer=restore_authorizer,
+    )
+
+
+def file_system_notice(conn, ctx, *, bundle, to, subject, body_lines,
+                       restore_authorizer) -> Admitted:
+    """File one notice in the caller's writer transaction without committing it."""
+    return _file_system_request(
+        conn, ctx, kind="SITREP", needs="none", bundle=bundle, to=to,
+        subject=subject, body_lines=body_lines, restore_authorizer=restore_authorizer,
+    )
+
+
+def _file_system_request(conn, ctx, *, kind, needs, bundle, to, subject, body_lines,
+                         restore_authorizer) -> Admitted:
     def refused(reason):
         return errors.error_for("E-SYSTEM-REVIEW-REFUSED", reason=reason)
 
@@ -692,8 +709,8 @@ def file_system_review_request(conn, ctx, *, bundle, to, subject, body_lines,
     if not all(one_line(line) for line in body_lines):
         raise refused("each body line must be text without a line break")
     try:
-        data = ("\n".join(("KIND: REVIEW", f"TO: {to}", f"BUNDLE: {bundle}",
-                           "NEEDS: review", f"SUBJECT: {subject}", "")) + "\n"
+        data = ("\n".join((f"KIND: {kind}", f"TO: {to}", f"BUNDLE: {bundle}",
+                           f"NEEDS: {needs}", f"SUBJECT: {subject}", "")) + "\n"
                 + "".join(line + "\n" for line in body_lines)).encode("utf-8")
     except UnicodeEncodeError:
         raise refused("the request must be UTF-8 text") from None

@@ -1087,6 +1087,8 @@ class SubmitServiceTests(unittest.TestCase):
         owners = dict.fromkeys(platform, 'platform') | dict.fromkeys(queue, 'console')
         owners.update(dict.fromkeys(terminal, 'terminal'))
         owners['authority.end-hold'] = 'authority'
+        owners['authority.pr-claim'] = 'authority'
+        owners['authority.pr-slip-request'] = 'authority'
         owners.update(dict.fromkeys(('authority.act', 'seat.find'), 'act'))
         owners['checkout.route'] = 'checkout'
         self.assertEqual(self.build.composition.owners, owners)

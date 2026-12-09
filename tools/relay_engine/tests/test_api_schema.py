@@ -1087,7 +1087,7 @@ class TestGeneratedConsumers(unittest.TestCase):
         self.assertEqual(manifest['schema_byte_count'], str(artifact.byte_count))
         self.assertEqual(manifest['protocol'], '3.0')
         self.assertEqual(manifest['operations'], [
-            'authority.act', 'authority.end-hold', 'checkout.route', 'console.open-at',
+            'authority.act', 'authority.end-hold', 'authority.pr-claim', 'authority.pr-slip-request', 'checkout.route', 'console.open-at',
             'delivery.acknowledge', 'delivery.claim', 'delivery.list', 'delivery.wait',
             'engine.project-start', 'engine.project-stop', 'engine.status', 'engine.stop',
             'operator.terminal-act', 'operator.terminal-challenge',

@@ -142,6 +142,7 @@ INVENTORY = {
 
 INVENTORY.update({
     "authority-missing": "no implement slip exists for this seat",
+    "authority-missing-landing": "no landing slip for this pull request is held by this seat",
     "authority-bench-stopped": "authority benchmark stopped: {detail}",
     "authority-missing-repo": "no implement slip was issued because the IMPL names no repository; an IMPL imported from 2.9.7 never issues one",
     "authority-missing-repository": "no implement slip was issued because the IMPL's repository is outside this project",
@@ -173,9 +174,9 @@ INVENTORY.update({
     "authority-blocked": "relay {relay}: review {review} of request {request} was answered other than approve and names no path; a later approval of the plan or design must follow it",
     "authority-artifact": "the working copy changed or cannot be read: {artifact}; re-request review of the current copy, then issue a fresh go",
     "authority-verification": "the {kind} verification is {state}: see {relay}",
-    "authority-no-reviewer": "the verification of {relay} is pending with no reviewer; assign a reviewer, then re-request review, or waive this claim's verification",
+    "authority-no-reviewer": "the verification of {relay} is pending with no reviewer; the operator can waive it from the queue's held-verification item",
     "authority-claim-lock": "locked bytes for {artifact}: sha256 {digest}",
-    "authority-no-merge": "merge slips are not issued by this build",
+    "authority-no-merge": "no slip allows a ref write through the API; land the change through its pull request",
     "authority-guardrail": "the guardrail rules are the decider for this effect; this check cannot answer it",
     "authority-fault": "the permission check could not answer; report the fault to the operator",
     "authority-revoke-undone-notice": "failed; the system undid it and a notice was raised",

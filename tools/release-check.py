@@ -1643,9 +1643,12 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
     pin.add_argument("--real-root-pin", type=Path, help="answer pin from the first real-root run")
     pin.add_argument("--first-real-root", action="store_true", help="record the first real-root answer pin")
     batch = commands.add_parser("batch", help="run one sealed ordinary batch stage")
-    batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report"))
+    batch.add_argument("stage", choices=("assembly", "admission", "entry", "mac", "full", "native", "report",
+                                               "debianhome", "mac-witness"))
     batch.add_argument("--file", required=True, type=Path, help="pinned batch JSON file")
     batch.add_argument("--out", required=True, type=Path, help="batch evidence directory under HOME")
+    batch.add_argument("--seat", help="holder seat for native cadence stages")
+    batch.add_argument("--linux-evidence", type=Path, help="retained debianHome stage for mac-witness")
     image = commands.add_parser("image", help="inspect or explicitly build the release check image")
     image_commands = image.add_subparsers(dest="image_command", required=True)
     image_commands.add_parser("show", help="resolve the tag and print its probe record")
@@ -1670,6 +1673,18 @@ def main(argv=None, *, repo=REPO, environ=None, exclusions=EXCLUSIONS, history=(
             try:
                 if not _under_home(args.out, environ):
                     raise release_check_batch.Refusal("batch output must be under HOME")
+                if args.stage in release_check_batch.ORDINARY_STAGES:
+                    if args.linux_evidence is not None and args.stage != "mac-witness":
+                        raise release_check_batch.Refusal("--linux-evidence requires mac-witness")
+                    if not args.seat:
+                        raise release_check_batch.Refusal("native cadence requires --seat")
+                    return release_check_batch.run_claimed_ordinary(
+                        release, repo, args.out, release_check_batch.read_json(args.file),
+                        args.stage, environ, seat=args.seat, linux_evidence=args.linux_evidence)
+                if args.linux_evidence is not None:
+                    raise release_check_batch.Refusal("--linux-evidence requires mac-witness")
+                if args.seat is not None:
+                    raise release_check_batch.Refusal("--seat requires a native cadence stage")
                 release_check_batch.Batch(release, repo, args.out, release_check_batch.read_json(args.file),
                                           environ).run(aliases.get(args.stage, args.stage))
             except (SetupError, Stopped, OSError, ValueError) as error:

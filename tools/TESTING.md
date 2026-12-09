@@ -18,7 +18,11 @@ A test that detaches such a child stops it itself.
 
 Run one engine module from the repository root, with the results environment the engine tests require (`test_e2e_chain` skips its census test without it):
 
-    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -c 'import uuid; print(uuid.uuid4())')" python3 -m unittest relay_engine.tests.<module>
+    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B -m unittest relay_engine.tests.<module>
+
+Use `-B` to prevent the test commands from writing bytecode caches.
+The flag does not prevent Python from reading a cache.
+The ordinary checkout guard refuses untracked or ignored bytecode to keep it out of the test inputs.
 
 The summary must read `OK` with no `skipped=` count; the release check fails a module that skips a test or runs none.
 On a Linux host, also set `RELAY_ENGINE_ACL_DIR` to a folder on a file system that accepts a default ACL (the release image uses `/var/tmp`); the ACL tests fail, never skip, without it.
@@ -31,12 +35,12 @@ The test never names the native package, so a missing one shows as tsc failing, 
 Without the toolchains `test_api_schema` fails or errors; no other test module needs them.
 The linux leg installs the same versions, with pinned digests, in its image (`tools/release-check.Dockerfile`), so only the mac leg and a contributor's machine need a local install.
 The Linux image also carries Playwright and playwright-core 1.62.1 and Chromium headless shell 151.0.7922.34 (revision 1234) at `/opt/adt-toolchains/page-toolchain-1.62.1`, with npm tarballs checked against their SHA-512 integrity values and browser archives pinned by architecture to SHA-256 values measured for this image.
-After any change to the API registry, its definitions or `tools/generate-api.py` itself, run `python3 tools/generate-api.py --write` first and `python3 tools/generate-plugins.py` second, because the plugin generator copies the four generated API files into `plugins/`; in the other order the plugin copies stay stale and `generate-plugins.py --check` fails.
-`python3 tools/generate-api.py --check` verifies the generated files without writing them.
+After any change to the API registry, its definitions or `tools/generate-api.py` itself, run `python3 -B tools/generate-api.py --write` first and `python3 -B tools/generate-plugins.py` second, because the plugin generator copies the four generated API files into `plugins/`; in the other order the plugin copies stay stale and `generate-plugins.py --check` fails.
+`python3 -B tools/generate-api.py --check` verifies the generated files without writing them.
 
 Run the release runner's own tests (they need Docker):
 
-    python3 -m unittest discover -s tools/release_check_tests -v
+    python3 -B -m unittest discover -s tools/release_check_tests -v
 
 ## Ordinary batch driver
 
@@ -89,6 +93,105 @@ Full list entries are the existing full check's step IDs, such as `relay_engine.
 The full stage invokes the existing ordinary full check without changing its step table, exclusions, or verdict rules.
 A batch report is ordinary integration evidence, not a release verdict.
 
+### Native cadence stages
+
+Use the native stages for a batch note that names `debianhome` and `mac-witness`.
+Use a clean Git checkout of the exact tip and set umask 022 before making the checkout.
+Do not mark files assume-unchanged or skip-worktree.
+Use a checkout with no untracked or ignored modules under `tools/`.
+The manifest uses this shape:
+
+```json
+{
+  "tip": "<40-hex tip>",
+  "linux": ["relay_engine.tests.test_addresses"],
+  "mac": ["test-adapter.sh", {"selector": "tools.release_check_tests.test_batch", "python": "/absolute/path/to/python3"}]
+}
+```
+
+Set `linux` to `"kept"` to run the whole kept Linux roster.
+The Linux stage adds its census, registry, inventory, and generator checks to either selection.
+The Mac stage runs only the named witnesses.
+Use an absolute interpreter path for a witness that requires a specific Python.
+
+On debianHome, set `RELAY_ENGINE_ACL_DIR` to an owned directory with working default ACLs.
+Keep the checkout and output under `~/remote-work/` on debianHome.
+Run from the checkout on each host:
+
+```sh
+python3 -B tools/release-check.py batch debianhome --seat SEAT --file MANIFEST.json --out LINUX_OUT
+python3 -B tools/release-check.py batch mac-witness --seat SEAT --file MANIFEST.json --out MAC_OUT --linux-evidence COPIED_DEBIANHOME_DIR
+```
+
+Copy the complete sealed `LINUX_OUT/debianhome` directory to the Mac and use its local path for `--linux-evidence`.
+The Mac stage checks the seal and manifest and reads the upstream stage status.
+It does not interpret another stage's step logs.
+Each step retains its command, output, exit code, and timed stderr lines.
+The Mac stage records sleep and wake in the power log.
+If a step raised a stop, a later power fault does not change the stop.
+The power receipt records the separate fault.
+Inspect `stage.json` for the final result and stop kind.
+Send a verified red to the existing batch classification process.
+
+#### Host claims
+
+Keep using WIDE QUIET to request a slot.
+Use the holder's seat for `--seat`.
+The native driver waits for the host lock before it runs preflight or starts a step.
+An interrupt during that wait does not acquire a claim.
+Do not remove the lock file.
+
+The host writes `claims.jsonl` under `~/remote-work/host-claims/` on debianHome or `~/.adt-evidence/v3/host-claims/` on macOS.
+Each claim has one row with its ID, seat, tip, stage, plan hash, output path, start, end, and exit.
+The driver appends the complete row with a newline and syncs it to disk.
+Steps do not inherit the lock.
+The checkout guard refuses untracked or ignored modules and packages that the checkout root could supply to a step.
+The checkout root stays on the import path for the tracked `tools` namespace.
+The checkout guard rejects every untracked or ignored `.pyc` in the checkout, including files in `__pycache__`.
+From the checkout root, remove untracked bytecode in caches or under `tools/` with `git ls-files --others -z -- ':(top,glob)**/__pycache__/*.pyc' ':(top,glob)tools/**/*.pyc' | xargs -0 rm -f --`.
+The guard also rejects untracked or ignored links to package directories under `tools/`.
+The driver records a dedicated group leader in `active.json` before it releases the step to run.
+The group leader stays alive after the workload exits so a later driver can identify the group.
+The driver stops the group and checks that no live member remains before it continues.
+The step's `group.json` records each live leftover member's PID and command before cleanup.
+The stage lists steps with leftovers, even when they pass.
+A process that leaves the step session with `setsid` escapes group cleanup.
+If that process keeps stderr open, the step stops as incomplete unless its unittest receipt proves a verified red.
+The step receipt records held stderr beside the verified red when both occur.
+A root folder without `__init__` can still satisfy an optional namespace import.
+Compare the row's tip, stage, and plan hash with the sealed `stage.json` under the recorded output path.
+The stage receipt has its own start and end, plus its status and any stop.
+The claim row separately records the seat and the process exit.
+
+If the driver dies, the operating system releases its lock.
+Leave a valid `active.json` for the next driver to reconcile under the lock.
+The next driver stops any recorded live step group before admitting a new claim.
+The driver checks the leader's start time in UTC and its claim token before it signals a recovered group.
+If the inventory fails or the recorded leader does not match, the driver refuses the claim without sending another signal.
+A pre-`4cf9bfef` record can fail recovery on locale or time zone, which the `leader_start` format and local and UTC `ps` output can help identify.
+Under the existing host lock, inspect that group with `ps` in the record's original time zone and locale.
+Stop the group only if you verify ownership, or wait for it to exit before you retry the claim.
+For a persistent refusal, acquire the existing host lock before inspecting the recorded group.
+Read the recorded group ID, leader start time, and token from `active.json`.
+Compare them with an independent process listing.
+Stop only a workload whose ownership you can verify.
+If ownership remains uncertain, leave the group untouched and wait for it to exit.
+Leave the claim record for the next driver after you check that no live member remains.
+If `active.json` lacks an end, the driver records the prior row with null end and exit.
+The driver adds the prior ID to the new row's `previous_missing_end` field.
+If the log already contains the active row at its tail, the driver does not append it again.
+
+If the last log row is damaged, stop new claims on the host.
+Acquire the existing lock before repairing the ledger.
+Save copies of `claims.jsonl` and `active.json` before changing either file.
+Remove only the damaged last row if a valid `active.json` can supply it.
+Leave `active.json` for the driver to recover the row on its next claim.
+If there is no valid recovery record, report the missing evidence before resuming claims.
+
+Keep WIDE START and WIDE END until the harness lands and a real batch uses it successfully on both hosts.
+After that, the claim log replaces WIDE START and WIDE END for native harness runs only.
+Runs outside the harness still use both relays.
+
 ## Quarantine
 
 Each batch note and builder reads this list at the tip.
@@ -119,16 +222,16 @@ The check never builds or pulls the release image.
 It resolves the local tag, then starts each Linux container by the resolved immutable image ID with `--pull=never`.
 Use `full --image sha256:<64 lowercase hex digits>` to require the same ID on the host Linux leg and in the macOS leg's Docker tests.
 If the tag does not resolve on the native platform, or it resolves to a different ID than the pin, the Linux leg stops at setup and the macOS `release_check_tests` step fails at class setup.
-Use `python3 tools/release-check.py image show` to see the lookup record.
+Use `python3 -B tools/release-check.py image show` to see the lookup record.
 
-A separately authorized image build uses `python3 tools/release-check.py image build --operator-verified-absent --out DIR`, where `DIR` is a new directory under `$HOME`.
+A separately authorized image build uses `python3 -B tools/release-check.py image build --operator-verified-absent --out DIR`, where `DIR` is a new directory under `$HOME`.
 Verify the tag's absence on the live image store before using the flag.
 The command refuses a resolving tag and keeps the verification statement and lookup in `before.json` before it starts the write, then records the outcome in `after.json`.
 If an idle Docker client hides an existing image and the caller confirms absence, the build can replace the image behind that tag.
 
 Use the release check at the first combined integration of the remaining stages and at the alpha release candidate:
 
-    python3 tools/release-check.py full --out <a directory under $HOME>
+    python3 -B tools/release-check.py full --out <a directory under $HOME>
 
 It runs every step on two legs side by side: `mac` on this host and `linux` in a Docker container built from `tools/release-check.Dockerfile` (Python 3.11, linux/aarch64 on this machine).
 Each leg is cut at 30 minutes, and anything unfinished at the cap counts as failed.
@@ -146,8 +249,8 @@ Two files exist from the start: `linux/container.json` holds the run's container
 List what the killed run left (set `OUT` first):
 
     OUT=<the run's --out directory>
-    docker ps -q --filter "label=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["label"])' "$OUT/linux/container.json")"
-    python3 -c 'import json, sys; [print(row["pid"], row["marker"]) for row in map(json.loads, open(sys.argv[1]))]' "$OUT/mac/started.jsonl"
+    docker ps -q --filter "label=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["label"])' "$OUT/linux/container.json")"
+    python3 -B -c 'import json, sys; [print(row["pid"], row["marker"]) for row in map(json.loads, open(sys.argv[1]))]' "$OUT/mac/started.jsonl"
 
 Stop each listed container with `docker stop <id>`.
 For each `<pid> <marker>` line, check the group still runs that step (`ps -o pid,pgid,command -g <pid>`), stop it with `kill -TERM -- -<pid>`, which also reaches its members whose environment macOS hides, then stop by pid anything still carrying the marker, as listed by `ps -E -ww -o pid=,command= -U "$(id -u)" | grep -F "ADT_RELEASE_STEP=<marker>"`.
@@ -181,4 +284,4 @@ Notes on the entries:
 - The `tools/**` row names the modules that copy the whole `tools/` tree, so they are not repeated on the other rows.
 - `test_cold_install` reads `skills/` through `ruled_manifest`, which it imports from `test_e2e_chain`, and `test_version` reads `skills/`, `shared/`, `vendor/` and `LICENSE*` through the generator's `generate_tree`.
 - The `tools/relay-lint-fixtures/**` and `tools/relay-lint.py` entries last until those files are deleted (DD-v3-tests stage 4).
-- The `tools/kit_tests` target is the Kit tests' directory, run as one command: `python3 -m unittest discover -s tools/kit_tests`.
+- The `tools/kit_tests` target is the Kit tests' directory, run as one command: `python3 -B -m unittest discover -s tools/kit_tests`.
