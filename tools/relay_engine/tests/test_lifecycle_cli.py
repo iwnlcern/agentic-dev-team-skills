@@ -1667,7 +1667,8 @@ class LifecycleTransferReplayTests(unittest.TestCase):
         from relay_engine.tests.test_submit import draft
 
         with ExitStack() as lifetime:
-            scratch = Path(lifetime.enter_context(tempfile.TemporaryDirectory(prefix='lc-x-', dir='/tmp')))
+            temporary = lifetime.enter_context(tempfile.TemporaryDirectory(prefix='lc-x-', dir='/tmp'))
+            scratch = Path(temporary).resolve()
             home, temporary = scratch / 'home', scratch / 'tmp'
             home.mkdir(mode=0o700)
             temporary.mkdir(mode=0o700)

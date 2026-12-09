@@ -312,7 +312,7 @@ class ApiServiceTests(QuietStderrTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='as-', dir='/tmp')
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.home, self.temp = self.base / 'home', self.base / 'tmp'
         self.home.mkdir(mode=0o700)
         self.temp.mkdir(mode=0o700)
