@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_batch import batch, rc
+from relay_engine import approval_seal
 
 
 TIP = "a" * 40
@@ -186,10 +187,12 @@ class OrdinaryBatchTests(unittest.TestCase):
                     "linux": ["relay_engine.tests.test_demo"], "mac": ["test-adapter.sh"]}
             output = self.root / "out"
             release = SimpleNamespace(stopped=lambda: False, selected_steps=rc._selected_steps,
-                                      steps=rc.step_table, exclusions=())
+                                      steps=rc.step_table, exclusions=(), seal_guard=rc.seal_guard,
+                                      seal_error=rc.SetupError, seal_difference=rc.SealDifference)
             scratch = batch.ordinary_scratch
             with patch.object(batch.sys, "platform", "linux"), \
                  patch.object(batch.Path, "home", return_value=self.root), \
+                 patch.object(approval_seal, "production_root", return_value=self.root / "fixture-seal"), \
                  patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
                  patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"):
                 self.assertEqual(batch.run_ordinary(release, self.repo, output, plan,
@@ -449,11 +452,13 @@ class FoldContracts(unittest.TestCase):
 
     def run_fixture_stage(self, tip, source, stage, output, *, claimed=False, test_args=None):
         plan = {"tip": tip, "linux": ["fixture"], "mac": ["fixture"]}
-        release = SimpleNamespace(stopped=lambda: False)
+        release = SimpleNamespace(stopped=lambda: False, seal_guard=rc.seal_guard,
+                                  seal_error=rc.SetupError, seal_difference=rc.SealDifference)
         scratch = batch.ordinary_scratch
         argv = [sys.executable, "-B", "-c", source]
         with mask(0o022), patch.object(batch.sys, "platform", "darwin" if stage == "mac-witness" else "linux"), \
              patch.object(batch.Path, "home", return_value=self.root), \
+             patch.object(approval_seal, "production_root", return_value=self.root / "fixture-seal"), \
              patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(TMP, TMP)), \
              patch.object(batch, "check_ordinary_disk"), patch.object(batch, "check_ordinary_acl"), \
              patch.object(batch, "ordinary_power", side_effect=lambda _: batch._without_power()), \

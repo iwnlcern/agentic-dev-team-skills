@@ -159,6 +159,173 @@ class FixtureRepo:
         return next(s for s in self.results()["steps"] if s["id"] == step_id)
 
 
+class SealGuard(unittest.TestCase):
+
+    def setUp(self):
+        from relay_engine import approval_seal
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+        self.root = self.scratch / "seal"
+        product_path = mock.patch.object(approval_seal, "production_root", return_value=self.root)
+        self.product_path = product_path.start()
+        self.addCleanup(product_path.stop)
+
+    def test_seal_record_absent_path(self):
+        self.assertEqual(rc.seal_record(), {"exists": False})
+
+    def test_seal_record_reads_no_content(self):
+        self.root.mkdir()
+        secret = self.root / "sample"
+        secret.write_text("scratch fixture")
+        secret.chmod(0)
+        keys = self.root / "keys"
+        keys.mkdir()
+        (keys / "unlisted").touch()
+        projects = self.root / "projects"
+        projects.mkdir()
+        (projects / "entry").mkdir()
+        (projects / "entry" / "unlisted").touch()
+        with mock.patch("builtins.open", side_effect=AssertionError("file opened")):
+            observed = rc.seal_record()
+        self.assertEqual(set(observed["entries"]), {"keys", "projects", "sample"})
+        self.assertEqual(observed["entries"]["sample"]["mode"], 0)
+        self.assertEqual(set(observed["projects"]), {"entry"})
+
+    def test_seal_record_compares_each_field(self):
+        from copy import deepcopy
+
+        missing = rc.seal_record()
+        self.root.mkdir()
+        (self.root / "sample").touch()
+        projects = self.root / "projects"
+        projects.mkdir()
+        (projects / "project").mkdir()
+        before = rc.seal_record()
+        self.assertFalse(rc.seal_records_equal(missing, before))
+        self.assertTrue(rc.seal_records_equal(before, deepcopy(before)))
+
+        for group, name in (("folder", None), ("entries", "sample"), ("projects", "project")):
+            row = before[group] if name is None else before[group][name]
+            for field in row:
+                with self.subTest(group=group, field=field):
+                    other = deepcopy(before)
+                    changed = other[group] if name is None else other[group][name]
+                    changed[field] = "different"
+                    self.assertFalse(rc.seal_records_equal(before, other))
+        for group, name in (("entries", "sample"), ("projects", "project")):
+            other = deepcopy(before)
+            del other[group][name]
+            self.assertFalse(rc.seal_records_equal(before, other))
+            self.assertFalse(rc.seal_records_equal(other, before))
+
+    def test_seal_record_sees_rename_under_projects(self):
+        project = self.root / "projects" / "project"
+        project.mkdir(parents=True)
+        old, new = project / "swap", project / "pointer"
+        old.touch()
+        new.touch()
+        os.utime(project, ns=(1_000_000_000, 1_000_000_000))
+        before = rc.seal_record()
+        old.replace(new)
+        after = rc.seal_record()
+        self.assertEqual(before["folder"], after["folder"])
+        self.assertEqual(before["entries"], after["entries"])
+        self.assertFalse(rc.seal_records_equal(before, after))
+
+    def test_seal_record_refuses_non_folder(self):
+        target = self.scratch / "directory"
+        target.mkdir()
+        for kind in ("file", "symlink"):
+            with self.subTest(kind=kind):
+                self.root.unlink(missing_ok=True)
+                if kind == "file":
+                    self.root.touch()
+                else:
+                    self.root.symlink_to(target, target_is_directory=True)
+                output = self.scratch / f"proof-{kind}"
+                with mock.patch.object(rc.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = rc.main(["guarded", "--out", str(output), "--", "never-run"])
+                self.assertNotEqual(code, 0)
+                self.assertIn("not a directory", err.getvalue())
+                run.assert_not_called()
+        self.root.unlink(missing_ok=True)
+        self.root.mkdir()
+        with mock.patch.object(rc.os, "listdir", side_effect=PermissionError("scratch fixture")), \
+             mock.patch.object(rc.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as err:
+            code = rc.main(["guarded", "--out", str(self.scratch / "unlistable"), "--", "never-run"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("cannot list approval seal metadata", err.getvalue())
+        run.assert_not_called()
+
+    def guarded(self, evidence, code):
+        return rc.main(["guarded", "--out", str(evidence), "--",
+                        sys.executable, "-B", "-c", code])
+
+    def test_guarded_keeps_command_exit(self):
+        for code in (0, 3):
+            with self.subTest(code=code):
+                evidence = self.scratch / f"evidence-{code}"
+                self.assertEqual(self.guarded(evidence, f"raise SystemExit({code})"), code)
+                result = json.loads((evidence / "result.json").read_text())
+                self.assertEqual((result["command_exit"], result["exit"]), (code, code))
+
+    def test_guarded_fails_on_difference(self):
+        self.root.mkdir()
+        evidence = self.scratch / "evidence"
+        code = f"from pathlib import Path; Path({str(self.root / 'added')!r}).touch()"
+        self.assertNotEqual(self.guarded(evidence, code), 0)
+        before = json.loads((evidence / "seal-before.json").read_text())
+        after = json.loads((evidence / "seal-after.json").read_text())
+        self.assertNotIn("added", before["entries"])
+        self.assertIn("added", after["entries"])
+        self.assertEqual(json.loads((evidence / "result.json").read_text())["command_exit"], 0)
+
+    def test_batch_stage_stops_on_seal_difference(self):
+        import release_check_batch as batch
+
+        self.root.mkdir()
+        repo = self.scratch / "repo"
+        repo.mkdir()
+        output = self.scratch / "evidence"
+        plan = self.scratch / "plan.json"
+        plan.write_text(json.dumps({"tip": "a" * 40, "linux": ["first", "second"], "mac": ["fixture"]}))
+        marker = self.scratch / "second"
+        first = f"from pathlib import Path; Path({str(self.root / 'added')!r}).touch()"
+        second = f"from pathlib import Path; Path({str(marker)!r}).touch()"
+        steps = [(label, [sys.executable, "-B", "-c", command], None)
+                 for label, command in (("first", first), ("second", second))]
+        scratch = batch.ordinary_scratch
+        with mock.patch.object(batch.sys, "platform", "linux"), \
+             mock.patch.object(batch.Path, "home", return_value=self.scratch), \
+             mock.patch.object(batch, "check_checkout"), \
+             mock.patch.object(batch, "check_ordinary_disk"), \
+             mock.patch.object(batch, "check_ordinary_acl"), \
+             mock.patch.object(batch, "ordinary_scratch", side_effect=lambda *_: scratch(Path("/tmp"), Path("/tmp"))), \
+             mock.patch.object(batch, "ordinary_roster", return_value=steps), \
+             mock.patch.object(batch, "host_claim", return_value=contextlib.nullcontext(SimpleNamespace(
+                 step_started=lambda *_: None, step_finished=lambda: None))):
+            code = rc.main(["batch", "debianhome", "--file", str(plan), "--out", str(output),
+                            "--seat", "test.fixture"], repo=repo,
+                           environ={**os.environ, "HOME": str(self.scratch)})
+        self.assertNotEqual(code, 0)
+        self.assertTrue(marker.exists(), "the seal change must not stop an intervening step")
+        evidence = output / "debianhome"
+        batch.verify_seal(evidence)
+        result = batch.read_json(evidence / "stage.json")
+        self.assertEqual((result["status"], result["stop"]["kind"]), ("stop", "seal-difference"))
+        self.assertEqual(result["steps"], ["001-first", "002-second"])
+        self.assertNotIn("added", batch.read_json(evidence / "seal-before.json")["entries"])
+        self.assertIn("added", batch.read_json(evidence / "seal-after.json")["entries"])
+
+    def test_seal_guard_names_product_path(self):
+        self.root.mkdir()
+        (self.root / "fixture").touch()
+        self.assertIn("fixture", rc.seal_record()["entries"])
+        self.product_path.assert_called_once_with()
+
+
 class CapAndDescendants(unittest.TestCase):
 
     def test_cap_marks_running_and_pending_unfinished(self):
@@ -1044,6 +1211,12 @@ class LinuxFixture(FixtureRepo):
         super().__init__(test_case)
         self.image = image
         (self.root / "tools" / "release-check.py").write_text(SCRIPT.read_text())
+        self.tool("tools/relay_engine/approval_seal.py", """
+            from pathlib import Path
+
+            def production_root():
+                return Path("/scratch/fixture-approval-seal")
+        """)
         (self.root / "AGENTS.md").write_text("fixture\n")
         self.passing("test_a_ok")
         self.head = None

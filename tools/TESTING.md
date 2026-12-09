@@ -4,6 +4,15 @@ This file is the one home of the kit's test practice (DD-v3-tests § 3.1); other
 
 ## Everyday
 
+Run every test through a guarded runner on every host.
+Use `release-check.py batch` for a batch stage and `release-check.py full` for a full leg.
+For a bounded run on debianHome, the main Mac or the Mac mini, use `python3 -B tools/release-check.py guarded --out DIR -- COMMAND...`.
+On debianHome, invoke the wrapper through `remote-run` so the metadata comes from the account that runs the tests.
+Choose a new evidence directory outside the approval-seal folder.
+The runner records metadata only before and after the tests, never opens files in the seal folder and never lists `keys`.
+A metadata difference stops the run after the last test step.
+The guard detects changes and does not isolate test children from the account's folder.
+
 Run the test modules for what you changed, and check the trap list below for tests that read your paths from elsewhere.
 When you are unsure which modules apply, run the whole engine suite.
 A plan's verification lines name test modules, never the whole suite.
@@ -18,7 +27,7 @@ A test that detaches such a child stops it itself.
 
 Run one engine module from the repository root, with the results environment the engine tests require (`test_e2e_chain` skips its census test without it):
 
-    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B -m unittest relay_engine.tests.<module>
+    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-engine-proof-RUN" -- python3 -B -m unittest relay_engine.tests.<module>
 
 Check out under umask 022 to preserve the tracked file modes Git records, because `generate-plugins.py --check` and `check-generate-plugins.py` refuse mode drift.
 Use `-B` to prevent the test commands from writing bytecode caches.
@@ -42,7 +51,7 @@ After any change to the API registry, its definitions or `tools/generate-api.py`
 
 Run the release runner's own tests (they need Docker):
 
-    python3 -B -m unittest discover -s tools/release_check_tests -v
+    PYTHONPATH=tools python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-runner-proof-RUN" -- python3 -B -m unittest discover -s tools/release_check_tests -v
 
 ## Ordinary batch driver
 

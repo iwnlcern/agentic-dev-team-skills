@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_release_check import REPO, rc
+from relay_engine import approval_seal
 
 sys.path.insert(0, str(REPO / "tools"))
 try:
@@ -40,6 +41,9 @@ class BatchTests(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.root = Path(self.dir.name)
+        seal_path = patch.object(approval_seal, "production_root", return_value=self.root / "fixture-seal")
+        seal_path.start()
+        self.addCleanup(seal_path.stop)
         self.config = {
             "base": BASE,
             "members": [{"name": "fixture", "donor": DONOR, "tree": TREE}],
@@ -537,7 +541,8 @@ class BatchTests(unittest.TestCase):
         repo.mkdir()
         step = rc.Step("fixture", (sys.executable, "-c", "pass"), frozenset({"mac", "linux"}), ())
         release = SimpleNamespace(_pin_validator=rc._pin_validator, steps=lambda _: (step,),
-                                  uncovered=lambda *_: [], selected_steps=rc._selected_steps, exclusions=())
+                                  uncovered=lambda *_: [], selected_steps=rc._selected_steps, exclusions=(),
+                                  seal_guard=rc.seal_guard)
         driver = batch.Batch(release, repo, self.root / "output", self.config, {})
         record = {"donor": DONOR, "replay": REPLAY, "tree": TREE, "parent": BASE,
                   "changed_lines_sha256": "f" * 64}
@@ -624,7 +629,16 @@ class BatchTests(unittest.TestCase):
                                 tree=git("rev-parse", "HEAD^{tree}")))
         git("worktree", "add", "-qb", "batch-fixture", str(worktree), base)
         docker = self.root / "docker"
-        docker.write_text(f"#!{sys.executable}\n" + r"""import os, sys
+        docker.write_text(f"#!{sys.executable}\n" + r"""import json, os, sys
+from pathlib import Path
+if 'guarded' in sys.argv:
+    mount = next(a for a in sys.argv if a.endswith(',dst=/seal-evidence'))
+    record = Path(mount.removeprefix('type=bind,src=').removesuffix(',dst=/seal-evidence')) / 'record'
+    record.mkdir()
+    for which in ('before', 'after'):
+        (record / f'seal-{which}.json').write_text('{"exists": false}')
+    (record / 'result.json').write_text(json.dumps(dict(
+        argv=sys.argv[sys.argv.index('--') + 1:], command_exit=0, exit=0, seal_difference=False)))
 if sys.argv[1:3] == ['image', 'inspect']:
     print(sys.argv[-1], 'linux/arm64')
 elif sys.argv[1:3] == ['rm', '-f']:
@@ -718,7 +732,10 @@ else:
         for label, tail in containers.items():
             argv = batch.read_json(evidence / "entry" / label / "argv.json")["argv"]
             self.assertEqual(argv[:2], [str(docker), "run"])
-            self.assertEqual(argv[argv.index(ID) + 1:], tail)
+            self.assertEqual(argv[argv.index(ID) + 1:],
+                             ["python3", "-B", "tools/release-check.py", "guarded",
+                              "--out", "/seal-evidence/record", "--", *tail])
+            self.assertTrue((evidence / "entry" / f"{label}-seal" / "record" / "seal-after.json").is_file())
             self.assertIn("--pull=never", argv)
             self.assertEqual(argv[argv.index("--network") + 1], "none")
             self.assertEqual(argv[argv.index("--user") + 1], "501:20")

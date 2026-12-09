@@ -1,6 +1,6 @@
 """Staged, sealed batch driver for release-check.py."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import select
 import selectors
 import shutil
@@ -340,7 +341,7 @@ def module_argv(selector):
     return args + [selector]
 
 
-def entry_argv(docker, repo, image, tail, platform, *, common=None, name=None):
+def entry_argv(docker, repo, image, tail, platform, *, common=None, name=None, seal_evidence=None):
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "entry requires an immutable image ID")
     flags = [docker, "run", "--rm", "--init", "--pull=never", "--network", "none",
              "--user", "501:20", "--platform", platform, "--tmpfs", "/scratch:rw,exec,mode=1777"]
@@ -358,6 +359,10 @@ def entry_argv(docker, repo, image, tail, platform, *, common=None, name=None):
                        "PYTHONWARNINGS": "error::ResourceWarning", "RELAY_ENGINE_RESULTS_ROOT": "/scratch",
                        "RELAY_ENGINE_MATRIX_RUN": str(uuid.uuid4())}.items():
         flags += ["-e", f"{key}={value}"]
+    if seal_evidence is not None:
+        flags += ["--mount", f"type=bind,src={seal_evidence},dst=/seal-evidence"]
+        tail = ["python3", "-B", "tools/release-check.py", "guarded",
+                "--out", "/seal-evidence/record", "--", *tail]
     return flags + ["-w", str(repo), image, *tail]
 
 
@@ -523,7 +528,10 @@ class Batch:
                 self.space.open()
                 method = {"host-image-admission": self.admission, "mac-checks": self.mac,
                           "full-ordinary": self.full}.get(stage) or getattr(self, stage)
-                method()
+                stage_guard = (self.release.seal_guard(dest)
+                               if stage in ("entry", "mac-checks", "full-ordinary") else nullcontext())
+                with stage_guard:
+                    method()
                 status = "pass"
         finally:
             with (dest / "space.jsonl").open("w", encoding="utf-8") as stream:
@@ -666,12 +674,33 @@ class Batch:
             if folder.is_dir():
                 shutil.copytree(folder, self.dest / label)
 
+        seal_stops = []
+
         def container(label, tail):
             name = f"adt-batch-{uuid.uuid4().hex}"
-            command = entry_argv(docker, self.repo, image, tail, platform, common=common, name=name)
-            return self.runner.run(command, self.dest / label, check=False,
-                                   cleanup=lambda: Runner(self.repo, self.environ).run([docker, "rm", "-f", name],
-                                                       self.dest / (label + "-stop"), check=False))
+            evidence = self.dest / f"{label}-seal"
+            evidence.mkdir(mode=0o700)
+            command = entry_argv(docker, self.repo, image, tail, platform, common=common, name=name,
+                                 seal_evidence=evidence)
+            result = self.runner.run(command, self.dest / label, check=False,
+                                     cleanup=lambda: Runner(self.repo, self.environ).run(
+                                         [docker, "rm", "-f", name], self.dest / (label + "-stop"), check=False))
+            record = evidence / "record"
+            proof = record / "result.json"
+            if not proof.is_file():
+                require(result.returncode != 0, f"entry seal guard wrote no receipt at {label}")
+                return result
+            outcome = read_json(proof)
+            require(outcome["argv"] == tail and outcome["exit"] == result.returncode,
+                    f"entry seal guard receipt differs at {label}")
+            if outcome["command_exit"] is not None:
+                require(all((record / f"seal-{point}.json").is_file() for point in ("before", "after")),
+                        f"entry seal guard metadata missing at {label}")
+            if outcome["seal_difference"]:
+                seal_stops.append(label)
+                stderr = result.stderr.removesuffix(b"release-check guarded: approval seal metadata changed\n")
+                return subprocess.CompletedProcess(result.args, outcome["command_exit"], result.stdout, stderr)
+            return result
 
         try:
             self.space.active(lambda: None, "entry-before")
@@ -694,6 +723,7 @@ class Batch:
                 summary["adapter_shell"] = {"exit": result.returncode, "unittest_counts": counts,
                                             "result": "pass" if green else "stop"}
                 require(green, "Adapter shell entry did not pass")
+            require(not seal_stops, f"entry approval seal metadata changed: {', '.join(seal_stops)}")
             self.status("status-after")
             self.space.active(lambda: None, "entry-after")
             if self.space.samples:
@@ -1126,18 +1156,24 @@ def native_remote(encoded, expected, kit, tip, tree, floor, bundle_sha, red_base
         write_json(records / "roster.json", {
             key: [name.split("/", 1)[1] for name in roster if name.startswith(key + "/")]
             for key in ("engine", "cross-root", "kit")})
-        for selector, argv in roster.items():
-            group, name = selector.split("/", 1)
-            folder = records / group / name
-            folder.parent.mkdir(exist_ok=True)
-            start, started = time.monotonic(), now()
-            result = runner.run(argv, folder, cwd=repo, check=False)
-            row = native_receipt(result, group, name, argv, repo, started, time.monotonic() - start)
-            write_json(folder / "receipt.json", row)
-            summary["rows"].append(row)
-            if not row["green"]:
-                require(matches_native_baseline(row, red_baseline.get(selector)),
-                        f"new native red: {selector}")
+        sys.path.insert(0, str(repo / "tools"))
+        try:
+            seal_guard = runpy.run_path(str(repo / "tools/release-check.py"))["seal_guard"]
+            with seal_guard(records):
+                for selector, argv in roster.items():
+                    group, name = selector.split("/", 1)
+                    folder = records / group / name
+                    folder.parent.mkdir(exist_ok=True)
+                    start, started = time.monotonic(), now()
+                    result = runner.run(argv, folder, cwd=repo, check=False)
+                    row = native_receipt(result, group, name, argv, repo, started, time.monotonic() - start)
+                    write_json(folder / "receipt.json", row)
+                    summary["rows"].append(row)
+                    if not row["green"]:
+                        require(matches_native_baseline(row, red_baseline.get(selector)),
+                                f"new native red: {selector}")
+        finally:
+            sys.path.pop(0)
         summary["repo_after"] = checks("clean-after", "git", "status", "--short", "--ignored", cwd=repo)
         require(all(line.startswith("!! ") for line in summary["repo_after"].splitlines()),
                 "native run left non-ignored residue")
@@ -1925,34 +1961,38 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
                 for path in (repo, stage_dir, tmp):
                     check_ordinary_disk(path, running)
 
-            for i, (name, argv, test) in enumerate(steps, 1):
-                guard()
-                out = stage_dir / f"{i:03d}-{name.replace(' ', '-')}"
-                if test:
-                    argv = [*argv, str(out / "unittest.json"), *test]
-                def classify(code):
-                    evidence = _NO_TEST_RECEIPT
+            with release.seal_guard(stage_dir):
+                for i, (name, argv, test) in enumerate(steps, 1):
+                    guard()
+                    out = stage_dir / f"{i:03d}-{name.replace(' ', '-')}"
                     if test:
-                        receipt = out / "unittest.json"
-                        try:
-                            evidence = read_json(receipt) if receipt.is_file() else None
-                        except (OSError, ValueError) as error:
-                            raise OrdinaryStop("custody-fault", f"invalid unittest receipt for {name}: {error}") from error
-                    classify_ordinary_step(name, code, evidence)
+                        argv = [*argv, str(out / "unittest.json"), *test]
+                    def classify(code):
+                        evidence = _NO_TEST_RECEIPT
+                        if test:
+                            receipt = out / "unittest.json"
+                            try:
+                                evidence = read_json(receipt) if receipt.is_file() else None
+                            except (OSError, ValueError) as error:
+                                raise OrdinaryStop("custody-fault", f"invalid unittest receipt for {name}: {error}") from error
+                        classify_ordinary_step(name, code, evidence)
 
-                try:
-                    code = run_ordinary_step(argv, repo, env, out, guard, claim=claim, classify=classify)
-                finally:
-                    record["steps"].append(out.name)
-                    group_report = out / "group.json"
-                    if group_report.is_file() and read_json(group_report)["leftovers"]:
-                        record["leftovers"].append(out.name)
-                classify(code)
-            check_checkout(repo, config["tip"])
+                    try:
+                        code = run_ordinary_step(argv, repo, env, out, guard, claim=claim, classify=classify)
+                    finally:
+                        record["steps"].append(out.name)
+                        group_report = out / "group.json"
+                        if group_report.is_file() and read_json(group_report)["leftovers"]:
+                            record["leftovers"].append(out.name)
+                    classify(code)
+                check_checkout(repo, config["tip"])
         record["status"] = "pass"
         return 0
     except OrdinaryStop as stop:
         record.update(status="stop", stop=stop.record())
+    except release.seal_error as error:
+        kind = "seal-difference" if isinstance(error, release.seal_difference) else "seal-read"
+        record.update(status="stop", stop=OrdinaryStop(kind, str(error)).record())
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         exit_code = getattr(error, "returncode", None) or 2
         stop = OrdinaryStop("driver-error", str(error), exit=exit_code)
