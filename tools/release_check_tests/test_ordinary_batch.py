@@ -480,6 +480,27 @@ class FoldContracts(unittest.TestCase):
         _, tip = self.make_checkout()
         self.check_passed_fixture_stage(tip, "debianhome", self.root / "out")
 
+    def test_mac_witness_reports_upstream_seal_stop_as_incomplete(self):
+        _, tip = self.make_checkout()
+        out = self.root / "out"
+        root = self.root / "fixture-seal"
+        root.mkdir()
+        source = f'from pathlib import Path; Path({str(root / "changed")!r}).touch()'
+        code, record = self.run_fixture_stage(tip, source, "debianhome", out)
+        self.assertEqual((code, record["stop"]["kind"]), (2, "seal-difference"))
+        code, record = self.run_fixture_stage(tip, "raise AssertionError('not run')", "mac-witness", out)
+        self.assertEqual((code, record["stop"]["kind"], record["stop"].get("upstream_kind"), record["steps"]),
+                         (2, "incomplete-run", "seal-difference", []))
+
+    def test_ordinary_keeps_seal_stop_alongside_step_failure(self):
+        _, tip = self.make_checkout()
+        root = self.root / "fixture-seal"
+        root.mkdir()
+        source = f'from pathlib import Path; Path({str(root / "changed")!r}).touch(); raise SystemExit(3)'
+        code, record = self.run_fixture_stage(tip, source, "debianhome", self.root / "out")
+        self.assertEqual((code, record["stop"]["kind"]), (2, "driver-error"))
+        self.assertEqual(record["seal_stop"]["kind"], "seal-difference")
+
     def test_fake_mac_stage_reads_passed_linux_stage_and_seals_pass(self):
         _, tip = self.make_checkout()
         out = self.root / "out"

@@ -182,20 +182,53 @@ def _seal_finish(out, before):
 
 
 @contextmanager
-def seal_guard(out):
-    """Retain both observations without masking an existing run failure."""
-    _seal_output(out)
-    before = _seal_snapshot(out, "before")
+def seal_guard(out, outcome=None):
+    """Retain both observations and record seal errors without masking run failures."""
+    def record(error):
+        if outcome is not None:
+            outcome.update(kind="seal-difference" if isinstance(error, SealDifference) else "seal-read",
+                           message=str(error))
+
+    try:
+        _seal_output(out)
+        before = _seal_snapshot(out, "before")
+    except (OSError, SetupError) as error:
+        record(error)
+        raise
     try:
         yield
     except BaseException:
         try:
             _seal_finish(out, before)
         except (OSError, SetupError) as error:
+            record(error)
             print(f"release-check: {error}", file=sys.stderr)
         raise
     else:
-        _seal_finish(out, before)
+        try:
+            _seal_finish(out, before)
+        except (OSError, SetupError) as error:
+            record(error)
+            raise
+
+
+def _bounded_child(command, environ, pending):
+    if pending:
+        return None
+    with subprocess.Popen(command, env=environ, start_new_session=True) as child:
+        while not pending:
+            try:
+                code = child.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                continue
+            if not pending:
+                return code
+        _signal(child.pid, pending[0], group=True)
+        try:
+            return child.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            _signal(child.pid, signal.SIGKILL, group=True)
+            return child.wait()
 
 
 def _run_bounded(args, parser, environ):
@@ -204,24 +237,43 @@ def _run_bounded(args, parser, environ):
         parser.error("guarded requires -- followed by a command")
     command = command[1:]
     out = Path(args.out)
-    code, error, changed = None, None, False
+    code, error = None, None
+    seal_stop = {}
+    pending = []
     try:
         _seal_output(out)
         out.mkdir(mode=0o700, parents=True)
     except (OSError, SetupError) as problem:
         print(f"release-check guarded: {problem}", file=sys.stderr)
         return 2
+    def request(signum, _):
+        if not pending:
+            pending.append(signum)
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        previous = {sig: signal.signal(sig, request) for sig in STOP_SIGNALS}
     try:
-        with seal_guard(out):
-            code = subprocess.run(command, env=environ).returncode
-    except (OSError, SetupError) as problem:
-        error = str(problem)
-        changed = isinstance(problem, SealDifference)
-        print(f"release-check guarded: {error}", file=sys.stderr)
-    result = 2 if error is not None else code if code >= 0 else 128 - code
-    _write_json(out / "result.json", {"argv": command, "command_exit": code, "exit": result,
-                                     "error": error, "seal_difference": changed})
-    return result
+        try:
+            with seal_guard(out, seal_stop):
+                code = _bounded_child(command, environ, pending)
+        except (OSError, SetupError) as problem:
+            error = str(problem)
+            print(f"release-check guarded: {error}", file=sys.stderr)
+        signum = pending[0] if pending else None
+        result = (2 if error is not None else 128 + signum if signum is not None
+                  else code if code >= 0 else 128 - code)
+        receipt = {"argv": command, "command_exit": code, "exit": result,
+                   "error": error, "seal_difference": seal_stop.get("kind") == "seal-difference"}
+        if seal_stop:
+            receipt["seal_stop"] = seal_stop
+        if signum is not None:
+            receipt["signal"] = signum
+        _write_json(out / "result.json", receipt)
+        return result
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 class Stopped(Exception):

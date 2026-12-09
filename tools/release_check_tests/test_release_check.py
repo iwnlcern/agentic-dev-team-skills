@@ -187,8 +187,18 @@ class SealGuard(unittest.TestCase):
         projects.mkdir()
         (projects / "entry").mkdir()
         (projects / "entry" / "unlisted").touch()
-        with mock.patch("builtins.open", side_effect=AssertionError("file opened")):
+        with mock.patch("builtins.open", side_effect=AssertionError("file opened")), \
+             mock.patch.object(rc.os, "open", wraps=os.open) as open_dir, \
+             mock.patch.object(rc.os, "listdir", wraps=os.listdir) as list_dir, \
+             mock.patch.object(rc.os, "fstat", wraps=os.fstat) as stat_dir:
             observed = rc.seal_record()
+        self.assertEqual([call.args[0] for call in open_dir.call_args_list], [self.root, "projects"])
+        self.assertIsNone(open_dir.call_args_list[0].kwargs["dir_fd"])
+        opened_fds = [call.args[0] for call in stat_dir.call_args_list]
+        self.assertEqual([call.args[0] for call in list_dir.call_args_list], opened_fds)
+        self.assertEqual(open_dir.call_args_list[1].kwargs["dir_fd"], opened_fds[0])
+        self.assertEqual(len(opened_fds), 2)
+        self.assertTrue(all(call.args[1] & os.O_NOFOLLOW for call in open_dir.call_args_list))
         self.assertEqual(set(observed["entries"]), {"keys", "projects", "sample"})
         self.assertEqual(observed["entries"]["sample"]["mode"], 0)
         self.assertEqual(set(observed["projects"]), {"entry"})
@@ -205,6 +215,12 @@ class SealGuard(unittest.TestCase):
         before = rc.seal_record()
         self.assertFalse(rc.seal_records_equal(missing, before))
         self.assertTrue(rc.seal_records_equal(before, deepcopy(before)))
+        fields = {"type", "mode", "mtime_ns"}
+        self.assertEqual(set(before["folder"]), fields | {"uid", "gid"})
+        self.assertEqual(set(before["entries"]["sample"]), fields | {"uid", "gid", "size"})
+        self.assertEqual(set(before["projects"]["project"]), fields)
+        (self.root / "sample").chmod(before["entries"]["sample"]["mode"] ^ 0o100)
+        self.assertFalse(rc.seal_records_equal(before, rc.seal_record()))
 
         for group, name in (("folder", None), ("entries", "sample"), ("projects", "project")):
             row = before[group] if name is None else before[group][name]
@@ -245,19 +261,19 @@ class SealGuard(unittest.TestCase):
                 else:
                     self.root.symlink_to(target, target_is_directory=True)
                 output = self.scratch / f"proof-{kind}"
-                with mock.patch.object(rc.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as err:
+                with mock.patch.object(rc.subprocess, "Popen") as popen, contextlib.redirect_stderr(io.StringIO()) as err:
                     code = rc.main(["guarded", "--out", str(output), "--", "never-run"])
                 self.assertNotEqual(code, 0)
                 self.assertIn("not a directory", err.getvalue())
-                run.assert_not_called()
+                popen.assert_not_called()
         self.root.unlink(missing_ok=True)
         self.root.mkdir()
         with mock.patch.object(rc.os, "listdir", side_effect=PermissionError("scratch fixture")), \
-             mock.patch.object(rc.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as err:
+             mock.patch.object(rc.subprocess, "Popen") as popen, contextlib.redirect_stderr(io.StringIO()) as err:
             code = rc.main(["guarded", "--out", str(self.scratch / "unlistable"), "--", "never-run"])
         self.assertNotEqual(code, 0)
         self.assertIn("cannot list approval seal metadata", err.getvalue())
-        run.assert_not_called()
+        popen.assert_not_called()
 
     def guarded(self, evidence, code):
         return rc.main(["guarded", "--out", str(evidence), "--",
@@ -281,6 +297,61 @@ class SealGuard(unittest.TestCase):
         self.assertNotIn("added", before["entries"])
         self.assertIn("added", after["entries"])
         self.assertEqual(json.loads((evidence / "result.json").read_text())["command_exit"], 0)
+
+    def test_guarded_keeps_difference_when_command_cannot_start(self):
+        self.root.mkdir()
+        evidence = self.scratch / "launch-failure"
+
+        def fail(*_, **__):
+            (self.root / "changed").touch()
+            raise OSError("fixture launch refused")
+
+        with mock.patch.object(rc.subprocess, "Popen", side_effect=fail):
+            code = rc.main(["guarded", "--out", str(evidence), "--", "not-launched"])
+        self.assertEqual(code, 2)
+        result = json.loads((evidence / "result.json").read_text())
+        self.assertEqual(result["error"], "fixture launch refused")
+        self.assertTrue(result["seal_difference"])
+        self.assertEqual(result["seal_stop"]["kind"], "seal-difference")
+        self.assertIn("changed", json.loads((evidence / "seal-after.json").read_text())["entries"])
+
+    def test_guarded_signal_stops_child_before_final_record(self):
+        import select
+
+        self.root.mkdir()
+        evidence = self.scratch / "signal-proof"
+        launcher = textwrap.dedent("""
+            import runpy, sys
+            from pathlib import Path
+            from relay_engine import approval_seal
+            runner, path, out = sys.argv[1:]
+            approval_seal.production_root = lambda: Path(path)
+            rc = runpy.run_path(runner)
+            child = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
+            raise SystemExit(rc["main"](["guarded", "--out", out, "--", sys.executable, "-B", "-c", child]))
+        """)
+        proc = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(SCRIPT),
+                                 str(self.root), str(evidence)], start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                env={**os.environ, "PYTHONPATH": str(REPO / "tools")})
+        child = None
+        try:
+            self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "guarded child did not start")
+            child = int(proc.stdout.readline())
+            proc.send_signal(signal.SIGTERM)
+            code = proc.wait(timeout=15)
+            self.assertEqual(code, 128 + signal.SIGTERM)
+            self.assertFalse(alive(child), "guarded child still runs")
+            result = json.loads((evidence / "result.json").read_text())
+            self.assertEqual((result["signal"], result["command_exit"]), (signal.SIGTERM, -signal.SIGTERM))
+            self.assertEqual((evidence / "seal-before.json").read_bytes(),
+                             (evidence / "seal-after.json").read_bytes())
+        finally:
+            if child is not None and alive(child):
+                os.kill(child, signal.SIGKILL)
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=5)
 
     def test_batch_stage_stops_on_seal_difference(self):
         import release_check_batch as batch

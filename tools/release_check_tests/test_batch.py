@@ -598,6 +598,65 @@ class BatchTests(unittest.TestCase):
             self.assertLessEqual(step_fields, value["steps"][0].keys())
         self.assertEqual(set(batch.read_json(driver.output / "run" / "summary.json")), run_fields)
 
+    def test_native_guard_records_difference_alongside_primary_error(self):
+        repo = self.root / "native"
+        tools = repo / "tools"
+        tools.mkdir(parents=True)
+        (tools / "release-check.py").write_bytes((REPO / "tools/release-check.py").read_bytes())
+        records = self.root / "records"
+        records.mkdir()
+        root = approval_seal.production_root()
+        root.mkdir()
+        seal_stop = {}
+        with self.assertRaisesRegex(ValueError, "primary"):
+            with batch.native_seal_guard(repo, records, seal_stop):
+                (root / "changed").touch()
+                raise ValueError("primary")
+        self.assertEqual(seal_stop["kind"], "seal-difference")
+        self.assertIn("changed", batch.read_json(records / "seal-after.json")["entries"])
+
+    def test_entry_retains_seal_label_alongside_test_failure(self):
+        for command_exit in (0, 1):
+            with self.subTest(command_exit=command_exit):
+                out = self.root / f"entry-{command_exit}"
+                repo = self.root / "repo"
+                repo.mkdir(exist_ok=True)
+                path = repo / "tools/relay_engine/tests/test_one.py"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+                config = {**self.config, "differences": {"adapter_shell": False}}
+                driver = batch.Batch(rc, repo, out, config, {})
+                driver.dest = out / "entry"
+                driver.dest.mkdir(parents=True)
+                (out / "mac-checks").mkdir()
+                batch.write_json(out / "mac-checks" / "summary.json",
+                                 dict(mac_generator_fixture={}, mac_release_check={}, git_versions={}))
+                driver.space = Mock()
+                driver.runner = Mock()
+
+                def container(argv, label, **_):
+                    dest = driver.dest / f"{label.name}-seal" / "record"
+                    dest.mkdir()
+                    batch.write_json(dest / "result.json", {"argv": argv[argv.index("--") + 1:],
+                        "exit": 2, "command_exit": command_exit, "seal_difference": True})
+                    for which in ("before", "after"):
+                        batch.write_json(dest / f"seal-{which}.json", {})
+                    outcome = b"OK" if command_exit == 0 else b"FAILED"
+                    stderr = (b"----------------------------------------------------------------------\nRan 1 test in 0.001s\n\n"
+                              + outcome + b"\nrelease-check guarded: approval seal metadata changed\n")
+                    return subprocess.CompletedProcess(argv, 2, b"", stderr)
+
+                driver.runner.run.side_effect = container
+                with patch.object(driver, "expect_tip", return_value=(REPLAY, TREE)), \
+                     patch.object(driver, "admitted", return_value=dict(outer_id=ID, docker="docker",
+                                                                       platform="linux/arm64")), \
+                     patch.object(driver, "git", return_value=SimpleNamespace(stdout=b"/common")):
+                    with self.assertRaisesRegex(batch.Refusal, "metadata changed" if not command_exit else "entry mismatch"):
+                        driver.entry()
+                result = batch.read_json(driver.dest / "summary.json")
+                self.assertEqual(result["seal_stops"], ["01-test_one"])
+                self.assertEqual(result["status"], "stop")
+
     def test_two_member_fixture_assembly_and_entry_receipts(self):
         source = self.root / "source"
         source.mkdir()

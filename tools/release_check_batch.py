@@ -522,22 +522,28 @@ class Batch:
         monitor = Monitor(memory if sys.platform == "darwin" else lambda _: None)
         self.runner = Runner(self.repo, _env, self.space, monitor,
                              getattr(self.release, "stopped", None))
-        status = "stop"
+        record = {"stage": stage, "batch": self.fingerprint, "status": "stop"}
+        seal_stop = {}
         try:
             with monitor:
                 self.space.open()
                 method = {"host-image-admission": self.admission, "mac-checks": self.mac,
                           "full-ordinary": self.full}.get(stage) or getattr(self, stage)
-                stage_guard = (self.release.seal_guard(dest)
+                stage_guard = (self.release.seal_guard(dest, seal_stop)
                                if stage in ("entry", "mac-checks", "full-ordinary") else nullcontext())
                 with stage_guard:
                     method()
-                status = "pass"
+                record["status"] = "pass"
+        except BaseException as exc:
+            record["blocker"] = str(exc)
+            raise
         finally:
+            if seal_stop:
+                record["seal_stop"] = seal_stop
             with (dest / "space.jsonl").open("w", encoding="utf-8") as stream:
                 for sample in self.space.samples:
                     stream.write(json.dumps(sample) + "\n")
-            write_json(dest / "stage.json", {"stage": stage, "batch": self.fingerprint, "status": status})
+            write_json(dest / "stage.json", record)
             seal(dest, "NATIVE-SHA256SUMS" if stage == "native" else "SHA256SUMS")
 
     def git(self, label, *args, **kwargs):
@@ -675,6 +681,7 @@ class Batch:
                 shutil.copytree(folder, self.dest / label)
 
         seal_stops = []
+        seal_reasons = {}
 
         def container(label, tail):
             name = f"adt-batch-{uuid.uuid4().hex}"
@@ -696,8 +703,12 @@ class Batch:
             if outcome["command_exit"] is not None:
                 require(all((record / f"seal-{point}.json").is_file() for point in ("before", "after")),
                         f"entry seal guard metadata missing at {label}")
-            if outcome["seal_difference"]:
+            reason = outcome.get("seal_stop")
+            if reason is not None:
+                seal_reasons[label] = reason
+            if reason is not None or outcome["seal_difference"]:
                 seal_stops.append(label)
+            if outcome["seal_difference"] and outcome["command_exit"] is not None:
                 stderr = result.stderr.removesuffix(b"release-check guarded: approval seal metadata changed\n")
                 return subprocess.CompletedProcess(result.args, outcome["command_exit"], result.stdout, stderr)
             return result
@@ -737,6 +748,10 @@ class Batch:
             summary["blocker"] = str(exc)
             raise
         finally:
+            if seal_stops:
+                summary["seal_stops"] = seal_stops
+            if seal_reasons:
+                summary["seal_reasons"] = seal_reasons
             write_json(self.dest / "summary.json", summary)
 
     def mac(self):
@@ -1077,6 +1092,17 @@ def native_identity():
     }
 
 
+@contextmanager
+def native_seal_guard(repo, records, outcome):
+    sys.path.insert(0, str(repo / "tools"))
+    try:
+        seal_guard = runpy.run_path(str(repo / "tools/release-check.py"))["seal_guard"]
+        with seal_guard(records, outcome):
+            yield
+    finally:
+        sys.path.pop(0)
+
+
 def native_remote(encoded, expected, kit, tip, tree, floor, bundle_sha, red_baseline,
                   baseline_run, baseline_manifest):
     import base64
@@ -1129,6 +1155,7 @@ def native_remote(encoded, expected, kit, tip, tree, floor, bundle_sha, red_base
     began = time.monotonic()
     summary = {"status": "stopped", "phase": "tip", "run": str(root), "commit": tip, "tree": tree,
                "started": now(), "rows": []}
+    seal_stop = {}
 
     def interrupted(signum, _):
         raise InterruptedError(f"native signal {signum}")
@@ -1156,24 +1183,19 @@ def native_remote(encoded, expected, kit, tip, tree, floor, bundle_sha, red_base
         write_json(records / "roster.json", {
             key: [name.split("/", 1)[1] for name in roster if name.startswith(key + "/")]
             for key in ("engine", "cross-root", "kit")})
-        sys.path.insert(0, str(repo / "tools"))
-        try:
-            seal_guard = runpy.run_path(str(repo / "tools/release-check.py"))["seal_guard"]
-            with seal_guard(records):
-                for selector, argv in roster.items():
-                    group, name = selector.split("/", 1)
-                    folder = records / group / name
-                    folder.parent.mkdir(exist_ok=True)
-                    start, started = time.monotonic(), now()
-                    result = runner.run(argv, folder, cwd=repo, check=False)
-                    row = native_receipt(result, group, name, argv, repo, started, time.monotonic() - start)
-                    write_json(folder / "receipt.json", row)
-                    summary["rows"].append(row)
-                    if not row["green"]:
-                        require(matches_native_baseline(row, red_baseline.get(selector)),
-                                f"new native red: {selector}")
-        finally:
-            sys.path.pop(0)
+        with native_seal_guard(repo, records, seal_stop):
+            for selector, argv in roster.items():
+                group, name = selector.split("/", 1)
+                folder = records / group / name
+                folder.parent.mkdir(exist_ok=True)
+                start, started = time.monotonic(), now()
+                result = runner.run(argv, folder, cwd=repo, check=False)
+                row = native_receipt(result, group, name, argv, repo, started, time.monotonic() - start)
+                write_json(folder / "receipt.json", row)
+                summary["rows"].append(row)
+                if not row["green"]:
+                    require(matches_native_baseline(row, red_baseline.get(selector)),
+                            f"new native red: {selector}")
         summary["repo_after"] = checks("clean-after", "git", "status", "--short", "--ignored", cwd=repo)
         require(all(line.startswith("!! ") for line in summary["repo_after"].splitlines()),
                 "native run left non-ignored residue")
@@ -1181,6 +1203,8 @@ def native_remote(encoded, expected, kit, tip, tree, floor, bundle_sha, red_base
     except Exception as exc:
         summary["blocker"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if seal_stop:
+            summary["seal_stop"] = seal_stop
         summary.update(ended=now(), wall_seconds=round(time.monotonic() - began, 3),
                        minimum_available_kib=min((s["available_kib"] for s in space.samples), default=None),
                        stopped_available_kib=shutil.disk_usage(root).free // 1024)
@@ -1258,7 +1282,8 @@ def verify_native_remote_receipts(directory):
 # Ordinary cadence. The existing staged full path above keeps its own roster
 # and receipts. These two stages run independently on their native hosts.
 ORDINARY_STAGES = ("debianhome", "mac-witness")
-ORDINARY_KINDS = {"verified-red", "custody-fault", "incomplete-run", "driver-error"}
+ORDINARY_KINDS = {"verified-red", "custody-fault", "incomplete-run", "driver-error",
+                  "seal-difference", "seal-read"}
 ORDINARY_SCANNERS = {"relay_engine.tests." + name for name in (
     "test_adt_lint", "test_api_registry", "test_catalogue", "test_e2e_chain",
     "test_records_census", "test_strings_gate",
@@ -1925,6 +1950,7 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
     stage_plan = _ordinary_plan_hash(config)
     record = {"stage": stage, "tip": config["tip"], "plan": stage_plan, "start": now(),
               "steps": [], "leftovers": []}
+    seal_stop = {}
     stopped = release.stopped
     opening, running = ORDINARY_FLOORS[stage]
     env = {k: v for k, v in environ.items() if not k.startswith("GIT_")}
@@ -1961,7 +1987,7 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
                 for path in (repo, stage_dir, tmp):
                     check_ordinary_disk(path, running)
 
-            with release.seal_guard(stage_dir):
+            with release.seal_guard(stage_dir, seal_stop):
                 for i, (name, argv, test) in enumerate(steps, 1):
                     guard()
                     out = stage_dir / f"{i:03d}-{name.replace(' ', '-')}"
@@ -1998,6 +2024,8 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
         stop = OrdinaryStop("driver-error", str(error), exit=exit_code)
         record.update(status="stop", stop=stop.record())
     finally:
+        if seal_stop:
+            record["seal_stop"] = seal_stop
         record["end"] = now()
         write_json(stage_dir / "stage.json", record)
         seal(stage_dir)

@@ -25,9 +25,10 @@ On macOS the sweep cannot see the environment of platform binaries (`/bin`, `/us
 The mac leg lists such processes that started during the leg with a working directory in the repository or the leg's output directory as `unattributed` in `results.json`, and never kills them; the linux leg stops them like any other leftover.
 A test that detaches such a child stops it itself.
 
-Run one engine module from the repository root, with the results environment the engine tests require (`test_e2e_chain` skips its census test without it):
+Run one engine module from the repository root, with the results environment the engine tests require (`test_e2e_chain` skips its census test without it).
+Replace `<run>` with a unique name for a new evidence directory in the guarded commands below.
 
-    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-engine-proof-RUN" -- python3 -B -m unittest relay_engine.tests.<module>
+    PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(mktemp -d "$HOME/.cache/relay-engine-results.XXXXXX")" RELAY_ENGINE_MATRIX_RUN="$(python3 -B -c 'import uuid; print(uuid.uuid4())')" python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-engine-proof-<run>" -- python3 -B -m unittest relay_engine.tests.<module>
 
 Check out under umask 022 to preserve the tracked file modes Git records, because `generate-plugins.py --check` and `check-generate-plugins.py` refuse mode drift.
 Use `-B` to prevent the test commands from writing bytecode caches.
@@ -51,7 +52,7 @@ After any change to the API registry, its definitions or `tools/generate-api.py`
 
 Run the release runner's own tests (they need Docker):
 
-    PYTHONPATH=tools python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-runner-proof-RUN" -- python3 -B -m unittest discover -s tools/release_check_tests -v
+    PYTHONPATH=tools python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-runner-proof-<run>" -- python3 -B -m unittest discover -s tools/release_check_tests -v
 
 ## Ordinary batch driver
 
@@ -295,4 +296,4 @@ Notes on the entries:
 - The `tools/**` row names the modules that copy the whole `tools/` tree, so they are not repeated on the other rows.
 - `test_cold_install` reads `skills/` through `ruled_manifest`, which it imports from `test_e2e_chain`, and `test_version` reads `skills/`, `shared/`, `vendor/` and `LICENSE*` through the generator's `generate_tree`.
 - The `tools/relay-lint-fixtures/**` and `tools/relay-lint.py` entries last until those files are deleted (DD-v3-tests stage 4).
-- The `tools/kit_tests` target is the Kit tests' directory, run as one command: `python3 -B -m unittest discover -s tools/kit_tests`.
+- The `tools/kit_tests` target is the Kit tests' directory, run as one command: `PYTHONPATH=tools python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-kit-proof-<run>" -- python3 -B -m unittest discover -s tools/kit_tests`.
