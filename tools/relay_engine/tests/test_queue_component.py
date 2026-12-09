@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import json
+import stat
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -136,6 +137,33 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(response['error']['code'], 'E_API_UNAVAILABLE')
                 self.assertNotIn('result', response)
 
+    def test_queue_allows_os_error(self):
+        fixture = test_api_xproject.CurrentAllowsTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        writer = fixture.pair_with_allows()
+        self.service.port = self.component.PlatformJobPort.over_port(writer)
+        ledger = store_layout.ledger_path(fixture.root, P)
+        mode = stat.S_IMODE(ledger.parent.stat().st_mode)
+        ledger.parent.chmod(0)
+        try:
+            with self.assertRaises(PermissionError):
+                ledger.stat()
+            response = self.call('queue.allows', {}, PAGE)
+        finally:
+            ledger.parent.chmod(mode)
+        self.assertEqual(response['error']['code'], 'E_API_UNAVAILABLE', response)
+        self.assertNotIn('result', response)
+
+    def test_queue_component_refuses_non_operator(self):
+        with patch.object(self.port, 'store_port', object(), create=True), patch.object(
+                api_xproject, 'current_allows', return_value=api_xproject.CurrentAllows((), ())
+        ) as read:
+            refusal = self.service._run_standing_allow(
+                'queue.allows', {}, SimpleNamespace(surface='page'))
+            read.assert_not_called()
+        self.assertEqual(refusal, records.QueueRefusal('E_API_AUTH', 'not_operator'))
+
     def projection_store(self):
         fixture = test_api_xproject.ProjectionTests()
         self.addCleanup(fixture.doCleanups)
@@ -154,6 +182,7 @@ class RegistryTests(unittest.TestCase):
 
     def test_queue_revoke_applies(self):
         fixture, writer, request = self.projection_store()
+        self.assertNotIn('relay-1', [item.pins['relay_id'] for item in fixture.open_items(writer)])
         self.assertEqual(self.call('queue.revoke', request, PAGE).get('result'),
                          {'kind': 'applied'})
         self.assertEqual(self.call('queue.allows', {}, PAGE).get('result'),

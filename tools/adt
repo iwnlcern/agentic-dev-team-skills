@@ -646,7 +646,12 @@ def _console_allows_or_revoke(args):
         if request is None:
             try:
                 listing = confirm_with_service(client, 'queue.allows', {}, act_line='Read the current allows.')
-            except (ActNotSent, ActAnswerLost):
+            except ActNotSent as error:
+                if error.line is not None:
+                    print(error.line)
+                print('The allows were not read.' if args.console_command == 'allows' else 'The revoke was not sent.')
+                return 1
+            except ActAnswerLost:
                 listing = None
             if isinstance(listing, ApiErrorValue) and listing.code == 'E_API_UNAVAILABLE' and (
                     listing.cause.get('kind') == 'allows_too_large'):
@@ -703,8 +708,10 @@ def _console_allows_or_revoke(args):
         try:
             result = confirm_with_service(client, 'queue.revoke', request,
                                           act_line=f'Revoke the allow from {sender} to {receiver}.')
-        except ActNotSent:
-            print(_REVOKE_FAULT)
+        except ActNotSent as error:
+            if error.line is not None:
+                print(error.line)
+            print('The revoke was not sent.')
             return 1
         except ActAnswerLost:
             result = None

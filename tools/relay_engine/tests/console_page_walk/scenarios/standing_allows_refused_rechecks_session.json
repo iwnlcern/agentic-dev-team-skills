@@ -1,0 +1,69 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [],
+          "continuation": null,
+          "queue_event_position": "0"
+        }
+      }
+    }
+  ],
+  "engine.status": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "projects": [
+            {
+              "project_id": "origin",
+              "name": "Origin"
+            },
+            {
+              "project_id": "target",
+              "name": "Target"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "queue.allows": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "rows": [
+            {
+              "sender_project_id": "origin",
+              "receiver_project_id": "target",
+              "granted_at": "1793787120000",
+              "revision": "7",
+              "restore_job": ""
+            },
+            {
+              "sender_project_id": "target",
+              "receiver_project_id": "origin",
+              "granted_at": "1793787120000",
+              "revision": "7",
+              "restore_job": ""
+            }
+          ],
+          "unreadable": []
+        }
+      }
+    }
+  ]
+}

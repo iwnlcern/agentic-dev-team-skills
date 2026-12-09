@@ -251,6 +251,121 @@ class TestQueueTerminalActs(unittest.TestCase):
             self.assertEqual(invocations, ['queue.revoke'])
             self.assertEqual(revoked, [revoked[0]] * 2)
 
+    def test_console_not_sent(self):
+        from relay_engine.operator_terminal import OperatorCheckRefused
+
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        confirm = launcher['confirm_with_service']
+        row = dict(sender_project_id='src', receiver_project_id='dst', granted_at='1',
+                   revision='7', restore_job='')
+        short_id = launcher['_allow_short_id'](row)
+
+        for argv, target, expected in (
+            (['allows'], 'queue.allows', 'The allows were not read.'),
+            (['revoke', short_id, '--yes'], 'queue.revoke', 'The revoke was not sent.'),
+        ):
+            for refused in (True, False):
+                with self.subTest(target=target, refused=refused):
+                    calls = []
+
+                    def call(operation, *_args):
+                        calls.append(operation)
+                        if operation == CHALLENGE:
+                            return {'store_id': 'test', 'value': '00' * 32}
+                        if operation == 'engine.status':
+                            return {'projects': []}
+                        self.fail(f'Unexpected terminal request: {operation}')
+
+                    def prove(_message, _line):
+                        if refused:
+                            raise OperatorCheckRefused('not_installed')
+                        raise KeyboardInterrupt
+
+                    def terminal(client, purpose, args, **kwargs):
+                        if purpose != target:
+                            self.assertEqual(purpose, 'queue.allows')
+                            return {'rows': [row], 'unreadable': []}
+                        return confirm(client, purpose, args, prove=prove, **kwargs)
+
+                    client = SimpleNamespace(call=call, close=lambda: None)
+                    with patch.object(lifecycle_paths, 'console_target', return_value=
+                            lifecycle_paths.ConsoleTarget('ready.json', client)), patch.dict(
+                            group.__globals__, {'confirm_with_service': terminal}
+                    ), redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                        status = launcher['main'](['console', *argv], groups=(group(),))
+                    self.assertEqual(status, 1)
+                    self.assertEqual(calls.count(CHALLENGE), 1)
+                    self.assertNotIn(ACT, calls)
+                    refusal = 'The operator check is missing. Run adt operator install-check.'
+                    self.assertEqual(refusal in (out.getvalue() + err.getvalue()).splitlines(),
+                                     refused)
+                    self.assertEqual(out.getvalue().splitlines()[-1], expected)
+                    self.assertNotIn('v3 hit a fault', out.getvalue())
+
+    def test_console_allows_lost_answer_stays_failed_read(self):
+        from relay_engine.operator_terminal import ActAnswerLost
+
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        client = SimpleNamespace(close=lambda: None)
+
+        def lost(_client, purpose, _args, **_kwargs):
+            self.assertEqual(purpose, 'queue.allows')
+            raise ActAnswerLost('test')
+
+        with patch.object(lifecycle_paths, 'console_target', return_value=
+                lifecycle_paths.ConsoleTarget('ready.json', client)), patch.dict(
+                group.__globals__, {'confirm_with_service': lost}
+        ), redirect_stdout(io.StringIO()) as out:
+            status = launcher['main'](['console', 'allows'], groups=(group(),))
+        self.assertEqual(status, 1)
+        self.assertEqual(out.getvalue(), 'v3 could not read the allows. Try again later.\n')
+
+    def test_console_revoke_texts(self):
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        row = dict(sender_project_id='src', receiver_project_id='dst', granted_at='1',
+                   revision='7', restore_job='')
+        short_id = launcher['_allow_short_id'](row)
+        client = SimpleNamespace(close=lambda: None, call=lambda *_a: {'projects': []})
+
+        def terminal(_client, purpose, _args, **_kwargs):
+            self.assertEqual(purpose, 'queue.allows')
+            return {'rows': [row], 'unreadable': []}
+
+        preview = ['Stop allowing src to send to dst without asking?',
+                   'Relays not yet delivered will wait for your answer again.',
+                   'Relays already delivered stay delivered.']
+        with patch.object(lifecycle_paths, 'console_target', return_value=
+                lifecycle_paths.ConsoleTarget('ready.json', client)), patch.dict(
+                group.__globals__, {'confirm_with_service': terminal}):
+            for args, tty, expected_status, lines in (
+                ([short_id], True, 0, preview + ['Kept.']),
+                ([short_id], False, 2, preview),
+                (['unknown', '--yes'], False, 2, ['No allow has that id. Run adt console allows.']),
+                (['--retry', 'garbage'], False, 2, ['That retry token is not valid.']),
+            ):
+                with self.subTest(args=args, tty=tty), patch('sys.stdin.isatty', return_value=tty), patch(
+                        'builtins.input', return_value='n'), redirect_stdout(io.StringIO()) as out:
+                    status = launcher['main'](['console', 'revoke', *args], groups=(group(),))
+                    self.assertEqual(status, expected_status)
+                    self.assertEqual(out.getvalue().splitlines(), lines)
+
+    def test_console_revoke_token_tamper(self):
+        launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
+        group = launcher['console_group']
+        request = dict(sender_project_id='src', receiver_project_id='dst',
+                       expected_allow_revision='7', expected_restore_job='', apply_key='once')
+        noncanonical = base64.urlsafe_b64encode(json.dumps(request).encode()).decode().rstrip('=')
+        self.assertNotEqual(noncanonical, launcher['_revoke_token'](request))
+        for token in (noncanonical, 'A' * 13657):
+            with self.subTest(length=len(token)), patch.object(
+                    lifecycle_paths, 'console_target') as target, redirect_stdout(io.StringIO()):
+                status = launcher['main'](['console', 'revoke', '--retry', token], groups=(group(),))
+                self.assertEqual(status, 2)
+                target.assert_not_called()
+
     def test_console_revoke_non_applied_terminal_text(self):
         launcher = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))
         for result, expected in (

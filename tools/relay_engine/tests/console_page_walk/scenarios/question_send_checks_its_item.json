@@ -1,0 +1,74 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [
+            {
+              "item_id": "22222222-2222-7222-8222-000000000001",
+              "kind": "question",
+              "state": "pending",
+              "revision": "7",
+              "project_id": "payments",
+              "raised_at_ms": "1793787120000",
+              "raised_position": "1",
+              "answer_to": "payments.planner",
+              "texts": "{\"subject\": \"Task 4 question\", \"body\": \"Question body.\", \"sentence\": \"Task 4 question\"}",
+              "pins": "{}",
+              "condition_key": "{}",
+              "choices": "[\"release first\",\"test first\"]",
+              "popup_text": null,
+              "fields": null
+            }
+          ],
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999",
+          "continuation": null
+        }
+      }
+    }
+  ],
+  "queue.get": [
+    {
+      "args": {
+        "item_id": "22222222-2222-7222-8222-000000000001",
+        "history_page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "item": {
+            "item_id": "22222222-2222-7222-8222-000000000001",
+            "kind": "question",
+            "state": "pending",
+            "revision": "7",
+            "project_id": "payments",
+            "raised_at_ms": "1793787120000",
+            "raised_position": "1",
+            "answer_to": "payments.planner",
+            "texts": "{\"subject\": \"Task 4 question\", \"body\": \"Question body.\", \"sentence\": \"Task 4 question\"}",
+            "pins": "{}",
+            "condition_key": "{}",
+            "choices": "[\"release first\",\"test first\"]",
+            "popup_text": null,
+            "fields": null
+          },
+          "events": [],
+          "store_id": "test-store",
+          "observed_revision": "999",
+          "queue_event_position": "999",
+          "continuation": null
+        }
+      }
+    }
+  ]
+}

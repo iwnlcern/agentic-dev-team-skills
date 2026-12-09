@@ -367,7 +367,7 @@ const task4 = {
     await task4Open(page, 2, 'Held verification', true);
     await task4Finding(page, 'no reviewer').waitFor({ timeout: 5000 });
     await task4Open(page, 1, 'Held verification');
-    for (const value of ['claim-44', 'plan', 'payments.reviewer', '3 hours 15 minutes',
+    for (const value of ['claim-44', 'plan', 'payments.reviewer', 'At least 3 hours 15 minutes',
       'No verification result yet.']) {
       await task4Finding(page, value).waitFor({ timeout: 5000 });
       assert.ok(await task4Finding(page, value).evaluate((node, name) => {
@@ -447,11 +447,187 @@ const task4 = {
   },
 };
 
+const waitRow = page => page.locator('.detail dt').filter({ hasText: /^Wait$/ }).locator('xpath=following-sibling::dd[1]');
+const allowsRequests = requests => requests.filter(r => new URL(r.url()).pathname === '/api/op/queue.allows');
+const revokeRequests = requests => requests.filter(r => new URL(r.url()).pathname === '/api/op/queue.revoke');
+
+async function stepPoll(page, operation = 'queue.list', ms = 5000) {
+  const response = page.waitForResponse(r =>
+    new URL(r.url()).pathname === '/api/read/' + operation && r.ok(), { timeout: 5000 });
+  await page.clock.fastForward(ms);
+  assert.equal(await (await response).finished(), null);
+}
+
+const testAndFix = {
+  async waiver_wait_forms(page) {
+    const raisedAt = 1793787120000;
+    let malformed = false;
+    await page.route('**/api/read/queue.get?*', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (malformed) json.result.item.raised_at_ms = 'not a raise time';
+      await route.fulfill({ response, json });
+    });
+    const forms = [
+      [0, 'At least 15 minutes'], [45, 'At least 1 hour'],
+      [105, 'At least 2 hours'], [46, 'At least 1 hour 1 minute'],
+      [180, 'At least 3 hours 15 minutes'], [-1, 'At least 15 minutes'],
+      [0, 'Unavailable'],
+    ];
+    const observed = [];
+    for (const [i, [minutes]] of forms.entries()) {
+      malformed = i === forms.length - 1;
+      await page.clock.setFixedTime(new Date(raisedAt + minutes * 60000));
+      await task4Open(page, 1, 'Held verification', i === 0);
+      observed.push(await waitRow(page).textContent());
+    }
+    assert.deepEqual(observed, forms.map(([, text]) => text));
+  },
+  async waiver_wait_counts_up(page) {
+    const raisedAt = 1793787120000;
+    await page.clock.install({ time: new Date(raisedAt) });
+    await task4Open(page, 1, 'Held verification', true);
+    const waive = button(page, task4Choices.waive);
+    const original = await waive.elementHandle();
+    await waive.focus();
+    const before = await waitRow(page).textContent();
+    await stepPoll(page, 'queue.get', 61 * 60000);
+    assert.equal(await waitRow(page).textContent(), 'At least 1 hour 16 minutes',
+      'an unchanged snapshot must refresh the elapsed wait');
+    assert.equal(before, 'At least 15 minutes');
+    assert.equal(await original.evaluate(node => node === document.activeElement), true,
+      'the existing Waive button keeps focus');
+  },
+  async answer_text_kept_on_not_pending(page, requests) {
+    await task4OperationKeys(page);
+    await task4Open(page, 1, 'Task 4 question', true);
+    await page.getByRole('textbox', { name: 'Your answer' }).fill('Keep this draft.');
+    const refused = await task4Click(page, 'Send answer', 'queue.answer', 409);
+    assert.equal(refused.error.cause.kind, 'item_not_pending');
+    await heading(page, 'Question at revision eight').waitFor();
+    await page.getByRole('heading', { name: 'Your draft', exact: true }).waitFor();
+    assert.equal(await page.locator('.detail .message').filter({ hasText: /^Keep this draft\.$/ }).count(), 1);
+    assert.equal(await send(page).count(), 0);
+    await task4Acts(requests, [{ operation: 'queue.answer',
+      body: task4Body(1, 1, { text: 'Keep this draft.' }) }]);
+  },
+  async question_send_checks_its_item(page, requests) {
+    await page.clock.install();
+    let newer = false;
+    await page.route('**/api/read/queue.get?*', async route => {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (newer) {
+        json.result.item.revision = '8';
+        const texts = JSON.parse(json.result.item.texts);
+        texts.subject = 'Question at revision eight';
+        json.result.item.texts = JSON.stringify(texts);
+      }
+      await route.fulfill({ response, json });
+    });
+    // Record the act at the browser boundary without mutating the fixture.
+    const sent = [];
+    await page.route('**/api/op/queue.answer', async route => {
+      sent.push(route.request().postDataJSON());
+      await route.fulfill({ status: 409, json: { request_id: '1', error: {
+        code: 'E_QUEUE_STATE', cause: { kind: 'revision_mismatch' },
+      } } });
+    });
+    await task4Open(page, 1, 'Task 4 question', true);
+    await page.getByRole('textbox', { name: 'Your answer' }).fill('Active item');
+    await task4Click(page, 'Send answer', 'queue.answer', 409);
+    assert.deepEqual(sent.map(({ item_id, expected_revision, answer }) =>
+      ({ item_id, expected_revision, answer })), [{
+      item_id: task4Id(1), expected_revision: '7', answer: { text: 'Active item' },
+    }]);
+
+    const observed = [];
+    for (const action of ['choice', 'submit']) {
+      newer = false;
+      await task4Open(page, 1, 'Task 4 question');
+      const old = await (action === 'choice' ? button(page, 'release first') :
+        page.locator('.detail form')).elementHandle();
+      newer = true;
+      await stepPoll(page, 'queue.get');
+      await heading(page, 'Question at revision eight').waitFor();
+      assert.equal(await old.evaluate(node => node.isConnected), false);
+      const offset = actNames(requests).length;
+      await old.evaluate((node, kind) => {
+        if (kind === 'choice') node.click();
+        else {
+          node.querySelector('textarea').value = 'Old rendered form';
+          node.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        }
+      }, action);
+      await stepPoll(page, 'queue.get');
+      observed.push({ action, requests: acts(requests).slice(offset).map(request => {
+        const { item_id, expected_revision, answer } = request.postDataJSON();
+        return { item_id, expected_revision, answer };
+      }) });
+    }
+    assert.deepEqual(observed, [
+      { action: 'choice', requests: [] }, { action: 'submit', requests: [] },
+    ], 'old handlers must not send at the newer pending revision');
+  },
+  async standing_allows_read_moments(page, requests) {
+    await page.clock.install();
+    await fixOperationKeys(page);
+    await page.goto(launchUrl());
+    const section = page.getByRole('region', { name: 'Allowed always' });
+    await section.getByText(/Origin → Target allowed /).waitFor();
+    const onLoad = allowsRequests(requests).length;
+    await stepPoll(page);
+    await stepPoll(page);
+    const afterPolls = allowsRequests(requests).length;
+    const initialRevokes = revokeRequests(requests).length;
+    let first = true;
+    await page.route('**/api/op/queue.revoke', async route => {
+      if (!first) return route.continue();
+      first = false;
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.abort();
+    });
+    await button(section, 'Revoke').first().click();
+    const confirm = section.getByRole('group', { name: 'Confirm revoke' });
+    await button(confirm, 'Revoke').click();
+    await section.getByText(/^v3 did not confirm the revoke/).waitFor();
+    await stepPoll(page);
+    const afterUnknown = allowsRequests(requests).length;
+    assert.equal(revokeRequests(requests).length, initialRevokes + 1);
+    await button(confirm, 'Revoke').click();
+    await section.getByText(/Revoked the allow from Origin to Target/).waitFor();
+    await section.getByText(/Origin → Target allowed /).waitFor({ state: 'hidden' });
+    const [sent, retry] = revokeRequests(requests).slice(initialRevokes);
+    assert.equal(sent.postData(), retry.postData());
+    assert.deepEqual([onLoad, afterPolls, afterUnknown, allowsRequests(requests).length],
+      [1, 1, 1, 2], 'allows reads occur only at load and final outcome');
+  },
+  async standing_allows_refused_rechecks_session(page, requests) {
+    await page.clock.install();
+    await page.goto(launchUrl());
+    const section = page.getByRole('region', { name: 'Allowed always' });
+    await section.getByText(/Origin → Target allowed /).waitFor();
+    const before = sessions(requests).length;
+    await page.route('**/api/op/queue.revoke', route => route.fulfill({
+      status: 403, json: { error: 'refused' },
+    }));
+    await button(section, 'Revoke').first().click();
+    await button(section.getByRole('group', { name: 'Confirm revoke' }), 'Revoke').click();
+    await section.getByText(/^v3 hit a fault/).waitFor();
+    await stepPoll(page);
+    assert.deepEqual(sessions(requests).slice(before).map(r => r.method()), ['GET']);
+    assert.equal(revokeRequests(requests).length, 1);
+  },
+};
+
 const walks = new Map(Object.entries({
   ...task4,
+  ...testAndFix,
   ...task5,
   ...task3,
   async standing_allows(page, requests) {
+    await page.clock.install();
     await fixOperationKeys(page);
     const section = page.getByRole('region', { name: 'Allowed always' });
     const confirm = section.getByRole('group', { name: 'Confirm revoke' });
@@ -508,6 +684,10 @@ const walks = new Map(Object.entries({
     assert.equal(await confirm.count(), 0);
     assert.equal(await revokeRows.count(), 0);
     assert.equal(revokes().slice(sent.length).length, 1, 'reload sent a revoke without an operator press');
+    const afterLoad = reads().length;
+    await stepPoll(page);
+    assert.equal(revokes().slice(sent.length).length, 1, 'the poll after reload sent a revoke');
+    assert.equal(reads().length, afterLoad, 'the poll after reload sent another allows read');
     await page.route('**/api/op/queue.allows', route => route.fulfill({
       status: 503, json: { request_id: '1', error: { code: 'E_API_UNAVAILABLE' } },
     }));

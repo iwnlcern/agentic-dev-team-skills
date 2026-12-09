@@ -284,7 +284,7 @@ class QueueService:
             try:
                 result = api_xproject.current_allows(self.port.store_port)
             except (api_writer.WriterUnavailable, api_writer.UndeclaredFile,
-                    store_layout.LayoutFault, sqlite3.Error):
+                    store_layout.LayoutFault, sqlite3.Error, OSError):
                 return records.QueueRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
             return {'rows': [asdict(row) for row in result.rows], 'unreadable': result.unreadable}
 
