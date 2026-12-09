@@ -1,5 +1,5 @@
 """Offline report-confirmation command against real local locks and journals."""
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import errno
 import hashlib
 import io
@@ -60,7 +60,9 @@ class TestStoreRootDefault(unittest.TestCase):
                                             (('--store-root', str(ambient_home)), ambient_home)):
                         with self.subTest(command=command, given=given):
                             held_store.reset_mock()
-                            self.assertEqual(adt_cli.main(['store', *command, *given], groups=(group,)), 1)
+                            seal = ('--seal-root', str(ambient_home.with_name('seal')))                                 if given and command[:2] == ('migrate', 'continue') else ()
+                            self.assertEqual(adt_cli.main(['store', *command, *given, *seal],
+                                                          groups=(group,)), 1)
                             held_store.assert_called_once()
                             self.assertEqual(held_store.call_args.args[0], expected.resolve())
 
@@ -246,15 +248,20 @@ class TestMigrationCommands(unittest.TestCase):
         self.proofs.append((purpose, fields, store_id, act_line))
         return OperatorPrincipal('terminal')
 
-    def command(self, root, *argv, answers='', require=None):
+    def command(self, root, *argv, answers='', require=None, default_seal=True):
         from relay_engine import store_cli
+        from relay_engine.tests.test_store_migrate import offline_cutover_fixture
 
         (root / 'api-service.lock').touch(mode=0o600, exist_ok=True)
         out = io.StringIO()
         source = io.StringIO(answers) if isinstance(answers, str) else answers
-        result = store_cli.main(['migrate', *argv, '--store-root', str(root)],
-                                prove=None, require=require or self.authorize,
-                                stdin=source, stdout=out)
+        if default_seal and argv[:1] == ('continue',) and '--seal-root' not in argv:
+            argv += ('--seal-root', str(root.parent / 'seal'))
+        scope = offline_cutover_fixture() if argv[:1] == ('continue',) else nullcontext()
+        with scope:
+            result = store_cli.main(['migrate', *argv, '--store-root', str(root)],
+                                    prove=None, require=require or self.authorize,
+                                    stdin=source, stdout=out)
         return result, out.getvalue()
 
     def test_start_prints_job_and_notices(self):
@@ -279,8 +286,10 @@ class TestMigrationCommands(unittest.TestCase):
         first = self.fixtures.start(store_migrate, root, turns, legacy)
         status, out = self.command(root, 'start', 'fixture', str(legacy))
         self.assertEqual(status, 0, out)
-        self.assertIn(f'Job {first} already started moving fixture from these folders; '
-                      f'continue it with adt store migrate continue {first}.', out)
+        self.assertIn(f'Job {first} already started moving fixture from these folders.', out)
+        self.assertIn(f'To continue migration {first}, use --store-root {root}. '
+                      'Give the seal root this store was started with in --seal-root.', out)
+        self.assertFalse(any(line.startswith('adt store migrate continue ') for line in out.splitlines()))
         self.assertFalse(self.proofs)
         second = self.fixtures.start(store_migrate, root, turns, legacy)
         status, out = self.command(root, 'start', 'fixture', str(legacy))
@@ -295,6 +304,196 @@ class TestMigrationCommands(unittest.TestCase):
         self.assertNotIn(first, out)
         self.assertNotIn(second, out)
         self.assertEqual(len(self.proofs), 1)
+
+    def test_continue_seal_root_by_store_kind(self):
+        from unittest.mock import patch
+
+        for production, reason in ((False, 'seal_root_required'),
+                                   (True, 'seal_root_not_allowed')):
+            with self.subTest(production=production):
+                _, root, _, _, job = self.fixtures._check_fixture(f'root-kind-{production}')
+                (root / 'api-service.lock').touch(mode=0o600, exist_ok=True)
+                before = self.fixtures._migration_journal_rows(root, job)
+                seal = root.parent / 'other-seal'
+                argv = ('--seal-root', str(seal)) if production else ()
+                with patch.object(store_layout, 'production_root',
+                                  return_value=root if production else root.parent / 'production'):
+                    status, out = self.command(root, 'continue', job, *argv, default_seal=False)
+                self.assertEqual(status, 1, out)
+                self.assertIn(reason, out)
+                self.assertEqual(self.proofs, [])
+                self.assertEqual(self.fixtures._migration_journal_rows(root, job), before)
+                self.assertEqual((root / 'api-service.lock').read_bytes(), b'')
+                self.assertFalse(seal.exists())
+
+    def test_continue_terminal_check_names_seal_root(self):
+        _, root, _, _, job = self.fixtures._check_fixture('seal-root-terminal')
+        seal = root.parent / 'selected-seal'
+
+        def refuse(purpose, fields, **kwargs):
+            self.assertEqual(purpose, 'migrate_continue')
+            self.assertEqual(fields, {'store_root': str(root), 'job': job, 'seal_root': str(seal)})
+            raise operator_terminal.OperatorCheckRefused('not_installed')
+
+        status, out = self.command(root, 'continue', job, '--seal-root', str(seal), require=refuse)
+        self.assertEqual(status, 1, out)
+        self.assertFalse(seal.exists())
+
+    def test_continue_rejects_changed_seal_root(self):
+        from unittest.mock import patch
+        from relay_engine import store_cli
+
+        fixture, seal, data = self.fixtures._first_pointer_fixture('changed-cli-seal')
+        _, root, turns, _, job = fixture
+        self.fixtures._cancel_cut_at(
+            fixture, 'cutover-pointer', 'receipt',
+            lambda: self.fixtures._pointer_cutover(fixture, seal),
+        )
+        alternate = root.parent / 'other-seal'
+        journal = self.fixtures._migration_journal_rows(root, job)
+        with patch.object(store_cli, 'held_store', side_effect=AssertionError('writable lock')):
+            status, out = self.command(root, 'continue', job, '--seal-root', str(alternate))
+        self.assertEqual(status, 1, out)
+        self.assertIn(f'The seal root changed for migration {job}.', out)
+        self.assertEqual(self.proofs, [])
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), journal)
+        self.assertFalse(alternate.exists())
+        status, out = self.command(root, 'continue', job, '--seal-root', str(seal))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.fixtures._cutover_route(turns, data['project_id']), 'active')
+
+    def _continue_refusal(self, root, job, seal, line):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            status, out = self.command(root, 'continue', job, '--seal-root', str(seal),
+                                       answers='yes\n', default_seal=False)
+        self.assertEqual(status, 1, out)
+        self.assertIn(line, out.splitlines(), out + err.getvalue())
+        self.assertNotIn('unexpected error', err.getvalue())
+        self.assertTrue(out.splitlines().index(line) < len(out.splitlines()) - 1, out)
+
+    def test_continue_foreign_pointer_prints_store_reverted(self):
+        from relay_engine import approval_seal
+        from relay_engine.tests.test_store_migrate import NOW_MS, PROJECT
+
+        fixture, seal, data = self.fixtures._first_pointer_fixture('cli-foreign-pointer')
+        _, root, turns, _, job = fixture
+        ledger = self.fixtures.job_path(root, job) / 'staging' / 'ledger.sqlite3'
+        self.assertNotEqual(data['first_chain'], PROJECT)
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            with ledger.open('rb') as handle:
+                approval_seal.set_current(data['project_id'], PROJECT, ledger_fd=handle.fileno(),
+                                          expected=None, bind='first')
+        self._continue_refusal(root, job, seal, "The migration did not activate. This computer's "
+                               'approval record or the job journal does not match this migration.')
+        self.assertEqual(self.fixtures._cutover_route(turns, data['project_id']), 'creating')
+
+    def test_continue_unreadable_lineage_prints_store_reverted(self):
+        from relay_engine.tests.test_store_migrate import NOW_MS
+
+        fixture, seal, data = self.fixtures._first_pointer_fixture('cli-unreadable-lineage')
+        migrate, root, turns, _, job = fixture
+        self.fixtures._pointer_cutover(fixture, seal)
+        self.fixtures._undo_call(migrate, root, turns, job)
+        takeover = self.fixtures._pointer_takeover(fixture, NOW_MS + 10)
+        (self.fixtures.job_path(root, job) / 'job.sqlite3').unlink()
+        self._continue_refusal(root, takeover[-1], seal, 'The migration did not activate. '
+                               "This computer's approval record or the job journal does not "
+                               'match this migration.')
+        self.assertEqual(self.fixtures._cutover_route(takeover[2], data['project_id']), 'creating')
+
+    def test_continue_unusable_seal_prints_seal_line(self):
+        fixture, seal, data = self.fixtures._first_pointer_fixture('cli-unusable-seal')
+        _, root, turns, _, job = fixture
+        (seal / 'projects').mkdir(mode=0o700)
+        (seal / 'projects' / data['project_id']).write_text('not a project folder')
+        self._continue_refusal(root, job, seal,
+                               f'The migration did not activate. Cannot use the seal root {seal}.')
+        self.assertEqual(self.fixtures._cutover_route(turns, data['project_id']), 'creating')
+
+    def test_continue_other_records_fault_passes_through(self):
+        from unittest.mock import patch
+        from relay_engine import approvals
+
+        migrate, root, _, _, job = self.fixtures._cutover_fixture('other records fault')
+        failure = approvals.RecordsFault('authority.counter-behind')
+        err = io.StringIO()
+        with patch.object(migrate, 'cutover', side_effect=failure), patch.object(
+                adt_cli.strings, 'report_diagnostic') as diagnostic, redirect_stderr(err):
+            status, out = self.command(root, 'continue', job, answers='yes\n')
+        self.assertEqual(status, 1, out)
+        diagnostic.assert_called_once_with(failure)
+        self.assertEqual(err.getvalue(), 'unexpected error\n')
+        self.assertNotIn('The migration did not activate.', out)
+
+    def _run_printed_continue(self, root, job, seal, out):
+        import shlex
+        from relay_engine import store_cli
+        from relay_engine.tests.test_store_migrate import offline_cutover_fixture
+
+        lines = [line for line in out.splitlines() if line.startswith('adt store migrate continue ')]
+        self.assertEqual(len(lines), 1, out)
+        argv = shlex.split(lines[0])
+        self.assertEqual(argv, ['adt', 'store', 'migrate', 'continue', job,
+                                '--store-root', str(root), '--seal-root', str(seal)])
+        selected = []
+
+        def observe(purpose, fields, **kwargs):
+            selected.append((purpose, fields))
+            raise operator_terminal.OperatorCheckRefused('not_installed')
+
+        with offline_cutover_fixture():
+            status = store_cli.main(argv[2:], prove=None, require=observe, stdin=io.StringIO(),
+                                    stdout=io.StringIO())
+        self.assertEqual(status, 1)
+        self.assertEqual(selected, [('migrate_continue', {'store_root': str(root), 'job': job,
+                                                          'seal_root': str(seal)})])
+
+    def test_isolated_continue_next_line_bound(self):
+        from unittest.mock import patch
+
+        fixture, seal, _ = self.fixtures._first_pointer_fixture('bound store and seal')
+        seal = seal.with_name('bound seal')
+        seal.mkdir(mode=0o700)
+        migrate, root, _, _, job = fixture
+        self.fixtures._cancel_cut_at(fixture, 'cutover-release', 'receipt',
+                                     lambda: self.fixtures._pointer_cutover(fixture, seal))
+        before = self.fixtures._migration_journal_rows(root, job)
+        status, out = self.command(root, 'cancel', job)
+        self.assertEqual(status, 1, out)
+        self._run_printed_continue(root, job, seal, out)
+        stop = store_steps.FenceBreach({}, {}, {})
+        with patch.object(migrate, 'cutover', side_effect=stop):
+            status, out = self.command(root, 'continue', job, '--seal-root', str(seal))
+        self.assertEqual(status, 1, out)
+        self._run_printed_continue(root, job, seal, out)
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), before)
+
+    def test_isolated_continue_next_line_before_binding(self):
+        from unittest.mock import patch
+
+        migrate, root, turns, legacy, _ = self.fixtures._cutover_fixture('unbound store and seal')
+        job = self.fixtures.start(migrate, root, turns, legacy)
+        seal = root.parent / 'checked seal'
+        before = self.fixtures._migration_journal_rows(root, job)
+        stop = store_steps.FenceBreach({}, {}, {})
+        with patch.object(migrate, 'quiet', side_effect=stop):
+            status, out = self.command(root, 'continue', job, '--seal-root', str(seal))
+        self.assertEqual(status, 1, out)
+        self._run_printed_continue(root, job, seal, out)
+        self.assertEqual(self.fixtures._migration_journal_rows(root, job), before)
+        self.assertFalse(seal.exists())
+
+    def test_production_continue_next_line_unchanged(self):
+        from unittest.mock import patch
+
+        migrate, root, turns, legacy, _ = self.fixtures._cutover_fixture('production advice')
+        job = self.fixtures.start(migrate, root, turns, legacy)
+        with patch.object(store_layout, 'production_root', return_value=root), patch.object(
+                migrate, 'quiet', side_effect=store_steps.FenceBreach({}, {}, {})):
+            status, out = self.command(root, 'continue', job, default_seal=False)
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.splitlines()[-1], f'Run adt store migrate continue {job} again.')
 
     def test_continue_checks_before_writing(self):
         _, root, _, legacy, job = self.fixtures._check_fixture('refusal')
@@ -394,7 +593,7 @@ class TestMigrationCommands(unittest.TestCase):
                 self.assertEqual(out.count('Type yes to move fixture into v3:'), 1)
                 self.assertEqual(len(self.proofs), 1)
                 self.assertEqual(self.proofs[0][:2], ('migrate_continue', {
-                    'store_root': str(root), 'job': job,
+                    'store_root': str(root), 'job': job, 'seal_root': str(root.parent / 'seal'),
                 }))
 
     def test_continue_resumes_without_reasking(self):
@@ -738,9 +937,12 @@ class TestMigrationCommands(unittest.TestCase):
                 with patch.object(migrate, method, side_effect=store_steps.FenceBreach(state, state, state)):
                     status, out = self.command(root, action, job)
                 self.assertEqual(status, 1, out)
-                step = 'Cutover' if action == 'continue' else 'Undo'
-                self.assertEqual(out.splitlines()[-1], f'{step} of {job} has nearly finished; '
-                                 f'run adt store migrate {action} {job} again to finish it.')
+                if action == 'continue':
+                    self.assertIn(f'Cutover of {job} has nearly finished.', out)
+                    self._run_printed_continue(root, job, root.parent / 'seal', out)
+                else:
+                    self.assertEqual(out.splitlines()[-1], f'Undo of {job} has nearly finished; '
+                                     f'run adt store migrate undo {job} again to finish it.')
 
     def test_migration_stop_before_backup_line(self):
         from unittest.mock import patch
@@ -977,8 +1179,8 @@ class TestMigrationCommands(unittest.TestCase):
         _, root, _, _, job = f
         status, out = self.command(root, 'cancel', job)
         self.assertEqual(status, 1, out)
-        self.assertIn(f'Cutover of {job} has nearly finished; run adt store migrate '
-                      f'continue {job} again to finish it.', out)
+        self.assertIn(f'Cutover of {job} has nearly finished.', out)
+        self._run_printed_continue(root, job, root.parent / 'seal', out)
         status, out = self.command(root, 'continue', job)
         self.assertEqual(status, 0, out)
 

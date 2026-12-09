@@ -878,6 +878,39 @@ class StageR(unittest.TestCase):
         self.assertEqual(rows.exit_status([result]), 0)
         self.assertEqual([step.step for step in result.steps], order)
 
+    def test_r10_continue_passes_the_isolated_seal_root(self):
+        from relay_engine import store_cli
+        from release_stage_r import migration, rows
+
+        home = self.home.resolve()
+        session = mock.Mock(repo=TOOLS.parent)
+        session.act.side_effect = lambda *args: rows.StepRecord("checked act", args, 0, "pass", "pass")
+        run = migration.MigrationRun(session, home, "test-head")
+        fixture = home / "fixture"
+        store = fixture / "store"
+        seal = fixture / "approval-seal"
+
+        @contextlib.contextmanager
+        def legacy(area, name):
+            path = area / name
+            path.mkdir()
+            yield path, lambda: migration.file_manifest(path)
+
+        with mock.patch.multiple(run, _service_cycle=mock.DEFAULT, _legacy=legacy,
+                                 _retain=mock.DEFAULT, _unmark=mock.DEFAULT) as helpers, \
+             mock.patch.object(store_cli, "find_started", side_effect=[("job",), ("undo-job",)]), \
+             mock.patch.object(store_cli, "_job_state", return_value=("cutover", {}, None)):
+            result = run.fixtures()
+        self.assertFalse(any(step.exit for step in result))
+        self.assertEqual([call.kwargs["seal_root"]
+                          for call in helpers["_service_cycle"].call_args_list], [seal, seal])
+        continues = [call.args for call in session.act.call_args_list
+                     if call.args[:3] == ("store", "migrate", "continue")]
+        self.assertEqual(continues, [
+            ("store", "migrate", "continue", job, "--seal-root", str(seal),
+             "--store-root", str(store)) for job in ("job", "undo-job")
+        ])
+
     def test_r10_fixture_uses_checked_commands_after_service_stop(self):
         from release_stage_r import migration, rows
 
@@ -901,7 +934,7 @@ class StageR(unittest.TestCase):
 
             yield root, notice
 
-        def move(store, work, name, *, notice):
+        def move(store, work, name, *, seal_root, notice):
             events.append("start " + name)
             source = notice()
             events.append("continue " + name)

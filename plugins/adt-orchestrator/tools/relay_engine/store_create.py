@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import os
 from typing import Literal
 
-from relay_engine import approval_seal, approvals, store_layout, store_steps, submit
+from relay_engine import approvals, store_layout, store_steps, submit
 
 
 @dataclass(frozen=True)
@@ -21,7 +21,7 @@ class CreationHeld(Exception):
 
 
 def create_project(turns: store_steps.TurnRunner, name: str, *, now_ms: int) -> Creation:
-    """Delta 8 reserves a name and completes its three single-file steps."""
+    """Reserve the name, check it read-only, insert the project, set its pointer, and activate."""
     def reserve(conns):
         conn = conns['catalogue']
         row = store_layout._row(
@@ -99,7 +99,7 @@ def finish_creation(turns: store_steps.TurnRunner, project_id: str) -> None:
         _, _, path = store_layout._row(ledger, 'PRAGMA database_list')
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
-            _ensure_first_pointer(project_id, chain, fd)
+            store_steps.ensure_first_pointer(project_id, chain, fd)
         finally:
             os.close(fd)
 
@@ -118,20 +118,3 @@ def finish_creation(turns: store_steps.TurnRunner, project_id: str) -> None:
     turns.run(created, insert)
     turns.run(created, bind_pointer)
     turns.run(store_steps.Declared('written', {}), activate)
-
-
-def _ensure_first_pointer(project_id: str, chain: str, ledger_fd: int) -> None:
-    try:
-        current = (None if approval_seal.folder_state(project_id) == 'absent'
-                   else approval_seal.current_chain(project_id))
-        if current is None:
-            approval_seal.set_current(project_id, chain, ledger_fd=ledger_fd,
-                                      expected=None, bind='first')
-        elif current != chain or not approval_seal.ledger_matches(project_id, chain, ledger_fd):
-            raise approvals.RecordsFault('authority.store-reverted')
-    except approval_seal.PointerMoved as error:
-        raise approvals.RecordsFault('authority.store-reverted') from error
-    except approval_seal.SealUnusable as error:
-        if error.cause not in ('pointer_damaged', 'counter_unusable', 'high_water_unusable'):
-            raise
-        raise approvals.RecordsFault('authority.store-reverted') from error

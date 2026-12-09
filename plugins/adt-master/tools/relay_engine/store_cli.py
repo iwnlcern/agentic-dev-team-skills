@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import sys
 import time
 
-from relay_engine import adt_cli, client, lifecycle_lock, operator_queue, store_backup, store_items
-from relay_engine import store_layout, store_migrate, store_steps, strings, submit
+from relay_engine import (
+    adt_cli, approval_seal, approvals, client, lifecycle_lock, operator_queue, store_backup,
+    store_items, store_layout, store_migrate, store_steps, strings, submit,
+)
 from relay_engine.adt_cli import CommandGroup
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.operator_check_words import describe_act, refusal_line, render_act_line
@@ -185,6 +188,7 @@ def store_group(confirm, *, prove=None, require=require_operator,
         start.add_argument('--takeover', action='store_true')
         resume = actions.add_parser('continue', help='Continue a migration')
         resume.add_argument('job', metavar='JOB')
+        resume.add_argument('--seal-root', metavar='PATH')
         undo = actions.add_parser('undo', help='Put the project back before its first v3 write')
         undo.add_argument('job', metavar='JOB')
         cancel = actions.add_parser('cancel', help='Put back a stopped project migration')
@@ -312,7 +316,12 @@ def _start(root, args, turns, check, stdout):
         return 1
     if matches:
         job, = matches
-        strings.emit('stdout', 'store-started-already', job=job, project=field(name), output=stdout)
+        if _production_store(root):
+            strings.emit('stdout', 'store-started-already', job=job, project=field(name), output=stdout)
+        else:
+            strings.emit('stdout', 'store-started-already-isolated', job=job, project=field(name),
+                         output=stdout)
+            _show_continue(root, job, stdout)
     else:
         strings.emit('stdout', 'store-path', root=field(root), output=stdout)
         strings.emit('stdout', 'store-project', project=field(name), output=stdout)
@@ -341,7 +350,7 @@ def _start(root, args, turns, check, stdout):
     return 0
 
 
-def _resume(root, job, turns, check, stdin, stdout):
+def _resume(root, job, turns, check, stdin, stdout, *, seal_root):
     phase, data, cutover_started = _job_state(root, job)
     if phase == 'cancel':
         raise store_migrate.CancelRefused('already-cancelled', job=job)
@@ -361,9 +370,10 @@ def _resume(root, job, turns, check, stdin, stdout):
     for item in data['roots']:
         strings.emit('stdout', 'store-legacy-folder', path=field(item['path']), output=stdout)
     strings.emit('stdout', 'store-migration-phase', phase=field(phase), output=stdout)
-    check('migrate_continue', {'store_root': str(root), 'job': job},
+    check('migrate_continue', {'store_root': str(root), 'job': job, 'seal_root': str(seal_root)},
           f'Move project {name} (job {job}) into store {root}: its final 2.9.7 notices are filed; '
-          "copy, import and check it, take each team's answer, and move it after a typed yes",
+          "copy, import and check it, take each team's answer, and move it after a typed yes; "
+          f'use seal root {seal_root}',
           store_id)
 
     if phase == 'manifest':
@@ -425,7 +435,7 @@ def _resume(root, job, turns, check, stdin, stdout):
                     ValueError(f'The report for job {job} changed since it was shown.'),
                     'store-migration-refusal-cli-report-changed', job=job,
                 )
-        store_migrate.cutover(root, turns, job, time.time_ns() // 1_000_000)
+        store_migrate.cutover(root, turns, job, time.time_ns() // 1_000_000, seal_root=seal_root)
     strings.emit('stdout', 'store-migration-served', project=field(name), output=stdout)
     strings.emit('stdout', 'store-migration-undo-advice', job=job, output=stdout)
     return 0
@@ -463,7 +473,7 @@ _CANCEL_SOURCE_REASONS = {
 }
 
 
-def _cancel_refusal(error, stdout, *, command_job):
+def _cancel_refusal(error, stdout, *, command_job, root):
     for item in error.details.get('items', ()):
         strings.emit('stdout', 'store-undo-blocker', item=field(item.item_id), kind=field(item.kind),
                      state=field(item.state), names_as=field(item.names_as), output=stdout)
@@ -511,7 +521,7 @@ def _cancel_refusal(error, stdout, *, command_job):
         case 'undo-release':
             strings.emit('stdout', 'store-cancel-undo-release', job=job, output=stdout)
         case 'cutover-release':
-            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
+            _show_continue(root, job, stdout, past_release=True)
         case _:
             raise error
 
@@ -729,7 +739,45 @@ def _stop_context(root, job, error, command):
     return aliases, past_release
 
 
-def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roots=()):
+def _production_store(root):
+    return approval_seal._same_root(root, store_layout.production_root().resolve())
+
+
+def _show_continue(root, job, stdout, *, checked_seal_root=None, past_release=False):
+    if _production_store(root):
+        if past_release:
+            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
+        else:
+            strings.emit('stdout', 'store-migration-stop-continue', job=job, output=stdout)
+        return
+    if past_release:
+        strings.emit('stdout', 'store-cutover-release-heading', job=job, output=stdout)
+
+    try:
+        with _job_read(root, job) as conn:
+            intent, _ = store_migrate._cutover_log(store_steps.Journal(conn), 'cutover-pointer')
+        seal = checked_seal_root if intent is None else intent.target['path']
+    except (OSError, ValueError, sqlite3.Error, store_layout.LayoutFault,
+            store_steps.StepStateUnknown, KeyError, TypeError):
+        # An unreadable binding cannot justify a runnable command.
+        seal = None
+
+    shown_root = field(root)
+    if (isinstance(seal, (str, Path)) and Path(seal).is_absolute() and field(seal) == str(seal)
+            and shown_root == str(root)):
+        command = shlex.join(('adt', 'store', 'migrate', 'continue', job,
+                              '--store-root', str(root), '--seal-root', str(seal)))
+        strings.emit('stdout', 'store-continue-command', command=command, output=stdout)
+        return
+    if shown_root == str(root):
+        strings.emit('stdout', 'store-continue-supply-seal-root', job=job,
+                     root=shlex.quote(shown_root), output=stdout)
+    else:
+        strings.emit('stdout', 'store-continue-supply-roots', job=job, output=stdout)
+
+
+def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roots=(),
+                         checked_seal_root=None):
     if job is None:
         strings.emit('stdout', 'store-migration-stop-no-job', output=stdout)
     else:
@@ -760,6 +808,12 @@ def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roo
         else:
             strings.emit('stdout', 'store-migration-stop-unmark-unknown', output=stdout)
         return
+    _show_migration_next(root, turns, job, command, error, stdout,
+                         past_release=past_release, checked_seal_root=checked_seal_root)
+
+
+def _show_migration_next(root, turns, job, command, error, stdout, *, past_release=False,
+                         checked_seal_root=None):
     if job is None:
         return
     try:
@@ -776,10 +830,9 @@ def _show_migration_stop(root, turns, job, command, error, stdout, *, unmark_roo
     match next_command:
         case 'cancel':
             strings.emit('stdout', 'store-migration-stop-cancel', job=job, output=stdout)
-        case 'continue' if past_release:
-            strings.emit('stdout', 'store-cancel-cutover-release', job=job, output=stdout)
         case 'continue':
-            strings.emit('stdout', 'store-migration-stop-continue', job=job, output=stdout)
+            _show_continue(root, job, stdout, past_release=past_release,
+                           checked_seal_root=checked_seal_root)
         case 'undo' if past_release:
             strings.emit('stdout', 'store-cancel-undo-release', job=job, output=stdout)
         case 'undo':
@@ -807,7 +860,22 @@ def _run_migration(args, *, require, prove, stdin, stdout):
                 strings.emit('stdout', 'store-migration-job-empty', output=stdout)
             return 2
     root = _command_root(args.store_root)
+    seal_root = None
+    if command == 'continue':
+        try:
+            seal_root = approval_seal.resolve_seal_root(root, args.seal_root)
+        except ValueError as error:
+            strings.emit('stdout', 'store-command-error', command=command, root=field(root),
+                         error=field(error), output=stdout)
+            return 1
     try:
+        if command == 'continue':
+            try:
+                with _job_read(root, job) as conn:
+                    store_migrate.check_cutover_seal_root(store_steps.Journal(conn), job, seal_root)
+            except FileNotFoundError:
+                # The normal resume path handles a missing job under the lock.
+                pass
         holder = 'adt store unmark' if command == 'unmark' else f'adt store migrate {command}'
         with held_store(root, holder) as guard:
             turns = store_steps.DirectTurns(root)
@@ -820,9 +888,23 @@ def _run_migration(args, *, require, prove, stdin, stdout):
                     return _undo(root, job, turns, check, stdout)
                 if command == 'unmark':
                     return _unmark(root, job, turns, check, stdout)
-                return _resume(root, job, turns, check, stdin, stdout)
+                return _resume(root, job, turns, check, stdin, stdout, seal_root=seal_root)
             except store_steps.StepStateUnknown as error:
-                _show_migration_stop(root, turns, job, command, error, stdout)
+                _show_migration_stop(root, turns, job, command, error, stdout,
+                                     checked_seal_root=seal_root)
+            except approvals.RecordsFault as error:
+                if command != 'continue' or error.cause != 'authority.store-reverted':
+                    raise
+                strings.emit('stdout', 'store-migration-refusal-store-reverted', output=stdout)
+                _show_migration_next(root, turns, job, command, error, stdout,
+                                     checked_seal_root=seal_root)
+            except approval_seal.SealUnusable as error:
+                if command != 'continue':
+                    raise
+                strings.emit('stdout', 'store-migration-refusal-seal-unusable',
+                             root=field(seal_root), output=stdout)
+                _show_migration_next(root, turns, job, command, error, stdout,
+                                     checked_seal_root=seal_root)
     except StoreBusy as error:
         _show_busy(error.record, stdout)
     except OperatorCheckRefused as error:
@@ -832,7 +914,7 @@ def _run_migration(args, *, require, prove, stdin, stdout):
     except store_backup.JobsLockError as error:
         strings.emit('stdout', 'store-job-lock-error', error=field(error.errno_name), output=stdout)
     except store_migrate.CancelRefused as error:
-        _cancel_refusal(error, stdout, command_job=job)
+        _cancel_refusal(error, stdout, command_job=job, root=root)
     except store_migrate.RestoreOpen as error:
         strings.emit('stdout', 'store-restore-open', job=field(error.job_id), output=stdout)
     except store_migrate.CutoverStarted as error:
@@ -841,6 +923,11 @@ def _run_migration(args, *, require, prove, stdin, stdout):
     except store_migrate.CopiedSourceError as error:
         strings.emit_refusal(strings.named_refusal(
             error, 'store-migration-refusal-copied-source', job=error.job_id), output=stdout)
+    except RuntimeError as error:
+        if str(error) != 'seal_already_installed':
+            raise
+        strings.emit('stdout', 'store-command-error', command=command, root=field(root),
+                     error=field(error), output=stdout)
     except ValueError as error:
         strings.emit_refusal(error, output=stdout)
     except client.RemoteError:

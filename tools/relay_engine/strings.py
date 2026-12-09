@@ -587,6 +587,7 @@ INVENTORY.update({
     'store-migration-id': '{job}',
     'store-started-already': ('Job {job} already started moving {project} from these folders; '
                               'continue it with adt store migrate continue {job}.'),
+    'store-started-already-isolated': 'Job {job} already started moving {project} from these folders.',
     'store-started': 'Job {job} started moving {project}.',
     'store-start-notice': ('{path}: the governing seat must file the final 2.9.7 notice. '
                            'Tell affected seats to stop and restart on the v3 engine. Do not restart the 2.9.7 daemon.'),
@@ -617,6 +618,19 @@ INVENTORY.update({
         'Run adt store migrate cancel {job} again; if it stops again the same way, '
         'the store restore comes with the full release.'),
     'store-migration-stop-continue': 'Run adt store migrate continue {job} again.',
+    'store-cutover-release-heading': 'Cutover of {job} has nearly finished.',
+    'store-continue-command': '{command}',
+    'store-continue-supply-seal-root': (
+        'To continue migration {job}, use --store-root {root}. '
+        'Give the seal root this store was started with in --seal-root.'),
+    'store-continue-supply-roots': (
+        'To continue migration {job}, give the store root in --store-root. '
+        'Give the seal root this store was started with in --seal-root.'),
+    'store-migration-refusal-store-reverted': (
+        "The migration did not activate. This computer's approval record or the job journal "
+        "does not match this migration."),
+    'store-migration-refusal-seal-unusable': (
+        'The migration did not activate. Cannot use the seal root {root}.'),
     'store-migration-stop-undo': 'Run adt store migrate undo {job} to put back the project.',
     'store-migration-stop-restore-alpha': ('This job cannot be put back with migration cancel. '
                                           'The store restore comes with the full release.'),
@@ -660,6 +674,7 @@ INVENTORY.update({
     'store-migration-refusal-copy-render-bytes': 'Could not verify the copied rendered file at {path}.',
     'store-migration-refusal-copy-unexpected-directory': 'The copy contains an unexpected folder at {path}.',
     'store-migration-refusal-cutover-duplicate': 'The cutover journal has a duplicate step.',
+    'store-migration-refusal-seal-root-changed': 'The seal root changed for migration {job}.',
     'store-migration-refusal-cutover-holds': 'Migration {job} no longer has the holds it needs for cutover.',
     'store-migration-refusal-cutover-phase': 'Cutover requires a validated check, not phase {phase}.',
     'store-migration-refusal-directory-changed': 'The folder at {path} changed during verification.',

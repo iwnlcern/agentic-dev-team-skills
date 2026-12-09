@@ -14,7 +14,7 @@ import tempfile
 from typing import Literal, Protocol, TypeVar
 import uuid
 
-from relay_engine import store_layout
+from relay_engine import approval_seal, approvals, store_layout
 from relay_engine.store_evidence import _sync_dir, _sync_file
 
 
@@ -32,6 +32,32 @@ MARKER_DAEMON_JSON: bytes = (json.dumps({
     'nonce': '00000000-0000-0000-0000-000000000000',
     'pid_start_time': '0',
 }) + '\n').encode('utf-8')
+
+
+def ensure_first_pointer(project, chain, ledger_fd, *, allowed=(None,),
+                          allow_installed=True, before_effect=None):
+    """Admit one pre-image, then compare it again under the seal lock."""
+    if chain is None:
+        raise approvals.RecordsFault('authority.store-reverted')
+    try:
+        current = (None if approval_seal.folder_state(project) == 'absent'
+                   else approval_seal.current_chain(project))
+        if allow_installed and current == chain:
+            if not approval_seal.ledger_matches(project, chain, ledger_fd):
+                raise approvals.RecordsFault('authority.store-reverted')
+            return
+        if current not in allowed:
+            raise approvals.RecordsFault('authority.store-reverted')
+        if before_effect is not None:
+            before_effect(current)
+        approval_seal.set_current(project, chain, ledger_fd=ledger_fd,
+                                  expected=current, bind='first')
+    except (approval_seal.PointerMoved, approval_seal.LedgerRebindRefused) as error:
+        raise approvals.RecordsFault('authority.store-reverted') from error
+    except approval_seal.SealUnusable as error:
+        if error.cause not in ('pointer_damaged', 'counter_unusable', 'high_water_unusable'):
+            raise
+        raise approvals.RecordsFault('authority.store-reverted') from error
 
 
 @dataclass(frozen=True)

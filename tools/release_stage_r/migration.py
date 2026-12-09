@@ -434,14 +434,15 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         self.scope.check_target('adt store', store)
         return self.session.act(*args, '--store-root', str(store))
 
-    def _move(self, store, work, name, *, notice=None, on_refusal=None):
+    def _move(self, store, work, name, *, seal_root, notice=None, on_refusal=None):
         from relay_engine import store_cli, store_migrate
 
         self.scope.check_target('migration input', work)
         self._act(store, 'store', 'migrate', 'start', name, str(work))
         source = notice() if notice is not None else None
         job, = store_cli.find_started(store, store_migrate.MigrationManifest('new-project', name, (work,)))
-        act = self._checked_act(store, 'store', 'migrate', 'continue', job)
+        act = self._checked_act(store, 'store', 'migrate', 'continue', job,
+                               '--seal-root', str(seal_root))
         self.steps.append(act)
         phase, data, _ = store_cli._job_state(store, job)
         if act.exit:
@@ -503,12 +504,12 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
         anchor = str(uuid4())
         self._service_cycle(area, store, anchor, seal_root=seal_root, initialize=True)
         with self._legacy(area, 'r10fixture') as (work, notice):
-            job, data, source = self._move(store, work, 'r10-fixture', notice=notice)
+            job, data, source = self._move(store, work, 'r10-fixture', seal_root=seal_root, notice=notice)
         self._service_cycle(area, store, anchor, seal_root=seal_root)
         retained = self._retain(area, store, work, job, data, source)
         self._unmark(store, work, retained, job)
         with self._legacy(area, 'r10undo') as (undo_root, notice):
-            undo, _, original = self._move(store, undo_root, 'r10-undo', notice=notice)
+            undo, _, original = self._move(store, undo_root, 'r10-undo', seal_root=seal_root, notice=notice)
         self._act(store, 'store', 'migrate', 'undo', undo)
         self.add(manifest_check('undo returns the second legacy root unchanged', original, file_manifest(undo_root)))
 
@@ -610,7 +611,7 @@ FINAL_GIT_STATUS_SHORT: None. This is a synthetic root.
             def refused(job, data):
                 self._real_report(area, store, job, data, reference, paths, pin)
 
-            job, data, _ = self._move(store, work, 'r10-real-root', on_refusal=refused)
+            job, data, _ = self._move(store, work, 'r10-real-root', seal_root=seal_root, on_refusal=refused)
             self._service_cycle(area, store, anchor, seal_root=seal_root)
             retained = self._retain(area, store, work, job, data, reference, private_copy=True)
             self._real_report(area, store, job, data, reference, paths, pin)

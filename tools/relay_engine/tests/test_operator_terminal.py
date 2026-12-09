@@ -231,6 +231,16 @@ class OperatorTerminalPurposeTests(unittest.TestCase):
                 groups = (store_cli.store_group(globals_adt['confirm_locally'],
                     prove=ADT['_default_terminal_prove'], stdout=StringIO()),)
                 args = ('fixture', str(root.parent / 'legacy')) if command[-1] == 'start' else (job,)
+                if command[-1] == 'continue':
+                    import sqlite3
+
+                    args += ('--seal-root', str(root.parent / 'seal'))
+                    journal = sqlite3.connect(':memory:')
+                    patches.callback(journal.close)
+                    for statement in store_cli.store_steps._JOURNAL_TABLES:
+                        journal.execute(statement).close()
+                    patches.enter_context(patch.object(store_cli.store_backup, '_offline_read',
+                                                      return_value=journal))
 
             try:
                 status = ADT['main']([*command, *args, '--store-root', str(root)], groups=groups)
