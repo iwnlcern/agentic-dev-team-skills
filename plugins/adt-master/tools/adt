@@ -1068,7 +1068,7 @@ def _pr_checkout_common_dir(cwd):
 
 def _run_pr_view(number, *, cwd):
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith('GIT_') and key != 'GH_REPO'}
+           if not key.startswith('GIT_') and key not in {'GH_REPO', 'CLICOLOR_FORCE', 'GH_FORCE_TTY'}}
     env.update(LC_ALL='C', GH_PROMPT_DISABLED='1', NO_COLOR='1')
     try:
         result = subprocess.run(

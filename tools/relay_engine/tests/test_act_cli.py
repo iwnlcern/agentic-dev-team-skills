@@ -604,7 +604,7 @@ with patch('relay_engine.adt_cli.main', capture):
 
         census(LAUNCHER)
         source = LAUNCHER.read_text(encoding='utf-8')
-        only_act, n = re.subn(r'groups=\(console_group\(\).*?act_group\(resolve_common_dir\)\)',
+        only_act, n = re.subn(r'groups=\(console_group\(\).*?pr_group\([^()]*\)\)',
                              'groups=(act_group(resolve_common_dir),)', source, flags=re.S)
         self.assertEqual(n, 1)
         self.assertEqual(source.count('_engine_owner_group(),'), 1)

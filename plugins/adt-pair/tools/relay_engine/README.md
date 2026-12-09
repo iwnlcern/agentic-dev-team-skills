@@ -128,7 +128,7 @@ Hand rows remain readable as history but are refused as authority evidence with 
 
 From a registered checkout, run `adt pr claim --repository ID --pr N --head SHA`.
 Use the opaque repository ID, not its short name.
-If the requested ID differs from the checkout ID, the command reports both IDs and stops before running `gh`.
+If the requested ID differs from the checkout's repository ID, the command reports both IDs and stops before running `gh`.
 The command runs `gh pr view` in the checkout and compares the returned head with the requested head before it asks Authority to record the claim.
 If the heads differ, check which repository contains the PR and use its exact head.
 Install and sign in to `gh` before you make a claim.

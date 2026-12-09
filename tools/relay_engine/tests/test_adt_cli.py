@@ -116,7 +116,8 @@ class PrCommandTests(unittest.TestCase):
     other_id = '8b804e05-6080-4f74-a451-9ce66c4800af'
     head = 'a' * 40
 
-    def invoke(self, *, route=None, gh='ok', head=None, slip=None):
+    def invoke(self, *, route=None, gh='ok', head=None, slip=None, pr='21',
+               gh_environment=None, claim_outcome='claimed'):
         from relay_engine import api_client
 
         source = Path(__file__).resolve().parents[2] / 'adt'
@@ -135,7 +136,8 @@ class PrCommandTests(unittest.TestCase):
                 return {
                     'checkout.route': route,
                     'session.resume': {'session_id': 'stub-session'},
-                    'authority.pr-claim': {'outcome': 'claimed', 'claim_id': 'claim-id'},
+                    'authority.pr-claim': ({'outcome': 'claimed', 'claim_id': 'claim-id'}
+                                           if claim_outcome == 'claimed' else {'outcome': claim_outcome}),
                     'authority.pr-slip-request': slip,
                 }[operation]
 
@@ -175,6 +177,10 @@ class PrCommandTests(unittest.TestCase):
                 if argv[0] != 'gh':
                     return run(argv, **kwargs)
                 launches.append((tuple(argv), kwargs.get('timeout')))
+                if gh_environment is not None:
+                    gh_environment.update({name: kwargs['env'][name]
+                                           for name in ('CLICOLOR_FORCE', 'GH_FORCE_TTY', 'NO_COLOR')
+                                           if name in kwargs['env']})
                 if gh == 'timeout':
                     raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
                 if gh == 'absent':
@@ -182,7 +188,7 @@ class PrCommandTests(unittest.TestCase):
                 return run(argv, **kwargs)
 
             command = (['request-slip', '--claim', 'claim-id'] if slip is not None else
-                       ['claim', '--repository', self.repository_id, '--pr', '21', '--head', self.head])
+                       ['claim', '--repository', self.repository_id, '--pr', pr, '--head', self.head])
             flags = {'ADT_KEY_FILE': str(root / 'stub-key'), 'ADT_SESSION_ID': 'stub-session',
                      'ADT_READY_FILE': str(root / 'stub-ready'), 'ADT_TEST_GH_RECEIPT': str(receipt),
                      'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']}
@@ -236,6 +242,47 @@ class PrCommandTests(unittest.TestCase):
             ('authority.pr-claim', {'pr': '21', 'repository_id': self.repository_id,
                                     'head': self.head, 'head_branch': 'topic', 'target_branch': 'v3'}),
         ])
+
+    def test_gh_clears_forced_color_and_tty(self):
+        environment = {}
+        with patch.dict(os.environ, {'CLICOLOR_FORCE': '1', 'GH_FORCE_TTY': '1'}):
+            code, _, err, _, launches, _, _ = self.invoke(gh_environment=environment)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(environment['NO_COLOR'], '1')
+        self.assertNotIn('CLICOLOR_FORCE', environment)
+        self.assertNotIn('GH_FORCE_TTY', environment)
+
+    def test_pr_number_matches_authoritys_signed_limit(self):
+        maximum = str((1 << 63) - 1)
+        code, _, err, calls, launches, _, _ = self.invoke(pr=maximum)
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(launches[0][0][3], maximum)
+        self.assertEqual(calls[-1][0], 'authority.pr-claim')
+        self.assertEqual(calls[-1][1]['pr'], maximum)
+
+        code, out, err, calls, launches, record, _ = self.invoke(pr=str(1 << 63))
+        self.assertNotEqual(code, 0)
+        self.assertEqual((out, calls, launches, record), ('', [], [], []))
+        self.assertIn(f'1 to {maximum}', err)
+
+    def test_nonclaimed_pr_outcome_exits_one(self):
+        code, out, err, calls, launches, _, _ = self.invoke(claim_outcome='not-planner')
+        self.assertEqual((code, err), (1, ''))
+        self.assertIn('not-planner', out)
+        self.assertEqual(calls[-1][0], 'authority.pr-claim')
+        self.assertEqual(len(launches), 1)
+
+    def test_request_slip_refusals_exit_one(self):
+        for answer in ({'decision': 'deny', 'code': 'authority.denied', 'remedy': 'ask the operator'},
+                       {'outcome': 'unknown-claim'}):
+            with self.subTest(answer=answer):
+                code, out, err, calls, launches, record, _ = self.invoke(slip=answer)
+                self.assertEqual((code, err), (1, ''))
+                for value in answer.values():
+                    self.assertIn(value, out)
+                self.assertEqual(calls[-1], ('authority.pr-slip-request', {'claim_id': 'claim-id'}))
+                self.assertEqual((launches, record), ([], []))
 
     def test_other_head_refuses_without_authority(self):
         other_head = 'b' * 40

@@ -218,8 +218,8 @@ def read_command(args: argparse.Namespace, resolver: WindowResolver | None) -> i
 
 def _pr_number(value):
     digits = _decimal_arg(value).lstrip('0')
-    if not digits or len(digits) > 20 or int(digits) >= 1 << 64:
-        raise argparse.ArgumentTypeError('expected a positive 64-bit PR number')
+    if not digits or len(digits) > 19 or int(digits) >= 1 << 63:
+        raise argparse.ArgumentTypeError('expected a PR number from 1 to 9223372036854775807')
     return digits
 
 
