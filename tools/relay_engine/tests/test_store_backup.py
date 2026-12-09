@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 from relay_engine import store_layout, store_steps, store_evidence
+from relay_engine.tests import records_seal
 try:
     from relay_engine import store_backup
 except ImportError:
@@ -635,10 +636,16 @@ class TestRestore(unittest.TestCase):
         self.scratch = Path(scratch.name).resolve()
         self.reset('store')
 
-    def reset(self, label):
+    def _reset_store(self, label):
         self.root = self.scratch / label
         store_layout.open_catalogue(self.root).close()
         self.turns = store_steps.DirectTurns(self.root)
+
+    def reset(self, label):
+        self._reset_store(label)
+        # Subtests can reuse the project IDs on different ledger files.
+        records_seal.retire(self)
+        records_seal._binding(self)
 
     class Crash(Exception):
         pass
@@ -785,7 +792,7 @@ class TestRestore(unittest.TestCase):
 
         service = approval_seal.SealService(self.scratch / 'seal', runtime_instance_id=JOB,
                                             clock_ms=lambda: NOW, report=lambda _: None)
-        with approval_seal.install(service):
+        with records_seal.using_seal(self, service):
             with mock.patch.object(store_steps.Journal, 'checkpoint', stop):
                 with self.assertRaises(self.Crash):
                     self.restore(backup)
@@ -2458,9 +2465,8 @@ class TestRestorePointer(unittest.TestCase):
 
 
 class TestMintingRestore(unittest.TestCase):
-    reset = TestRestore.reset
+    reset = TestRestore._reset_store
     reserve = TestRestore.reserve
-    make = TestRestore.make
     snapshot = TestRestore.snapshot
     Crash = TestRestore.Crash
     OTHER = '2255155b-5ae4-480d-8e71-f5dbc9d15b98'
@@ -2474,6 +2480,14 @@ class TestMintingRestore(unittest.TestCase):
         self.seal = stack.enter_context(approval_seal.install(approval_seal.SealService(
             self.scratch / 'seal', runtime_instance_id=JOB, clock_ms=lambda: NOW,
             report=lambda _: None)))
+
+    def make(self, project, *, active=True):
+        # This fixture models pre-first-chain backups, including active projects
+        # with no chain. The tests below add their predecessor explicitly.
+        TestRestore.make(self, project, active=False)
+        if active:
+            self.turns.run(store_steps.Declared('written', {}), lambda c:
+                           store_layout.activate_project(c['catalogue'], project))
 
     def restore(self, backup, *, confirm=False, job=JOB):
         return store_backup.restore(self.root, backup.path, job, serving_stopped=True,

@@ -16,6 +16,7 @@ from urllib.parse import unquote, urlsplit
 import uuid
 
 from relay_engine import jcs, store_backup, store_import, store_layout, store_steps
+from relay_engine.tests import records_seal
 
 
 NOW_MS = 1_790_000_000_000
@@ -66,6 +67,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.scratch = Path(scratch.name).resolve()
+        records_seal._binding(self)
 
     def producer(self, first_api):
         module = 'relay_engine.store_migrate'
