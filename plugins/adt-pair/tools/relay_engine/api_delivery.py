@@ -62,8 +62,9 @@ class DeliveryPort:
             relay, binding.seat_id, binding.session_id, binding.generation,
             holder, kind, connection, self.clock(), None))
 
-    def read_page(self, binding, holder, limit, after=None):
-        from relay_engine.queries import deliverable_page
+    def read_page(self, binding, holder, limit, after=None, *, with_interval=False):
+        from relay_engine.api_settings import INTERVAL
+        from relay_engine.queries import deliverable_page, project_settings
 
         def page(conn):
             # Currency and the page share a snapshot, even on unbound readers.
@@ -74,8 +75,12 @@ class DeliveryPort:
                 current = delivery_binding(conn, binding)
                 exclude = self.state.excluded(self.project_id, current.seat_id,
                                               current.session_id, current.generation, holder)
-                return deliverable_page(conn, current.seat_id, current.generation,
-                                        limit, after_handle=after, exclude=exclude)
+                result = deliverable_page(conn, current.seat_id, current.generation,
+                                          limit, after_handle=after, exclude=exclude)
+                if with_interval:
+                    interval = project_settings(conn, self.project_id).values[INTERVAL]
+                    return result, interval * 1000
+                return result
             finally:
                 if own_snapshot and conn.in_transaction:
                     conn.execute('ROLLBACK').close()
@@ -232,17 +237,31 @@ def _wait(port, args, binding, _connection):
     after = int(args['after_handle']) if 'after_handle' in args else None
     condition = port.state.condition(port.project_id)
     first = True
+    exempt = False
     # Read while holding the condition so an admission cannot slip between an
     # empty read and parking. Producers notify after committing and dropping
     # their store lock.
     with condition:
         while True:
-            page = port.read_page(binding, instance, limit, after)
+            page, interval = port.read_page(binding, instance, limit, after, with_interval=True)
             if first:
                 port.state.beat(port.project_id, binding.session_id, instance, received)
+                exempt = port.state.take_first_wait(port.project_id, binding.session_id, instance)
                 first = False
+            hold_ms = 0
+            if page.rows and not exempt and not page.operator_pending:
+                hold_ms = port.state.in_interval(port.project_id, binding.session_id, interval)
             remaining = deadline - monotonic()
+            if hold_ms:
+                if remaining <= 0:
+                    return {'rows': [], 'more': '0', 'newest_handle': args.get('after_handle'),
+                            'held': None if page.held is None else str(page.held)}
+                condition.wait(min(remaining, hold_ms / 1000))
+                continue
             if page.rows or remaining <= 0:
+                if page.rows:
+                    port.state.rang(port.project_id, binding.session_id, more=page.more > 0,
+                                    instance_id=instance)
                 return {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
                         'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
                         'held': None if page.held is None else str(page.held)}

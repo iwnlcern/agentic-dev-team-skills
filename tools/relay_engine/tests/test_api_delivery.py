@@ -460,6 +460,349 @@ class TestDelivery(unittest.TestCase):
                          [row["relay_id"] for row in receipts[20:40]])
         self.assertEqual((page["more"], page["newest_handle"]), ("1", receipts[40]["handle"]))
 
+    def hold_time(self, elapsed):
+        self.hold_now = 100_000 + elapsed
+        self.tick = repeat(self.hold_now)
+        # The base ignores this seam, so both the red and control cases run on it.
+        self.delivery._mono = lambda: self.hold_now
+
+    def hold_setting(self, seconds):
+        from relay_engine import queries
+
+        with closing(store_layout.open_ledger(self.root, admission.P)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE").close()
+            queries.set_project_setting_step(conn, admission.P, "delivery_interval_seconds",
+                                             seconds, principal="operator", now_ms=next(self.tick))
+
+    def hold_start(self, *, acknowledge=True, seconds=300):
+        self.hold_time(0)
+        if seconds != 300:
+            self.hold_setting(seconds)
+        self.success(self.report("armed"))
+        first = self.admit(0)
+        self.hold_rows(self.wait(), [first])
+        if acknowledge:
+            self.hold_ack([first])
+        return first
+
+    def hold_operator(self, number):
+        from relay_engine import submit
+
+        sender = submit.SeatRef("operator", "operator", "operator", None, admission.P)
+        with closing(store_layout.open_ledger(self.root, admission.P)) as conn:
+            context = self.context.submit_context(conn, admission.P, sender, f"operator-{number}")
+            receipt = submit.submit(conn, context, admission.draft(
+                to="platform.implementer", subject=f"operator delivery {number}"))
+        return {"relay_id": receipt.relay_id, "handle": str(receipt.handle)}
+
+    def hold_rows(self, outcome, receipts, *, more="0"):
+        page = self.success(outcome)
+        self.assertEqual([row["relay_id"] for row in page["rows"]],
+                         [receipt["relay_id"] for receipt in receipts])
+        self.assertEqual(page["more"], more)
+        return page
+
+    def hold_empty(self, *, after=None, held=None, **args):
+        if after is not None:
+            args["after_handle"] = after
+        self.assertEqual(self.success(self.wait(**args)),
+                         {"rows": [], "more": "0", "newest_handle": after, "held": held})
+
+    def hold_ack(self, receipts, holder="doorbell"):
+        for receipt in receipts:
+            self.success(self.claim(receipt["relay_id"], holder))
+            self.assertEqual(self.success(self.acknowledge(receipt["relay_id"], holder)),
+                             {"outcome": "first"})
+
+    def hold_list(self, kind=None):
+        args = {"limit": "50", "claim": "false"}
+        if kind is not None:
+            args.update(claim="true", holder_id="list-holder", holder_kind=kind)
+        return self.invoke("delivery.list", args, connection="list-connection")
+
+    def test_interval_holds_after_a_ring(self):
+        start = self.hold_start(acknowledge=False)
+        self.hold_time(10_000)
+        later = self.admit(1)
+        self.hold_empty(after=start["handle"], held="1")
+        self.hold_time(299_999)
+        self.hold_empty(after=start["handle"], held="1")
+        self.hold_time(300_000)
+        answer = self.hold_rows(self.wait(after_handle=start["handle"]), [later])
+        self.assertEqual((answer["newest_handle"], answer["held"]), (later["handle"], "1"))
+
+    def test_quiet_seat_rung_at_once(self):
+        self.hold_time(0)
+        self.success(self.report("armed"))
+        self.hold_empty()
+        self.hold_time(10_000)
+        later = self.admit(1)
+        self.hold_rows(self.wait(), [later])
+
+    def test_waiting_relays_ring_together(self):
+        self.hold_start()
+        self.hold_time(10_000)
+        first = self.admit(1)
+        self.hold_empty()
+        self.hold_time(20_000)
+        second = self.admit(2)
+        self.hold_empty()
+        self.hold_time(300_000)
+        self.hold_rows(self.wait(), [first, second])
+
+    def test_exempt_reads_first_wait(self):
+        self.hold_start()
+        self.hold_time(10_000)
+        row = self.admit(1)
+        self.success(self.report("armed", instance="new"))
+        self.hold_rows(self.wait(instance_id="new"), [row])
+
+    def test_exempt_reads_list(self):
+        self.hold_start()
+        self.hold_time(10_000)
+        later = self.admit(1)
+        self.hold_rows(self.hold_list(), [later])
+
+    def test_exempt_reads_drain(self):
+        self.hold_start()
+        self.hold_time(10_000)
+        row = self.admit(1)
+        self.hold_rows(self.hold_list("drain"), [row])
+        binding = self.states["implementer"].binding
+        claim = self.delivery.require_holder(
+            admission.P, binding.seat_id, row["relay_id"], binding.session_id,
+            binding.generation, "list-holder")
+        self.assertEqual((claim.holder_kind, claim.connection_id), ("drain", "list-connection"))
+
+    def test_exempt_reads(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        self.success(self.report("armed", instance="new"))
+        self.hold_empty(instance_id="new")
+        self.hold_time(10_000)
+        self.admit(1)
+        self.hold_empty(instance_id="new")
+
+    def test_operator_relay_ends_the_interval(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        self.admit(1)
+        self.hold_empty()
+
+    def test_operator_relay_ends_the_interval_visible(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        ordinary = self.admit(1)
+        self.hold_time(10_000)
+        operator = self.hold_operator(2)
+        self.hold_rows(self.wait(), [ordinary, operator])
+
+    def test_operator_relay_ends_the_interval_beyond_limit(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        ordinary = [self.admit(i) for i in range(1, 21)]
+        self.hold_time(10_000)
+        operator = self.hold_operator(21)
+        self.hold_rows(self.wait(limit="20"), ordinary, more="1")
+        self.hold_rows(self.hold_list(), ordinary + [operator])
+
+    def hold_pending(self):
+        self.hold_start()
+        self.hold_time(10_000)
+        return self.admit(1)
+
+    def test_interval_never_hides_a_relay(self):
+        self.hold_pending()
+        self.hold_empty(after="0", held="0")
+
+    def test_interval_never_hides_a_relay_restart(self):
+        later = self.hold_pending()
+        restarted = delivery_state.DeliveryState(lambda: next(self.tick), lambda _id: True)
+        delivery_state.remove_state(self.context.delivery_store_id)
+        restarted._mono = lambda: self.hold_now
+        delivery_state.install_state(self.context.delivery_store_id, restarted)
+        self.hold_rows(self.wait(), [later])
+
+    def test_interval_never_hides_a_relay_rearm(self):
+        later = self.hold_pending()
+        self.success(self.report("armed", instance="new"))
+        self.hold_rows(self.wait(instance_id="new"), [later])
+
+    def test_interval_never_hides_a_relay_disabled(self):
+        later = self.hold_pending()
+        self.hold_setting(0)
+        self.hold_rows(self.wait(), [later])
+
+    def test_interval_zero_is_delivery_r3(self):
+        first = self.hold_start(acknowledge=False, seconds=0)
+        self.hold_time(10)
+        later = self.admit(1)
+        answer = self.hold_rows(self.wait(after_handle=first["handle"]), [later])
+        self.assertEqual((answer["newest_handle"], answer["held"]), (later["handle"], "1"))
+        self.assertEqual(self.success(self.wait(after_handle=later["handle"])),
+                         {"rows": [], "more": "0", "newest_handle": None, "held": "2"})
+
+    def test_interval_writes_nothing(self):
+        self.hold_time(0)
+        self.success(self.report("armed"))
+        first = self.admit(0)
+        read = self.writer.read
+
+        def guarded(project, fn):
+            def query(conn):
+                def authorizer(action, _arg1, _arg2, _db, _trigger):
+                    return (sqlite3.SQLITE_OK if action in (
+                        sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+                        sqlite3.SQLITE_TRANSACTION) else sqlite3.SQLITE_DENY)
+                conn.set_authorizer(authorizer)
+                try:
+                    return fn(conn)
+                finally:
+                    conn.set_authorizer(None)
+            return read(project, query)
+
+        with (patch.object(self.writer, "read", side_effect=guarded) as consulted,
+              patch.object(self.writer, "submit", side_effect=AssertionError) as wrote):
+            self.hold_rows(self.wait(), [first])
+            consulted.assert_called()
+            wrote.assert_not_called()
+
+    def test_overflow_drains_at_the_next_wait(self):
+        first = self.hold_start(acknowledge=False)
+        bound = first["handle"]
+        self.hold_time(10_000)
+        pending = [self.admit(i) for i in range(1, 26)]
+        self.hold_time(300_000)
+        first_page = self.hold_rows(self.wait(after_handle=bound), pending[:20], more="5")
+        self.assertEqual(first_page["newest_handle"], pending[-1]["handle"])
+        self.hold_ack([first] + pending[:20])
+        self.hold_rows(self.hold_list(), pending[20:])
+        self.hold_time(301_000)
+        self.hold_rows(self.wait(after_handle=bound), pending[20:])
+        self.hold_ack(pending[20:])
+        self.hold_time(302_000)
+        tail = self.admit(26)
+        self.hold_empty(after=bound, held="0")
+        self.hold_time(600_999)
+        self.hold_empty(after=bound, held="0")
+        self.hold_time(601_000)
+        self.hold_rows(self.wait(after_handle=bound), [tail])
+
+    def test_first_page_upper_bound(self):
+        self.hold_start(seconds=600)
+        self.hold_time(1)
+        later = self.admit(1)
+        # Observe a poll near expiry even on the base, where it returns the row.
+        self.success(self.wait())
+        self.hold_time(598_000)
+        self.success(self.wait())
+        condition = self.delivery.condition(admission.P)
+
+        def advance(elapsed):
+            self.assertGreater(elapsed, 0)
+            self.assertLessEqual(elapsed, 2)
+            self.hold_time(600_000)
+
+        with patch.object(condition, "wait", side_effect=advance):
+            self.hold_rows(self.wait(timeout_ms="5000"), [later])
+        self.assertLessEqual(self.hold_now - 100_001, 605_000)
+
+    def test_no_hold_between_pages(self):
+        self.hold_start(seconds=600)
+        self.hold_time(1)
+        pending = [self.admit(i) for i in range(1, 46)]
+        for elapsed, start, more in ((600_000, 0, "25"), (600_001, 20, "5"),
+                                      (600_002, 40, "0")):
+            self.hold_time(elapsed)
+            page = pending[start:start + 20]
+            self.hold_rows(self.wait(limit="20"), page, more=more)
+            self.hold_ack(page)
+
+    def test_drain_clears_an_earlier_interval(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        self.admit(1)
+        self.hold_empty()
+
+    def test_drain_clears_an_earlier_interval_overflow_control(self):
+        self.hold_start()
+        self.hold_time(5_000)
+        first = self.admit(1)
+        self.hold_time(10_000)
+        operator = self.hold_operator(2)
+        ordinary = [self.admit(i) for i in range(3, 26)]
+        initial = [first, operator] + ordinary[:18]
+        self.hold_rows(self.wait(), initial, more="5")
+        self.hold_ack(initial)
+        self.hold_time(11_000)
+        self.hold_rows(self.wait(), ordinary[18:])
+
+    def test_released_claim_row_held_to_interval_end(self):
+        later = self.hold_pending()
+        self.hold_rows(self.hold_list("list"), [later])
+        self.hold_time(39_999)
+        self.assertEqual(self.success(self.wait(after_handle="0")),
+                         {"rows": [], "more": "0", "newest_handle": None, "held": "0"})
+        self.hold_time(40_000)
+        self.hold_empty(after="0", held="0")
+        self.hold_time(299_999)
+        self.hold_empty(after="0", held="0")
+        self.hold_time(300_000)
+        self.hold_rows(self.wait(), [later])
+
+    def hold_reoffer(self):
+        first = self.hold_start()
+        self.hold_time(20_000)
+        self.states["implementer"] = admission.SubmitServiceTests.sign_in(
+            self, "implementer", "replacement")
+        self.success(self.report("armed"))
+        return first
+
+    def test_reoffer_rows_ring_on_a_new_session(self):
+        first = self.hold_reoffer()
+        page = self.hold_rows(self.wait(), [first])
+        self.assertEqual(page["rows"][0]["reoffer"], "true")
+
+    def test_reoffer_rows_ring_on_a_new_session_after_empty_wait(self):
+        first = self.hold_reoffer()
+        closed = set()
+        with patch.object(self.delivery, "_connection_open", side_effect=lambda conn: conn not in closed):
+            self.hold_rows(self.hold_list("list"), [first])
+            self.hold_empty()
+            closed.add("list-connection")
+            self.hold_time(21_000)
+            page = self.hold_rows(self.wait(), [first])
+        self.assertEqual(page["rows"][0]["reoffer"], "true")
+
+    def hold_end(self):
+        condition = self.delivery.condition(admission.P)
+        parked = Event()
+        original = condition.wait
+
+        def observed(timeout):
+            parked.set()
+            return original(timeout)
+
+        with (patch.object(condition, "wait", side_effect=observed),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            waiting = pool.submit(self.wait, timeout_ms="5000")
+            self.assertTrue(parked.wait(1), "wait never parked on the project condition")
+            self.success(self.end_current_session())
+            result = waiting.result(timeout=1)
+        self.assertEqual(result.response["error"]["cause"]["kind"], "session_not_current")
+
+    def test_held_wait_answers_session_end_empty(self):
+        self.hold_time(0)
+        self.success(self.report("armed"))
+        self.hold_end()
+
+    def test_held_wait_answers_session_end(self):
+        self.hold_pending()
+        self.hold_end()
+        binding = self.states["implementer"].binding
+        record = self.delivery._reports[admission.P, binding.session_id]
+        self.assertEqual((record.last_ring_ms, record.overflow, record.first_wait), (None, False, False))
+
     def test_wait_wakes_on_admission(self):
         self.assertIsNotNone(self.registry.operation("delivery.wait"), "missing delivery.wait")
         condition = self.delivery.condition(admission.P)
@@ -584,6 +927,7 @@ class TestDelivery(unittest.TestCase):
             store_id.assert_not_called()
 
     def test_wait_beat_rules(self):
+        self.hold_setting(0)
         receipt = self.admit(0)
         binding = self.states["implementer"].binding
         args = binding.project_id, binding.session_id
@@ -597,6 +941,24 @@ class TestDelivery(unittest.TestCase):
         self.assertEqual(self.delivery.heard(*args).last_beat_ms, beat)
         self.assertEqual(self.wait(limit="0").response["error"]["cause"]["kind"], "invalid_args")
         self.assertEqual(self.delivery.heard(*args).last_beat_ms, beat)
+
+    def test_foreign_wait_does_not_beat_or_ring(self):
+        self.hold_start()
+        binding = self.states["implementer"].binding
+        args = binding.project_id, binding.session_id
+        beat = self.delivery.heard(*args).last_beat_ms
+
+        self.hold_time(10_000)
+        later = self.admit(1)
+        self.hold_empty(instance_id="foreign")
+        self.assertEqual(self.delivery.heard(*args).last_beat_ms, beat)
+        self.hold_time(299_999)
+        self.hold_empty(instance_id="foreign")
+        self.hold_time(300_000)
+        self.hold_rows(self.wait(instance_id="foreign"), [later])
+        self.assertEqual(self.delivery.heard(*args).last_beat_ms, beat)
+        # A foreign answer cannot replace the current instance's ring time.
+        self.hold_rows(self.wait(), [later])
 
     def test_wait_beat_rules_first_read_refusals(self):
         binding = self.states["implementer"].binding

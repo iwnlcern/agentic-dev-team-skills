@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 import threading
+from time import monotonic_ns
 from typing import Literal
 
 
@@ -49,11 +50,20 @@ class _Reports:
     highest_armed: tuple[int, str] | None = None
     heard: Heard = _UNHEARD
     ended: bool = False
+    first_wait: bool = False
+    last_ring_ms: int | None = None
+    overflow: bool = False
+
+
+def _monotonic_ms() -> int:
+    return monotonic_ns() // 1_000_000
 
 
 class DeliveryState:
-    def __init__(self, clock: Callable[[], int], connection_open: Callable[[str], bool]):
+    def __init__(self, clock: Callable[[], int], connection_open: Callable[[str], bool],
+                 *, mono: Callable[[], int] = _monotonic_ms):
         self._clock = clock
+        self._mono = mono
         self._connection_open = connection_open
         self._lock = threading.Lock()
         self._claims: dict[tuple[str, str, str], Claim] = {}
@@ -124,10 +134,12 @@ class DeliveryState:
             if state != 'armed':
                 if current == instance_id:
                     record.heard = _UNHEARD
+                    record.first_wait = False
                 return True
             if record.highest_armed is None or version > record.highest_armed[0]:
                 record.highest_armed = version, instance_id
                 if current != instance_id:
+                    record.first_wait = True
                     stale = [key for key, claim in self._claims.items()
                              if key[0] == project_id and claim.session_id == session_id
                              and claim.holder_kind == 'doorbell' and claim.holder_id != instance_id]
@@ -150,9 +162,43 @@ class DeliveryState:
             record = self._reports.get((project_id, session_id))
             return _UNHEARD if record is None else record.heard
 
+    def take_first_wait(self, project_id: str, session_id: str, instance_id: str) -> bool:
+        with self._lock:
+            record = self._reports.get((project_id, session_id))
+            if (record is None or record.ended or not record.first_wait
+                    or record.heard.current_instance != instance_id):
+                return False
+            record.first_wait = False
+            return True
+
+    def in_interval(self, project_id: str, session_id: str, interval_ms: int) -> int:
+        with self._lock:
+            record = self._reports.get((project_id, session_id))
+            if interval_ms <= 0 or record is None or record.overflow or record.last_ring_ms is None:
+                return 0
+            return max(0, interval_ms - (self._mono() - record.last_ring_ms))
+
+    def rang(self, project_id: str, session_id: str, *, more: bool,
+             instance_id: str | None = None) -> None:
+        with self._lock:
+            key = project_id, session_id
+            if instance_id is None:
+                record = self._reports.setdefault(key, _Reports())
+            else:
+                record = self._reports.get(key)
+                if record is None or record.heard.current_instance != instance_id:
+                    return
+            if not record.ended:
+                record.overflow = more
+                record.last_ring_ms = None if more else self._mono()
+
     def session_ended(self, project_id: str, session_id: str) -> None:
         with self._lock:
-            self._reports.setdefault((project_id, session_id), _Reports()).ended = True
+            record = self._reports.setdefault((project_id, session_id), _Reports())
+            record.ended = True
+            record.first_wait = False
+            record.last_ring_ms = None
+            record.overflow = False
             condition = self._conditions.get(project_id)
         if condition is not None:
             with condition:

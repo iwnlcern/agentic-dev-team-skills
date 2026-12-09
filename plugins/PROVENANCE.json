@@ -10946,7 +10946,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_delivery.py",
-    "sha256": "118514e1a328f68c222cfdf6c42a0362d1f4887f3b276392ea0e3b52b54b4416",
+    "sha256": "0d7a00a9e12c60bf8752bc76d015d2f2b73bd68b282583bcbd5d0fdb7e99e8b8",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -11186,7 +11186,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/delivery_state.py",
-    "sha256": "654a34d3a3a7938f3805b12ddefee492925fd22e39297922c469dbfb43872670",
+    "sha256": "7b068e9db24fc4fb039df66099fb73f8ab8e9822aa47453050d791eff98bf136",
     "source": "tools/relay_engine/delivery_state.py"
   },
   {
@@ -22490,7 +22490,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_delivery.py",
-    "sha256": "118514e1a328f68c222cfdf6c42a0362d1f4887f3b276392ea0e3b52b54b4416",
+    "sha256": "0d7a00a9e12c60bf8752bc76d015d2f2b73bd68b282583bcbd5d0fdb7e99e8b8",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -22730,7 +22730,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/delivery_state.py",
-    "sha256": "654a34d3a3a7938f3805b12ddefee492925fd22e39297922c469dbfb43872670",
+    "sha256": "7b068e9db24fc4fb039df66099fb73f8ab8e9822aa47453050d791eff98bf136",
     "source": "tools/relay_engine/delivery_state.py"
   },
   {
@@ -33938,7 +33938,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_delivery.py",
-    "sha256": "118514e1a328f68c222cfdf6c42a0362d1f4887f3b276392ea0e3b52b54b4416",
+    "sha256": "0d7a00a9e12c60bf8752bc76d015d2f2b73bd68b282583bcbd5d0fdb7e99e8b8",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -34178,7 +34178,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/delivery_state.py",
-    "sha256": "654a34d3a3a7938f3805b12ddefee492925fd22e39297922c469dbfb43872670",
+    "sha256": "7b068e9db24fc4fb039df66099fb73f8ab8e9822aa47453050d791eff98bf136",
     "source": "tools/relay_engine/delivery_state.py"
   },
   {
