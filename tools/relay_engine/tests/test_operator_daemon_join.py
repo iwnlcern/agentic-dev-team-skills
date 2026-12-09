@@ -1539,7 +1539,7 @@ store_layout.sqlite3.connect = refused
     def test_composed_owner_birth_refuses_replaced_parent_before_creation(self):
         from unittest.mock import Mock
 
-        from relay_engine import operator_terminal, owner_start
+        from relay_engine import approval_seal, operator_terminal, owner_start
         from relay_engine.tests.test_owner_start import installed_key
 
         home = self.home.resolve()
@@ -1617,6 +1617,8 @@ store_layout.sqlite3.connect = refused
             raise GuardedBirthObserved
 
         with (patch.object(store_layout, 'production_root', return_value=root),
+              patch.object(approval_seal, 'production_root',
+                           return_value=(self.base / 'composed-birth-seal').resolve()),
               patch.object(operator_terminal, '_installed_key', return_value=pub),
               patch.object(os, 'mkdir', side_effect=mkdir),
               self.assertRaises(GuardedBirthObserved)):
@@ -1644,9 +1646,11 @@ store_layout.sqlite3.connect = refused
         planted.write_text(f"""
 import hmac, os, pathlib, socket, sys, time
 sys.path.insert(0, {str(launcher.parent)!r})
-from relay_engine import adt_cli, operator_terminal, owner_start, submit
+from relay_engine import adt_cli, approval_seal, operator_terminal, owner_start, submit
 directory = pathlib.Path({str(overlay)!r})
 submit._home = lambda: {str(home)!r}
+seal_root = (pathlib.Path({str(home)!r}) / 'served-seal').resolve()
+approval_seal.production_root = lambda: seal_root
 
 def sign(message):
     return hmac.digest(b'ephemeral-installed-fixture', message, 'sha256')
@@ -1772,10 +1776,12 @@ elif sys.argv[1:3] == ['engine', 'serve']:
         planted.write_text(f"""
 import atexit, hashlib, hmac, json, os, pathlib, sqlite3, sys, time
 sys.path.insert(0, {str(installed)!r})
-from relay_engine import adt_cli, api_service, operator_terminal, owner_start, store_layout, submit
+from relay_engine import adt_cli, api_service, approval_seal, operator_terminal, owner_start, store_layout, submit
 base = pathlib.Path(os.environ['ADT_SYNTHETIC_HOME'])
 assert base.is_relative_to(pathlib.Path({str(scratch)!r}))
 submit._home = lambda: str(base)
+seal_root = (base / 'served-seal').resolve()
+approval_seal.production_root = lambda: seal_root
 trace = pathlib.Path({str(trace)!r})
 exits = pathlib.Path({str(exits)!r})
 round_tag = os.environ['ADT_SYNTHETIC_ROUND']
@@ -2499,7 +2505,7 @@ def foreground_fixture_main():
     """Execute the source owner or its private child with synthetic host inputs."""
     import runpy
 
-    from relay_engine import adt_cli, operator_terminal, owner_start
+    from relay_engine import adt_cli, approval_seal, operator_terminal, owner_start
     from relay_engine.tests.test_owner_start import installed_key, synthetic_birth
 
     mode, root, key, *argv = sys.argv[1:]
@@ -2531,6 +2537,8 @@ def foreground_fixture_main():
             return result
 
         with (patch.object(store_layout, 'production_root', return_value=root),
+              patch.object(approval_seal, 'production_root',
+                           return_value=(root.parent / 'birth-seal').resolve()),
               patch.object(operator_terminal, '_installed_key', return_value=installed_key(pub, None))):
             if mode == 'real-birth-later-cut':
                 def cut_armed_child(guard, idle, owner):
@@ -2638,6 +2646,7 @@ class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
         self.parent = owner_start
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='iso-', dir='/tmp'))).resolve()
         self.root = self.base / 'store'
+        self.seal_root = self.base / 'seal'
         self.receipts = self.base / '.adt-owner' / 'receipts'
         self.receipts.parent.mkdir(mode=0o700)
         self.receipts.mkdir(mode=0o700)
@@ -2649,7 +2658,7 @@ class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
 
     def launch(self, argv, **kwargs):
         self.assertEqual(argv, ['engine', 'serve', '--store-root', str(self.root),
-                                '--seal-root', str(self.base / 'seal')])
+                                '--seal-root', str(self.seal_root)])
         self.assertNotIn('ADT_PRIVATE_START_SOCKET', kwargs['env'])
         self.assertEqual(len(kwargs['pass_fds']), 2)
         self.assertIs(type(kwargs['stdout']), int)
@@ -2688,7 +2697,7 @@ class IsolatedParentTests(_AbsoluteChildEnvironmentCase):
 
     def run_parent(self, *, initialize=True, launch=None, show=None):
         return self.parent.run_isolated(
-            self.root, P, seal_root=self.base / 'seal', initialize=initialize, project_name='Selected' if initialize else None,
+            self.root, P, seal_root=self.seal_root, initialize=initialize, project_name='Selected' if initialize else None,
             launch=self.launch if launch is None else launch,
             show=self.stop_when_ready if show is None else show)
 
@@ -3029,6 +3038,7 @@ finally:
         for index, (label, change) in enumerate(cases.items()):
             with self.subTest(label=label):
                 self.root = self.base / f'store-{index}'
+                self.seal_root = self.base / f'seal-{index}'
                 self.assertEqual(self.run_parent(), 0)
                 path = self.receipt_path()
                 before, identity = path.read_bytes(), path.stat()

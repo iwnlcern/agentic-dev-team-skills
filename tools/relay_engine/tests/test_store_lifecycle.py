@@ -890,13 +890,18 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
             yield events, reopens, identities
 
     def test_membership_checks_list_a_fresh_root_descriptor(self):
+        from relay_engine import approval_seal
+
         guard, proof = store_layout.IncumbentGuard._create_new(self.root, _INCUMBENT_STORE_ID, P)
         with guard:
             held_fd = guard._root_fd
             with self.trace_membership(guard) as (events, reopens, identities):
                 idle, _ = guard.enroll_new(proof)
                 armed = guard.arm(idle, self.birth_owner())
-                store_id = guard._materialize_birth(armed, project_name='reserved', now_ms=12)
+                with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=self.root.parent) as scratch:
+                    with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 12,
+                                                        report=lambda _: None):
+                        store_id = guard._materialize_birth(armed, project_name='reserved', now_ms=12)
             self.assertNotIn(('list', held_fd), events, 'membership listed the held root descriptor')
             self.assertEqual(len(reopens), 2)
             self.assertEqual(identities, [guard._root_identity, guard._root_identity])
@@ -931,12 +936,17 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
             self.assertEqual(events[reopens[0]:], [('open', fd), ('list', fd), ('close', fd)])
 
     def test_reserved_birth_initializes_exact_store_and_project(self):
+        from relay_engine import approval_seal
+
         guard, proof = store_layout.IncumbentGuard._create_new(self.root, _INCUMBENT_STORE_ID, P)
         with guard:
             idle, _ = guard.enroll_new(proof)
             armed = guard.arm(idle, self.birth_owner())
-            self.assertEqual(guard._materialize_birth(armed, project_name='reserved', now_ms=12),
-                             _INCUMBENT_STORE_ID)
+            with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=self.root.parent) as scratch:
+                with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 12,
+                                                    report=lambda _: None):
+                    self.assertEqual(guard._materialize_birth(armed, project_name='reserved', now_ms=12),
+                                     _INCUMBENT_STORE_ID)
             self.assertEqual(guard._protected_identity(armed), _INCUMBENT_STORE_ID)
             with closing(store_layout._immutable_incumbent_read(
                     store_layout.catalogue_path(self.root))) as catalogue:
@@ -946,6 +956,8 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
                                  (P, 'reserved', 'active'))
 
     def test_production_birth_materializes_only_the_authorized_selection(self):
+        from relay_engine import approval_seal
+
         calls = []
         parent_fds = []
         creation_fds = []
@@ -996,8 +1008,11 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
                 return connect(*args, **kwargs)
 
             with patch.object(sqlite3, 'connect', side_effect=observe):
-                self.assertEqual(guard._materialize_birth(armed, project_name='reserved', now_ms=12),
-                                 _INCUMBENT_STORE_ID)
+                with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=self.root.parent) as scratch:
+                    with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 12,
+                                                        report=lambda _: None):
+                        self.assertEqual(guard._materialize_birth(armed, project_name='reserved', now_ms=12),
+                                         _INCUMBENT_STORE_ID)
             self.assertTrue(opened)
             with closing(store_layout._immutable_incumbent_read(
                     store_layout.catalogue_path(self.root))) as catalogue:
@@ -1120,6 +1135,8 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
                 self.assertEqual(retained.read_bytes() if retained is not None else root.readlink(), content)
 
     def test_production_birth_reservation_cannot_be_rebound_or_reused(self):
+        from relay_engine import approval_seal
+
         for rebind in (True, False):
             with self.subTest(rebind=rebind):
                 root = self.root.with_name(f'birth-{rebind}')
@@ -1140,7 +1157,10 @@ class TestIncumbentOwnerTransitions(unittest.TestCase):
                             opens.assert_not_called()
                         self.assertFalse(store_layout.catalogue_path(root).exists())
                     else:
-                        guard._materialize_birth(armed, project_name='reserved', now_ms=12)
+                        with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=root.parent) as scratch:
+                            with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 12,
+                                                                report=lambda _: None):
+                                guard._materialize_birth(armed, project_name='reserved', now_ms=12)
                         with patch.object(sqlite3, 'connect') as opens:
                             with self.assertRaisesRegex(store_layout.LayoutFault, 'birth-unproved'):
                                 guard._materialize_birth(armed, project_name='reserved', now_ms=12)

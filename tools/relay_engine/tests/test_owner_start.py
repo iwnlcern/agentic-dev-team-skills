@@ -42,7 +42,7 @@ def installed_key(path, _stat):
 
 def synthetic_birth(selection, consume, *, incomplete=False):
     """Use the checked production-kind reservation with a synthetic selection."""
-    from relay_engine import store_layout
+    from relay_engine import approval_seal, store_layout
     guard, enrollment = store_layout.IncumbentGuard._create_new(
         selection.root, selection.store, selection.project, kind='production',
         consume_production_birth=consume)
@@ -54,7 +54,10 @@ def synthetic_birth(selection, consume, *, incomplete=False):
         armed = guard.arm(idle, owner)
         if incomplete:
             raise store_layout.LayoutFault('synthetic-birth-unsettled')
-        guard._materialize_birth(armed, project_name=selection.project_name, now_ms=1)
+        with tempfile.TemporaryDirectory(prefix='birth-seal-', dir=selection.root.parent) as scratch:
+            with approval_seal.install_for_root(Path(scratch).resolve(), clock_ms=lambda: 1,
+                                                report=lambda _: None):
+                guard._materialize_birth(armed, project_name=selection.project_name, now_ms=1)
         proof = guard._retirement_proof(armed, b'synthetic birth settled')
         idle = guard.retire(armed, proof)
         return store_layout._encode_idle_receipt(idle, proof)
@@ -1430,7 +1433,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
 import sys, time
 from pathlib import Path
 from unittest.mock import patch
-from relay_engine import adt_cli, operator_terminal, store_layout
+from relay_engine import adt_cli, approval_seal, operator_terminal, store_layout
 from relay_engine.tests.test_owner_start import installed_key
 
 mode, root, pub, delay, *command = sys.argv[1:]
@@ -1439,6 +1442,8 @@ time.sleep(int(delay))
 if mode == 'isolated':
     raise SystemExit(adt_cli.main(command))
 with (patch.object(store_layout, 'production_root', return_value=Path(root)),
+      patch.object(approval_seal, 'production_root',
+                   return_value=(Path(root).parent / 'served-seal').resolve()),
       patch.object(operator_terminal, '_installed_key', return_value=installed_key(Path(pub), None))):
     raise SystemExit(adt_cli.main(command))
 '''
@@ -1715,11 +1720,13 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
 
 
     def test_production_birth_invokes_the_real_provider_with_a_single_checked_claim(self):
-        from relay_engine import store_layout
+        from relay_engine import approval_seal, store_layout
 
         with tempfile.TemporaryDirectory(dir='/tmp') as directory:
             root = Path(directory).resolve() / 'store'
             with (patch.object(store_layout, 'production_root', return_value=root),
+                  patch.object(approval_seal, 'production_root',
+                               return_value=(root.parent / 'birth-seal').resolve()),
                   patch.object(self.startup, '_clock_ns', return_value=ISSUED)):
                 selection = self.startup.StartSelection.checked(
                     root, STORE, PROJECT, initialize=True, project_name='Example', bridge_port=None)
