@@ -20,7 +20,7 @@ ROUTE_OP = 'checkout.route'
 NO_ROUTE = {
     'registered': 'false', 'open_on_inode': 'false', 'pending': 'false',
     'project': None, 'repository': None, 'repository_name_unread': 'false',
-    'repository_state': None,
+    'repository_state': None, 'repository_id': None,
 }
 
 
@@ -109,6 +109,25 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
         with checkout_lock.hold(str(self.directory)):
             result = self.call()
         self.assertEqual((result['registered'], result['open_on_inode']), ('false', 'true'))
+
+    def test_repository_id_is_the_registered_catalogue_id(self):
+        repository_id = self.seed_repo()
+        self.seed_route(repository_id=repository_id)
+        result = self.call()
+        self.assertEqual(result['registered'], 'true')
+        self.assertEqual(result['repository_id'], repository_id)
+
+    def test_repository_id_is_null_without_an_open_route(self):
+        result = self.call()
+        self.assertEqual(result['open_on_inode'], 'false')
+        self.assertIsNone(result['repository_id'])
+
+    def test_repository_id_is_null_for_another_checkout_on_the_inode(self):
+        self.seed_route(marker=False)
+        (self.directory / 'adt-checkout-id').write_text(MISSING_ID + '\n')
+        result = self.call()
+        self.assertEqual((result['registered'], result['open_on_inode']), ('false', 'true'))
+        self.assertIsNone(result['repository_id'])
 
     def test_repository_state(self):
         from relay_engine import checkout_route
@@ -200,11 +219,13 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
                                  NO_ROUTE | {'repository_state': state})
 
     def test_route_names_from_both_stores(self):
-        self.seed_route()
+        repository_id = self.seed_repo()
+        self.seed_route(repository_id=repository_id)
         self.admit_second()
         self.writer.open_project(Q)
         expected = NO_ROUTE | {'registered': 'true', 'open_on_inode': 'true', 'pending': 'true',
-                               'project': 'example', 'repository': 'known-repo'}
+                               'project': 'example', 'repository': 'known-repo',
+                               'repository_id': repository_id}
         self.assertEqual(self.call(), expected)
         self.stop()
         self.assertEqual(self.call(), expected)
@@ -221,7 +242,8 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
     def test_route_name_missing_row(self):
         self.seed_route(repository_id=MISSING_ID)
         self.assertEqual(self.call(), NO_ROUTE | {'registered': 'true', 'open_on_inode': 'true',
-                                                  'pending': 'true', 'project': 'example'})
+                                                  'pending': 'true', 'project': 'example',
+                                                  'repository_id': MISSING_ID})
 
     def test_cross_project_route_beats_unread_state(self):
         self.seed_route()
@@ -291,10 +313,12 @@ class CheckoutRouteTests(writer_fixture.GuardedWriterFixture):
     def test_checkout_route_wire_spelling(self):
         registry = api_platform.build_platform().registry
         self.assertEqual(self.call(), NO_ROUTE)
-        self.seed_route()
+        repository_id = self.seed_repo()
+        self.seed_route(repository_id=repository_id)
         expected = {'registered': 'true', 'open_on_inode': 'true',
                     'pending': 'true', 'project': 'example', 'repository': None,
-                    'repository_name_unread': 'true', 'repository_state': None}
+                    'repository_name_unread': 'true', 'repository_state': None,
+                    'repository_id': repository_id}
         with patch.object(self.writer, 'read_declared',
                           side_effect=api_writer.WriterUnavailable('project_not_served')):
             self.assertEqual(self.call(), expected)

@@ -23,7 +23,7 @@ import threading
 import uuid
 
 from relay_engine import jcs, lifecycle_paths, store_layout, strings
-from relay_engine.adt_cli import CommandGroup, _bridge_port, main
+from relay_engine.adt_cli import CommandGroup, _bridge_port, main, pr_group
 from relay_engine.api_client import ApiClient, ApiErrorValue, EndpointUnavailable, LocalRefusal, read_ready_file
 from relay_engine.api_service import _poll_ready
 from relay_engine.api_operator_bridge import _private_launch_file, _read_launch_url
@@ -1059,6 +1059,47 @@ def resolve_common_dir(path: str) -> str:
     return os.path.realpath(os.path.join(path, common))
 
 
+def _pr_checkout_common_dir(cwd):
+    try:
+        return resolve_common_dir(cwd)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _run_pr_view(number, *, cwd):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('GIT_') and key != 'GH_REPO'}
+    env.update(LC_ALL='C', GH_PROMPT_DISABLED='1', NO_COLOR='1')
+    try:
+        result = subprocess.run(
+            ['gh', 'pr', 'view', number, '--json', 'headRefName,baseRefName,headRefOid'],
+            cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=30)
+    except FileNotFoundError:
+        return ('gh-missing', 'gh is not installed. Install gh and try again.'), None
+    except subprocess.TimeoutExpired:
+        return ('gh-timeout', 'gh did not answer within 30 seconds. Try again.'), None
+    except OSError:
+        return ('gh-failed', 'gh pr view failed to start.'), None
+    if result.returncode:
+        diagnostic = result.stderr.lower()
+        if result.returncode == 4 or b'gh auth login' in diagnostic or b'not logged into' in diagnostic:
+            return ('gh-auth', 'gh is not signed in. Run gh auth login and try again.'), None
+        return ('gh-failed', f'gh pr view failed (exit {result.returncode}).'), None
+    try:
+        reply = json.loads(result.stdout)
+        for name in ('headRefName', 'baseRefName', 'headRefOid'):
+            value = reply[name]
+            if not isinstance(value, str) or not value or len(value.encode('utf-8')) > 4096 or any(
+                    char in value for char in '\r\n\x00'):
+                raise ValueError('invalid PR field')
+        oid = reply['headRefOid']
+        if len(oid) not in {40, 64} or any(char not in '0123456789abcdefABCDEF' for char in oid):
+            raise ValueError('invalid PR head')
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return ('gh-reply', 'gh returned an invalid PR reply.'), None
+    return None, reply
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 6 and sys.argv[1] == '--private-notifier-custodian':
         _, _, configured, gate_fd, channel_fd, epoch = sys.argv
@@ -1080,7 +1121,9 @@ if __name__ == '__main__':
                                                seat_group(resolver=adapter_resolver, confirm=confirm_with_service),
                                                store_group(confirm_locally, prove=_default_terminal_prove),
                                                authority_group(confirm_with_service),
-                                               act_group(resolve_common_dir)),
+                                               act_group(resolve_common_dir),
+                                               pr_group(resolve_checkout=_pr_checkout_common_dir,
+                                                        run_gh=_run_pr_view, resolver=adapter_resolver)),
                           queue_notifier=_queue_notifier, stop_report=_report_incomplete_stop,
                           resolver=adapter_resolver, installed_serve_process=True,
                           lifecycle_hooks={

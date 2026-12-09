@@ -216,6 +216,89 @@ def read_command(args: argparse.Namespace, resolver: WindowResolver | None) -> i
     return 0
 
 
+def _pr_number(value):
+    digits = _decimal_arg(value).lstrip('0')
+    if not digits or len(digits) > 20 or int(digits) >= 1 << 64:
+        raise argparse.ArgumentTypeError('expected a positive 64-bit PR number')
+    return digits
+
+
+def pr_group(*, resolve_checkout, run_gh, resolver=None):
+    def build(commands):
+        pr = commands.add_parser('pr')
+        subcommands = pr.add_subparsers(dest='pr_command', required=True)
+        claim = subcommands.add_parser('claim')
+        claim.add_argument('--repository', required=True, metavar='ID')
+        claim.add_argument('--pr', required=True, type=_pr_number, metavar='N')
+        claim.add_argument('--head', required=True, metavar='SHA')
+        slip = subcommands.add_parser('request-slip')
+        slip.add_argument('--claim', required=True, metavar='ID')
+        for command in (claim, slip):
+            command.set_defaults(key=None, session_id=None, ready=None,
+                                 handler=lambda args: _pr_command(
+                                     args, resolve_checkout=resolve_checkout,
+                                     run_gh=run_gh, resolver=resolver))
+    return CommandGroup('pr', build)
+
+
+def _pr_refusal(code, remedy):
+    strings.emit('stderr', 'adt-local-refusal',
+                 result=strings.machine_result({'local': code, 'remedy': remedy}))
+    return 1
+
+
+def _pr_claim_args(args, client, *, resolve_checkout, run_gh):
+    cwd = os.getcwd()
+    common = resolve_checkout(cwd)
+    if common is None:
+        return _pr_refusal('pr-checkout', 'Run this command from a registered checkout.')
+    route = client.call('checkout.route', {'git_common_dir': common})
+    if isinstance(route, api_client.ApiErrorValue):
+        return _refusal(route)
+    if route['registered'] != 'true' or route['open_on_inode'] != 'true':
+        return _pr_refusal('pr-checkout', 'Run this command from a registered checkout open on its inode.')
+    if route['repository_id'] != args.repository:
+        checkout_id = route['repository_id'] if route['repository_id'] is not None else '(none)'
+        return _pr_refusal('pr-repository-mismatch',
+                           f'Requested repository ID {args.repository} differs from checkout repository ID {checkout_id}.')
+    failure, reply = run_gh(args.pr, cwd=cwd)
+    if failure is not None:
+        return _pr_refusal(*failure)
+    if reply['headRefOid'] != args.head:
+        return _pr_refusal('pr-head-mismatch',
+                           f'PR head {reply["headRefOid"]} differs from requested head {args.head}. '
+                           'The PR may belong to another repository.')
+    return {'repository_id': args.repository, 'pr': args.pr, 'head': args.head,
+            'head_branch': reply['headRefName'], 'target_branch': reply['baseRefName']}
+
+
+def _pr_command(args, *, resolve_checkout, run_gh, resolver):
+    key_path, session_id, ready_path = _resolve(args, resolver)
+    client = _open_read_endpoint(ready_path)
+    try:
+        if args.pr_command == 'claim':
+            operation = 'authority.pr-claim'
+            payload = _pr_claim_args(args, client, resolve_checkout=resolve_checkout, run_gh=run_gh)
+            if isinstance(payload, int):
+                return payload
+        else:
+            operation = 'authority.pr-slip-request'
+            payload = {'claim_id': args.claim}
+        key = api_client.read_key_file(key_path)
+        resumed = client.call('session.resume', {
+            'key_id': key.key_id, 'key_secret': key.key_secret, 'session_id': session_id,
+        })
+        if isinstance(resumed, api_client.ApiErrorValue):
+            return _refusal(resumed)
+        result = client.call(operation, payload)
+    finally:
+        client.close()
+    status = _refusal(result)
+    if status:
+        return status
+    return 0 if result.get('outcome') == 'claimed' or result.get('decision') in {'allow', 'held'} else 1
+
+
 def _print_inbox(seat_address, result, ranged):
     counts = {key: printable(result[key]) for key in ('total', 'answered', 'unanswered', 'imported')}
     counts['seat_address'] = printable(seat_address)

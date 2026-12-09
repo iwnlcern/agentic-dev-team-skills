@@ -111,6 +111,173 @@ class OwnerLauncherTests(unittest.TestCase):
                                  'adt engine run: This package does not contain the checked production Store provider.')
 
 
+class PrCommandTests(unittest.TestCase):
+    repository_id = '27514c75-d9b1-48e4-8568-9e586df3d9bd'
+    other_id = '8b804e05-6080-4f74-a451-9ce66c4800af'
+    head = 'a' * 40
+
+    def invoke(self, *, route=None, gh='ok', head=None, slip=None):
+        from relay_engine import api_client
+
+        source = Path(__file__).resolve().parents[2] / 'adt'
+        run = subprocess.run
+        route = dict({'registered': 'true', 'open_on_inode': 'true',
+                      'repository': 'project-short-name', 'repository_id': self.repository_id},
+                     **(route or {}))
+        calls, launches = [], []
+        out, err = io.StringIO(), io.StringIO()
+
+        class Service:
+            closed = False
+
+            def call(client, operation, args, **kwargs):
+                calls.append((operation, args))
+                return {
+                    'checkout.route': route,
+                    'session.resume': {'session_id': 'stub-session'},
+                    'authority.pr-claim': {'outcome': 'claimed', 'claim_id': 'claim-id'},
+                    'authority.pr-slip-request': slip,
+                }[operation]
+
+            def close(client):
+                client.closed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            with patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+                            clear=True):
+                run(['git', 'init', '-q', str(root)], check=True, capture_output=True)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            receipt = root / 'gh-receipt'
+            if gh != 'absent':
+                payload = json.dumps({'headRefName': 'topic', 'baseRefName': 'v3',
+                                      'headRefOid': head or self.head})
+                result = {
+                    'ok': ('', payload, 0),
+                    'signed-out': ('not logged into any GitHub hosts', '', 4),
+                    'failed': ('remote does not name a GitHub repository', '', 1),
+                    'invalid': ('', 'not json', 0),
+                    'timeout': ('', payload, 0),
+                    'missing-field': ('', '{"headRefName":"topic"}', 0),
+                }[gh]
+                failure, answer, status = result
+                stub = bin_dir / 'gh'
+                stub.write_text(
+                    '#!/bin/sh\n'
+                    'printf "%s\\n" "$PWD" "$@" > "$ADT_TEST_GH_RECEIPT"\n'
+                    f"printf '%s\\n' '{answer}'\n"
+                    f"printf '%s\\n' '{failure}' >&2\n"
+                    f'exit {status}\n')
+                stub.chmod(0o755)
+
+            def launch(argv, **kwargs):
+                if argv[0] != 'gh':
+                    return run(argv, **kwargs)
+                launches.append((tuple(argv), kwargs.get('timeout')))
+                if gh == 'timeout':
+                    raise subprocess.TimeoutExpired(argv, kwargs.get('timeout'))
+                if gh == 'absent':
+                    raise FileNotFoundError('gh')
+                return run(argv, **kwargs)
+
+            command = (['request-slip', '--claim', 'claim-id'] if slip is not None else
+                       ['claim', '--repository', self.repository_id, '--pr', '21', '--head', self.head])
+            flags = {'ADT_KEY_FILE': str(root / 'stub-key'), 'ADT_SESSION_ID': 'stub-session',
+                     'ADT_READY_FILE': str(root / 'stub-ready'), 'ADT_TEST_GH_RECEIPT': str(receipt),
+                     'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']}
+            before = os.getcwd()
+            service = Service()
+            try:
+                os.chdir(root)
+                with (patch.dict(os.environ, flags), patch.object(sys, 'argv', [str(source), 'pr', *command]),
+                      patch.object(subprocess, 'run', side_effect=launch),
+                      patch.object(api_client, 'read_ready_file', return_value=object()),
+                      patch.object(api_client, 'read_key_file',
+                                   return_value=SimpleNamespace(key_id='key', key_secret='stub-secret')),
+                      patch.object(api_client.ApiClient, 'open', return_value=service),
+                      redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as ended):
+                    runpy.run_path(str(source), run_name='__main__')
+            finally:
+                os.chdir(before)
+            record = receipt.read_text().splitlines() if receipt.exists() else []
+            return ended.exception.code, out.getvalue(), err.getvalue(), calls, launches, record, str(root)
+
+    def check_refusal(self, result, line, *, launched=False):
+        code, out, err, calls, launches, _, root = result
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out)
+        self.assertIn(line, err)
+        self.assertEqual(calls, [('checkout.route', {'git_common_dir': root + '/.git'})])
+        self.assertEqual(bool(launches), launched)
+
+    def test_wrong_checkout_id_refuses_before_gh(self):
+        result = self.invoke(route={'repository_id': self.other_id})
+        self.check_refusal(result, self.repository_id)
+        self.assertIn(self.other_id, result[2])
+
+    def test_checkout_must_be_open(self):
+        self.check_refusal(self.invoke(route={'open_on_inode': 'false'}), 'registered checkout')
+
+    def test_checkout_must_be_registered(self):
+        self.check_refusal(self.invoke(route={'registered': 'false'}), 'registered checkout')
+
+    def test_exact_id_with_a_different_short_name_reaches_gh(self):
+        code, out, err, calls, launches, record, root = self.invoke()
+        command = ['gh', 'pr', 'view', '21', '--json', 'headRefName,baseRefName,headRefOid']
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('claimed', out)
+        self.assertIn('claim-id', out)
+        self.assertEqual(launches, [(tuple(command), 30)])
+        self.assertEqual(record, [root, *command[1:]])
+        self.assertEqual(calls, [
+            ('checkout.route', {'git_common_dir': root + '/.git'}),
+            ('session.resume', {'session_id': 'stub-session', 'key_id': 'key', 'key_secret': 'stub-secret'}),
+            ('authority.pr-claim', {'pr': '21', 'repository_id': self.repository_id,
+                                    'head': self.head, 'head_branch': 'topic', 'target_branch': 'v3'}),
+        ])
+
+    def test_other_head_refuses_without_authority(self):
+        other_head = 'b' * 40
+        result = self.invoke(head=other_head)
+        self.check_refusal(result, 'PR may belong to another repository', launched=True)
+        self.assertIn(self.head, result[2])
+        self.assertIn(other_head, result[2])
+
+    def test_gh_failures_have_distinct_diagnostics_and_no_authority_call(self):
+        for mode, line in (
+            ('absent', 'gh is not installed'),
+            ('signed-out', 'gh is not signed in'),
+            ('timeout', 'gh did not answer within 30 seconds'),
+            ('failed', 'gh pr view failed'),
+            ('invalid', 'gh returned an invalid PR reply'),
+            ('missing-field', 'gh returned an invalid PR reply'),
+        ):
+            with self.subTest(mode=mode):
+                result = self.invoke(gh=mode)
+                self.check_refusal(result, line, launched=True)
+                self.assertEqual(result[4][0][1], 30)
+
+    def test_request_slip_uses_the_claim_id_and_does_not_call_gh(self):
+        for answer, status in (
+            ({'decision': 'allow', 'code': 'authority.allowed', 'remedy': None, 'slip_id': 'slip-id'}, 0),
+            ({'decision': 'held', 'code': 'authority.operator-pending', 'remedy': 'wait'}, 0),
+            ({'decision': 'deny', 'code': 'authority.denied', 'remedy': 'ask the operator'}, 1),
+            ({'outcome': 'unknown-claim'}, 1),
+        ):
+            with self.subTest(answer=answer):
+                code, out, err, calls, launches, record, _ = self.invoke(slip=answer)
+                self.assertEqual((code, err), (status, ''))
+                for value in answer.values():
+                    if value is not None:
+                        self.assertIn(value, out)
+                self.assertEqual(calls, [
+                    ('session.resume', {'session_id': 'stub-session', 'key_id': 'key', 'key_secret': 'stub-secret'}),
+                    ('authority.pr-slip-request', {'claim_id': 'claim-id'}),
+                ])
+                self.assertEqual((launches, record), ([], []))
+
+
 class AdtTests(unittest.TestCase):
     def setUp(self):
         fixture.ApiServiceTests.setUp(self)
