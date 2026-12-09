@@ -15,9 +15,13 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
   The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.
 - README and AGENTS.md state the Git 2.47 minimum, and README lists what each operating system needs for optional desktop notifications.
 - The v3 rulebook is under 15 KB, backed by a sentence census; edit one working design or plan and retain evidence on disk.
-- v3 delivery uses `adt connect` with an existing seat key; only `TO` rings, at most 20 on connect, then `adt connect --list` shows the remainder.
+- v3 delivery uses `adt connect` with an existing seat key.
+  Every ring prints at most 20 `TO` relays.
+  Use `adt connect --list` for the rest.
   Filing no longer binds or switches a seat; the old cross-root watcher gap is retired by the connect contract (DD-v3-adapter § 4.1–4.2).
-- Use `relay lint` before filing and `tools/TESTING.md` for test practice.
+- In 3.0, tools that read relay files from a project folder find none.
+  `adt inbox SEAT_ADDRESS --json` replaces scripts that swept those files.
+- Use `adt lint` before filing and `tools/TESTING.md` for test practice.
 - At the release head, rewrite the moved-root warning in `sprint-doc-setup` against the v3 store; its measured 2.9.7 statement remains pinned until then.
 - A seat waiting on a relay well past due may send that seat one nudge, which grants nothing; the pair-planner, pair-implementer and orchestrator-planner skills say when and how.
 - A reply may answer several relays through `ANSWERS`; every role skill says how, and names the four refusals.

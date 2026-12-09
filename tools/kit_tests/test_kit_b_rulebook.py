@@ -322,22 +322,41 @@ FINAL_GIT_STATUS_SHORT: empty in isolated syntax fixture
 
 Inert legacy offline syntax fixture; never submitted or used as a grant.
 """
+        native_fixture = """KIND: SITREP
+TO: fixture.planner
+NEEDS: none
+SUBJECT: Inert offline lint control
+BUNDLE: fixture
+
+Inert native offline syntax fixture; never submitted or used as a grant.
+"""
         with tempfile.TemporaryDirectory(prefix='kit-lint-docs-') as temporary:
             draft = Path(temporary) / f"SITREP-pair-planner-{datetime.now():%Y%m%d-%H%M%S}.md"
-            draft.write_text(fixture)
             substitutions = {'<draft>': str(draft), '<absolute-draft-path>': str(draft),
-                             'path/to/draft.md': str(draft), '/absolute/path/to/draft.md': str(draft),
+                             'DRAFT': str(draft), 'path/to/draft.md': str(draft), '/absolute/path/to/draft.md': str(draft),
                              '<run-root>': temporary, '.relays/<run>': temporary}
             for source in sources:
                 with self.subTest(source=source):
-                    commands = re.findall(r'(?:<skills-root>/)?(?:tools/)?relay lint [^`\n]+', self.canonical_text(source))
+                    draft.write_text(native_fixture if source == 'README.md' else fixture)
+                    if source == 'README.md':
+                        # Unit 3 moves only the README example to the shipped adt CLI.
+                        commands = re.findall(r'^[ \t]*adt lint [^`\n]+', self.canonical_text(source), re.M)
+                        executable = 'tools/adt'
+                        allowed = ('adt',)
+                    else:
+                        commands = re.findall(r'(?:<skills-root>/)?(?:tools/)?relay lint [^`\n]+', self.canonical_text(source))
+                        executable = 'tools/relay'
+                        allowed = ('relay', 'tools/relay', '<skills-root>/tools/relay')
                     self.assertEqual(len(commands), 1, (source, commands))
                     tokens = shlex.split(commands[0])
-                    self.assertIn(tokens[0], ('relay', 'tools/relay', '<skills-root>/tools/relay'))
-                    argv = [sys.executable, str(ROOT / 'tools/relay'), *[substitutions.get(token, token) for token in tokens[1:]]]
+                    self.assertIn(tokens[0], allowed)
+                    argv = [sys.executable, str(ROOT / executable), *[substitutions.get(token, token) for token in tokens[1:]]]
                     result = subprocess.run(argv, cwd=temporary, capture_output=True, text=True, timeout=CHILD_START_S)
                     self.assertEqual(result.returncode, 0, (commands[0], result.stdout, result.stderr))
-                    self.assertEqual(json.loads(result.stdout), {str(draft): {'errors': [], 'warnings': []}})
+                    if source == 'README.md':
+                        self.assertEqual((result.stdout, result.stderr), ('', ''))
+                    else:
+                        self.assertEqual(json.loads(result.stdout), {str(draft): {'errors': [], 'warnings': []}})
                     control = subprocess.run([*argv, '--root', temporary], cwd=temporary, capture_output=True, text=True, timeout=CHILD_START_S)
                     self.assertEqual(control.returncode, 2, control.stdout + control.stderr)
                     self.assertIn('unrecognized arguments: --root', control.stderr)

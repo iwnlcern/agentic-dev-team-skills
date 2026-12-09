@@ -126,7 +126,13 @@ Apply the operation-level controls in `orchestration-moves.md` § Sequencing and
 
 ## Relay transport
 
-Prefer file-first relays under `.relays/<RUN_ID>/` using the layout in `protocol.md`; include the addressee in the INDEX `to` column. Print the pointer context — `FROM` and a 3-6 line summary — followed by the exact terminal `RELAY`/`TO`/`CC` hand-off block per `protocol.md`. For v3 delivery, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2); the pointer block remains the fallback. If a receiver cannot access the path, relay or attach the file contents.
+For v3 delivery, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2).
+An arrival line reads `relay: <relay_id> from <sender>: <subject> — read it with adt read <relay_id>`.
+Read the relay with `adt read <relay_id>` before acting.
+After a restart, use `adt inbox SEAT_ADDRESS` to find unanswered relays.
+Exit status 3 means some are unanswered.
+Exit status 0 means none are unanswered.
+Keep the terminal `RELAY`/`TO`/`CC` handoff pointer as the fallback.
 
 **Replies.** A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.
 Do not list the parent in `ANSWERS` as well.

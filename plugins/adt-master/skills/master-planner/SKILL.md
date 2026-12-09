@@ -89,6 +89,12 @@ It may issue reviewer-gated design locks only for governance artifacts—cross-d
 It may grant delegation but never receive it; only a commissioning `PLAN` dispatch, under the equality-bound commissioning machine, may carry a grant, addressed to the chartered pair planner and citing the operator-authorized scope and charter, never to itself, any master/domain seat, or outside a commission.
 `direct-override` is never allowed.
 
+An arrival line reads `relay: <relay_id> from <sender>: <subject> — read it with adt read <relay_id>`.
+Read the relay with `adt read <relay_id>` before acting.
+After a restart, use `adt inbox SEAT_ADDRESS` to find unanswered relays.
+Exit status 3 means some are unanswered.
+Exit status 0 means none are unanswered.
+
 **Replies.** A reply may answer more than one relay: `PARENT` names one, and each other relay it answers goes on its own `ANSWERS` line, written as `PARENT` is, `#<n>` or a lowercase UUID.
 Do not list the parent in `ANSWERS` as well.
 The engine refuses an `ANSWERS` line that names no relay of the project (`E-ANSWERS-UNKNOWN`), a relay not sent to you in `TO` or `CC` (`E-ANSWERS-NOT-ADDRESSED`), a relay you have not read yet (`E-ANSWERS-UNOPENED`), or the parent or a relay already listed (`E-ANSWERS-REPEATED`).
