@@ -11,6 +11,13 @@ Use this skill to create or maintain the file substrate for one sprint at any ti
 
 Every independently booted Orchestrator Pair with its own `RUN_ID` gets exactly one sprint document root, even when commissioned by a parent sprint; parent/child linkage is recorded by relay, never by sharing the parent's document root.
 
+In a v3 run the engine store holds the relays.
+File with `adt submit` and read with `adt read` or `adt inbox`.
+The operator reads relays on the page.
+A v3 run writes no relay file or `INDEX.md` into a project folder.
+Use [Managed-root setup](#managed-root-setup) without a root-mode choice.
+For the 2.9.7 relay engine only, `tools/relay` uses a hand-authored or daemon-served `.relays/<RUN_ID>/` tree and `INDEX.md`.
+
 Create one active sprint directory:
 
 ```text
@@ -22,12 +29,20 @@ docs/sprints/active/YYYY-MM-DD-<topic>/
   plans/
   reviews/
   results/
-  .relays/        # operational relay substrate; tracking choice is recorded in ROADMAP
+  .relays/        # 2.9.7 only: operational relay substrate; tracking choice is recorded in ROADMAP
 ```
 
 Use repo-root-relative paths. The listed standard directories are a fixed vocabulary instantiated on first use; a standard directory never used by sprint close may be absent, and an empty or present standard directory is equally conforming. An additional top-level file or directory requires a one-line declaration in the run's ROADMAP.
 
-Whether the relay substrate is tracked or gitignored is operator discretion with no fixed default. Declare the choice and record it in the run's ROADMAP. This repository's gitignored, public-facing selection is already recorded; do not infer that selection for another run.
+### Substrate tracking — 2.9.7 only
+
+The operator chooses whether the relay substrate is tracked or gitignored.
+There is no fixed default.
+Record the choice in the run's ROADMAP.
+This repository's gitignored selection is already recorded.
+Do not infer that selection for another run.
+
+## Moving sprint roots — 2.9.7 only
 
 `docs/sprints/active/` and `docs/sprints/archive/` are first-class; completing or parking a sprint moves its directory, and the move is recorded by relay.
 A hand-authored root moves with its tree.
@@ -40,7 +55,7 @@ The daemon keeps serving a moved root, also after a restart, but three things br
 
 A closed sprint loses nothing by this, since only the engine's own commands read the record; do not move a root whose work must continue.
 
-## Relay tree convention
+## Relay tree convention — 2.9.7 only
 
 ```text
 .relays/<RUN_ID>/INDEX.md
@@ -89,9 +104,12 @@ Do not assume `.relays/` is shared across worktrees or sessions. If a receiver c
 
 For a managed standalone pair, open a fresh session with `adt-pair:pair-planner` and give it the project and team names.
 The Planner provisions its Implementer as described below.
-For a hand-authored pair, the operator can open both sessions directly with their role skills.
+For a hand-authored pair (2.9.7 only), the operator can open both sessions directly with their role skills.
 For the v3 delivery contract, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2).
 Only `TO` rings; carry the handoff pointer to seats using the fallback.
+
+### Standalone relay tree and root modes — 2.9.7 only
+
 Use the same relay tree, naming conventions, and `INDEX.md` discipline otherwise.
 The artifacts are never optional; who writes them depends on the root's mode.
 In an engine-managed root (a daemon has cut over and serves it), seats file through `.engine/drafts/` + `relay submit` and only the daemon writes `INDEX.md`.
@@ -102,7 +120,7 @@ A root never changes mode implicitly (`relay migrate` is the only path between t
 
 ## Managed-root setup
 
-The operator chooses the root's mode before its first boot relay.
+For the 2.9.7 relay engine only, the operator chooses the root's mode before its first boot relay.
 
 1. The operator starts a fresh session with the team's top Planner skill and supplies the project, team, and optional parent names.
    The Planner asks for a missing team name and can suggest the run name.
@@ -125,7 +143,7 @@ If a downstream key is lost, the team's top Planner uses `adt seat replace SEAT_
 For a lost top-seat key or blocked top-seat recovery, the operator uses `adt seat replace-top SEAT_ADDRESS`.
 Do not replace an occupied seat just because its window is silent.
 
-## Header convention
+## Header convention — 2.9.7 only
 
 Use the canonical header fields from the role skills' adjacent `protocol.md`:
 
@@ -158,21 +176,24 @@ New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-
 ## Naming conventions
 
 - `RUN_ID`: short dotted or hyphenated run id, e.g. `site-qi-2026-06-19`.
-- `DISPATCH_ID`: authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id; one directory per cycle. PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.
-  For a hand-authored root, keep an authority-chain relay in its cycle directory by following its parent lineage.
-  For an engine filing, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.
+- `DISPATCH_ID`: authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id. PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.
+  For the 2.9.7 relay engine only, use one directory per cycle.
+  For a hand-authored root (2.9.7 only), keep an authority-chain relay in its cycle directory by following its parent lineage.
+  For an engine filing on the 2.9.7 relay engine only, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.
   The gated design-doc PLAN's parent edge names the approving DESIGN-REVIEW.
 - Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Spell the owner segment exactly once, the same way as in the address.
 - Addresses: dotted lowercase owner-role form, e.g. `qi-a.planner`, `qi-a.implementer`, `site-qi.orchestrator-planner`.
 - Timestamps: `YYYYMMDD-HHMMSS` in local sprint time unless the operator specifies UTC.
   Read the real clock at authoring time — never infer a stamp from a neighbouring relay or a tidy cadence.
-  Use `relay lint` on the draft before filing; do not edit a daemon-assigned stamp or INDEX row.
+  For the 2.9.7 relay engine only, use `relay lint` on the draft before filing; do not edit a daemon-assigned stamp or INDEX row.
 
 ## Lifecycle mapping
 
+In a v3 run, file BOOT and AUDIT as relays with `adt submit` and carry their relay IDs.
+
 ```text
-BOOT/init    -> regular relay tree, before seat issue (report-only onboarding, no work authority)
-AUDIT        -> .relays/<RUN_ID>/<cycle-id>/... (sole report of record); audits/<dispatch-id>.md only when explicitly commissioned, as a non-duplicating pointer to the immutable relay
+BOOT/init (2.9.7 only) -> regular relay tree, before seat issue (report-only onboarding, no work authority)
+AUDIT (2.9.7 only) -> .relays/<RUN_ID>/<cycle-id>/... (sole report of record); audits/<dispatch-id>.md only when explicitly commissioned, as a non-duplicating pointer to the immutable relay
 DESIGN       -> designs/DD-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; DESIGN_LOCK_ID remains the separate logical identity
 PLAN         -> plans/PL-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; PLAN_LOCK_ID remains the separate logical identity
 PROCEED-TO-PLAN -> PHASE: PLAN, AUTHORITY: plan-only sequencing relay; proceeds are subject/body designations, not phases
@@ -186,7 +207,7 @@ RECONCILE    -> RECONCILE.md, the sole tracked durable reconciliation projection
 
 The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is created only when the dispatch explicitly commissions a tracked publication, and is then a non-duplicating pointer carrying the immutable relay reference, never a second copy of findings.
 
-`RECONCILE.md` is the only tracked durable reconciliation projection per sprint root. `PHASE: RECONCILE` relay files are transport records and must cite the exact `RECONCILE.md` section they append, or state `projection-pending`.
+`RECONCILE.md` is the only tracked durable reconciliation projection per sprint root. `PHASE: RECONCILE` relays are transport records and must cite the exact `RECONCILE.md` section they append, or state `projection-pending`.
 
 ## Gotchas
 
@@ -197,11 +218,22 @@ The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is creat
   In this alpha, no engine command requests a merge slip, so the engine's act check refuses every merge an agent asks it to check.
   Merging a pull request is the operator's act.
   No text in a relay and no green test grants it.
-- `INDEX.md` is routing context, not an authority relay.
+- For the 2.9.7 relay engine only, `INDEX.md` is routing context, not an authority relay.
 - Do not proxy-author relays for another seat. `FROM` is your own address.
-- Before daemon activation, the relay author appends exactly its own row immediately after filing. Re-read the tail immediately before appending; append at end-of-file in write order. Never re-sort: an observed concurrency inversion is registered by a row or relay, never repaired by rewriting rows. This gated append narrows the concurrency race without closing it; only the serialized daemon writer owned by v29-engine closes it.
-- After daemon activation, only the daemon appends, and the daemon assigns the row timestamp at serialized append; seats stop writing the file. Rollback to hand mode re-enters the preceding hand-written rule.
-- A `monotonic-from` marker is never yours to insert: eligibility, the stamp-repair rule (rename the file and fix the index row), and the operator gate are defined in `protocol.md`'s index policy — route the request there rather than appending the line that makes your own red index green.
+- For the 2.9.7 relay engine only, before daemon activation, the relay author appends exactly its own row immediately after filing.
+  Re-read the tail immediately before appending.
+  Append at end-of-file in write order.
+  Never re-sort.
+  Record a concurrency inversion in a row or relay without rewriting rows.
+  This gated append narrows the race.
+  Only the serialized daemon writer owned by v29-engine closes it.
+- For the 2.9.7 relay engine only, after daemon activation, only the daemon appends.
+  The daemon assigns the row timestamp at serialized append.
+  Seats stop writing the file.
+  Rollback to hand mode re-enters the preceding hand-written rule.
+- For the 2.9.7 relay engine only, do not insert a `monotonic-from` marker yourself.
+  The index policy in `protocol.md` defines eligibility, the operator gate and the stamp-repair rule (rename the file and fix the index row).
+  Route the request there instead of appending a line to make your own red index green.
 - Do not let this skill redefine relay semantics. It adopts the schema in the role skills' adjacent `protocol.md`.
 
 ## Deliverable
@@ -212,8 +244,8 @@ Return:
 Sprint doc root:
 RUN_ID:
 Created/updated files:
-Relay root:
-INDEX.md status:
+Relay root: (2.9.7 only)
+INDEX.md status: (2.9.7 only)
 Gitignore note:
 Open operator decisions:
 ```

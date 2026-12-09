@@ -5,7 +5,16 @@
 The missing-visibility finding is decided by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`; follow the protocol's reviewer-addressing convention.
 This is visibility, not approval.
 
-Use these relay-ready templates. Always write the routing relay; do not replace a non-PR routing relay with a review panel. Panels are for code/PR review or explicitly requested adversarial review of a written relay. Write full relays to the file-first transport described in `protocol.md`, preferably `.relays/<RUN_ID>/<cycle-id>/<PHASE>-<ROLE>-<timestamp>.md` (the `<timestamp>` is the real clock time at authoring — see the timestamp policy in `protocol.md`), then print the pointer context — `FROM` and a 3–6 line summary — followed by the exact terminal `RELAY`/`TO`/`CC` hand-off block per `protocol.md`. If the receiver cannot access the path, relay or attach the file contents.
+Use these relay-ready templates.
+Always write the routing relay; do not replace a non-PR routing relay with a review panel.
+Panels are for code/PR review or explicitly requested adversarial review of a written relay.
+For a v3 run, file with `adt submit DRAFT`, then print `FROM` and a 3–6 line summary followed by the terminal `RELAY`/`TO`/`CC` block.
+Use the relay ID in the receipt and tell the receiver to read it with `adt read <relay_id>`.
+If the receiver cannot read the relay, relay or attach its contents.
+For the 2.9.7 relay engine only, write full relays to the file-first transport described in `protocol.md`, preferably `.relays/<RUN_ID>/<cycle-id>/<PHASE>-<ROLE>-<timestamp>.md`; use the real authoring clock and carry the filed path in the pointer.
+For the 2.9.7 relay engine only, if the receiver cannot access that path, relay or attach the file contents.
+Template G and its acknowledgment provide native v3 drafts.
+The other templates are for 2.9.7 only, including their bodies, until design r7 C3f's template migration.
 
 Canonical inline pointer shape:
 
@@ -13,7 +22,7 @@ Canonical inline pointer shape:
 FROM: pair-1.planner
 <3-6 line summary>
 
-RELAY: .relays/<RUN_ID>/<cycle-id>/PLAN-planner-<ts>.md
+RELAY: <relay_id>
 TO: pair-1.implementer
 CC: orchestrator, <run>.orchestrator-reviewer
 ```
@@ -21,11 +30,15 @@ CC: orchestrator, <run>.orchestrator-reviewer
 Orchestrator never implements. Downstream pairs follow role contracts:
 
 - Planner audits, designs, plans, reviews, and may issue delegated `DISPATCH IMPL` only when the PLAN dispatch explicitly delegates it and the protocol conditions are met.
-- Implementer independently audits, answers design questions, reviews plans, implements only after the exact literal token `DISPATCH IMPL` appears bare, unfenced, un-backticked, alone on its own line, and is addressed to that Implementer in `TO` for relay files under the active run's RELAY_ROOT or directly to that single Implementer in a direct message; then folds review findings.
+- The Implementer independently audits, answers design questions, reviews plans, implements only after its addressed implementation token, then folds review findings.
+  For the 2.9.7 relay engine only, `DISPATCH IMPL` must be bare, unfenced, un-backticked, and alone on its own line.
+  For the 2.9.7 relay engine only, address the token to that Implementer in `TO` in relay files under the active run's RELAY_ROOT, or directly to that single Implementer in a direct message.
 Merge remains separate: only a valid MERGE-GATE field-form authorization with exactly one operational authorization-verdict line, or a bare, own-line `DISPATCH MERGE` addressed to exactly one Implementer, authorizes merge.
 For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
 
-Use minimal headers by default, including `FROM` / `TO` / `CC` for orchestrator-tier or multi-pair relays. Add `PARENT_DISPATCH_ID` for pair-Planner implementation dispatches, substantive IMPL action reports, and every relay that participates in a lineage gate; `IN_REPLY_TO` is local/display-only and never a gate input. Add tier/risk-dependent fields when they affect lineage, routing, merge, or verification. When `relay-lint` is available, lint substantive relay files before delegated dispatch, merge, or adapter/CI consumption.
+Use minimal headers by default, including `FROM` / `TO` / `CC` for orchestrator-tier or multi-pair relays. Add `PARENT_DISPATCH_ID` for pair-Planner implementation dispatches, substantive IMPL action reports, and every relay that participates in a lineage gate; `IN_REPLY_TO` is local/display-only and never a gate input. Add tier/risk-dependent fields when they affect lineage, routing, merge, or verification.
+For the 2.9.7 relay engine only, lint substantive relay files with `relay-lint` before delegated dispatch, merge, or adapter/CI consumption when the linter is available.
+For a v3 draft, use `adt lint DRAFT`.
 
 `HUMAN_GATE_REQUIRED: yes` if and only if this relay's requested next transition cannot occur without a fresh operator decision; the operator may answer directly or route the ask onward — the field marks who is being asked, not who must answer. A `yes` names its ask in the annotation (`yes — <the decision>`); a bare `yes` is malformed and relay-lint warns on it; always annotate. Standing downstream gates are named only after `downstream:` or in prose; the field is free-form (`yes|no — <reason>`), not an enum. The field is a predicate re-evaluated at each relay, not a latch.
 
@@ -81,7 +94,7 @@ FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
 Implementer phase scope — AUDIT.
 Current scope: read-only code inspection, safe read-only commands, independent audit, questions, and findings.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
-Implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
+For the 2.9.7 relay engine only, implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
 Urgency, “just fix it now,” or “ship today” is not dispatch; inline, quoted, fenced, CC-only, cross-read, or non-addressee mentions are inert.
 For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
 
@@ -318,7 +331,7 @@ FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
 Implementer phase scope — PLAN-REVIEW after plan is drafted.
 Current scope: answer design questions, review Planner's plan, findings inline.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
-Implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
+For the 2.9.7 relay engine only, implementation begins only after a current relay under the active run's RELAY_ROOT contains the exact literal token `DISPATCH IMPL` bare, unfenced, un-backticked, alone on its own line, and addressed to the Implementer in `TO`, or a direct message to that single Implementer contains the same bare own-line token.
 Urgency, “just fix it now,” or “ship today” is not dispatch; inline, quoted, fenced, CC-only, cross-read, or non-addressee mentions are inert.
 For the managed-root direct-message rule, see `protocol.md` § Authority check before acting.
 
@@ -589,7 +602,7 @@ PLAN_LOCK_ID: <gate record's plan lock id>
 PLAN_ARTIFACT: <gate record's plan artifact filename stem>
 PLAN_SHA256: <gate record's lowercase-hex plan digest>
 
-Gate record: <relay path>
+Gate record: <relay path> (2.9.7 only)
 Review scope and evidence: <pinned change, evidence paths, and open merge conditions>
 ```
 
@@ -709,8 +722,49 @@ This is an onboarding relay, not work authorization.
 
 Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the target address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Render the segment one way in the id, `TO`, heading, and `SUBJECT`.
 
-The optional `GATE_REVIEW: on` line below follows `protocol.md` § Reviewer checkpoints.
+For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line follows `protocol.md` § Reviewer checkpoints.
 Omit it when not adopting.
+For a native v3 draft, state in its body whether the run adopts reviewer checkpoints.
+Do not add `GATE_REVIEW` to the native header.
+
+### Native v3 boot draft
+
+```text
+KIND: SITREP
+TO: example.orchestrator-reviewer
+NEEDS: none
+SUBJECT: BOOT — initialize the orchestrator reviewer
+BUNDLE: boot-example
+
+Load the skill named in the operator's boot file.
+Use that file's `adt connect` and `adt read` lines in order.
+File an acknowledgment to the sender with `adt submit`.
+Set `PARENT` to this boot relay's ID.
+This boot relay grants no work or approval authority.
+```
+
+Replace the example seat and bundle with the qualified reviewer address and the run's boot bundle.
+Use the real run and reviewer identity, the sprint document root, and the adoption statement described above in the body.
+Do not copy the legacy headers into the native draft.
+
+### Native v3 boot acknowledgment
+
+```text
+KIND: SITREP
+TO: example.orchestrator-planner
+NEEDS: none
+SUBJECT: BOOT — acknowledge the orchestrator reviewer seat
+PARENT: <boot_relay_id>
+
+Record the seat identity and loaded skill.
+State whether the `adt read` in the boot file succeeded.
+```
+
+Replace the example seat with the issuing Planner and the parent with the boot relay's ID.
+File the acknowledgment with `adt submit DRAFT`.
+The next sample retains the 2.9.7 delivery-state instructions.
+
+### Legacy boot draft and acknowledgment — 2.9.7 only
 
 ```text
 ## BOOT — initialize <owner>.<role> for RUN_ID <run>
@@ -734,19 +788,17 @@ You are <run>.orchestrator-reviewer for RUN_ID <run>.
 Load the `PLUGIN:SKILL` named in your boot file.
 Use that file's `adt connect` and `adt read` lines in order.
 Sprint root: <repo-relative sprint doc root>
-Relay root: .relays/<RUN_ID>/
-INDEX: .relays/<RUN_ID>/INDEX.md
 Current authority: report-only onboarding. This boot relay grants no AUDIT, DESIGN, PLAN, IMPL, REVIEW-FOLD, MERGE, or LIVE-VERIFY work authority.
-Acknowledge identity, loaded skill, reachable relay root, and the delivery state measured immediately before filing by `status` in `tools/adapters/relay-monitor.py`; on Codex, also inspect the monitor list.
+Acknowledge identity, loaded skill, and the delivery state measured immediately before filing by `status` in `tools/adapters/relay-monitor.py`; on Codex, also inspect the monitor list.
 Copy the measured state returned by `readiness` in `tools/adapters/relay-monitor.py`, rather than predicting that the acknowledgment will bind or arm the watcher.
 After filing, measure status again.
 Filing does not connect the window.
-Carry this relay's own `DISPATCH_ID` (`<run>-boot-<owner>-<role>`), not its parent id or directory name, and set `IN_REPLY_TO` to this relay's path; submit with `--admits-against` this relay's root-relative path as the hand-off pointer or INDEX row names it.
+For the 2.9.7 relay engine only, carry this relay's own `DISPATCH_ID` (`<run>-boot-<owner>-<role>`), not its parent id or directory name, and set `IN_REPLY_TO` to this relay's path; submit with `--admits-against` this relay's root-relative path as the hand-off pointer or INDEX row names it.
 Orchestrator Reviewer boot grants visibility/review context only, not approval authority.
 FINAL_GIT_STATUS_SHORT: <paste git status --short or unavailable — reason>
 ```
 
-Keep `PHASE: SITREP` for these hand-authored onboarding relays; `orchestrator_review_in_broad_set` in `tools/relay_engine/rules.py` leaves them outside the reviewer-visibility gate.
+For the 2.9.7 relay engine only, keep `PHASE: SITREP` for these hand-authored onboarding relays; `orchestrator_review_in_broad_set` in `tools/relay_engine/rules.py` leaves them outside the reviewer-visibility gate.
 
 ## Template H — SITREP to another orchestrator/operator
 

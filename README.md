@@ -163,8 +163,10 @@ Recovery from a version mismatch, hook trust and the watcher are covered in [the
 ## Usage
 
 For a managed run, start the top Planner's session as described in [Start your first project](#start-your-first-project).
-For a hand-authored run, open each session with its role skill.
-Carry a file-first handoff to its exact `TO` seat when automatic delivery is unavailable.
+For a hand-authored run on the 2.9.7 relay engine only, open each session with its role skill.
+In a v3 run, carry the relay ID to its exact `TO` seat when automatic delivery is unavailable.
+Read the relay with `adt read RELAY_ID`.
+For the 2.9.7 relay engine only, carry a file-first handoff to its exact `TO` seat when automatic delivery is unavailable.
 Treat `CC` as context only.
 
 The smallest unit is one pair-tier team: two agent sessions, one loaded with `pair-planner` and the
@@ -176,8 +178,7 @@ The engine stores each substantive handoff as a relay that either seat can read 
 
 A typical run:
 
-1. Run `sprint-doc-setup` once to scaffold the sprint tree — `docs/sprints/active/YYYY-MM-DD-<topic>/` with
-   a `.relays/` substrate for operational traffic.
+1. Run `sprint-doc-setup` once to scaffold the sprint tree — `docs/sprints/active/YYYY-MM-DD-<topic>/`.
 2. Boot each session into its role: load the role skill, apply `protocol.md`, and act only within the
    seat and phase addressed to it.
 3. Work moves phase by phase — AUDIT → DESIGN (optionally `design-grill`) → DESIGN-REVIEW → PLAN → plan review →

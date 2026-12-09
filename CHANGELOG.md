@@ -9,6 +9,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 
 ### Changed
 
+- The README, setup skill, and handoff templates distinguish v3 relay instructions from the `tools/relay` 2.9.7 relay tree, and the rulebook drops the obsolete file wording.
 - The README documents the attended alpha engine commands and optional desktop notifications, and the role skills direct agents to report a down or unanswering engine.
 - The Kit now states that only the operator merges pull requests in this alpha because no engine command requests a merge slip.
 - The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
