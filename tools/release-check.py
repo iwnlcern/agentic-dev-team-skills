@@ -223,6 +223,7 @@ def step_table(repo):
         legs = {
             PDC_CONSUMER: MAC,
             "relay_engine.tests.test_act_hook_binding": LINUX,
+            "relay_engine.tests.test_act_end_to_end": BOTH,
         }.get(module, BOTH)
         steps.append(Step(module, [python, "-m", "unittest", module],
                           legs, (_rel(repo, path),), summary=True))
