@@ -1,7 +1,7 @@
 """Exercise the installed authority hooks with a disposable Store and account."""
 
 import base64
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from itertools import count
 import json
 import os
@@ -14,7 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from adapters import seat_record
+from adapters import authority_hooks, seat_record
 from relay_engine import (
     api_client, api_keys, api_service, api_writer, checkout_store, store_layout, store_steps,
 )
@@ -77,14 +77,34 @@ class InstalledActTests(unittest.TestCase):
         self.act_trace = self.scratch / 'act-trace'
         self.act_answers = self.scratch / 'act-answers'
         self.seat_replies = self.scratch / 'seat-replies'
-        # This redirect changes only account discovery. The real act parser,
-        # socket client, Store service, and decision code remain in the path.
+        self.probe_budgets = self.scratch / 'probe-budgets'
+        budget_setup = self.scratch / 'probe-budget.py'
+        # Give only fixture hook entries the longer act window. Keep the
+        # installed hooks, act child, Store service, and decision code intact.
+        budget_setup.write_text(
+            'from adapters import authority_hooks\n'
+            'authority_hooks.PROBE_MAX_S = authority_hooks.ACT_MAX_S\n'
+            f'with open({str(self.probe_budgets)!r}, "a", encoding="ascii") as stream:\n'
+            '    stream.write(str(authority_hooks.PROBE_MAX_S) + "\\n")\n',
+            encoding='utf-8',
+        )
+        self.host_wrapper = self.scratch / 'host-hook.py'
+        self.host_wrapper.write_text(
+            'import runpy, sys\n'
+            f'runpy.run_path({str(budget_setup)!r})\n'
+            'sys.argv.pop(0)\n'
+            'runpy.run_path(sys.argv[0], run_name="__main__")\n',
+            encoding='utf-8',
+        )
+        # Redirect account discovery to the fixture Store.
         wrapper.write_text(
             'from pathlib import Path\n'
             'import runpy, sys\n'
             'from relay_engine import store_layout\n'
             f'store_layout.production_root = lambda: Path({str(self.store)!r})\n'
             f'sys.argv[0] = {str(TOOLS / "adt")!r}\n'
+            'if sys.argv[1:2] == ["hook"]:\n'
+            f'    runpy.run_path({str(budget_setup)!r})\n'
             'if sys.argv[1:2] == ["act"]:\n'
             '    import json\n'
             f'    with open({str(self.act_trace)!r}, "a") as stream:\n'
@@ -250,8 +270,8 @@ class InstalledActTests(unittest.TestCase):
         checkout = self.checkouts[project]
         payload = {'session_id': session, 'turn_id': 'turn', 'cwd': str(checkout),
                    'tool_name': 'Bash', 'tool_input': {'command': command}}
-        return self.run_child(sys.executable, *argv[1:], data=json.dumps(payload),
-                              check=False, cwd=checkout)
+        return self.run_child(sys.executable, str(self.host_wrapper), *argv[1:],
+                              data=json.dumps(payload), check=False, cwd=checkout)
 
     def commit(self, project, session):
         return self.run_child('git', '-c', 'user.name=Fixture', '-c',
@@ -269,6 +289,17 @@ class InstalledActTests(unittest.TestCase):
     def installed_hooks(self, checkout):
         return tuple((checkout / '.git/hooks' / name).is_file()
                      for name in ('reference-transaction', 'pre-push'))
+
+    @contextmanager
+    def probe_budget_witness(self):
+        # Discard earlier hook entries so each assertion measures only its call.
+        self.probe_budgets.write_text('', encoding='ascii')
+        yield
+        observed = self.probe_budgets.read_text(encoding='ascii').splitlines()
+        self.assertTrue(observed, 'fixture hook did not record a probe window')
+        expected = str(authority_hooks.ACT_MAX_S)
+        self.assertEqual(observed, [expected] * len(observed),
+                         'fixture hooks must use the act window for probes')
 
     @contextmanager
     def act_diagnostics(self, result):
@@ -307,7 +338,10 @@ class InstalledActTests(unittest.TestCase):
                         seat_record.write('codex', session, role, 'pair.' + role, project, home=self.home)
                     self.act_answers.unlink(missing_ok=True)
                     self.seat_replies.unlink(missing_ok=True)
-                    result = self.commit(project, session)
+                    witness = (self.probe_budget_witness() if (project, role) == (STOPPED, 'planner')
+                               else nullcontext())
+                    with witness:
+                        result = self.commit(project, session)
                     if project == P and role == 'planner':
                         self.assertEqual(result.returncode, 0, result.stderr)
                     else:
@@ -361,7 +395,8 @@ class InstalledActTests(unittest.TestCase):
         self.assertEqual(probe.returncode, 6, (probe.stdout, probe.stderr))
         self.act_trace.unlink(missing_ok=True)
         self.act_answers.unlink(missing_ok=True)
-        result = self.push_hook(P, self.session(P, 'implementer'))
+        with self.probe_budget_witness():
+            result = self.push_hook(P, self.session(P, 'implementer'))
         with self.act_diagnostics(result) as (message, replies):
             self.assertNotEqual(result.returncode, 0, msg=message)
             self.assertEqual(json.loads(replies), ['seat', None], msg=message)
@@ -374,7 +409,8 @@ class InstalledActTests(unittest.TestCase):
 
         self.act_trace.unlink(missing_ok=True)
         self.act_answers.unlink(missing_ok=True)
-        result = self.host_hook(MERGE_WITHOUT_SLIP, P, SESSION)
+        with self.probe_budget_witness():
+            result = self.host_hook(MERGE_WITHOUT_SLIP, P, SESSION)
         with self.act_diagnostics(result) as (message, _):
             self.assertEqual(result.returncode, 2, msg=message)
             self.assertIn('(authority.slip-missing)', result.stderr, msg=message)
@@ -429,7 +465,8 @@ class InstalledActTests(unittest.TestCase):
                 with self.subTest(case='no seat', engine_running=running, effect=effect):
                     self.act_trace.unlink(missing_ok=True)
                     self.act_answers.unlink(missing_ok=True)
-                    result = run()
+                    with self.probe_budget_witness():
+                        result = run()
                     self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                     with self.act_diagnostics(result) as (message, replies):
                         trace = self.act_trace.read_text().splitlines()
