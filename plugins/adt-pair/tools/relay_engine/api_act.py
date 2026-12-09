@@ -261,7 +261,8 @@ def _act(args, _principal, port: ActPort):
     effect_args = args['effect']
     pr = effect_args['pr']
     effect = slips.Effect(kind=effect_args['kind'], repository_id=None, ref=effect_args['ref'],
-                          pr=None if pr is None else int(pr), head=effect_args['head'])
+                          pr=None if pr is None else int(pr), head=effect_args['head'],
+                          target=effect_args['target'] if effect_args['kind'] == 'pr-merge' else None)
     answer = port.act(found, args['git_common_dir'], effect, host=host,
                       host_session_id=session, deadline_at_ms=deadline)
     if isinstance(answer, api_protocol.ComponentRefusal):

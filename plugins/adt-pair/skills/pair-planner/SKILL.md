@@ -33,9 +33,9 @@ Do not spawn your own reviewer for orchestration or pair-review authority; route
 Use qualified role nouns (`pair Planner`, `Implementer`, `Orchestrator Planner`, `Orchestrator Reviewer`) when ambiguity could change who acts.
 
 **Delivery.** Follow [Orchestrated delivery](#orchestrated-delivery) or [Standalone pair](#standalone-pair-no-orchestrator) for your team.
-At most 20 `TO` relays ring at connect, then `adt connect --list` shows the remainder; CC never rings.
-Read the filed bytes before acting; follow `protocol.md` § Work in progress and § Addressing and delivery.
-Keep the terminal handoff pointer as the fallback.
+Every ring prints at most 20 `TO` relays, with the rest in `adt connect --list` and no CC rings.
+When you see `relay: <relay_id> from <sender>: <subject> — read it with adt read <relay_id>`, read the relay with `adt read <relay_id>` before acting; follow `protocol.md` § Work in progress and § Addressing and delivery.
+Keep the terminal handoff pointer as the delivery fallback and use `adt inbox SEAT_ADDRESS` after a restart (exit 3 for unanswered relays, 0 for none).
 
 ## Delegated scope check
 

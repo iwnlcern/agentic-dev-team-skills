@@ -101,6 +101,19 @@ documented in `tools/adapters/README.md`.
 Do not install the canonical `skills/` dirs directly. They are sources, not install artifacts;
 installing them directly ships broken skills (no adjacent `protocol.md`).
 
+### Host and Git hooks
+
+Every plugin tier ships host hooks for `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, `SessionEnd`, `Stop`.
+Install the Kit's Git hooks with `adt hooks install --checkout PATH`.
+Check the current checkout with `adt hooks status`.
+Use `adt hooks status --checkout PATH` to check a different checkout.
+
+See [Authority hooks and their limits](tools/adapters/README.md#authority-hooks-and-their-limits).
+A project whose `core.hooksPath` points to another folder is refused at hook setup, and its commits are not checked until it returns to Git's default hooks folder.
+A checkout where `adt hooks install` has not run has no kit Git hooks, so its commits are not checked; registering a checkout does not install them.
+
+After clearing, branching, or forking a host session, connect again with `adt connect --key PATH`.
+
 ### Migrating existing installs
 
 The rename `agentic-dev-team-skills` → `adt-orchestrator` is content-preserving. Automatic migration
@@ -136,6 +149,15 @@ Install the upgrade.
 
 Then start the engine again with `adt engine run --store-root ROOT --project-id ID` in the operator terminal.
 
+Each Git stub calls `~/.adt/bin/adt hook`, so a Kit update changes Git hook behavior without reinstalling the hooks.
+Changed Codex plugin hooks still need the approval described above.
+
+Remove the Kit's Git hooks with `adt hooks remove --checkout PATH`.
+The command leaves the hooks in place for these two refusals.
+
+- `refused: this checkout is registered, so its hooks stay; the operator unregisters it from their own terminal first`
+- `refused: the engine is not running, so I cannot tell whether this checkout is registered; start it, then run this again`
+
 Recovery from a version mismatch, hook trust and the watcher are covered in [the adapter guide](tools/adapters/README.md).
 
 ## Usage
@@ -148,9 +170,9 @@ Treat `CC` as context only.
 The smallest unit is one pair-tier team: two agent sessions, one loaded with `pair-planner` and the
 other with `pair-implementer`. The Pair Planner audits, designs, writes the locked plan, and reviews
 implementation evidence. The Pair Implementer independently audits, reviews the plan, executes only
-after an explicit dispatch, and performs adversarial review. Neither side self-approves. Every
-substantive handoff between them is a relay file that you or your orchestration layer carries across
-sessions.
+after an explicit dispatch, and performs adversarial review.
+Neither side self-approves.
+The engine stores each substantive handoff as a relay that either seat can read by id if addressed.
 
 A typical run:
 
@@ -159,18 +181,25 @@ A typical run:
 2. Boot each session into its role: load the role skill, apply `protocol.md`, and act only within the
    seat and phase addressed to it.
 3. Work moves phase by phase — AUDIT → DESIGN (optionally `design-grill`) → DESIGN-REVIEW → PLAN → plan review →
-   dispatch → implementation → adversarial review → merge gate — with each handoff a lint-clean
-   relay file.
-4. Lint the draft before handing it off, then submit it separately:
+   dispatch → implementation → adversarial review → merge gate.
+   Start each handoff with a lint-clean relay draft.
+4. Connect with `adt connect --key PATH` before you submit.
+   Add `--switch` to change seats in a connected window.
+   Use `adt connect --key PATH --without-monitor-tool` for Codex without the monitor tool.
+   For explicit host sign-in, use `adt sign-in --host HOST --host-session-id ID --key PATH`.
+   Lint the draft, then submit it separately.
 
    ```sh
-   tools/relay lint /absolute/path/to/draft.md
-   tools/relay submit path/to/draft.md --key <seat-key> --root .relays/<run>
+   adt lint DRAFT
+   adt submit DRAFT
    ```
 
-   Read the receipt and use its filed path; a clean structural check does not prove the claims.
-   For the v3 delivery contract (DD-v3-adapter § 4.1–4.2), connect with `adt connect --key <seat-key> [--switch]`.
-   Only `TO` rings, at most 20 on connect; `adt connect --list` shows the remaining count.
+   A clean lint result checks the draft but does not guarantee admission or prove its claims.
+   Submission deduplication is permanent.
+   Use the relay id in the receipt with `adt read RELAY_ID`.
+   A bare `adt read` works in a connected window and returns `no_session` elsewhere.
+   Every ring prints at most 20 `TO` relays (DD-v3-adapter § 4.1–4.2).
+   Use `adt connect --list` for the rest.
    Keep the terminal handoff pointer for seats using the fallback.
 
 Running more than one pair at once is what the orchestrator roles are for: `orchestrator-planner`

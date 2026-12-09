@@ -13,6 +13,14 @@ REPLY_BODY: tuple[str, ...] = (
     "A second reply to a relay already answered is noise, not an unsafe act.",
 )
 REPLY_LEAD = "**Replies.** "
+# Unit 3 keeps delivery guidance adjacent to the existing reply block.
+READ_GUIDANCE = (
+    'An arrival line reads `relay: <relay_id> from <sender>: <subject> — read it with adt read <relay_id>`.',
+    'Read the relay with `adt read <relay_id>` before acting.',
+    'After a restart, use `adt inbox SEAT_ADDRESS` to find unanswered relays.',
+    'Exit status 3 means some are unanswered.',
+    'Exit status 0 means none are unanswered.',
+)
 ANSWERS_CODES: tuple[str, ...] = (
     "E-ANSWERS-UNKNOWN",
     "E-ANSWERS-NOT-ADDRESSED",
@@ -29,7 +37,7 @@ REPLY_ANCHORS: dict[str, tuple[str, str | None]] = {
         '## Silent counterpart',
     ),
     'orchestrator-planner': (
-        'Prefer file-first relays under `.relays/<RUN_ID>/` using the layout in `protocol.md`; include the addressee in the INDEX `to` column. Print the pointer context — `FROM` and a 3-6 line summary — followed by the exact terminal `RELAY`/`TO`/`CC` hand-off block per `protocol.md`. For v3 delivery, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2); the pointer block remains the fallback. If a receiver cannot access the path, relay or attach the file contents.',
+        'For v3 delivery, connect with `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2).',
         '## Ready work and real dependencies',
     ),
     'orchestrator-reviewer': (
@@ -95,6 +103,11 @@ class TestSeatReplies(KitTreeCase):
             at = lines.index(lead)
             block = [lead, *rest]
         anchor = before.splitlines()
+        if role == "orchestrator-planner":
+            anchor.extend(READ_GUIDANCE)
+            anchor.append("Keep the terminal `RELAY`/`TO`/`CC` handoff pointer as the fallback.")
+        elif role not in PAIR_ROLES:
+            anchor.extend(("", *READ_GUIDANCE))
         self.assertGreaterEqual(at, len(anchor) + 1)
         self.assertEqual(lines[at - len(anchor) - 1 : at + len(block)], [*anchor, "", *block])
         if after is None:
