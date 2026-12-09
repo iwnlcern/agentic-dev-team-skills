@@ -38,6 +38,8 @@ def mask(value):
 
 class OrdinaryBatchTests(unittest.TestCase):
     def setUp(self):
+        # The fold test classes share this setup. Restore the mask after fixture cleanup.
+        self.enterContext(mask(0o022))
         area = tempfile.TemporaryDirectory(prefix="obh-", dir=TMP)
         self.addCleanup(area.cleanup)
         self.root = Path(area.name)
