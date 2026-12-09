@@ -173,7 +173,7 @@ class ActApiTests(unittest.TestCase):
                     'slip_id': 'slip-1', 'revision': '3'}
         self.assertEqual(self.dispatch(ACT, ACT_ARGS), {'request_id': '2', 'result': expected})
         self.run_act.assert_called_once_with(
-            FOUND, '/checkout/.git', slips.Effect('pr-merge', None, 'refs/heads/x', 84, 'abc'),
+            FOUND, '/checkout/.git', slips.Effect('pr-merge', None, 'refs/heads/x', 84, 'abc', target='v3'),
             host='codex', host_session_id='h-1', deadline_at_ms=1700000000000)
         self.run_act.return_value = ALLOW
         nullable_target = dict(ACT_ARGS, effect=dict(ACT_ARGS['effect'], target=None))
@@ -181,6 +181,7 @@ class ActApiTests(unittest.TestCase):
                          {'outcome': 'allow', 'code': None, 'reason': None, 'unblocker': None,
                           'remedy': None, 'slip_id': None, 'revision': None})
         self.assertEqual(self.run_act.call_count, 2)
+        self.assertIsNone(self.run_act.call_args.args[2].target)
 
         self.find.reset_mock()
         self.run_act.reset_mock()

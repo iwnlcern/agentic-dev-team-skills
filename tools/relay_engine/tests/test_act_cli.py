@@ -1,6 +1,6 @@
 """Command boundary witnesses for the two-request Authority lookup."""
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import io
 import itertools
 import json
@@ -15,10 +15,12 @@ import threading
 import time
 import unittest
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from relay_engine import act_cli, api_client, lifecycle_paths, slips, store_layout
+from relay_engine import act_cli, act_lookup, api_act, api_client, lifecycle_paths, slips, store_layout
 from relay_engine.adt_cli import main
+from relay_engine.tests import records_seal, test_api_act, test_api_writer
 
 
 TOOLS = Path(__file__).resolve().parents[2]
@@ -49,6 +51,21 @@ class Stub:
 
     def close(self):
         self.closed = True
+
+
+class ComponentClient:
+    def __init__(self, port):
+        self.port = port
+        self.handlers = api_act.act_component().handlers
+        self.replies = []
+
+    def call(self, operation, args, *, deadline):
+        reply = self.handlers[operation](args, None, self.port)
+        self.replies.append((operation, reply))
+        return reply
+
+    def close(self):
+        pass
 
 
 def line(outcome, code=None, reason=None, unblocker=None, remedy=None, **extra):
@@ -307,6 +324,49 @@ class ActCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "'v3' != None"):
                 check_target('commit', 'v3', False, None)
 
+    def recording_component(self):
+        effects = []
+        found = act_lookup.SeatFind('seat', SEAT['seat_id'], SEAT['seat_address'],
+                                    SEAT['project_id'], SEAT['project_name'], None)
+
+        def record(_found, _directory, effect, **_):
+            effects.append(effect)
+            return slips.Answer('allow', None, None, None, None, None)
+
+        return ComponentClient(api_act.ActPort(lambda *_args, **_kwargs: found, record)), effects
+
+    def test_act_target_reaches_effect(self):
+        for record in (False, True):
+            with self.subTest(record=record):
+                client, effects = self.recording_component()
+                argv = ['--effect', 'pr-merge', *ARGS[2:-1], '--target', 'v3']
+                argv += ['--seat', SEAT['seat_id']] if record else ['--no-record']
+                self.assert_reply(*self.cli(argv, client), 0, line('allow'))
+                self.assertEqual([op for op, _ in client.replies], ['seat.find', 'authority.act'])
+                self.assertEqual([effect.target for effect in effects], ['v3'])
+
+    def test_act_target_absent_or_empty_is_none(self):
+        for target_args in ([], ['--target', '']):
+            with self.subTest(target_args=target_args):
+                client, effects = self.recording_component()
+                argv = ['--effect', 'pr-merge', *ARGS[2:], *target_args]
+                self.assert_reply(*self.cli(argv, client), 0, line('allow'))
+                self.assertEqual([effect.target for effect in effects], [None])
+
+    def test_act_target_ignored_for_commit_and_lookup(self):
+        client, effects = self.recording_component()
+        self.assert_reply(*self.cli([*ARGS, '--target', 'v3'], client), 0, line('allow'))
+        self.assertEqual([effect.target for effect in effects], [None])
+
+        client, effects = self.recording_component()
+        argv = ['--effect', 'lookup', *ARGS[2:]]
+        expected = self.cli(argv, client)
+        self.assertEqual(self.cli([*argv, '--target', 'v3'], client), expected)
+        self.assert_reply(*expected, 6, line('seat', seat=SEAT['seat_address'],
+                                             project=SEAT['project_name']))
+        self.assertEqual([op for op, _ in client.replies], ['seat.find', 'seat.find'])
+        self.assertEqual(effects, [])
+
     def test_act_requests_wire_spelling(self):
         argv = [*ARGS[:-1], '--seat', 'seat-id', '--deadline-ms', '10000', '--pr', '84']
         stub = Stub()
@@ -479,6 +539,35 @@ class ActCommandTests(unittest.TestCase):
                 self.assert_reply(*self.invoke(None, connect=act_cli._connect,
                                   clock=lambda: time.monotonic_ns() // 1000000),
                                   4, unavailable('no-service'))
+
+
+class MergeActCommandTests(test_api_writer.GuardedWriterFixture):
+    def test_merge_orchestrator_missing_slip(self):
+        project, _, common, _ = test_api_act.StoppedProbeTests.seed_bound_checkout(self)
+        with closing(store_layout.open_ledger(self.root, project)) as conn:
+            conn.execute("UPDATE seats SET role='orchestrator-planner' WHERE id='seat'").close()
+            conn.commit()
+            records_seal.bind_existing_ledger(self, conn)
+        port = api_act.act_component().port_factory(SimpleNamespace(port=self.writer, clock=lambda: 1))
+
+        def run(target):
+            client = ComponentClient(port)
+            out = io.StringIO()
+            args = run_args(effect='pr-merge', session='host-session', pr='84',
+                            head='a' * 40, target=target)
+            with patch.object(api_act, 'monotonic_ms', return_value=1):
+                status = act_cli.run_act(args, resolve_common_dir=lambda _: str(common),
+                                         connect=lambda **_: client, clock_ms=lambda: 1, out=out)
+            self.assertEqual([op for op, _ in client.replies], ['seat.find', 'authority.act'])
+            found = client.replies[0][1]
+            self.assertEqual((found['seat_address'], found['project_id']),
+                             ('team.orchestrator-planner', project))
+            answer = json.loads(out.getvalue())
+            self.assertEqual((status, answer['outcome']), (1, 'deny'))
+            return answer['code']
+
+        self.assertEqual(run(None), 'authority.merge-target-unmeasured')
+        self.assertEqual(run('v3'), 'authority.slip-missing')
 
 
 class LauncherTests(unittest.TestCase):
