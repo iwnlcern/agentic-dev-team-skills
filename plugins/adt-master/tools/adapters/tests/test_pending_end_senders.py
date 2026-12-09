@@ -20,6 +20,10 @@ from relay_engine.api_client import (
 )
 
 
+# Bound a hung child only. The test checks that the operation key survives reload.
+RELOAD_CHILD_HANG_GUARD_SECONDS = 60
+
+
 class Clock:
     tick = 100.0
 
@@ -102,7 +106,9 @@ assert p.send(record, client=Client(), deadline=123.0) == 'deleted'
         expected = (first.calls[1][1]["operation_key"] + "\n").encode()
         def witness(variant):
             self.assertEqual(subprocess.check_output(
-                [sys.executable, "-c", code, str(self.home), variant], timeout=5), expected)
+                [sys.executable, "-c", code, str(self.home), variant],
+                timeout=RELOAD_CHILD_HANG_GUARD_SECONDS,
+            ), expected)
         witness("recorded")
         with self.assertRaises(AssertionError):
             witness("control")

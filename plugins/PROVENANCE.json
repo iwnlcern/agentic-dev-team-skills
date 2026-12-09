@@ -656,7 +656,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
+    "sha256": "8b73c5dad7c68f0e1c38379b916de13cbc30a63d33ece0c66e3256be12dad65e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -710,7 +710,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_store_locks.py",
-    "sha256": "2303635b5dcc348af8177d15bf873929c34a20d05ebacabde3f55cccbc10f4be",
+    "sha256": "f428743e38563fd56c3619b75cf336740e034dd1f7013b70dc0370474aae9dff",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -12200,7 +12200,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
+    "sha256": "8b73c5dad7c68f0e1c38379b916de13cbc30a63d33ece0c66e3256be12dad65e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -12254,7 +12254,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_store_locks.py",
-    "sha256": "2303635b5dcc348af8177d15bf873929c34a20d05ebacabde3f55cccbc10f4be",
+    "sha256": "f428743e38563fd56c3619b75cf336740e034dd1f7013b70dc0370474aae9dff",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
@@ -23648,7 +23648,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_pending_end_senders.py",
-    "sha256": "1657e2e939867e2a1f7daf502b206af1db361e57ccdd562000c343cce04f359e",
+    "sha256": "8b73c5dad7c68f0e1c38379b916de13cbc30a63d33ece0c66e3256be12dad65e",
     "source": "tools/adapters/tests/test_pending_end_senders.py"
   },
   {
@@ -23702,7 +23702,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_store_locks.py",
-    "sha256": "2303635b5dcc348af8177d15bf873929c34a20d05ebacabde3f55cccbc10f4be",
+    "sha256": "f428743e38563fd56c3619b75cf336740e034dd1f7013b70dc0370474aae9dff",
     "source": "tools/adapters/tests/test_store_locks.py"
   },
   {
