@@ -29,6 +29,27 @@ CHILD_START_S = 30
 CHILD_REFUSAL_S = 30
 
 
+class ScratchSealRefused(BaseException):
+    """Stop at install_for_root without entering the CLI error handlers."""
+
+
+SEAL_GUARD_REFUSAL = 'fixture seal guard refused a non-scratch root'
+
+
+def guard_scratch_seal_install(scratch_root):
+    from relay_engine import approval_seal
+
+    install = approval_seal.install_for_root
+
+    def checked(root, **kwargs):
+        # Compare the selected path without resolving or opening it.
+        if Path(root) != scratch_root:
+            raise ScratchSealRefused(SEAL_GUARD_REFUSAL)
+        return install(root, **kwargs)
+
+    return patch.object(approval_seal, 'install_for_root', side_effect=checked)
+
+
 def forbidden_sign_in(source):
     found = []
     for node in ast.walk(ast.parse(source)):
@@ -1314,22 +1335,35 @@ assert err == '', err
                               r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 
-    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None):
-        from relay_engine import api_service, store_layout
+    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None,
+                                   guard_seal=False):
+        from relay_engine import api_service, approval_seal, store_layout
 
         record = self.root / store_layout._INCUMBENT
         original = record.read_bytes()
         argv = ['engine', 'serve', '--store-root', str(spelling)]
         if seal_root is not None:
             argv.extend(['--seal-root', str(seal_root)])
+        scratch_seal = self.base.resolve() / 'refusal-seal'
+        seal_guard = guard_scratch_seal_install(scratch_seal) if guard_seal else nullcontext()
+        seal_route = (patch.object(approval_seal, 'production_root', return_value=scratch_seal)
+                      if guard_seal else nullcontext())
+        if guard_seal:
+            self.assertFalse(scratch_seal.exists())
         with fixture.private_idle(self.admitted) as (fd, environment):
             environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
             with patch.dict(os.environ, environment), patch.object(
                 store_layout, 'production_root', return_value=canonical
             ), patch.object(api_service.ApiService, 'arm_foreground'), patch.object(
                 store_layout.IncumbentGuard, 'arm', side_effect=store_layout.LayoutFault('test-arm-reached')
-            ) as arm, patch.object(api_service.StoreWriter, 'start') as writer:
-                status, output, error = self.run_command(argv)
+            ) as arm, patch.object(api_service.StoreWriter, 'start') as writer, seal_route, seal_guard as install:
+                try:
+                    status, output, error = self.run_command(argv)
+                except ScratchSealRefused as refusal:
+                    self.fail(str(refusal))
+        if guard_seal:
+            install.assert_called_once()
+            self.assertTrue(scratch_seal.is_dir())
         self.assertEqual((status, output), (1, ''))
         self.assertIn(reason, error)
         arm.assert_not_called()
@@ -1337,7 +1371,7 @@ assert err == '', err
         self.assertEqual(record.read_bytes(), original)
 
     def test_child_refuses_receipt_only_production_before_open(self):
-        self._assert_production_refusal(self.root, self.root, 'startup-unverified')
+        self._assert_production_refusal(self.root, self.root, 'startup-unverified', guard_seal=True)
 
     def test_canonical_production_inode_cannot_use_isolated_intake(self):
         actual = self.root.resolve()
@@ -1348,7 +1382,7 @@ assert err == '', err
             return original_lstat(actual if path == canonical else path)
 
         with patch.object(Path, 'lstat', case_insensitive_lstat):
-            self._assert_production_refusal(actual, canonical, 'startup-unverified')
+            self._assert_production_refusal(actual, canonical, 'startup-unverified', guard_seal=True)
 
     def _mark_fixture_production(self):
         import sqlite3
@@ -1400,9 +1434,10 @@ from pathlib import Path
 import runpy
 import sys
 from unittest.mock import patch
-from relay_engine import adt_cli, api_service, operator_terminal, owner_start, store_layout
+from relay_engine import adt_cli, api_service, approval_seal, operator_terminal, owner_start, store_layout
+from relay_engine.tests.test_adt_cli import ScratchSealRefused, guard_scratch_seal_install
 from relay_engine.tests.test_owner_start import installed_key
-root, project, pub, clock, expiry_cut = sys.argv[1:]
+root, project, pub, clock, expiry_cut, scratch_seal = sys.argv[1:]
 current = [int(clock)]
 
 create_runtime = api_service.ApiService._create_runtime
@@ -1424,8 +1459,16 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
       patch.object(api_service.ApiService, '_create_runtime', at_runtime),
       patch.object(owner_start, 'witness_child_epoch', at_witness),
       patch.object(store_layout.IncumbentGuard, 'arm',
-                   side_effect=store_layout.LayoutFault('checked-startup-gate'))):
-    raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', root]))
+                   side_effect=store_layout.LayoutFault('checked-startup-gate')),
+      patch.object(approval_seal, 'production_root', return_value=Path(scratch_seal)),
+      guard_scratch_seal_install(Path(scratch_seal)) as install):
+    try:
+        status = adt_cli.main(['engine', 'serve', '--store-root', root])
+    except ScratchSealRefused as refusal:
+        print(refusal, file=sys.stderr)
+        raise SystemExit(1) from None
+    install.assert_called_once()
+    raise SystemExit(status)
 """
         with (patch.object(store_layout, 'production_root', return_value=root),
               patch.object(operator_terminal, '_installed_key', return_value=raw_key),
@@ -1439,13 +1482,15 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                      (EXPIRES - 1, 'no-ack', False, 'startup_witness'))
             for now, expiry_cut, expect_witness, reason in cases:
                 with self.subTest(now=now, expiry_cut=expiry_cut):
+                    scratch_seal = self.base.resolve() / f'expiry-seal-{now}-{expiry_cut}'
+                    self.assertFalse(scratch_seal.exists())
                     attempt = owner_start.authorize_owner_start(selection, owner, prove=prove, show=lambda _: None)
                     with owner_start.startup_listener() as (listener, path):
                         with fixture.private_idle(self.admitted) as (fd, environment):
                             environment['ADT_PRIVATE_START_SOCKET'] = str(path)
                             child = attempt.spawn(lambda: subprocess.Popen(
                                 [sys.executable, '-c', child_script, str(root), fixture.P, str(public_key), str(now),
-                                 expiry_cut],
+                                 expiry_cut, str(scratch_seal)],
                                 env=environment, pass_fds=(fd,), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True))
                         try:
@@ -1454,17 +1499,20 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                                 if expect_witness:
                                     owner_start.read_child_epoch(peer, child, deadline=deadline, idle=self.admitted.idle)
                                 output, error = child.communicate(timeout=6)
-                            self.assertEqual((child.returncode, output), (1, ''))
+                            self.assertEqual((child.returncode, output), (1, ''), error)
+                            self.assertNotIn(SEAL_GUARD_REFUSAL, error)
                             self.assertIn(reason, error)
                         except owner_start.StartupRefused as failure:
                             if child.poll() is None:
                                 raise
                             output, error = child.communicate(timeout=5)
+                            self.assertNotIn(SEAL_GUARD_REFUSAL, error)
                             self.fail(f'{failure.reason}: {child.returncode} {output} {error}')
                         finally:
                             if child.poll() is None:
                                 child.kill()
                                 child.communicate(timeout=5)
+                    self.assertTrue(scratch_seal.is_dir())
                     self.assertEqual(record.read_bytes(), original)
 
     def test_serve_missing_console_page_names_roster_entry(self):
