@@ -1100,12 +1100,14 @@ assert err == '', err
                               r'0 abandoned, stop record none\n\Z')
         self.assertFalse(Path(line).exists())
 
-    def _assert_production_refusal(self, spelling, canonical, reason):
+    def _assert_production_refusal(self, spelling, canonical, reason, *, seal_root=None):
         from relay_engine import api_service, store_layout
 
         record = self.root / store_layout._INCUMBENT
         original = record.read_bytes()
         argv = ['engine', 'serve', '--store-root', str(spelling)]
+        if seal_root is not None:
+            argv.extend(['--seal-root', str(seal_root)])
         with fixture.private_idle(self.admitted) as (fd, environment):
             environment['ADT_PRIVATE_IDLE_FD'] = str(os.dup(fd))
             with patch.dict(os.environ, environment), patch.object(
@@ -1147,7 +1149,18 @@ assert err == '', err
         self._mark_fixture_production()
         alias = self.base / 'alias'
         alias.symlink_to(self.root, target_is_directory=True)
-        self._assert_production_refusal(alias, self.base / 'original-production-root', 'wrong-kind')
+        self._assert_production_refusal(
+            alias, self.base / 'original-production-root', 'wrong-kind',
+            seal_root=self.base / 'seal',
+        )
+
+    def test_production_alias_without_seal_root_refuses_before_catalogue(self):
+        self._mark_fixture_production()
+        alias = self.base / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self._assert_production_refusal(
+            alias, self.base / 'original-production-root', 'seal_root_required',
+        )
 
     def test_production_child_checks_expiry_under_original_lock(self):
         from relay_engine import operator_terminal, owner_start, store_layout
