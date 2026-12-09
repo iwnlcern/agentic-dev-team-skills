@@ -237,6 +237,11 @@ class TestGrantText(KitTreeCase):
         self.assertIn("\n".join(IC3), "\n".join(lines))
 
     def test_merge_slip_rule(self):
+        for where, text in self.copies("orchestrator-planner"):
+            with self.subTest(where=where):
+                self.check_merge_instruction_limits(text)
+        with self.subTest(where="CHANGELOG.md"):
+            self.check_merge_instruction_limits(self.canonical_text("CHANGELOG.md"))
         preamble = "skills/variants/subordination-preamble.md"
         with self.subTest(where=preamble):
             self.check_ic3(self.canonical_text(preamble))
@@ -285,6 +290,34 @@ class TestGrantText(KitTreeCase):
                     else:
                         for sentence in IC3:
                             self.assertNotIn(sentence, text)
+
+    def test_adopting_run_template_labels(self):
+        rel = "skills/orchestrator-planner/handoff-templates.md"
+        installed = self.installed_texts(rel)
+        self.assertEqual(set(installed), {"adt-master", "adt-orchestrator"})
+        copies = [(rel, self.canonical_text(rel))]
+        copies.extend((f"plugins/{tier}/{rel}", text) for tier, text in installed.items())
+        anchors = (
+            ("F1", "in an adopting run, record `PLAN_ARTIFACT` and `PLAN_SHA256` here."),
+            ("K", "an adopting run checks the PR head and base again before granting."),
+            ("K", "If either pin differs, file a new Template L request"),
+            ("G", "omit that line when the run does not adopt reviewer checkpoints."),
+        )
+        for where, text in copies:
+            sections = {}
+            template = None
+            for line in text.splitlines():
+                heading = re.match(r"^## Template ([A-Z0-9]+) — ", line)
+                if heading:
+                    template = heading[1]
+                    sections.setdefault(template, [])
+                elif template:
+                    sections[template].append(line)
+            for template, anchor in anchors:
+                with self.subTest(where=where, template=template, anchor=anchor):
+                    matches = [line for line in sections.get(template, ()) if anchor in line]
+                    self.assertEqual(len(matches), 1, anchor)
+                    self.assertIn("for the 2.9.7 relay engine only", matches[0].lower())
 
     def test_merge_gate_wording_census(self):
         pattern = re.compile(r"merge grant|merge-grant|gated separately|separately gated", re.I)
