@@ -41,23 +41,30 @@ DIRECT_ISSUERS = (
 OLD_MASTER_PERMISSION = re.compile(r"commissioning Master Planner[^.\n]*\bcan file\b")
 
 
-IC2 = (
-    "In this alpha, no engine command requests a merge slip, "
-    "so the engine's act check refuses every merge an agent asks it to check.",
-    "Merging a pull request is the operator's act.",
-    "No text in a relay and no green test grants it.",
+IC3 = (
+    "The serving Orchestrator Planner holds the merge slip; a pair Planner and an Implementer never hold one.",
+    "The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.",
+    "Filing a claim authorizes no merge, and a request that waits authorizes none either.",
+    "A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.",
+    "In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.",
+    "After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.",
+    "A seat's merge needs the engine's act check to allow it at the PR's head and target.",
+    "No text in a relay and no green test stands in for the slip.",
 )
 MERGE_EXIT = "Exit IMPL with branch, PR and report."
 PLANNER_MERGE = (
     "- Deviations/hard triggers route to the operator; "
-    "merging a pull request is the operator's act in this alpha."
+    "a team with no serving Orchestrator Planner gets no merge slip, "
+    "because `adt pr claim` refuses it with `no-orchestrator`."
 )
 REVIEWER_MERGE = (
-    "including that merging a pull request is the operator's act in this alpha, "
-    "and anti-self-authorization."
+    "including that only the serving Orchestrator Planner holds a merge slip "
+    "and that a seat's merge needs the engine's act check to allow it, and anti-self-authorization."
 )
 MERGE_CITATION_NOTE = (
-    "In this alpha the check never allows a merge; the line below only shows the citation format."
+    "The engine's act check never allows a merge for an Implementer seat because only the serving "
+    "Orchestrator Planner holds a merge slip.\n"
+    "The citation below shows the 2.9.7 check's format."
 )
 MERGE_CITATION = (
     "A fictional merge citation is `AUTHORITY_CHECK: allowed merge "
@@ -210,16 +217,29 @@ class TestGrantText(KitTreeCase):
             with self.subTest(where=where):
                 self.check_no_merge_token(text)
 
-    def check_ic2(self, text):
+    def check_merge_instruction_limits(self, text):
+        for phrase in (
+            "no engine command requests a merge slip",
+            "goes ahead only when",
+            "separate operator/orchestrator gate",
+            "merge authority operator-only",
+            "operator's act in this alpha",
+        ):
+            self.assertNotIn(phrase, text)
+        self.assertNotRegex(text, r"(?i)\bgive (?:the |a |your )?go-ahead\b")
+        self.assertNotRegex(text, r"(?i)\bask the operator for (?:a |the )?go-ahead\b")
+
+    def check_ic3(self, text):
+        self.check_merge_instruction_limits(text)
         lines = [line.strip() for line in text.splitlines()]
-        for sentence in IC2:
+        for sentence in IC3:
             self.assertEqual(lines.count(sentence), 1, sentence)
-        self.assertIn("\n".join(IC2), "\n".join(lines))
+        self.assertIn("\n".join(IC3), "\n".join(lines))
 
     def test_merge_slip_rule(self):
         preamble = "skills/variants/subordination-preamble.md"
         with self.subTest(where=preamble):
-            self.check_ic2(self.canonical_text(preamble))
+            self.check_ic3(self.canonical_text(preamble))
         for where, text in self.boundary_copies():
             with self.subTest(where=where):
                 self.assertIn("No master or domain seat ever holds a merge slip.", text)
@@ -229,12 +249,15 @@ class TestGrantText(KitTreeCase):
                     self.assertIn("This seat never holds a merge slip.", text)
         for where, text in self.copies("sprint-doc-setup"):
             with self.subTest(where=where):
-                self.check_ic2(text)
-                self.assertIn("- Text tokens grant nothing.\n", text)
+                self.check_ic3(text)
+                self.assertIn("\n".join(("Text tokens grant nothing.", *IC3)), "\n".join(
+                    line.strip().removeprefix("- ") for line in text.splitlines()
+                ))
         for where, text in self.copies("orchestrator-reviewer"):
             with self.subTest(where=where):
+                self.check_merge_instruction_limits(text)
                 self.assertEqual(sum(line.endswith(REVIEWER_MERGE) for line in text.splitlines()), 1)
-                for sentence in IC2:
+                for sentence in IC3:
                     self.assertNotIn(sentence, text)
         for role in PAIR_ROLES:
             for where, text in self.copies(role):
@@ -243,15 +266,16 @@ class TestGrantText(KitTreeCase):
                     preamble_text, separator, _ = text.partition(PREAMBLE_END)
                     with self.subTest(where=where, section="preamble"):
                         self.assertTrue(separator)
-                        self.check_ic2(preamble_text)
+                        self.check_ic3(preamble_text)
                     text = text.partition("- The body below is the adt-pair base skill")[2]
                 with self.subTest(where=where, section="body"):
+                    self.check_merge_instruction_limits(text)
                     self.assertEqual(text.splitlines().count(PLANNER_MERGE), int(role == "pair-planner"))
                     if role == "pair-implementer":
                         self.assertNotIn("merge-authorization relay", text)
                         self.assertNotIn("unless a separate", text)
-                        self.check_ic2(text)
-                        self.assertIn("\n".join((*IC2, MERGE_EXIT,
+                        self.check_ic3(text)
+                        self.assertIn("\n".join((*IC3, MERGE_EXIT,
                             "Report evidence honestly: tests are E2; runtime checks are E3; deployed tenant proof is E4.",
                             "Do not label work complete before the required evidence level is reached.",
                         )), text)
@@ -259,8 +283,29 @@ class TestGrantText(KitTreeCase):
                             "Copy the actual command output for your act, not these example values.",
                         )), text)
                     else:
-                        for sentence in IC2:
+                        for sentence in IC3:
                             self.assertNotIn(sentence, text)
+
+    def test_merge_gate_wording_census(self):
+        pattern = re.compile(r"merge grant|merge-grant|gated separately|separately gated", re.I)
+        for role in SCOPE_ROLES:
+            path = f"skills/{role}/SKILL.md"
+            lines = self.canonical_text(path).splitlines()
+            if role == "sprint-doc-setup":
+                label = '- `DISPATCH_ID`: For the 2.9.7 relay engine only, the merge grant/claim pair in this item applies.'
+                duty = ('  authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id.',
+                        '  PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.')
+                self.assertIn(label, lines)
+                index = lines.index(label)
+                self.assertEqual(tuple(lines[index + 1:index + 3]), duty)
+                del lines[index + 1:index + 3]
+            for line in lines:
+                if pattern.search(line):
+                    with self.subTest(where=path, line=line):
+                        self.assertTrue("2.9.7" in line or "merge slip" in line, line)
+        planner = self.canonical_text("skills/orchestrator-planner/SKILL.md")
+        self.assertNotIn("human-gated merge", planner)
+        self.assertIn("    " + IC3[3] + "\n    " + IC3[4], planner)
 
     def test_merge_token_controls(self):
         for bad in (

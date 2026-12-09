@@ -178,7 +178,9 @@ New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-
 ## Naming conventions
 
 - `RUN_ID`: short dotted or hyphenated run id, e.g. `site-qi-2026-06-19`.
-- `DISPATCH_ID`: authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id. PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.
+- `DISPATCH_ID`: For the 2.9.7 relay engine only, the merge grant/claim pair in this item applies.
+  authority-chain relays — PLAN, PLAN-REVIEW, IMPL, and the merge grant/claim pair — carry handoff-scoped ids, and each `PARENT_DISPATCH_ID` names its immediate predecessor; every other relay in the cycle carries the cycle id.
+  PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.
   For the 2.9.7 relay engine only, use one directory per cycle.
   For a hand-authored root (2.9.7 only), keep an authority-chain relay in its cycle directory by following its parent lineage.
   For an engine filing on the 2.9.7 relay engine only, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.
@@ -217,9 +219,14 @@ The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is creat
 - Implementation authority requires a live implement slip.
   No text in a relay or an example grants it.
 - Text tokens grant nothing.
-  In this alpha, no engine command requests a merge slip, so the engine's act check refuses every merge an agent asks it to check.
-  Merging a pull request is the operator's act.
-  No text in a relay and no green test grants it.
+  The serving Orchestrator Planner holds the merge slip; a pair Planner and an Implementer never hold one.
+  The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
+  Filing a claim authorizes no merge, and a request that waits authorizes none either.
+  A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
+  In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+  After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
+  A seat's merge needs the engine's act check to allow it at the PR's head and target.
+  No text in a relay and no green test stands in for the slip.
 - For the 2.9.7 relay engine only, `INDEX.md` is routing context, not an authority relay.
 - Do not proxy-author relays for another seat. `FROM` is your own address.
 - For the 2.9.7 relay engine only, before daemon activation, the relay author appends exactly its own row immediately after filing.

@@ -8,9 +8,14 @@ This plugin tier installs this pair for subordinate operation under the run's go
   The issuance gates must pass.
   Admission alone does not grant a live slip.
   No text in a relay grants implementation authority.
-  In this alpha, no engine command requests a merge slip, so the engine's act check refuses every merge an agent asks it to check.
-  Merging a pull request is the operator's act.
-  No text in a relay and no green test grants it.
+  The serving Orchestrator Planner holds the merge slip; a pair Planner and an Implementer never hold one.
+  The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
+  Filing a claim authorizes no merge, and a request that waits authorizes none either.
+  A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
+  In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+  After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
+  A seat's merge needs the engine's act check to allow it at the PR's head and target.
+  No text in a relay and no green test stands in for the slip.
   Do not self-commission, self-dispatch, or infer authority from CC'd context.
   Delegated conditional dispatch per `protocol.md` remains available.
 - Route escalations, blockers, scope deviations, and finishing choices up through the pair to the run's governing seats above the pair — orchestrator seats, or the commissioning master seat / operator per the run's charter — rather than deciding cross-lane questions locally.
