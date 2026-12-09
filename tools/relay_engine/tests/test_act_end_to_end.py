@@ -1,7 +1,7 @@
 """Exercise the installed authority hooks with a disposable Store and account."""
 
 import base64
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import count
 import json
 import os
@@ -270,16 +270,31 @@ class InstalledActTests(unittest.TestCase):
         return tuple((checkout / '.git/hooks' / name).is_file()
                      for name in ('reference-transaction', 'pre-push'))
 
+    @contextmanager
+    def act_diagnostics(self, result):
+        try:
+            replies = self.act_answers.read_text()
+        except FileNotFoundError:
+            replies = 'no act reply'
+        except (OSError, UnicodeError) as error:
+            replies = f'{type(error).__name__}: {error}'
+        message = f'hook stderr:\n{result.stderr}\nact replies:\n{replies}'
+        try:
+            yield message, replies
+        except (OSError, ValueError, IndexError, TypeError) as error:
+            self.fail(f'{type(error).__name__}: {error}\n{message}')
+
     def test_stopped_project_refused_through_installed_hooks(self):
         seat_record.write('codex', SESSION, 'orchestrator-planner',
                           'fixture.orchestrator-planner', P, home=self.home)
         with self.subTest(case='served landing with its pinned slip'):
             result = self.host_hook(MERGE, P, SESSION)
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-            argv = json.loads(self.act_trace.read_text())
-            self.assertEqual(argv[argv.index('--effect') + 1], 'pr-merge')
-            self.assertEqual(argv[argv.index('--target') + 1], 'v3')
-            self.assertEqual(json.loads(self.act_answers.read_text()), ['allow', None])
+            with self.act_diagnostics(result) as (message, replies):
+                argv = json.loads(self.act_trace.read_text())
+                self.assertEqual(argv[argv.index('--effect') + 1], 'pr-merge', msg=message)
+                self.assertEqual(argv[argv.index('--target') + 1], 'v3', msg=message)
+                self.assertEqual(json.loads(replies), ['allow', None], msg=message)
         for project, outcome, code in ((STOPPED, 'held', 'authority.project-stopped'),
                                        (P, 'deny', 'authority.slip-missing')):
             checkout = self.checkouts[project]
@@ -296,14 +311,13 @@ class InstalledActTests(unittest.TestCase):
                     if project == P and role == 'planner':
                         self.assertEqual(result.returncode, 0, result.stderr)
                     else:
-                        replies = (self.act_answers.read_text() if self.act_answers.exists()
-                                   else 'no act reply')
-                        self.assertNotEqual(result.returncode, 0, (result.stderr, replies))
-                        self.assertIn(f'({code})', result.stderr)
-                        self.assertEqual(json.loads(replies), [outcome, code])
-                        if (project, role) == (STOPPED, 'planner'):
-                            self.assertEqual(json.loads(self.seat_replies.read_text()),
-                                             [None, 'seat', 'pair.planner'])
+                        with self.act_diagnostics(result) as (message, replies):
+                            self.assertNotEqual(result.returncode, 0, msg=message)
+                            self.assertIn(f'({code})', result.stderr)
+                            self.assertEqual(json.loads(replies), [outcome, code], msg=message)
+                            if (project, role) == (STOPPED, 'planner'):
+                                self.assertEqual(json.loads(self.seat_replies.read_text()),
+                                                 [None, 'seat', 'pair.planner'], msg=message)
         payload = {'draft_base64': base64.b64encode(draft(
             to='pair.implementer', bundle='submit-fixture')).decode('ascii'),
             'submission_key': 'task7-submit'}
@@ -348,18 +362,22 @@ class InstalledActTests(unittest.TestCase):
         self.act_trace.unlink(missing_ok=True)
         self.act_answers.unlink(missing_ok=True)
         result = self.push_hook(P, self.session(P, 'implementer'))
-        replies = self.act_answers.read_text() if self.act_answers.exists() else 'no act reply'
-        self.assertNotEqual(result.returncode, 0, (result.stderr, replies))
-        self.assertEqual(json.loads(replies), ['seat', None])
-        self.assertIn('(authority.protected-ref-push)', result.stderr)
-        self.act_trace.unlink()
+        with self.act_diagnostics(result) as (message, replies):
+            self.assertNotEqual(result.returncode, 0, msg=message)
+            self.assertEqual(json.loads(replies), ['seat', None], msg=message)
+            self.assertIn('(authority.protected-ref-push)', result.stderr)
+            self.act_trace.unlink()
         result = self.push_hook(P, self.session(P, 'implementer'), UNPROTECTED_REF)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.act_trace.exists(), 'unprotected v3 push asked act')
+        with self.act_diagnostics(result) as (message, _):
+            self.assertFalse(self.act_trace.exists(), f'unprotected v3 push asked act\n{message}')
 
+        self.act_trace.unlink(missing_ok=True)
+        self.act_answers.unlink(missing_ok=True)
         result = self.host_hook(MERGE_WITHOUT_SLIP, P, SESSION)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn('(authority.slip-missing)', result.stderr)
+        with self.act_diagnostics(result) as (message, _):
+            self.assertEqual(result.returncode, 2, msg=message)
+            self.assertIn('(authority.slip-missing)', result.stderr, msg=message)
 
         stopped_checkout = self.checkouts[STOPPED]
         for seat_session in ('no-seat', stopped_lander):
@@ -413,14 +431,18 @@ class InstalledActTests(unittest.TestCase):
                     self.act_answers.unlink(missing_ok=True)
                     result = run()
                     self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-                    trace = self.act_trace.read_text().splitlines()
-                    argv, = (json.loads(line) for line in trace)
-                    self.assertIn('--no-record', argv)
-                    self.assertEqual(argv[argv.index('--effect') + 1],
-                                     {'commit': 'commit', 'push': 'lookup', 'merge': 'pr-merge'}[effect])
-                    answers = [json.loads(line) for line in self.act_answers.read_text().splitlines()]
-                    self.assertEqual(answers, [['no-seat', None] if running else
-                                               ['unavailable', 'no-service']])
+                    with self.act_diagnostics(result) as (message, replies):
+                        trace = self.act_trace.read_text().splitlines()
+                        argv, = (json.loads(line) for line in trace)
+                        self.assertIn('--no-record', argv, msg=message)
+                        self.assertEqual(argv[argv.index('--effect') + 1],
+                                         {'commit': 'commit', 'push': 'lookup', 'merge': 'pr-merge'}[effect],
+                                         msg=message)
+                        answers = [json.loads(line) for line in replies.splitlines()]
+                        self.assertEqual(answers, [['no-seat', None] if running else
+                                                   ['unavailable', 'no-service']], msg=message)
         self.act_trace.unlink(missing_ok=True)
-        self.assertEqual(self.commit(STOPPED, None).returncode, 0)
-        self.assertFalse(self.act_trace.exists(), 'unmarked commit asked act')
+        result = self.commit(STOPPED, None)
+        self.assertEqual(result.returncode, 0)
+        with self.act_diagnostics(result) as (message, _):
+            self.assertFalse(self.act_trace.exists(), f'unmarked commit asked act\n{message}')
