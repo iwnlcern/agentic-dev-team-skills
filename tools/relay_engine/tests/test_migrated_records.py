@@ -6,12 +6,15 @@ import io
 import os
 from threading import Event
 import time
+from types import SimpleNamespace
 import unittest
 from uuid import uuid4
 
-from relay_engine import adt_cli, api_service, approval_seal, approvals, authority
+from relay_engine import adt_cli, api_authority, api_service, api_sessions
+from relay_engine import approval_seal, approvals, authority
 from relay_engine import claims, header, merges, slips, store_cli, store_layout, submit
 from relay_engine.api_principals import OperatorPrincipal
+from relay_engine.api_writer import JobOutcome, StoreWriter
 from relay_engine.tests import records_seal
 from relay_engine.tests.test_slips import with_repo
 from relay_engine.tests import test_store_migrate
@@ -56,8 +59,8 @@ def snapshot(conn):
 class MigratedRecords(unittest.TestCase):
     def setUp(self):
         fixtures = test_store_migrate.StoreMigrationCopyTests()
-        fixtures.setUp()
         self.addCleanup(fixtures.doCleanups)
+        fixtures.setUp()
         records_seal.retire(fixtures)
         _, self.root, turns, _, job = fixtures._cutover_fixture('authority-records')
         state = fixtures.checkpoint(self.root, job)[1]
@@ -116,24 +119,37 @@ class MigratedRecords(unittest.TestCase):
                 'INSERT INTO team_instances (id, project_id, name, level, opened_at, opened_by,'
                 " parent_instance_id) VALUES (?, ?, ?, ?, ?, 'operator', ?)",
                 (team, self.project, name, level, self.now, parent)).close()
+        self.bindings = {}
         for seat in self.directory.seats.values():
             conn.execute('INSERT INTO seats (id, team_instance_id, role, state)'
                          " VALUES (?, ?, ?, 'occupied')",
                          (seat.seat_id, seat.team_instance_id, seat.role)).close()
+            occupant = str(uuid4())
             conn.execute('INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, issued_at)'
                          " VALUES (?, ?, ?, 'fixture', ?)",
-                         (str(uuid4()), seat.seat_id, str(uuid4()), self.now)).close()
+                         (occupant, seat.seat_id, str(uuid4()), self.now)).close()
+            if seat.seat_id in (PLANNER.seat_id, ORCH.seat_id):
+                session = str(uuid4())
+                conn.execute('INSERT INTO seat_sessions (id, seat_id, occupant_id, host,'
+                             ' host_session_id, generation, signed_in_at, last_seen_at)'
+                             " VALUES (?, ?, ?, 'other', ?, 1, ?, ?)",
+                             (session, seat.seat_id, occupant, str(uuid4()), self.now, self.now)).close()
+                self.bindings[seat.seat_id] = api_sessions.current_binding(conn, session)
         conn.execute("INSERT INTO repositories VALUES (?, ?, 'bivpak')", (REPO, self.project)).close()
         conn.commit()
 
     @contextmanager
     def serving(self):
-        with closing(store_layout.open_ledger(self.root, self.project)) as conn:
-            # As in service startup, hold the writer open before opening the reader.
+        writer = StoreWriter(self.root, runtime_instance_id=str(uuid4()))
+        with closing(writer):
+            writer.start()
+            writer.open_project(self.project)
+            # Start the renderer reader only after StoreWriter opens the ledger.
             self.renderer.ledger_opened(self.project)
             try:
                 self.renderer.ledger_serving(self.project)
-                yield conn
+                with closing(store_layout.open_ledger(self.root, self.project)) as conn:
+                    yield writer, conn
             finally:
                 self.assertTrue(self.renderer.ledger_closing(self.project))
 
@@ -204,12 +220,33 @@ class MigratedRecords(unittest.TestCase):
                                            'slip_id': slip_id})
         return bundle
 
-    def claim(self, conn, pr):
-        return merges.merge_claim(conn, self.context(PLANNER), REPO, pr, HEAD, BRANCH, TARGET, self.now)
+    def pr_turn(self, writer, operation, seat, args):
+        # Use the Authority route's plain writer job and its custody lifetime.
+        custody = submit.HookState(ledger_path=writer.ledger_file(self.project))
+        outcome = None
+        try:
+            outcome = writer.submit(self.project, api_authority._PrJob(
+                operation, args, self.bindings[seat.seat_id], lambda: self.now, custody))
+        finally:
+            approvals.end_turn(custody, 'committed' if outcome and outcome.commit else 'discarded')
+        self.assertTrue(outcome.commit, outcome)
+        self.assertIsNone(outcome.fault)
+        return outcome.value
 
-    def record_claim(self, conn, bundle, pr):
+    def claim(self, writer, pr):
+        step = self.pr_turn(writer, api_authority.PR_CLAIM, PLANNER, {
+            'repository_id': REPO, 'pr': pr, 'head': HEAD,
+            'head_branch': BRANCH, 'target_branch': TARGET,
+        })
+        self.assertEqual(step.outcome, 'claimed')
+        return step.claim_id
+
+    def request_merge(self, writer, claim):
+        return self.pr_turn(writer, api_authority.PR_SLIP_REQUEST, ORCH, {'claim_id': claim})
+
+    def record_claim(self, writer, conn, bundle, pr):
         with self.one_record(conn, 'claim-recorded') as recorded:
-            claim = self.claim(conn, pr)
+            claim = self.claim(writer, pr)
         self.assertEqual(recorded[0].payload['claim_relay_id'], claim)
         self.assertEqual(rows(conn, 'SELECT repository_id, pr, head, head_branch, target_branch,'
                                    ' bundle_id, claimer_seat_id, state FROM merge_claims WHERE id=?',
@@ -231,12 +268,12 @@ class MigratedRecords(unittest.TestCase):
         return highest
 
     def test_all_four_production_writers_record_on_the_first_chain(self):
-        with self.serving() as conn:
+        with self.serving() as (writer, conn):
             bundle = self.issue_and_bind(conn)
-            claim = self.record_claim(conn, bundle, 1)
+            claim = self.record_claim(writer, conn, bundle, 1)
             with self.one_record(conn, 'merge-requested') as requested:
-                answer = merges.merge_request(conn, ORCH.seat_id, claim, self.now)
-                self.assertEqual((answer.outcome, answer.code),
+                answer = self.request_merge(writer, claim)
+                self.assertEqual((answer['decision'], answer['code']),
                                  ('held', 'authority.operator-pending'))
             self.assertEqual(requested[0].payload['claim_id'], claim)
             self.assertEqual(rows(conn, 'SELECT seat_id, requested_at FROM merge_requests WHERE claim_id=?',
@@ -259,9 +296,9 @@ class MigratedRecords(unittest.TestCase):
             self.assertEqual(self.seal_reports, [])
 
     def test_intact_migrated_ledger_records_the_next_landing_claim(self):
-        with self.serving() as conn:
+        with self.serving() as (writer, conn):
             bundle = self.issue_and_bind(conn)
-            self.record_claim(conn, bundle, 1)
+            self.record_claim(writer, conn, bundle, 1)
             self.drain(conn)
 
     def checkpointed_bytes(self):
@@ -276,7 +313,7 @@ class MigratedRecords(unittest.TestCase):
                 approval_seal.rendered_through(self.project, self.chain))
 
     def assert_reverted(self, *, matches, below):
-        with closing(store_layout.open_ledger(self.root, self.project)) as conn:
+        with self.serving() as (writer, conn):
             fd = os.open(self.ledger, os.O_RDONLY)
             try:
                 self.assertIs(approval_seal.ledger_matches(self.project, self.chain, fd), matches)
@@ -286,14 +323,21 @@ class MigratedRecords(unittest.TestCase):
             self.assertIs(self.highest(conn) < positions[1], below)
             before = snapshot(conn)
             with self.assertRaises(approvals.RecordsFault) as caught:
-                self.claim(conn, 1)
+                self.claim(writer, 1)
             self.assertEqual(caught.exception.cause, 'authority.store-reverted')
-            self.assertFalse(conn.in_transaction)
+            def probe(current):
+                self.assertFalse(current.in_transaction)
+                return JobOutcome(False, snapshot(current))
+
+            # Probe the same writer connection after StoreWriter handles the refusal.
+            result = writer.submit_callee(self.project, SimpleNamespace(
+                files=frozenset({writer.ledger_file(self.project)}), run=probe))
+            self.assertEqual(result.value, before)
             self.assertEqual(snapshot(conn), before)
             self.assertEqual(self.seal_positions(), positions)
 
     def test_byte_equal_replacement_refuses_the_next_landing_claim(self):
-        with self.serving() as conn:
+        with self.serving() as (writer, conn):
             self.issue_and_bind(conn)
             self.drain(conn)
         original = self.checkpointed_bytes()
@@ -307,13 +351,13 @@ class MigratedRecords(unittest.TestCase):
         self.assert_reverted(matches=False, below=False)
 
     def test_in_place_rollback_refuses_the_next_landing_claim(self):
-        with self.serving() as conn:
+        with self.serving() as (writer, conn):
             bundle = self.issue_and_bind(conn)
             earlier = self.drain(conn)
         original = self.checkpointed_bytes()
         identity = self.ledger.stat()
-        with self.serving() as conn:
-            self.record_claim(conn, bundle, 2)
+        with self.serving() as (writer, conn):
+            self.record_claim(writer, conn, bundle, 2)
             self.assertEqual(self.drain(conn), earlier + 1)
         self.assertNotEqual(self.checkpointed_bytes(), original)
         with self.ledger.open('r+b') as ledger:
