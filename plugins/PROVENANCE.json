@@ -11066,7 +11066,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_submit.py",
-    "sha256": "ed7ff0198d611bdfe7f4e924e33e08a38667b4a2ece27da7b92ad3e8369ccb9b",
+    "sha256": "024ce57882509083feee4aff9d86cb22c6fd6b41e7f32490f0fbc3d299590611",
     "source": "tools/relay_engine/api_submit.py"
   },
   {
@@ -11666,7 +11666,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/submit.py",
-    "sha256": "0c2702965a152e411d77fe79e8794415e956aff100abeff126b33cb8cd22ff63",
+    "sha256": "93056d8c1aa7ad856ebcce233310b4509e303715ad2db8a8575cfc015e22a6ef",
     "source": "tools/relay_engine/submit.py"
   },
   {
@@ -22640,7 +22640,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_submit.py",
-    "sha256": "ed7ff0198d611bdfe7f4e924e33e08a38667b4a2ece27da7b92ad3e8369ccb9b",
+    "sha256": "024ce57882509083feee4aff9d86cb22c6fd6b41e7f32490f0fbc3d299590611",
     "source": "tools/relay_engine/api_submit.py"
   },
   {
@@ -23240,7 +23240,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/submit.py",
-    "sha256": "0c2702965a152e411d77fe79e8794415e956aff100abeff126b33cb8cd22ff63",
+    "sha256": "93056d8c1aa7ad856ebcce233310b4509e303715ad2db8a8575cfc015e22a6ef",
     "source": "tools/relay_engine/submit.py"
   },
   {
@@ -34118,7 +34118,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_submit.py",
-    "sha256": "ed7ff0198d611bdfe7f4e924e33e08a38667b4a2ece27da7b92ad3e8369ccb9b",
+    "sha256": "024ce57882509083feee4aff9d86cb22c6fd6b41e7f32490f0fbc3d299590611",
     "source": "tools/relay_engine/api_submit.py"
   },
   {
@@ -34718,7 +34718,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/submit.py",
-    "sha256": "0c2702965a152e411d77fe79e8794415e956aff100abeff126b33cb8cd22ff63",
+    "sha256": "93056d8c1aa7ad856ebcce233310b4509e303715ad2db8a8575cfc015e22a6ef",
     "source": "tools/relay_engine/submit.py"
   },
   {

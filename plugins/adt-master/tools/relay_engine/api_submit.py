@@ -11,7 +11,7 @@ from typing import Literal
 from relay_engine import addresses, approvals, errors, header, refs, slips, store_layout, store_steps, submit
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding, seat_address
-from relay_engine.api_writer import JobOutcome, ReceiverRequired, StorePort, TransferJob, WriterUnavailable
+from relay_engine.api_writer import JobOutcome, ReceiverRequired, StorePort, TransferJob, WriterUnavailable, rolled_back
 from relay_engine.store_evidence import Capture, LedgerEvidence
 from relay_engine.submit import SeatRef, SubmitContext, TableDirectory, party_columns
 
@@ -361,6 +361,10 @@ def _answer_transfer(job, data, attempt, outcome=None, raised=None):
             raise outcome.value
     if not attempt.hook_reached:
         if raised is not None:
+            if isinstance(raised, approvals.RecordsFault) and rolled_back(raised):
+                refusal = approvals.records_refusal(raised, job.binding.project_id)
+                if refusal is not None:
+                    raise refusal from raised
             raise raised
         return _transfer_result(outcome)
     if (outcome is not None and outcome.indeterminate and fault in ('job_ended_transaction', 'rollback_failed')

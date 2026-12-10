@@ -17,7 +17,7 @@ from multiprocessing import resource_tracker
 from pathlib import Path
 from unittest import mock
 
-from relay_engine import addresses
+from relay_engine import addresses, approvals
 from relay_engine import errors
 from relay_engine import header
 from relay_engine import imports
@@ -4491,6 +4491,62 @@ class TestAdmissionOutcome(Store):
                 self.assertEqual(self.state(conn), (0, 0))
                 self.assertIn("reservation-1", r.open)
 
+    def test_records_fault_inside_admission_hook_keeps_cause_and_recovers(self):
+        conn, ctx, reservations, _path = self.fixture(mode="ok")
+        fault = approvals.RecordsFault("authority.store-reverted")
+
+        def fail(c, admitted, data, context):
+            reservations.hook(c, admitted, data, context)
+            raise fault
+
+        ctx = replace(ctx, after_admit=fail)
+        result = self.outcome(conn, ctx)
+        self.assertIsInstance(result, errors.EngineError)
+        self.assertEqual(result.code, "E-AUTHORITY-STORE-REVERTED")
+        self.assertIs(result.__cause__, fault)
+        self.assertEqual(reservations.voids, 1)
+        self.assertEqual(self.state(conn), (0, 1))
+
+    def test_records_fault_after_hook_transaction_ended_keeps_ended_answer(self):
+        conn, ctx, reservations, _path = self.fixture(mode="ended")
+        fault = approvals.RecordsFault("authority.store-reverted")
+
+        def fail(c, admitted, data, context):
+            reservations.hook(c, admitted, data, context)
+            self.assertFalse(c.in_transaction)
+            raise fault
+
+        result = self.outcome(conn, replace(ctx, after_admit=fail))
+        self.assertIsInstance(result, errors.EngineError)
+        self.assertEqual(result.code, "E-ADMISSION-HOOK")
+        self.assertEqual(result.cause_key, "error-admission-hook-ended-transaction-cause")
+
+    def test_records_fault_after_hook_closes_connection_keeps_programming_error(self):
+        conn, ctx, reservations, _path = self.fixture(mode="closed", callback=False)
+        fault = approvals.RecordsFault("authority.store-reverted")
+
+        def fail(c, admitted, data, context):
+            reservations.hook(c, admitted, data, context)
+            raise fault
+
+        result = self.outcome(conn, replace(ctx, after_admit=fail))
+        self.assertIsInstance(result, sqlite3.ProgrammingError)
+        self.assertEqual(str(result), "the admission hook closed the store connection")
+        self.assertEqual(reservations.voids, 0)
+
+    def test_unmapped_records_fault_inside_hook_keeps_plain_failure_kind(self):
+        conn, ctx, reservations, _path = self.fixture()
+        fault = approvals.RecordsFault("authority.transaction-required")
+
+        def fail(*args):
+            raise fault
+
+        result = self.outcome(conn, replace(ctx, after_admit=fail))
+        self.assertIsInstance(result, errors.EngineError)
+        self.assertEqual(result.code, "E-ADMISSION-HOOK")
+        self.assertEqual(result.params["kind"], "RecordsFault")
+        self.assertEqual(reservations.voids, 1)
+
     def test_path_x_closed_connection(self):
         # Breaks: attempting a void or an ordinary refusal on a closed connection.
         for callback in (True, False):
@@ -5729,8 +5785,11 @@ class TestAdmissionOperatorContext(Store):
               self.assertRaises(errors.EngineError) as caught):
             submit.submit(self.conn, ctx, draft())
         reserve.assert_not_called()
-        self.assertEqual(caught.exception.code, "E-ADMISSION-HOOK")
-        self.assertEqual(caught.exception.reservation, None)
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM refusals").fetchone(), (1,))
+        self.assertEqual(caught.exception.code, "E-AUTHORITY-STORE-REVERTED")
+        self.assertIsInstance(caught.exception.__cause__, approvals.RecordsFault)
+        self.assertEqual(caught.exception.__cause__.cause, "authority.chain-missing")
+        self.assertIsNone(caught.exception.reservation)
+        self.assertEqual(self.conn.execute("SELECT code FROM refusals").fetchall(),
+                         [("E-AUTHORITY-STORE-REVERTED",)])
         for table in ("relays", "slips", "slip_events", "authority_events"):
             self.assertEqual(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone(), (0,))
