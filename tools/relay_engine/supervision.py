@@ -22,6 +22,7 @@ WORKER_NAMES = (
     "queue_lifecycle_ingest",
     "engine_liveness",
     "authority_raisers",
+    "xproject_sweep",
 )
 BACKOFF_CAP_S = 60
 STALL_RAISES = 5
@@ -53,8 +54,10 @@ class WorkerSpec:
     owner: str
     tick_s: int
     first_run_at_start: bool
-    run_pass: Callable[[int], object]
+    run_pass: Callable[..., object]
     failed_deliveries: Callable[[object], int] | None = None
+    signal: threading.Event | None = None
+    pass_stop: bool = False
 
 
 @dataclass(frozen=True)
@@ -474,6 +477,8 @@ class Supervisor:
             self._stopped = True
             for worker in self._workers.values():
                 worker.stop.set()
+                if worker.spec.signal is not None:
+                    worker.spec.signal.set()
             self._watchdog_stop.set()
             for entry in self._inbox:
                 self._outstanding.pop((entry.principal, entry.dedupe_key), None)
@@ -502,16 +507,29 @@ class Supervisor:
     def _run_worker(self, worker: _Worker) -> None:
         spec = worker.spec
         wait_s = 0 if spec.first_run_at_start else spec.tick_s
+        retry = False
         while not worker.stop.is_set():
-            if wait_s and self._tick(worker.stop, wait_s):
-                break
+            cause = 'start'
+            if wait_s:
+                if retry or spec.signal is None:
+                    if self._tick(worker.stop, wait_s):
+                        break
+                    cause = 'retry' if retry else 'tick'
+                else:
+                    awoke = self._tick(spec.signal, wait_s)
+                    cause = 'wake' if awoke else 'tick'
+                    spec.signal.clear()
             if worker.stop.is_set():
                 break
             with self._lock:
                 worker.running_pass = True
                 worker.heartbeat = replace(worker.heartbeat, started=True, started_ms=self._clock_ms())
             try:
-                answer = spec.run_pass(self._wall_ms())
+                now_ms = self._wall_ms()
+                if spec.pass_stop:
+                    answer = spec.run_pass(now_ms, stop=worker.stop, cause=cause)
+                else:
+                    answer = spec.run_pass(now_ms)
                 if worker.stop.is_set():
                     break
                 failed = spec.failed_deliveries(answer) if spec.failed_deliveries is not None else None
@@ -525,6 +543,7 @@ class Supervisor:
                     worker.heartbeat = replace(worker.heartbeat, consecutive_raises=raises,
                                                last_exception=type(error).__name__)
                 wait_s = _retry_tick(spec.tick_s, raises)
+                retry = True
             else:
                 with self._lock:
                     worker.running_pass = False
@@ -533,3 +552,4 @@ class Supervisor:
                     if spec.name == "queue_notify":
                         self._notify_failed_last = failed
                 wait_s = spec.tick_s
+                retry = False

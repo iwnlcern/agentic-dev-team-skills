@@ -59,6 +59,193 @@ class SupervisorTests(unittest.TestCase):
     def start(self, *specs):
         self.supervisor.start([self.module.RowOutput(specs)], {'console'})
 
+    def signalled_worker(self, run, tick, *, first=True):
+        signal = Event()
+        spec = self.spec(tick=10, first=first, run=run)
+        # Supply the optional fields even during the test-only baseline run.
+        object.__setattr__(spec, 'signal', signal)
+        object.__setattr__(spec, 'pass_stop', True)
+        self.supervisor = self.make_supervisor(tick)
+        self.start(spec)
+        return signal, self.supervisor._workers[spec.name].stop
+
+    def test_signal_set_before_block_runs_wake_before_tick(self):
+        seen = []
+        waits = []
+
+        def run(_, *, stop=None, cause=None):
+            seen.append(cause)
+            if len(seen) == 1:
+                signal.set()
+            if len(seen) == 2:
+                stop_flag.set()
+
+        def tick(flag, _):
+            waits.append((flag, flag.is_set()))
+            if len(waits) > 1:
+                stop_flag.set()
+            return flag.is_set()
+
+        signal, stop_flag = self.signalled_worker(run, tick)
+        self.threads[0].target()
+        self.assertEqual(seen, ['start', 'wake'])
+        self.assertEqual(waits, [(signal, True)])
+
+    def test_tick_cause_uses_wait_result_when_wake_queues_at_timeout(self):
+        from relay_engine import api_xproject
+
+        constructor = getattr(api_xproject, 'XprojectSweepWorker', None)
+        self.assertIsNotNone(constructor, 'the sweep worker is not wired on the base')
+        worker = constructor(object())
+        scopes = []
+        causes = []
+
+        def run(now, *, stop, cause):
+            causes.append(cause)
+            worker.run_pass(now, stop=stop, cause=cause)
+            stop.set()
+
+        class WakeAtClear(Event):
+            def clear(signal):
+                super().clear()
+                worker.wake(frozenset({'queued'}))
+
+        worker.signal = WakeAtClear()
+        _signal, _stop = self.signalled_worker(run, lambda *_: False, first=False)
+        object.__setattr__(self.supervisor._workers['queue_reconcile'].spec,
+                           'signal', worker.signal)
+        with patch.object(api_xproject, 'xproject_sweep_pass',
+                          side_effect=lambda _, scope, *a, **k: scopes.append(scope)):
+            self.threads[0].target()
+        self.assertEqual(causes, ['tick'])
+        self.assertEqual(scopes, [None])
+
+    def test_drained_wake_does_not_run_global_sweep(self):
+        from relay_engine import api_xproject
+
+        constructor = getattr(api_xproject, 'XprojectSweepWorker', None)
+        self.assertIsNotNone(constructor, 'the sweep worker is not wired on the base')
+        worker = constructor(object())
+        scopes = []
+        causes = []
+
+        def sweep(_, scope, *_args, **_kwargs):
+            scopes.append(scope)
+            if len(scopes) == 1:
+                worker.wake(frozenset({'inline'}))
+
+        def run(now, *, stop, cause):
+            causes.append(cause)
+            worker.run_pass(now, stop=stop, cause=cause)
+            if len(causes) == 2:
+                stop.set()
+
+        waits = []
+
+        def tick(flag, _seconds):
+            waits.append(flag.is_set())
+            if len(waits) > 1:
+                stop_flag.set()
+            return flag.is_set()
+
+        _signal, stop_flag = self.signalled_worker(run, tick)
+        object.__setattr__(self.supervisor._workers['queue_reconcile'].spec,
+                           'signal', worker.signal)
+        with patch.object(api_xproject, 'xproject_sweep_pass', side_effect=sweep):
+            self.threads[0].target()
+        self.assertEqual(causes, ['start', 'wake'])
+        self.assertEqual(scopes, [None, frozenset({'inline'})])
+
+    def test_stop_releases_blocked_signal_wait_without_pass(self):
+        entered, finished = Event(), Event()
+        signal = Event()
+        spec = self.spec(first=False, run=lambda _now: self.fail('stop allowed a pass'))
+        object.__setattr__(spec, 'signal', signal)
+        waited_on = []
+
+        def tick(flag, _seconds):
+            if current_thread().name == spec.name:
+                waited_on.append(flag)
+                entered.set()
+                woke = flag.wait(3)
+                if woke:
+                    finished.set()
+                return woke
+            return flag.wait(3)
+
+        supervisor = self.make_supervisor(tick)
+        with patch.object(self.module.threading, 'Thread', self.real_thread):
+            supervisor.start([self.module.RowOutput((spec,))], {'console'})
+        attempt = SimpleNamespace(work=self.ms / 1000)
+        try:
+            self.assertTrue(entered.wait(2))
+            supervisor.begin_stop()
+            self.assertTrue(finished.wait(2), 'stop did not release the signal wait')
+            owned = supervisor._workers[spec.name].thread
+            owned.join(2)
+            for peer in (supervisor._watchdog_thread, supervisor._queue_thread):
+                if peer is not None:
+                    peer.join(2)
+            self.assertEqual(waited_on, [signal])
+            self.assertEqual(supervisor.stop(attempt).stragglers, ())
+            self.assertFalse(supervisor.status().workers[0].started)
+        finally:
+            signal.set()
+            supervisor.stop(attempt)
+
+    def test_stop_wins_over_pending_wake(self):
+        seen = []
+
+        def tick(flag, _):
+            signal.set()
+            self.supervisor.begin_stop()
+            return flag.is_set()
+
+        signal, stop = self.signalled_worker(lambda *a, **k: seen.append(a), tick, first=False)
+        self.threads[0].target()
+        self.assertEqual(seen, [])
+        self.assertTrue(stop.is_set())
+        self.assertFalse(signal.is_set(), 'the wait did not consume the pending signal')
+
+    def test_signal_does_not_shorten_retry_wait(self):
+        seen = []
+        waits = []
+
+        def run(_, *, stop=None, cause=None):
+            seen.append(cause)
+            if len(seen) == 1:
+                raise OSError()
+            stop_flag.set()
+
+        def tick(flag, seconds):
+            signal.set()
+            waits.append((flag, seconds, flag.is_set()))
+            if len(waits) > 1:
+                stop_flag.set()
+            return flag.is_set()
+
+        signal, stop_flag = self.signalled_worker(run, tick)
+        self.threads[0].target()
+        self.assertEqual(waits, [(stop_flag, 20, False)])
+        self.assertEqual(seen, ['start', 'retry'])
+
+    def test_pass_stop_receives_own_flag_without_changing_legacy_signature(self):
+        seen = []
+        legacy = []
+
+        def run(now, *args, **kwargs):
+            seen.append((now, args, kwargs))
+            stop.set()
+
+        signal, stop = self.signalled_worker(run, lambda flag, _: True)
+        self.threads[0].target()
+        self.supervisor = self.make_supervisor()
+        self.start(self.spec(run=legacy.append))
+        next(t for t in reversed(self.threads) if t.name == 'queue_reconcile').target()
+        self.assertEqual(seen, [(self.epoch, (), {'stop': stop, 'cause': 'start'})])
+        self.assertEqual(legacy, [self.epoch])
+        self.assertFalse(signal.is_set())
+
     def test_start_order_and_first_runs(self):
         seen = []
         first = self.spec(run=lambda _: seen.append(('first', self.ms)))

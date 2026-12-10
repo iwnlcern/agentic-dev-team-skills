@@ -55,6 +55,22 @@ def _planted_sitecustomize(directory, source):
         planted.unlink(missing_ok=True)
 
 
+def _submit_checkpoint_fixture_operation(owner, deadline, submit_operation):
+    from relay_engine import supervision
+
+    while True:
+        view = supervision.view_for(owner._delivery_store_id)
+        if view is not None and any(
+            row.name == 'xproject_sweep' and row.returned_ms is not None
+            for row in view.status().workers
+        ):
+            return submit_operation()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('checkpoint fixture start sweep did not return')
+        time.sleep(min(0.01, remaining))
+
+
 class _AbsoluteChildEnvironmentCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -2274,6 +2290,8 @@ store_layout.sqlite3.connect = connect
                 self.check_installed_recovery(launcher, mode)
 
     def check_installed_recovery(self, launcher, mode):
+        from inspect import getsource
+
         directory = self.base / mode
         directory.mkdir(mode=0o700)
         root = directory / 'store'
@@ -2319,10 +2337,12 @@ failed = pathlib.Path({str(failed)!r})
 out = int(os.environ.pop('ADT_FIXTURE_CHECKPOINT_FD'))
 os.set_inheritable(out, False)
 
+{getsource(_submit_checkpoint_fixture_operation)}
 def witnessed(self):
     project = {P!r}
     port = self.writer
-    outcome = self._join_tickets[project].wait(time.monotonic() + 5)
+    join_deadline = time.monotonic() + 5
+    outcome = self._join_tickets[project].wait(join_deadline)
     if outcome.state != 'served':
         raise AssertionError(f'checkpoint fixture join: {{outcome.state}} ({{outcome.cause}})')
     ctx = ServiceContext(port, self.clock, self.store_root)
@@ -2339,7 +2359,8 @@ def witnessed(self):
     try:
         if not trigger.exists():
             raise AssertionError('no runner checkpoint authorization')
-        result = port.submit_callee(project, Operation())
+        result = _submit_checkpoint_fixture_operation(
+            self, join_deadline, lambda: port.submit_callee(project, Operation()))
         if mode == 'reader':
             parked = threading.Event()
             def blocked(*args):
