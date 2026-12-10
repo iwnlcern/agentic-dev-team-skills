@@ -339,6 +339,18 @@ class TestMigrationCommands(unittest.TestCase):
                 self.assertEqual((root / 'api-service.lock').read_bytes(), b'')
                 self.assertFalse(seal.exists())
 
+        with self.subTest(root='contains-tab'), tempfile.TemporaryDirectory() as temp:
+            root = (Path(temp) / 'store\tname').resolve()
+            root.mkdir()
+            with patch.object(store_layout, 'production_root',
+                              return_value=root.parent / 'production'), \
+                    patch.object(store_cli, 'held_store') as held:
+                status, out = self.command(root, 'continue', JOB, default_seal=False)
+            held.assert_not_called()
+            self.assertEqual(status, 1, out)
+            self.assertEqual(out, f'Job {JOB} requires --seal-root for this store. '
+                                  'Give the store root in --store-root.\n')
+
     def test_continue_refuses_invalid_seal_root_before_holding_store(self):
         from unittest.mock import patch
 
