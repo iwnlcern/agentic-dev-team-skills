@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import shlex
 import sqlite3
 import tempfile
 from types import SimpleNamespace
@@ -310,8 +311,9 @@ class TestMigrationCommands(unittest.TestCase):
     def test_continue_seal_root_by_store_kind(self):
         from unittest.mock import patch
 
-        for production, reason in ((False, 'seal_root_required'),
-                                   (True, 'seal_root_not_allowed')):
+        from relay_engine import store_cli
+
+        for production in (False, True):
             with self.subTest(production=production):
                 _, root, _, _, job = self.fixtures._check_fixture(f'root-kind-{production}')
                 (root / 'api-service.lock').touch(mode=0o600, exist_ok=True)
@@ -319,14 +321,45 @@ class TestMigrationCommands(unittest.TestCase):
                 seal = root.parent / 'other-seal'
                 argv = ('--seal-root', str(seal)) if production else ()
                 with patch.object(store_layout, 'production_root',
-                                  return_value=root if production else root.parent / 'production'):
+                                  return_value=root if production else root.parent / 'production'), \
+                        patch.object(store_cli, 'held_store') as held:
                     status, out = self.command(root, 'continue', job, *argv, default_seal=False)
+                held.assert_not_called()
                 self.assertEqual(status, 1, out)
-                self.assertIn(reason, out)
+                command = f'adt store migrate continue {job}'
+                expected = (
+                    f'The production store uses its own seal root. Run {command}\n'
+                    if production else
+                    f'Job {job} requires --seal-root for this store. '
+                    f'Run {command} --store-root {shlex.quote(str(root))} --seal-root <seal-root>\n'
+                )
+                self.assertEqual(out, expected)
                 self.assertEqual(self.proofs, [])
                 self.assertEqual(self.fixtures._migration_journal_rows(root, job), before)
                 self.assertEqual((root / 'api-service.lock').read_bytes(), b'')
                 self.assertFalse(seal.exists())
+
+    def test_continue_refuses_invalid_seal_root_before_holding_store(self):
+        from unittest.mock import patch
+
+        from relay_engine import store_cli
+
+        _, root, _, _, job = self.fixtures._check_fixture('refused-seal-root')
+        cases = ('relative', str(root / 'inside'), str(root.parent),
+                 str(root.with_name(root.name.swapcase())), '')
+        for path in cases:
+            with self.subTest(path=path):
+                with patch.object(store_layout, 'production_root',
+                                  return_value=root.parent / 'production'), \
+                        patch.object(store_cli, 'held_store') as held:
+                    status, out = self.command(root, 'continue', job, '--seal-root', path)
+                held.assert_not_called()
+                self.assertEqual(status, 1, out)
+                shown = path or "''"
+                self.assertEqual(
+                    out, f'Seal root {shown} is not accepted. '
+                    'Use an absolute, already resolved path that is not the store, is not inside '
+                    'it, does not contain it, and does not overlap the production seal root.\n')
 
     def test_continue_terminal_check_names_seal_root(self):
         _, root, _, _, job = self.fixtures._check_fixture('seal-root-terminal')

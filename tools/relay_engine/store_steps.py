@@ -52,7 +52,7 @@ def ensure_first_pointer(project, chain, ledger_fd, *, allowed=(None,),
             before_effect(current)
         approval_seal.set_current(project, chain, ledger_fd=ledger_fd,
                                   expected=current, bind='first')
-    except (approval_seal.PointerMoved, approval_seal.LedgerRebindRefused) as error:
+    except approval_seal.PointerMoved as error:
         raise approvals.RecordsFault('authority.store-reverted') from error
     except approval_seal.SealUnusable as error:
         if error.cause not in ('pointer_damaged', 'counter_unusable', 'high_water_unusable'):

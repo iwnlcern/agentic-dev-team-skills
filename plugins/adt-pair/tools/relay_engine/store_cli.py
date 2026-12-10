@@ -865,8 +865,23 @@ def _run_migration(args, *, require, prove, stdin, stdout):
         try:
             seal_root = approval_seal.resolve_seal_root(root, args.seal_root)
         except ValueError as error:
-            strings.emit('stdout', 'store-command-error', command=command, root=field(root),
-                         error=field(error), output=stdout)
+            reason = str(error)
+            if reason == 'seal_root_not_allowed':
+                strings.emit('stdout', 'store-migration-seal-root-not-allowed',
+                             job=job, output=stdout)
+            elif reason == 'seal_root_required':
+                if args.seal_root is not None:
+                    strings.emit('stdout', 'store-migration-seal-root-refused',
+                                 path=field(args.seal_root) or "''", output=stdout)
+                elif field(root) == str(root):
+                    strings.emit('stdout', 'store-migration-seal-root-required',
+                                 job=job, root=shlex.quote(str(root)), output=stdout)
+                else:
+                    strings.emit('stdout', 'store-migration-seal-root-required-no-command',
+                                 job=job, output=stdout)
+            else:
+                strings.emit('stdout', 'store-command-error', command=command, root=field(root),
+                             error=field(error), output=stdout)
             return 1
     try:
         if command == 'continue':
