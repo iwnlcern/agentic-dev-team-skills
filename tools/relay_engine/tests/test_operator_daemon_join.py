@@ -3454,7 +3454,7 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
         fixture.scratch = self.base
         migrate, root, turns, _, job = fixture._cutover_fixture('migrated-remedy-control')
         _, data = fixture.checkpoint(root, job)
-        migrate.cutover(root, turns, job, NOW_MS + 1)
+        migrate.cutover(root, turns, job, NOW_MS + 1, seal_root=root.parent / 'seal')
         self.assertEqual(fixture._cutover_route(turns, data['project_id']), 'active')
         self.root = root
         owner_dir = root.parent / '.adt-owner'

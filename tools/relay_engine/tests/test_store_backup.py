@@ -821,6 +821,8 @@ class TestRestore(unittest.TestCase):
         self.assertEqual(self.ledger(P, 'SELECT * FROM restore_cancels'), [])
 
     def test_before_move_restore_end_state(self):
+        from relay_engine.tests.test_store_migrate import run_cutover
+
         fixture, stamp = self.fixture_migration()
         for removed in (False, True):
             with self.subTest(removed=removed):
@@ -837,7 +839,7 @@ class TestRestore(unittest.TestCase):
                     return value
                 with mock.patch.object(store_steps, 'advance_marker', side_effect=first):
                     with self.assertRaises(self.Crash):
-                        migrate.cutover(root, turns, job, stamp + 1)
+                        run_cutover(migrate, root, turns, job, stamp + 1)
                 backup, = (root / 'backups').glob('*-before-move')
                 store_layout.catalogue_path(root).unlink()
                 shutil.rmtree(root / 'projects')
@@ -857,7 +859,7 @@ class TestRestore(unittest.TestCase):
                                  'not-found')
                 if not removed:
                     with self.assertRaises(migrate.JobOrphaned):
-                        migrate.cutover(root, store_steps.DirectTurns(root), job, stamp + 2)
+                        run_cutover(migrate, root, store_steps.DirectTurns(root), job, stamp + 2)
                 self.assertFalse(fixture._cutover_holds(store_steps.DirectTurns(root), job))
                 self.assertEqual(store_backup.backup(store_steps.DirectTurns(root), root, 'daily',
                                                      stamp + 3).reason, 'daily')
@@ -870,6 +872,8 @@ class TestRestore(unittest.TestCase):
 
     def test_moved_job_requires_lock(self):
         from contextlib import closing
+
+        from relay_engine.tests.test_store_migrate import run_cutover
 
         fixture, stamp = self.fixture_migration()
         migrate, root, turns, legacy, job = fixture._cutover_fixture('lock-witness')
@@ -884,14 +888,14 @@ class TestRestore(unittest.TestCase):
 
         with mock.patch.object(store_steps, '_marker_effect', stop_before_lock):
             with self.assertRaises(self.Crash):
-                migrate.cutover(root, turns, job, stamp + 1)
+                run_cutover(migrate, root, turns, job, stamp + 1)
         with closing(store_steps.open_journal(path)) as journal:
             self.assertEqual(store_layout._row(journal._conn,
                 "SELECT i.step FROM intents i JOIN receipts r ON i.id=r.intent_id"
                 " WHERE i.step IN ('marker-place', 'marker-lock')"), ('marker-place',))
         self.assertIsNone(store_backup._moved_job(path, old_id, {}))
 
-        migrate.cutover(root, turns, job, stamp + 1)
+        run_cutover(migrate, root, turns, job, stamp + 1)
         move = store_backup._moved_job(path, old_id, {})
         self.assertEqual(move.job_id, job)
         self.assertEqual(tuple(map(Path, move.marked_roots)), (legacy,))

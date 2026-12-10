@@ -15,7 +15,9 @@ from unittest import mock
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from relay_engine import jcs, store_backup, store_import, store_layout, store_steps
+from relay_engine import (
+    approval_seal, approvals, jcs, store_backup, store_import, store_layout, store_steps,
+)
 from relay_engine.tests import records_seal
 
 
@@ -60,6 +62,28 @@ def source_snapshot(root):
                 stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, path.read_bytes(),
             )
     return entries
+
+
+@contextmanager
+def offline_cutover_fixture():
+    """Suspend an ambient test service while offline cutover installs its own."""
+    binding = records_seal._owner
+    if binding is None or binding.install is None:
+        yield
+        return
+    service = approval_seal._installed()
+    binding.stop()
+    try:
+        yield
+    finally:
+        scope = approval_seal.install(service)
+        scope.__enter__()
+        binding.install = scope
+
+
+def run_cutover(migrate, root, turns, job, stamp):
+    with offline_cutover_fixture():
+        return migrate.cutover(root, turns, job, stamp, seal_root=root.parent / 'seal')
 
 
 class StoreMigrationCopyTests(unittest.TestCase):
@@ -779,6 +803,32 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertEqual(self.checkpoint(root, job_id)[0], 'copy')
         return migrate, root, turns, legacy, job_id
 
+    def test_staging_mints_one_first_chain(self):
+        migrate, root, turns, _, job_id = self._copied_import_fixture('first-chain', (
+            ('first', 'fixture.planner', 'fixture.implementer', ('operator',), ()),
+        ))
+        migrate.import_staging(root, turns, job_id)
+        phase, data = self.checkpoint(root, job_id)
+        self.assertEqual(phase, 'import')
+        ledger = self.job_path(root, job_id) / 'staging' / 'ledger.sqlite3'
+
+        def chains():
+            with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+                with closing(db.execute(
+                    'SELECT project_id, chain_id, predecessor_chain_id, predecessor_m, settle_job_id'
+                    ' FROM approval_chains'
+                )) as cursor:
+                    return cursor.fetchall()
+
+        rows = chains()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0], (data['project_id'], data['first_chain'], None, None, None))
+        expected_digest = hashlib.sha256(ledger.read_bytes()).hexdigest()
+        self.assertEqual(data['prepared']['sha256'], expected_digest)
+        migrate.import_staging(root, turns, job_id)
+        self.assertEqual(chains(), rows)
+        self.assertEqual(self.checkpoint(root, job_id), (phase, data))
+
     def _assert_copy_retained_for_import(self, root, job_id, copied):
         attempt = {key: copied[key] for key in (
             'job_id', 'store_id', 'project_id', 'project_name', 'marked_at_ms',
@@ -1025,9 +1075,12 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertEqual(report.unresolved(), ['team needs finished-or-running choice: fixture'])
         self.assertEqual((report.store_id, report.project_id), (attempt['store_id'], attempt['project_id']))
         self.assertEqual(semantic_digest(ledger), expected[0])
+        with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            first_chain = self._staging_first_chain(db, report.project_id)
         receipt = {'size': ledger.stat().st_size, 'sha256': hashlib.sha256(ledger.read_bytes()).hexdigest()}
         self.assertEqual(self.checkpoint(root, job_id),
-                         ('import', {**copied, 'import_attempt': attempt, 'prepared': receipt}))
+                         ('import', {**copied, 'import_attempt': attempt, 'prepared': receipt,
+                                     'first_chain': first_chain}))
         self.assertEqual(set(ledger.parent.iterdir()), {ledger})
         self.assertEqual(source_snapshot(legacy), original)
         self.assertEqual(source_snapshot(job / 'source'), committed)
@@ -1058,14 +1111,31 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 'ORDER BY 1, 2, 3, 4').fetchall()
         return instances, relays, provenance, parties
 
+    def _staging_first_chain(self, db, project_id):
+        with closing(db.execute(
+                'SELECT chain_id, predecessor_chain_id, predecessor_m, settle_job_id '
+                'FROM approval_chains WHERE project_id = ?', (project_id,))) as cursor:
+            rows = cursor.fetchall()
+        self.assertEqual(len(rows), 1, 'staging ledger must have one first chain')
+        chain, predecessor, predecessor_m, settle_job = rows[0]
+        self.assertEqual((predecessor, predecessor_m, settle_job), (None, None, None))
+        with closing(db.execute(
+                'SELECT chain_id FROM authority_events WHERE project_id = ? AND kind = ?',
+                (project_id, 'chain-start'))) as cursor:
+            self.assertEqual([row[0] for row in cursor], [chain])
+        return chain
+
     def _semantic_digest(self, ledger: Path, planned: Sequence[store_import.PlannedRelay], *,
-                         check_meta: bool = True) -> dict[str, list]:
-        excluded = {('relays', 'id'), ('edges', 'id')}
+                         checkpoint: dict, check_meta: bool = True) -> dict[str, list]:
+        excluded = {('relays', 'id'), ('edges', 'id'),
+                    ('approval_chains', 'chain_id'), ('approval_chains', 'minted_at')}
 
         def quoted(identifier):
             return '"' + identifier.replace('"', '""') + '"'
 
         with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            self.assertEqual(self._staging_first_chain(db, checkpoint['project_id']),
+                             checkpoint['first_chain'])
             db.row_factory = sqlite3.Row
             tables = [row['name'] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
@@ -1088,6 +1158,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
                     columns = []
                     for column in sorted(row.keys()):
                         if (table, column) in excluded:
+                            continue
+                        if (table == 'authority_events' and row['kind'] == 'chain-start'
+                                and column in ('chain_id', 'at_ms')):
                             continue
                         value = row[column]
                         if column in relay_references and value is not None:
@@ -1135,10 +1208,13 @@ class StoreMigrationCopyTests(unittest.TestCase):
         with mock.patch.object(migrate, '_write_import_batches', side_effect=observe):
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'finished'}).unresolved())
             finished = self._check_projection(job)
-            finished_semantic = self._semantic_digest(ledger, planned)
+            finished_semantic = self._semantic_digest(
+                ledger, planned, checkpoint=self.checkpoint(root, job_id)[1])
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'finished'}).unresolved())
             self.assertEqual(self._check_projection(job), finished)
-            self.assertEqual(self._semantic_digest(ledger, planned), finished_semantic)
+            self.assertEqual(
+                self._semantic_digest(ledger, planned, checkpoint=self.checkpoint(root, job_id)[1]),
+                finished_semantic)
             self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'running'}).unresolved())
             running = self._check_projection(job)
         self.assertEqual(attempts, [{'fixture': 'finished'}, {'fixture': 'finished'}, {'fixture': 'running'}])
@@ -1260,8 +1336,9 @@ class StoreMigrationCopyTests(unittest.TestCase):
         migrate.import_staging(root, turns, job_id)
         decisions = {'fixture': 'running'}
         self.assertFalse(migrate.decide(root, turns, job_id, decisions).unresolved())
-        expected = self._semantic_digest(ledger, planned)
-        marker = self.checkpoint(root, job_id)[1]['marked_at_ms']
+        _, original = self.checkpoint(root, job_id)
+        expected = self._semantic_digest(ledger, planned, checkpoint=original)
+        marker = original['marked_at_ms']
         real_checkpoint = store_steps.Journal.checkpoint
 
         def generated_ids():
@@ -1294,14 +1371,16 @@ class StoreMigrationCopyTests(unittest.TestCase):
                         writer.assert_not_called()
                         self.assertEqual(hashlib.sha256(ledger.read_bytes()).hexdigest(),
                                          durable['prepared']['sha256'])
-                        self.assertEqual(self._semantic_digest(ledger, planned), expected)
-                        self.assertEqual(self.checkpoint(root, job_id), (boundary, durable))
+                        checkpoint = self.checkpoint(root, job_id)
+                        self.assertEqual(self._semantic_digest(ledger, planned,
+                                                              checkpoint=checkpoint[1]), expected)
+                        self.assertEqual(checkpoint, (boundary, durable))
                     if boundary != 'check':
                         self.assertFalse(migrate.decide(root, turns, job_id, decisions).unresolved())
                         writer.assert_called_once()
                         self.assertEqual(writer.call_args.args[1], durable['import_attempt'])
-                self.assertEqual(self._semantic_digest(ledger, planned), expected)
                 phase, resumed = self.checkpoint(root, job_id)
+                self.assertEqual(self._semantic_digest(ledger, planned, checkpoint=resumed), expected)
                 self.assertEqual(phase, 'check')
                 self.assertEqual(resumed['marked_at_ms'], marker)
                 if boundary != 'check':
@@ -1350,7 +1429,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                                 'JOIN team_instances t ON t.id = s.team_instance_id '
                                 'WHERE p.id = ? AND t.project_id = p.id', (project,)).fetchone(),
                                 ('implementer',))
-                actual = self._semantic_digest(control_ledger, planned,
+                actual = self._semantic_digest(control_ledger, planned, checkpoint=resumed,
                                                check_meta=not name.startswith('meta_'))
                 self.assertNotEqual(actual, expected)
 
@@ -1635,6 +1714,297 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'running'}).unresolved())
         return migrate, root, turns, legacy, job_id
 
+    def _first_pointer_fixture(self, label):
+        records_seal.retire(self)
+        fixture = self._cutover_fixture(label)
+        _, root, _, _, job = fixture
+        seal = root.parent / 'seal'
+        seal.mkdir(mode=0o700)
+        return fixture, seal, self.checkpoint(root, job)[1]
+
+    def _first_pointer(self, seal, project):
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            if approval_seal.folder_state(project) == 'absent':
+                return None
+            return approval_seal.current_chain(project)
+
+    def test_cutover_sets_first_pointer_before_activation(self):
+        fixture, seal, data = self._first_pointer_fixture('pointer-before-active')
+        migrate, root, turns, _, job = fixture
+        project, first_chain = data['project_id'], data['first_chain']
+        original = store_layout.activate_project
+        observed = []
+
+        def activate(conn, project_id):
+            observed.append(self._first_pointer(seal, project_id))
+            return original(conn, project_id)
+
+        with mock.patch.object(store_layout, 'activate_project', side_effect=activate):
+            migrate.cutover(root, turns, job, NOW_MS + 1, seal_root=seal)
+        self.assertEqual(observed, [first_chain])
+        self.assertEqual(self._cutover_route(turns, project), 'active')
+
+    def test_cutover_stops_before_activation_when_seal_cannot_install(self):
+        fixture, seal, data = self._first_pointer_fixture('pointer-no-install')
+        migrate, root, turns, _, job = fixture
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            with self.assertRaisesRegex(RuntimeError, 'seal_already_installed'):
+                migrate.cutover(root, turns, job, NOW_MS + 1, seal_root=seal)
+        self.assertEqual(self._cutover_route(turns, data['project_id']), 'creating')
+        self.assertIsNone(self._first_pointer(seal, data['project_id']))
+
+    def test_cutover_resume_after_pointer(self):
+        fixture, seal, data = self._first_pointer_fixture('pointer-before-receipt')
+        migrate, root, turns, _, job = fixture
+        project, first_chain = data['project_id'], data['first_chain']
+
+        def cutover():
+            migrate.cutover(root, turns, job, NOW_MS + 1, seal_root=seal)
+
+        self._cancel_cut_at(fixture, 'cutover-pointer', 'receipt', cutover)
+        self.assertEqual(self._cutover_route(turns, project), 'creating')
+        self.assertEqual(self._first_pointer(seal, project), first_chain)
+        cutover()
+        self.assertEqual(self._cutover_route(turns, project), 'active')
+        self.assertEqual(self._first_pointer(seal, project), first_chain)
+
+    def _pointer_takeover(self, fixture, stamp):
+        migrate, root, _, legacy, _ = fixture
+        turns = store_steps.DirectTurns(root)
+        job = migrate.start(root, turns, migrate.MigrationManifest('takeover', 'fixture', (legacy,)),
+                            stamp)
+        self.quiet(migrate, root, turns, job)
+        migrate.copy(root, turns, job)
+        self.assertFalse(migrate.decide(root, turns, job, {'fixture': 'running'}).unresolved())
+        return migrate, root, turns, legacy, job
+
+    def _pointer_cutover(self, fixture, seal, *, stamp=NOW_MS + 1):
+        migrate, root, turns, _, job = fixture
+        return migrate.cutover(root, turns, job, stamp, seal_root=seal)
+
+    def test_cutover_refuses_foreign_pointer(self):
+        fixture, seal, data = self._first_pointer_fixture('foreign-pointer')
+        _, root, turns, _, job = fixture
+        project, first_chain = data['project_id'], data['first_chain']
+        ledger = self.job_path(root, job) / 'staging' / 'ledger.sqlite3'
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            with ledger.open('rb') as handle:
+                approval_seal.set_current(project, PROJECT, ledger_fd=handle.fileno(),
+                                          expected=None, bind='first')
+        self.assertNotEqual(PROJECT, first_chain)
+        with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
+            self._pointer_cutover(fixture, seal)
+        self.assertEqual(self._first_pointer(seal, project), PROJECT)
+        self.assertEqual(self._cutover_route(turns, project), 'creating')
+
+    def test_takeover_after_undo_moves_pointer(self):
+        fixture, seal, data = self._first_pointer_fixture('undo-pointer')
+        migrate, root, turns, _, job = fixture
+        self._pointer_cutover(fixture, seal)
+        self._undo_call(migrate, root, turns, job)
+        takeover = self._pointer_takeover(fixture, NOW_MS + 10)
+        next_data = self.checkpoint(root, takeover[-1])[1]
+        self._pointer_cutover(takeover, seal, stamp=NOW_MS + 11)
+        self.assertNotEqual(data['first_chain'], next_data['first_chain'])
+        self.assertEqual(self._first_pointer(seal, data['project_id']), next_data['first_chain'])
+        self.assertEqual(self._cutover_route(takeover[2], data['project_id']), 'active')
+
+    def test_takeover_after_cancelled_takeover_moves_pointer(self):
+        fixture, seal, data = self._first_pointer_fixture('undo-cancel-pointer')
+        migrate, root, turns, _, job = fixture
+        self._pointer_cutover(fixture, seal)
+        self._undo_call(migrate, root, turns, job)
+        middle = self._pointer_takeover(fixture, NOW_MS + 10)
+        self._cancel_cut_at(middle, 'move', 'intent',
+                            lambda: self._pointer_cutover(middle, seal, stamp=NOW_MS + 11))
+        self._cancel_call(middle)
+        last = self._pointer_takeover(middle, NOW_MS + 20)
+        last_data = self.checkpoint(root, last[-1])[1]
+        self._pointer_cutover(last, seal, stamp=NOW_MS + 21)
+        self.assertEqual(self._first_pointer(seal, data['project_id']), last_data['first_chain'])
+        self.assertEqual(self._cutover_route(last[2], data['project_id']), 'active')
+
+    def test_unreceipted_intent_keeps_its_observed_before(self):
+        fixture, seal, data = self._first_pointer_fixture('narrow-previous-pointer')
+        project, first_chain = data['project_id'], data['first_chain']
+        self._cancel_cut_at(fixture, 'cutover-pointer', 'receipt',
+                            lambda: self._pointer_cutover(fixture, seal))
+        self._cancel_call(fixture)
+        middle = self._pointer_takeover(fixture, NOW_MS + 10)
+        middle_chain = self.checkpoint(middle[1], middle[-1])[1]['first_chain']
+        middle_cutover = lambda: self._pointer_cutover(middle, seal, stamp=NOW_MS + 11)
+        self._cancel_cut_at(middle, 'cutover-pointer', 'receipt', middle_cutover)
+        self.assertEqual(self._first_pointer(seal, project), middle_chain)
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            approval_seal.clear_current(project, expected=middle_chain)
+        with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
+            middle_cutover()
+        self.assertEqual(self._cutover_route(middle[2], project), 'creating')
+        self._cancel_call(middle)
+        last = self._pointer_takeover(middle, NOW_MS + 20)
+        with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
+            self._pointer_cutover(last, seal, stamp=NOW_MS + 21)
+        with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None):
+            approval_seal.return_current(project, first_chain, expected=None)
+        self._pointer_cutover(last, seal, stamp=NOW_MS + 21)
+        self.assertEqual(self._cutover_route(last[2], project), 'active')
+
+    def test_lineage_unreadable_prior_refuses(self):
+        fixture, seal, data = self._first_pointer_fixture('unreadable-previous-pointer')
+        migrate, root, turns, _, job = fixture
+        self._pointer_cutover(fixture, seal)
+        self._undo_call(migrate, root, turns, job)
+        last = self._pointer_takeover(fixture, NOW_MS + 10)
+        (self.job_path(root, job) / 'job.sqlite3').unlink()
+        before = source_snapshot(seal)
+        with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
+            self._pointer_cutover(last, seal, stamp=NOW_MS + 11)
+        self.assertEqual(source_snapshot(seal), before)
+        self.assertEqual(self._cutover_route(last[2], data['project_id']), 'creating')
+
+    def test_cutover_rejects_changed_seal_root(self):
+        fixture, seal, data = self._first_pointer_fixture('changed-seal-root')
+        run = lambda: self._pointer_cutover(fixture, seal)
+        self._cancel_cut_at(fixture, 'cutover-pointer', 'receipt', run)
+        _, root, turns, _, job = fixture
+        alternate = root.parent / 'other-seal'
+        before = source_snapshot(root)
+        with self.assertRaises(ValueError) as refused:
+            self._pointer_cutover(fixture, alternate)
+        self.assertEqual(refused.exception.store_refusal,
+                         ('store-migration-refusal-seal-root-changed', {'job': job}))
+        self.assertEqual(source_snapshot(root), before)
+        self.assertFalse(alternate.exists())
+        displaced = seal.with_name('displaced-seal')
+        seal.rename(displaced)
+        seal.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            run()
+        self.assertEqual(source_snapshot(root), before)
+        seal.rmdir()
+        displaced.rename(seal)
+        run()
+        self.assertEqual(self._cutover_route(turns, data['project_id']), 'active')
+
+    def test_cutover_resume_each_pointer_state(self):
+        for state in ('before', 'own', 'foreign'):
+            with self.subTest(state=state):
+                fixture, seal, data = self._first_pointer_fixture('resume-pointer-' + state)
+                project, chain = data['project_id'], data['first_chain']
+                run = lambda: self._pointer_cutover(fixture, seal)
+                method = 'receipt' if state == 'own' else 'intent'
+                self._cancel_cut_at(fixture, 'cutover-pointer', method, run, after=method == 'intent')
+                if state == 'foreign':
+                    _, root, _, _, _ = fixture
+                    ledger = store_layout.ledger_path(root, project)
+                    with approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS,
+                                                        report=lambda _: None):
+                        with ledger.open('rb') as handle:
+                            approval_seal.set_current(project, PROJECT, ledger_fd=handle.fileno(),
+                                                      expected=None, bind='first')
+                    with self.assertRaisesRegex(approvals.RecordsFault, 'authority.store-reverted'):
+                        run()
+                    self.assertEqual(self._cutover_route(fixture[2], project), 'creating')
+                    self.assertEqual(self._first_pointer(seal, project), PROJECT)
+                    continue
+                run()
+                self.assertEqual(self._cutover_route(fixture[2], project), 'active')
+                self.assertEqual(self._first_pointer(seal, project), chain)
+
+    def test_takeover_after_cancel_moves_pointer(self):
+        fixture, seal, data = self._first_pointer_fixture('cancel-pointer')
+        self._cancel_cut_at(fixture, 'cutover-pointer', 'receipt',
+                            lambda: self._pointer_cutover(fixture, seal), after=True)
+        self._cancel_call(fixture)
+        last = self._pointer_takeover(fixture, NOW_MS + 10)
+        last_data = self.checkpoint(last[1], last[-1])[1]
+        self._pointer_cutover(last, seal, stamp=NOW_MS + 11)
+        self.assertEqual(self._first_pointer(seal, data['project_id']), last_data['first_chain'])
+        self.assertEqual(self._cutover_route(last[2], data['project_id']), 'active')
+
+    def test_undo_open_after_mint(self):
+        fixture, seal, data = self._first_pointer_fixture('undo-open-after-mint')
+        migrate, root, turns, _, job = fixture
+        project = data['project_id']
+        self._pointer_cutover(fixture, seal)
+        with closing(store_layout.open_ledger(root, project)) as conn:
+            self.assertEqual(approvals._current_chain(conn, project), data['first_chain'])
+            self.assertIsNone(migrate.first_v3_write(conn))
+        self._undo_call(migrate, root, turns, job)
+        self.assertEqual(self.checkpoint(root, job)[0], 'undo')
+        self.assertEqual(self._first_pointer(seal, project), data['first_chain'])
+
+    def test_migrated_first_claim_records(self):
+        from dataclasses import replace
+        from relay_engine import header, slips, submit
+
+        fixture, seal, data = self._first_pointer_fixture('first-claim')
+        _, root, _, _, _ = fixture
+        project = data['project_id']
+        self._pointer_cutover(fixture, seal)
+        team, repo = str(uuid.uuid4()), str(uuid.uuid4())
+        planner = submit.SeatRef(str(uuid.uuid4()), 'claim-pair.planner', 'planner', team, project)
+        builder = submit.SeatRef(str(uuid.uuid4()), 'claim-pair.implementer', 'implementer', team,
+                                 project)
+
+        class Directory:
+            def resolve(self, address, sender):
+                for seat in (planner, builder):
+                    if address == seat.address and sender.project_id == project:
+                        return seat
+                raise header.AddressRefused('unknown fixture seat')
+
+            def has_repository(self, name):
+                return name in (repo, 'claim-repo')
+
+            def checkout(self, repository):
+                return None
+
+        with (approval_seal.install_for_root(seal, clock_ms=lambda: NOW_MS, report=lambda _: None),
+              closing(store_layout.open_ledger(root, project)) as conn):
+            with conn:
+                conn.execute("INSERT INTO team_instances (id, project_id, name, level, opened_at, "
+                             "opened_by) VALUES (?, ?, 'claim-pair', 'pair', ?, 'operator')",
+                             (team, project, NOW_MS)).close()
+                for seat in (planner, builder):
+                    conn.execute("INSERT INTO seats VALUES (?, ?, ?, 'occupied')",
+                                 (seat.seat_id, team, seat.role)).close()
+                    conn.execute("INSERT INTO seat_occupants (id, seat_id, key_id, key_verifier, "
+                                 "issued_at) VALUES (?, ?, ?, 'fixture', ?)",
+                                 (str(uuid.uuid4()), seat.seat_id, str(uuid.uuid4()), NOW_MS)).close()
+                conn.execute("INSERT INTO repositories VALUES (?, ?, 'claim-repo')",
+                             (repo, project)).close()
+
+            ctx = submit.SubmitContext(
+                planner, submit.GitState(repo, 'a' * 40, 'main', 2, '0' * 64),
+                lambda: NOW_MS, Directory(), str(uuid.uuid4()), after_admit=slips.on_admitted,
+                after_admit_writes=slips.AFTER_ADMIT_WRITES, after_rollback=slips.after_rollback,
+            )
+            grant = submit.submit(conn, ctx, b"""KIND: IMPL
+TO: claim-pair.implementer
+BUNDLE: migrated-claim
+NEEDS: act
+SUBJECT: Grant a scratch implementation.
+REPO: claim-repo
+
+Fixture grant.
+""")
+            ctx = replace(ctx, sender=builder, submission_key=str(uuid.uuid4()))
+            claim = submit.submit(conn, ctx, f"""KIND: IMPL
+TO: claim-pair.planner
+PARENT: {grant.relay_id}
+NEEDS: review
+SUBJECT: First claim on a migrated project.
+
+Fixture claim.
+""".encode())
+            self.assertEqual(store_layout._row(conn, 'SELECT claim_relay_id,kind '
+                                               'FROM verification_requests'),
+                             (claim.relay_id, 'implementation'))
+            self.assertEqual(store_layout._row(conn, 'SELECT chain_id,kind FROM authority_events '
+                                               "WHERE kind='claim-recorded'"),
+                             (data['first_chain'], 'claim-recorded'))
+
     def _cutover_route(self, turns, project):
         def observe(conns):
             try:
@@ -1652,7 +2022,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         _, data = self.checkpoint(root, job_id)
         legacy_before = {Path(item['path']): self._undo_files(Path(item['path']))
                          for item in data['roots']}
-        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
         return migrate, root, turns, legacy, job_id, data['project_id'], legacy_before
 
     @staticmethod
@@ -1699,7 +2069,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         preimages = [self._undo_files(path / '.engine') for path in paths]
         advance = store_steps.advance_marker
         if shape == 'marked':
-            migrate.cutover(root, turns, old_job, NOW_MS + 1)
+            run_cutover(migrate, root, turns, old_job, NOW_MS + 1)
         else:
             def stop_second(journal, target, preimage):
                 if target.root_index == 0:
@@ -1713,7 +2083,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 raise InterruptedCopy()
             with mock.patch.object(store_steps, 'advance_marker', side_effect=stop_second):
                 with self.assertRaises(InterruptedCopy):
-                    migrate.cutover(root, turns, old_job, NOW_MS + 1)
+                    run_cutover(migrate, root, turns, old_job, NOW_MS + 1)
         backup, = (root / 'backups').glob('*-before-move')
         store_layout.catalogue_path(root).unlink()
         shutil.rmtree(root / 'projects')
@@ -2017,7 +2387,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         original = engine.stat()
         self.assertFalse((engine / missing).exists())
 
-        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
         self.assertTrue((engine / missing).is_dir())
         self.assertEqual((engine / missing).stat().st_mode & 0o777, mode)
         self.assertEqual(list((engine / missing).iterdir()), [])
@@ -2058,7 +2428,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                           for path in (legacy, second)}
 
                 with self.assertRaises(migrate.NotQuiet) as refused:
-                    migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                    run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 self.assertTrue(staging.is_file(), 'staging ledger moved on refusal')
                 self.assertEqual((staging.read_bytes(), staging.stat().st_ino), staging_before)
                 self.assertFalse(store_layout.ledger_path(root, project).exists())
@@ -2163,7 +2533,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         self.quiet(migrate, root, turns, second)
         migrate.copy(root, turns, second)
         self.assertFalse(migrate.decide(root, turns, second, {'fixture': 'running'}).unresolved())
-        migrate.cutover(root, turns, second, NOW_MS + 11)
+        run_cutover(migrate, root, turns, second, NOW_MS + 11)
         return turns, second
 
     def test_old_batch_after_recutover(self):
@@ -2317,7 +2687,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
 
                 with mock.patch.object(turns, 'run', watch), mock.patch.object(owner, method, crash):
                     with self.assertRaisesRegex(InterruptedCopy, label):
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 self.assertEqual(calls, [label])
                 route = self._cutover_route(turns, project)
                 if label in ('hold', 'reserve', 'move', 'marker', 'activate') and route != 'active':
@@ -2330,8 +2700,8 @@ class StoreMigrationCopyTests(unittest.TestCase):
                     self.assertTrue((legacy / '.engine.migrated-to-v3').is_dir())
                 if label == 'receipt':
                     self.assertEqual(route, 'active')
-                migrate.cutover(root, turns, job_id, NOW_MS + 1)
-                migrate.cutover(root, turns, job_id, NOW_MS + 2)
+                run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
+                run_cutover(migrate, root, turns, job_id, NOW_MS + 2)
                 self.assertEqual(self._cutover_route(turns, project), 'active')
                 self.assertEqual(self.checkpoint(root, job_id)[0], 'cutover')
                 self.assertFalse(self._cutover_holds(turns, job_id))
@@ -2347,7 +2717,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         drift.write_bytes(b'changed after validation')
         job = self.job_path(root, job_id)
         with self.assertRaisesRegex(migrate.NotQuiet, 'first.md'):
-            migrate.cutover(root, turns, job_id, NOW_MS + 1)
+            run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
         self.assertFalse((job / 'originals').exists())
         self.assertFalse((legacy / '.engine.migrated-to-v3').exists())
 
@@ -2383,7 +2753,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         restore_job, folder = self._open_restore_journal(root)
         self.assertEqual(store_backup.open_restores(root), (restore_job,))
         before = self._migration_journal_rows(root, job_id)
-        action = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
+        action = lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
         self._assert_open_restore(migrate, restore_job, action)
         self.assertFalse(self._cutover_holds(turns, job_id))
         self.assertEqual(self._migration_journal_rows(root, job_id), before)
@@ -2416,7 +2786,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
             with self.subTest(name=name):
                 if name == 'cutover':
                     migrate, root, turns, _, job_id = self._cutover_fixture('jobs-lock-cutover')
-                    action = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                    action = lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 else:
                     migrate, root, turns, _, job_id, _, _ = self._undo_fixture('jobs-lock-undo')
                     action = lambda: self._undo_call(migrate, root, turns, job_id)
@@ -2503,12 +2873,12 @@ class StoreMigrationCopyTests(unittest.TestCase):
                       mock.patch.object(store_backup, 'backup', watch_backup),
                       mock.patch.object(store_backup, 'take', take)):
                     if case == 'retry':
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                         tail = [('read', False, False), ('written', True, True)]
                         self.assertEqual(self.checkpoint(root, job_id)[0], 'cutover')
                     else:
                         with self.assertRaises(store_backup.BackupRefused) as caught:
-                            migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                            run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                         self.assertEqual((caught.exception.reason, caught.exception.detail),
                                          ('creation-pending', PROJECT))
                         tail = [(None, False, False)]
@@ -2543,7 +2913,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
               mock.patch.object(store_backup, 'jobs_lock',
                                 side_effect=lambda path: real_lock(path, wait_s=0))):
             self._assert_open_restore(migrate, PRIOR_JOB,
-                                      lambda: migrate.cutover(root, turns, job_id, NOW_MS + 2))
+                                      lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 2))
         self.assertEqual(attempted, [True])
         self.assertEqual(store_backup.open_restores(root), (PRIOR_JOB,))
         self.assertEqual(self._migration_journal_rows(root, job_id), before)
@@ -2555,7 +2925,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 migrate, root, turns, legacy, job_id = self._cutover_fixture('binding-' + change)
                 with mock.patch.object(store_steps, '_rename', side_effect=InterruptedCopy):
                     with self.assertRaises(InterruptedCopy):
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
 
                 def alter(c):
                     conn = c['catalogue']
@@ -2570,7 +2940,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 before = source_snapshot(job), source_snapshot(legacy)
                 error = migrate.JobOrphaned if change == 'store' else migrate.HoldMissing
                 with self.assertRaises(error):
-                    migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                    run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 self.assertEqual((source_snapshot(job), source_snapshot(legacy)), before)
                 self.assertEqual(self._cutover_route(turns, self.checkpoint(root, job_id)[1]['project_id']),
                                  'creating')
@@ -2597,7 +2967,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 with mock.patch.object(store_backup, 'backup',
                                        interpose if timing == 'after-backup' else original):
                     with self.assertRaises(store_layout.NameTaken) as refused:
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 self.assertEqual((refused.exception.name, refused.exception.holder_project_id),
                                  ('fixture', PROJECT))
                 self.assertFalse(self._cutover_holds(turns, job_id))
@@ -2607,7 +2977,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 else:
                     self.assertEqual(store_backup.backup(turns, root, 'daily', NOW_MS + 2).reason, 'daily')
                     with self.assertRaises(store_layout.NameTaken) as again:
-                        migrate.cutover(root, turns, job_id, NOW_MS + 3)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 3)
                     self.assertEqual(str(again.exception), str(refused.exception))
                     self.assertFalse(self._cutover_holds(turns, job_id))
 
@@ -2617,7 +2987,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         migrate, root, turns, legacy, job_id = self._cutover_fixture('backup-before-hold')
         with mock.patch.object(store_layout, 'reserve_project', side_effect=InterruptedCopy):
             with self.assertRaises(InterruptedCopy):
-                migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
         backups = list((root / 'backups').glob('*-before-move'))
         self.assertEqual(len(backups), 1)
         self.assertFalse(list(backups[0].rglob('job.sqlite3')))
@@ -2628,7 +2998,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
             store_backup.backup(turns, root, 'daily', NOW_MS + 2)
         self.assertEqual(refused.exception.reason, 'maintenance-held')
         self.assertIn(job_id, str(refused.exception))
-        migrate.cutover(root, turns, job_id, NOW_MS + 2)
+        run_cutover(migrate, root, turns, job_id, NOW_MS + 2)
         self.assertFalse(self._cutover_holds(turns, job_id))
 
     def test_takeover_reservation(self):
@@ -2642,14 +3012,14 @@ class StoreMigrationCopyTests(unittest.TestCase):
                     turns.run(store_steps.Declared('written', {}), lambda c:
                               store_layout.take_holds(c['catalogue'], PRIOR_JOB, 'undo', (scope,), NOW_MS))
                     with self.assertRaises(store_layout.HoldConflict) as refused:
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                     self.assertIn(PRIOR_JOB, str(refused.exception))
                 elif change == 'owner':
                     turns.run(store_steps.Declared('written', {}), lambda c:
                         store_layout.take_over_reservation(c['catalogue'], project, PRIOR_JOB,
                                                            store_layout._canonical_job(job_id), False))
                     with self.assertRaises(store_layout.ReservationChanged):
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 else:
                     original = store_layout.take_over_reservation
                     observed = []
@@ -2659,7 +3029,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                         return original(conn, *args)
 
                     with mock.patch.object(store_layout, 'take_over_reservation', held):
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                     self.assertEqual(observed, [frozenset({
                         store_layout.project_scope(project), store_layout.root_scope(ROOT_ID),
                     })])
@@ -2682,7 +3052,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
             with self.subTest(step=step, point=point):
                 migrate, root, turns, legacy, job_id = self._cutover_fixture('native-' + step + '-' + point)
                 project = self.checkpoint(root, job_id)[1]['project_id']
-                run = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                run = lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 disposal = step.startswith('dispose-')
                 if disposal:
                     # Keep daemon.json present for the unlink cut, but stop
@@ -2717,7 +3087,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                     self.assertFalse(migrate.decide(root, turns, job_id, {'fixture': 'finished'}).unresolved())
                     continue
                 phase, data = self.checkpoint(root, job_id)
-                run = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                run = lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 native_cut(run, step, 'intent')
                 job = self.job_path(root, job_id)
                 def snapshot():
@@ -2783,7 +3153,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 caught = None
                 with mock.patch.object(store_backup, 'backup', interpose if timing == 'late' else original):
                     try:
-                        migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                        run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                     except (store_layout.NameTaken, store_backup.BackupRefused) as exc:
                         caught = exc
                 self.assertIs(type(caught), store_backup.BackupRefused if timing == 'unrelated'
@@ -2812,7 +3182,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 migrate, root, turns, legacy, job_id = self._cutover_fixture(f'refuse-cut-{cut}')
                 job = self.job_path(root, job_id)
                 _, data = self.checkpoint(root, job_id)
-                run = lambda: migrate.cutover(root, turns, job_id, NOW_MS + 1)
+                run = lambda: run_cutover(migrate, root, turns, job_id, NOW_MS + 1)
                 native_cut(run, 'cutover-reserve', 'intent')
                 turns.run(store_steps.Declared('written', {}), lambda c:
                           store_layout.reserve_project(c['catalogue'], PROJECT, 'fixture', NOW_MS))
@@ -2874,7 +3244,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         with mock.patch.object(store_steps.Journal, method, interrupt):
             with self.assertRaisesRegex(InterruptedCopy, step):
                 if operation is None:
-                    migrate.cutover(root, runner, job, NOW_MS + 1)
+                    run_cutover(migrate, root, runner, job, NOW_MS + 1)
                 else:
                     operation()
         self.assertEqual(observed, occurrence)
@@ -2954,7 +3324,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         ledger, _, parked = self._cancel_lanes(f)
         ledger.write_bytes(b'file that breached the forward move fence')
         with self.assertRaises(store_steps.FenceBreach):
-            f[0].cutover(f[1], f[2], f[4], NOW_MS + 1)
+            run_cutover(f[0], f[1], f[2], f[4], NOW_MS + 1)
         self._cancel_call(f)
         self._cancel_finished(f)
         self.assertEqual((parked / 'project' / ledger.name).read_bytes(),
@@ -2986,7 +3356,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 migrate, root, turns, _, job = f
                 paths = [Path(item['path']) for item in self.checkpoint(root, job)[1]['roots']]
                 before = [self._undo_files(path) for path in paths]
-                native_cut(lambda: migrate.cutover(root, turns, job, NOW_MS + 1), step, boundary)
+                native_cut(lambda: run_cutover(migrate, root, turns, job, NOW_MS + 1), step, boundary)
                 cut_rows = self._migration_journal_rows(root, job)
                 if (step, boundary) == ('marker-aside', 'receipt'):
                     self.assertFalse((paths[0] / '.engine').exists())
@@ -3052,7 +3422,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
             with self.assertRaises(store_backup.JobsBusy):
                 self._cancel_call(f)
         migrate, root, turns, _, job = f
-        migrate.cutover(root, turns, job, NOW_MS + 1)
+        run_cutover(migrate, root, turns, job, NOW_MS + 1)
         self._cancel_refused(f, 'finished-cutover')
         drift = self._cancel_cutover('cancel-drift', 'cutover-activate')
         (drift[3] / '.engine.migrated-to-v3' / 'ledger.db').write_bytes(b'changed legacy bytes')
@@ -3095,7 +3465,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         turns.run(store_steps.Declared('written', {}), lambda c:
                   store_layout.reserve_project(c['catalogue'], PROJECT, 'fixture', NOW_MS))
         with self.assertRaises(store_layout.NameTaken):
-            migrate.cutover(root, turns, job, NOW_MS + 1)
+            run_cutover(migrate, root, turns, job, NOW_MS + 1)
         self.assertFalse(self._cutover_holds(turns, job))
         ledger, staging, parked = self._cancel_lanes(f)
         before = source_snapshot(staging.parent), self._undo_files(legacy)
@@ -3283,7 +3653,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
                 self._cancel_finished(f, absent_route=step == 'cutover-backup')
         f = self._cancel_cutover('cancel-select-continue', 'cutover-release', 'receipt')
         self.assertEqual(self._cancel_select(f), 'continue')
-        f[0].cutover(f[1], f[2], f[4], NOW_MS + 2)
+        run_cutover(f[0], f[1], f[2], f[4], NOW_MS + 2)
         self.assertEqual(self.checkpoint(f[1], f[4])[0], 'cutover')
 
         with self.subTest(step='before-backup-or-resume'):
@@ -3296,7 +3666,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         migrate, root, turns, _, job = f
         self.assertEqual(migrate.migration_next_command(root, turns, job, action='continue'),
                          'continue')
-        migrate.cutover(root, turns, job, NOW_MS + 1)
+        run_cutover(migrate, root, turns, job, NOW_MS + 1)
         self.assertEqual(self.checkpoint(root, job)[0], 'cutover')
 
         f = self._cancel_interrupted_undo('cancel-selected-state-c', 'undo-route',
@@ -3416,7 +3786,7 @@ class StoreMigrationCopyTests(unittest.TestCase):
         migrate, root, turns, _, job = f
         self.assertEqual(self._cancel_select(f), 'continue')
         self._cancel_refused(f, 'cutover-release')
-        migrate.cutover(root, turns, job, NOW_MS + 2)
+        run_cutover(migrate, root, turns, job, NOW_MS + 2)
         self.assertEqual(self.checkpoint(root, job)[0], 'cutover')
         self._cancel_refused(f, 'finished-cutover')
         before = self._cancel_cutover('cancel-before-cutover-release', 'cutover-release')

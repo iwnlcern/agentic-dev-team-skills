@@ -617,7 +617,7 @@ def return_to_creating(catalogue_conn, project_id: str, job_id: str) -> None:
 
 
 def activate_project(catalogue_conn, project_id: str) -> None:
-    """Creation step 3, after the ledger step has committed."""
+    """Activate a new project after the pointer step."""
     project_id = _canonical_id(project_id)
     row = _row(catalogue_conn, 'SELECT state FROM project_routes WHERE project_id=?', (project_id,))
     if row is None:

@@ -17,7 +17,10 @@ import stat
 import tempfile
 import time
 
-from relay_engine import identity_import, imports, store_backup, store_import, store_layout, store_steps, strings, submit
+from relay_engine import (
+    approval_seal, approvals, identity_import, imports, store_backup, store_import, store_layout,
+    store_steps, strings, submit,
+)
 from relay_engine.store_evidence import _sync_dir, _sync_file
 
 
@@ -878,6 +881,8 @@ def _write_import_batches(conn, data, relays, identities):
                       marked_at_ms) for item in relay.provenance],
                 ).close()
                 relay_ids.append(relay_id)
+            if offset + _IMPORT_BATCH_SIZE >= len(relays):
+                return approvals.mint_chain(conn, project_id, predecessor=None, job_id=None)
 
 
 def _discard_staging(staging):
@@ -964,7 +969,7 @@ def _import_staging(job, journal, turns, phase, data, sources):
             if store_layout._row(conn, 'PRAGMA foreign_keys') != (1,):
                 raise store_layout.LayoutFault('foreign-keys-off')
             try:
-                _write_import_batches(conn, attempt, planned.relays, identities)
+                first_chain = _write_import_batches(conn, attempt, planned.relays, identities)
             except identity_import.IdentityImportRefused as exc:
                 refusal = store_import.Listed(exc.reason, str(exc.item))
             except ValueError as exc:
@@ -984,7 +989,9 @@ def _import_staging(job, journal, turns, phase, data, sources):
     # After checkpoint publication begins, a retry must inspect the journal
     # before discarding any output. A failure can follow a durable commit.
     receipt = {'size': prepared.size, 'sha256': prepared.sha256}
-    _bound_turn(turns, data, lambda: journal.checkpoint('import', {**data, 'prepared': receipt}))
+    _bound_turn(turns, data, lambda: journal.checkpoint('import', {
+        **data, 'prepared': receipt, 'first_chain': first_chain,
+    }))
     return report(planned)
 
 
@@ -1162,10 +1169,129 @@ class _CutoverBackupTurns:
             return self._turns.run(declared, body, **kwargs)
 
 
-def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> None:
+def _cutover_pointer_preimages(root, data):
+    """Rebuild the prior job's left set from the recorded lineage."""
+    project = data['project_id']
+    prior = data['prior_job']
+    mode = data['mode']
+    visited = {data['job_id']}
+    steps = []
+    try:
+        while mode == 'takeover':
+            if prior is None or prior in visited:
+                raise ValueError('invalid migration lineage')
+            visited.add(prior)
+            with _cancel_read_journal(root, prior) as reader:
+                row = store_layout._row(reader._conn,
+                                        'SELECT phase,data FROM checkpoints ORDER BY id LIMIT 1')
+                if row is None or row[0] != 'manifest':
+                    raise ValueError('missing prior manifest')
+                manifest = json.loads(row[1])
+                _, last = reader.last_checkpoint()
+                if manifest['project_id'] != project or manifest['job_id'] != prior:
+                    raise ValueError('unrelated prior manifest')
+                intent, received = _cutover_log(reader, 'cutover-pointer')
+                if intent is not None:
+                    if intent.after != last['first_chain']:
+                        raise ValueError('invalid prior chain')
+                    approval_seal.require_canonical_id(intent.after)
+                    steps.append((intent, received))
+                mode, prior = manifest['mode'], manifest.get('prior_job')
+        if mode != 'new-project' or prior is not None:
+            raise ValueError('invalid lineage origin')
+        left = {None}
+        for intent, received in reversed(steps):
+            if intent.before not in left:
+                raise ValueError('invalid prior pre-image')
+            left = {intent.after} if received else {intent.before, intent.after}
+        return left
+    except (CancelRefused, OSError, sqlite3.Error, store_layout.LayoutFault,
+            KeyError, TypeError, ValueError) as error:
+        raise approvals.RecordsFault('authority.store-reverted') from error
+
+
+def _seal_root_identity(seal_root):
+    info = seal_root.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(seal_root))
+    return {'path': str(seal_root), 'device': info.st_dev, 'inode': info.st_ino}
+
+
+def _provision_seal_root(seal_root):
+    missing = []
+    cursor = seal_root
+    while not cursor.exists():
+        missing.append(cursor)
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        _sync_dir(directory.parent)
+    return _seal_root_identity(seal_root)
+
+
+def check_cutover_seal_root(journal, job_id, seal_root):
+    """Reject a change to the pointer intent's root without writing."""
+    intent, _ = _cutover_log(journal, 'cutover-pointer')
+    if intent is None:
+        return
+    try:
+        actual = _seal_root_identity(seal_root)
+    except OSError:
+        actual = None
+    if actual is None or actual != intent.target:
+        raise strings.named_refusal(
+            ValueError(f'Seal root changed for migration {job_id}'),
+            'store-migration-refusal-seal-root-changed', job=job_id,
+        )
+
+
+def _cutover_pointer(root, job, journal, data, seal_root, ledger, now_ms):
+    project = data['project_id']
+    chain = data.get('first_chain')
+    intent, received = _cutover_log(journal, 'cutover-pointer')
+    if intent is None:
+        allowed = _cutover_pointer_preimages(root, data)
+    else:
+        check_cutover_seal_root(journal, job, seal_root)
+        if intent.after != chain:
+            raise approvals.RecordsFault('authority.store-reverted')
+        allowed = set() if received else {intent.before}
+
+    def record_before_effect(observed):
+        nonlocal intent
+        if intent is None:
+            # Provision only the root directory. Journal its identity
+            # before writing project seal state.
+            target = _provision_seal_root(seal_root)
+            intent = _cutover_intent(journal, 'cutover-pointer', target, observed, chain)
+        check_cutover_seal_root(journal, job, seal_root)
+
+    fd = os.open(ledger, _READ | os.O_CLOEXEC)
+    try:
+        with closing(store_backup._offline_read(ledger)) as conn:
+            try:
+                actual = approvals._current_chain(conn, project)
+            except approvals.RecordsFault as error:
+                raise approvals.RecordsFault('authority.store-reverted') from error
+            if actual != chain:
+                raise approvals.RecordsFault('authority.store-reverted')
+        with approval_seal.install_for_root(seal_root, clock_ms=lambda: now_ms,
+                                            report=lambda _report: None):
+            store_steps.ensure_first_pointer(project, chain, fd, allowed=allowed,
+                                             allow_installed=intent is not None,
+                                             before_effect=record_before_effect)
+    finally:
+        os.close(fd)
+    if not received:
+        journal.receipt(intent.id, chain)
+
+
+def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int, *, seal_root) -> None:
     """Back up, reserve, move, mark, activate and release a validated migration."""
     root = store_layout.resolve_root(root)
-    with _job(root, job_id) as (job, journal):
+    seal_root = Path(seal_root)
+    with _job(root, job_id, read_check=lambda read: check_cutover_seal_root(
+            read, job_id, seal_root)) as (job, journal):
         phase, data = journal.last_checkpoint()
         name, project = data['project_name'], data['project_id']
         scopes = sorted([store_layout.project_scope(project)] + [
@@ -1337,6 +1463,8 @@ def cutover(root, turns: store_steps.TurnRunner, job_id: str, now_ms: int) -> No
                     _cutover_marker(data, job, journal, index, item, expected)
 
             if not activated:
+                _cutover_pointer(root, job_id, journal, data, seal_root, ledger, now_ms)
+
                 def activate_route(cat):
                     nonlocal activate
                     if activate is not None and _cutover_route(cat, name) == activate.after:

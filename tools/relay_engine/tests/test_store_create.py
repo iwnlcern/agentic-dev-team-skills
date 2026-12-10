@@ -400,7 +400,8 @@ class TestCreateProject(unittest.TestCase):
                          [(value.project_id, 'example', 1000)])
 
     def test_create_crash_points_resume(self):
-        # C1: a duplicate insert prevents resumption at after-2 and before-3.
+        # Retry creates before reservation, resumes through the pointer turn,
+        # and reports active after activation.
         cases = [('before-1', 'created'), ('after-1', 'resumed'),
                  ('before-2', 'resumed'), ('after-2', 'resumed'),
                  ('before-3', 'resumed'), ('after-3', 'resumed'), ('after-4', 'active')]

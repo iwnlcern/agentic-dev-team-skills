@@ -14,6 +14,11 @@ from relay_engine import approval_seal, approvals
 _owner = None
 
 
+def _seal_pointer(project):
+    return (None if approval_seal.folder_state(project) == 'absent'
+            else approval_seal.current_chain(project))
+
+
 @dataclass
 class _Binding:
     directory: Path
@@ -23,8 +28,7 @@ class _Binding:
     returns: dict = field(default_factory=dict)
 
     def point(self, project, chain, fd):
-        previous = (None if approval_seal.folder_state(project) == "absent"
-                    else approval_seal.current_chain(project))
+        previous = _seal_pointer(project)
         approval_seal.set_current(project, chain, ledger_fd=fd, expected=previous, bind="first")
         if self.parent is not None:
             original = self.returns.get(project, (previous, None))[0]
@@ -140,8 +144,7 @@ def _bind_file(binding, conn, path, *, reuse_existing=False):
             conn.execute("BEGIN IMMEDIATE").close()
             try:
                 chain = None
-                if reuse_existing and (approval_seal.folder_state(project) == 'absent'
-                                       or approval_seal.current_chain(project) is None):
+                if reuse_existing and _seal_pointer(project) is None:
                     try:
                         chain = approvals._current_chain(conn, project)
                     except approvals.RecordsFault as error:
