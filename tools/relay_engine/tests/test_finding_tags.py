@@ -68,13 +68,13 @@ def collect_path_ordered_baseline(module, root, paths):
 
 
 FAMILIES = frozenset(('file.lint', 'lineage.lock-lifecycle', 'lineage.receiving-seat',
-                     'lineage.commission', 'lineage.cross-root-design', 'lineage.design-review',
+                     'lineage.commission', 'lineage.design-review',
                      'lineage.dispatch', 'lineage.impl-report-parent', 'lineage.merge-claim',
                      'lineage.row-truth', 'lineage.review-visibility', 'lineage.lock-path',
                      'lineage.governing-digest', 'review.gate-not-heard'))
 HELPERS = {'gate_checkpoint_findings', 'orchestrator_review_gate_errors', 'h27_receiving_seat_errors',
            'h27_foreign_lock_errors', 'h27_lock_lifecycle_precompute',
-           'h27_commission_precompute', 'xroot_plan_gate', 'xroot_design_gate'}
+           'h27_commission_precompute'}
 
 
 def untagged_sites(source):
@@ -135,8 +135,7 @@ class TestFindingTags(unittest.TestCase):
         def observer(original, severity):
             def call(result, message, **kwargs):
                 frame = inspect.currentframe().f_back
-                if (frame.f_code.co_name in ('xroot_plan_gate', 'xroot_design_gate') or
-                    frame.f_code.co_name == 'lint_relay_root' and frame.f_lineno >= start):
+                if frame.f_code.co_name == 'lint_relay_root' and frame.f_lineno >= start:
                     emitted.append((severity, message))
                 return original(result, message, **kwargs)
             return call

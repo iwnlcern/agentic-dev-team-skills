@@ -1004,7 +1004,7 @@ def native_roster(repo, kit):
               "generator/api": ["python3", "-B", "tools/generate-api.py", "--check"]}
     for path in tests:
         name = path.stem
-        group = "cross-root" if name.startswith(("test_xroot", "test_b9_fold", "test_authority_b9")) else "engine"
+        group = "engine"
         roster[f"{group}/{name}"] = module_argv("relay_engine.tests." + name)
     for name in kit:
         require((repo / "tools/kit_tests" / (name + ".py")).is_file(), f"missing native Kit test {name}")

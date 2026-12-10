@@ -1,6 +1,7 @@
 """Git children must use the named repository despite a caller's GIT_DIR."""
 import ast
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -10,8 +11,7 @@ from unittest import mock
 
 import xrootfixgen as xf
 from relay_engine import rules
-from relay_engine.tests import test_refs, test_authority_fold10, test_bootstrap_tools
-from relay_engine.tests import test_xroot
+from relay_engine.tests import test_refs, test_bootstrap_tools
 
 def clean_env() -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -88,6 +88,47 @@ class TestGitChildEnv(unittest.TestCase):
         self.assertIsNone(caught, str(caught))
         return result
 
+    def test_no_cross_root_names_remain(self):
+        tree = ast.parse(Path(rules.__file__).read_text(encoding="utf-8"))
+        names = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names.update(n.id for target in targets for n in ast.walk(target)
+                             if isinstance(n, ast.Name))
+        kept = {
+            "xroot_git", "xroot_repository_and_commit", "xroot_valid_relpath",
+            "xroot_walk", "XrootAxisError", "XrootNamespace", "_XROOT_MODE",
+            "xroot_tree_entries", "_xroot_start_git", "_xroot_kill_and_reap",
+            "_xroot_parse_tree", "_xroot_declared_repository", "_xroot_capacity",
+            "_XROOT_BUDGET", "XROOT_GIT_TIMEOUT_SECONDS", "XROOT_EDGE_SECONDS",
+            "XROOT_MAX_TREES", "XROOT_MAX_ENTRIES", "XROOT_MAX_RELAYS",
+            "XROOT_MAX_RELAY_BYTES",
+        }
+        with self.subTest("rule names"):
+            self.assertEqual({n for n in names if n.lstrip("_").lower().startswith("xroot")}, kept)
+        # Build names so these import refusals are not mistaken for import consumers.
+        population = (
+            ("capture_", ("xroot_baseline",)),
+            ("test_authority_", ("b9", "b9_ancestors")),
+            ("test_b9_", ("fold1", "fold2", "fold3", "fold4")),
+            ("test_" + "xroot", (
+                "", "_b9_peer", "_cache", "_cache_differential", "_deadline",
+                "_narrow", "_narrow_corpus", "_reader", "_spawn",
+            )),
+            ("xroot_", (
+                "b9_cases", "baseline_b8d87eb", "cache_cases", "narrow_corpus",
+                "reference", "test_stops",
+            )),
+        )
+        for prefix, suffixes in population:
+            for suffix in suffixes:
+                name = f"relay_engine.tests.{prefix}{suffix}"
+                with self.subTest(module=name):
+                    self.assertIsNone(importlib.util.find_spec(name))
+
     def test_fixture_generator_keeps_caller(self):
         # Breaks: either generator Git child retains the caller's GIT_DIR.
         target = self.base / "generator"
@@ -112,15 +153,6 @@ class TestGitChildEnv(unittest.TestCase):
             self.checked_site(call, lambda _: self.assertNotEqual(
                 caller_state(target, target)[0], old))
 
-    def test_fold10_helper_keeps_caller(self):
-        # Breaks: the Authority helper's Git child retains GIT_DIR.
-        target = make_target(self.base)
-        old = caller_state(target, target)[0]
-        self.checked_site(
-            lambda: test_authority_fold10.TestAuthorityFold10.git(
-                None, target, "commit", "--allow-empty", "-q", "-m", "w"),
-            lambda _: self.assertNotEqual(caller_state(target, target)[0], old))
-
     def test_bootstrap_make_repo_keeps_caller(self):
         # Breaks: make_repo's nested Git helper retains GIT_DIR.
         helper = test_bootstrap_tools.TestBootstrapTools()
@@ -129,27 +161,16 @@ class TestGitChildEnv(unittest.TestCase):
         self.checked_site(lambda: helper.make_repo(census=False),
                           lambda result: self.assertTrue((Path(result[0]) / ".git").is_dir()))
 
-    def test_b9_backend_init_keeps_caller(self):
-        # Breaks: the backend probe initializes the caller's git folder.
-        help_result = subprocess.run(["git", "init", "-h"], capture_output=True, text=True,
-                                     env={**clean_env(), "LC_ALL": "C"})
-        help_text = help_result.stdout + help_result.stderr
-        if (help_result.returncode == 129 and "usage: git init" in help_text
-                and "--ref-format" not in help_text):
-            self.skipTest("git init does not support --ref-format for the B9 backend fixture")
-        from relay_engine.tests import test_b9_fold1
-
-        target = self.base / "backend"
-        self.checked_site(lambda: test_b9_fold1._init_backend(target, "files"),
-                          lambda result: (self.assertTrue((target / ".git").is_dir()),
-                                          self.assertEqual(result.returncode, 0)))
-
     def test_cross_root_reader_answers_named_repository(self):
         # Breaks: either reader answers the caller's HEAD instead of target's.
         target = make_target(self.base)
         expected = caller_state(target, target)[0]
         self.assertNotEqual(expected, caller_state(self.main, self.linked)[0])
-        for module in (rules, test_xroot._standalone()):
+        spec = importlib.util.spec_from_file_location(
+            "standalone_git_env_linter", Path(__file__).parents[2] / "relay-lint.py")
+        standalone = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(standalone)
+        for module in (rules, standalone):
             with self.subTest(module=module.__name__):
                 self.checked_site(lambda: module.xroot_git(target, "rev-parse", "HEAD"),
                                   lambda result: self.assertEqual(result, expected),
@@ -168,14 +189,12 @@ class TestGitChildEnv(unittest.TestCase):
         paths = [
             "tools/xrootfixgen.py", "tools/release_check_tests/test_release_check.py",
             "tools/relay_engine/tests/test_refs.py",
-            "tools/relay_engine/tests/test_authority_fold10.py",
             "tools/relay_engine/tests/test_bootstrap_tools.py",
-            "tools/relay_engine/tests/test_b9_fold1.py",
             "tools/adapters/tests/test_scope_proof.py",
             "tools/relay_engine/rules.py", "tools/relay-lint.py",
         ]
         reader_expected = {"GIT_CONFIG", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"}
-        reader_paths = {"tools/relay_engine/rules.py", "tools/relay-lint.py"}
+        reader_paths = {"tools/relay-lint.py"}
         for path in paths:
             with self.subTest(path=path):
                 tree = ast.parse((root / path).read_text())
@@ -205,6 +224,8 @@ class TestGitChildEnv(unittest.TestCase):
                         sets["_XROOT_READER_ENV_VARS"]))
                     self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"] |
                                      sets["_XROOT_READER_ENV_VARS"], expected)
+                elif path == "tools/relay_engine/rules.py":
+                    self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"], expected - reader_expected)
                 else:
                     self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"], expected)
         try:

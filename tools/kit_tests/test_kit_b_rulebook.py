@@ -189,7 +189,7 @@ class TestRulebook(KitTreeCase):
         text = self.canonical_text('shared/protocol.md')
         required = (
             'A digest acknowledgment is legitimate only in its matching approval or direct-override lineage; a register entry alone is not approval.',
-            'Set `HUMAN_GATE_REQUIRED` anew for the requested transition: yes only for a fresh operator decision, with its ask; otherwise no with a reason.',
+            'Recheck the operator-decision line at each transition. Name the fresh decision, or give the reason for no.',
             'After filing, print your FROM and 3–6 summary lines, then terminal RELAY/TO/CC blocks in filing order, with nothing after them.',
             'Route user-visible behavior and broad scope expansion to the operator.',
             'Use the real authoring clock; never invent a timestamp.',
@@ -269,7 +269,8 @@ class TestRulebook(KitTreeCase):
         implementer = self.canonical_text('skills/pair-implementer/SKILL.md')
         for row in read_census():
             if int(row['line']) in (719, 720):
-                self.assertIn(row['sentence'], implementer)
+                self.assertEqual(row['disposition'], 'rewritten')
+                self.assertIn(row['target'].split(' ', 1)[1], implementer)
         text = self.canonical_text('shared/protocol.md')
         self.assertIn('A handoff names scope/exclusions, owner/surface, evidence or audit instructions, criteria/reject gates, applicable locks, boundary contract or not applicable, branch/base/target for implementation or merge, deliverable, evidence level and operator decisions or none.', text.splitlines())
         self.assertIn('Reconcile free-prose merge claims; a clean structural check does not establish their truth.', text.splitlines())
@@ -285,7 +286,11 @@ class TestRulebook(KitTreeCase):
                 self.assertIsNotNone(target, row['target'])
                 self.assertIn(target[1], implementer)
             elif number in (449, 450, 451):
-                self.assertIn(row['sentence'], implementer)
+                expected = ('- The implement slip for this seat, bundle and repository is still live.'
+                            if number == 451 else row['sentence'])
+                self.assertIn(expected, implementer)
+                if number == 451:
+                    self.assertTrue(row['target'].endswith(expected))
                 self.assertIn(row['disposition'], ('moved', 'rewritten'))
         self.assertIn('skills/pair-implementer/SKILL.md', self.canonical_text('shared/protocol.md'))
 
@@ -305,7 +310,9 @@ class TestRulebook(KitTreeCase):
             self.assertNotEqual(rows[number]['disposition'], 'deleted', number)
 
     def test_documented_native_lint_commands_execute(self):
-        sources = ('README.md', 'shared/harness-codex.md', 'skills/sprint-doc-setup/SKILL.md')
+        sources = ('README.md', 'skills/sprint-doc-setup/SKILL.md')
+        harness = self.canonical_text('shared/harness-codex.md')
+        self.assertNotRegex(harness, r'\b(?:adt|relay) lint\b')
         fixture = """## Inert offline lint control
 
 ROLE: Pair Planner
@@ -367,9 +374,37 @@ Inert native offline syntax fixture; never submitted or used as a grant.
         row, = [row for row in read_census() if int(row['line']) == 722]
         self.assertEqual(row['disposition'], 'rewritten')
         duty = 'PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.'
-        self.assertEqual(row['target'], 'skills/sprint-doc-setup/SKILL.md:181 ' + duty)
+        self.assertRegex(row['target'], r'^skills/sprint-doc-setup/SKILL\.md:\d+ ' + re.escape(duty) + r'$')
         naming = self.canonical_text('skills/sprint-doc-setup/SKILL.md').split('## Naming conventions\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn(duty, naming)
+
+    def test_shipped_draft_headers_use_v3_fields(self):
+        tool = ROOT / 'tools/check-generate-plugins.py'
+        with patch.object(sys, 'path', [str(ROOT / 'tools'), *sys.path]):
+            checker = runpy.run_path(str(tool))
+        blocks = checker['relay_draft_blocks']
+        fill = checker['fill_relay_example']
+        parse = checker['draft_header_results']
+        tiers = sorted(checker['PLUGINS'])
+        with tempfile.TemporaryDirectory(prefix='kit-draft-header-') as temp:
+            for plugin in tiers:
+                tier = ROOT / 'plugins' / plugin
+                examples = []
+                for path in sorted((tier / 'skills').rglob('*.md')):
+                    for line, draft in blocks(path.read_text(encoding='utf-8')):
+                        examples.append((path.relative_to(tier), line, fill(draft)))
+                self.assertTrue(examples, plugin)
+                verdicts = parse(tier, Path(temp), [draft for _, _, draft in examples])
+                for (path, line, _), verdict in zip(examples, verdicts, strict=True):
+                    with self.subTest(plugin=plugin, path=path, line=line):
+                        self.assertNotIn('error', verdict)
+                # Discovery needs one engine relay key in the header part, whatever the first key.
+                planted = 'FROM: example.planner\nROLE: Pair Planner\n\nOld example body.'
+                _, detected = next(blocks('```text\n' + planted + '\n```\n'))
+                self.assertEqual(parse(tier, Path(temp), [detected]),
+                                 [{'error': 'E-HEADER-UNKNOWN-KEY'}])
+                bare = 'FROM: example.planner\n\nOld example body.'
+                self.assertIsNone(next(blocks('```text\n' + bare + '\n```\n'), None))
 
     def test_warning_container_control_is_decisive(self):
         path = ROOT / 'tools/check-generate-plugins.py'

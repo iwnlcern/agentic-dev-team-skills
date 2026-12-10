@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
-from datetime import datetime
 import functools
 import gc
 import hashlib
@@ -19,7 +18,7 @@ import tracemalloc
 import unittest
 from unittest import mock
 
-from relay_engine import authority, judging, roster, rules
+from relay_engine import judging, roster, rules
 from relay_engine.envelope import parse_draft
 from relay_engine.tests import test_admission_judging as fixtures
 
@@ -87,7 +86,7 @@ def measure_submits():
         fixture.tearDown()
 
 
-def replay(kind, root):
+def replay(root):
     """Output complete canonical-JSON witnesses from an immutable snapshot."""
     uri = (root / ".engine" / "ledger.db").as_uri() + "?mode=ro&immutable=1"
 
@@ -97,50 +96,30 @@ def replay(kind, root):
               flush=True)
 
     with closing(sqlite3.connect(uri, uri=True)) as ledger:
-        if kind == "judge":
-            rows = ledger.execute(
-                "SELECT seq, rendered_path, body FROM relays ORDER BY seq"
-            ).fetchall()
-            if len(rows) < 200:
-                raise ValueError("the snapshot does not contain 200 relays")
-            subjects = {row[0] for row in rows[-200:]}
-            subjects.update(row[0] for row in rows if (row[0] - 1) % 250 == 0)
-            top = roster.top_seat(ledger)
-            for i, (seq, path, raw) in enumerate(rows):
-                if seq in subjects:
-                    known = frozenset({"operator", "orchestrator"} | {
-                        item[0].lower() for item in ledger.execute(
-                            "SELECT address FROM roster WHERE declared_at_seq < ? "
-                            "UNION SELECT address FROM seat_events WHERE boot_relay_seq < ?",
-                            (seq, seq),
-                        )
-                    })
-                    envelope = parse_draft(raw.decode())
-                    findings = judging.judge_candidate(
-                        judging.Corpus(tuple(rows[:i]), known, top),
-                        path, envelope, raw, artifact_root=root,
-                        deadline=time.monotonic() + 5.0,
+        rows = ledger.execute(
+            "SELECT seq, rendered_path, body FROM relays ORDER BY seq"
+        ).fetchall()
+        if len(rows) < 200:
+            raise ValueError("the snapshot does not contain 200 relays")
+        subjects = {row[0] for row in rows[-200:]}
+        subjects.update(row[0] for row in rows if (row[0] - 1) % 250 == 0)
+        top = roster.top_seat(ledger)
+        for i, (seq, path, raw) in enumerate(rows):
+            if seq in subjects:
+                known = frozenset({"operator", "orchestrator"} | {
+                    item[0].lower() for item in ledger.execute(
+                        "SELECT address FROM roster WHERE declared_at_seq < ? "
+                        "UNION SELECT address FROM seat_events WHERE boot_relay_seq < ?",
+                        (seq, seq),
                     )
-                    emit(seq, path, [asdict(finding) for finding in findings])
-        else:
-            targets = []
-            for seq, path, phase, destinations in ledger.execute(
-                "SELECT seq, rendered_path, phase, to_seats FROM relays "
-                "WHERE phase IN ('IMPL', 'MERGE-GATE') ORDER BY seq DESC"
-            ):
-                seats = json.loads(destinations)
-                if len(seats) == 1 and rules.is_implementer_address(seats[0]):
-                    targets.append((seq, path, seats[0],
-                                    "implement" if phase == "IMPL" else "merge"))
-                    if len(targets) == 200:
-                        break
-            if len(targets) != 200:
-                raise ValueError("the snapshot does not contain 200 qualified pairs")
-            # The check's clock affects checked_at, not the process time budget.
-            with mock.patch.object(authority, "datetime", wraps=datetime) as clock:
-                clock.now.return_value = datetime(2026, 12, 5, 20)
-                for seq, path, seat, action in reversed(targets):
-                    emit(seq, path, authority.check(ledger, root, path, seat, action))
+                })
+                envelope = parse_draft(raw.decode())
+                findings = judging.judge_candidate(
+                    judging.Corpus(tuple(rows[:i]), known, top),
+                    path, envelope, raw, artifact_root=root,
+                    deadline=time.monotonic() + 5.0,
+                )
+                emit(seq, path, [asdict(finding) for finding in findings])
 
 
 class TestJudgeMemory(unittest.TestCase):
@@ -215,29 +194,6 @@ class TestJudgeMemory(unittest.TestCase):
             first.result()
             second.result()
 
-    def test_authority_check_scope(self):
-        observed = []
-
-        def fail(*args):
-            scope = getattr(rules._PARSE_SCOPE, "active", None)
-            self.assertIsNotNone(scope, "authority.check never opened the outer parse scope")
-            with rules.parse_scope() as nested:
-                self.assertIs(nested, scope)
-                self.assertFalse(nested.entries)
-                self.assertEqual(authority._PARSE_CACHE.get(), {})
-                rules.header_fields(SAMPLE)
-                observed.append(nested)
-                raise ValueError("check failed")
-
-        with mock.patch.object(authority, "_check", side_effect=fail):
-            for _ in range(2):
-                with self.assertRaisesRegex(ValueError, "check failed"):
-                    authority.check(None, None, "unused", "p.implementer", "implement")
-                self.assertFalse(observed[-1].entries)
-                self.assertIsNone(getattr(rules._PARSE_SCOPE, "active", None))
-                self.assertIsNone(authority._PARSE_CACHE.get())
-        self.assertIsNot(observed[0], observed[1])
-
     def test_history_header_scan_does_not_fill_the_scope(self):
         text = (
             "FROM: first.planner\r\nFROM: ignored.planner\n"
@@ -283,59 +239,49 @@ class TestJudgeMemory(unittest.TestCase):
                 artifact_root=Path("."), deadline=time.monotonic() + 30,
             )
 
-        def check():
-            return authority.check(None, None, "unused", "p.implementer", "implement")
+        both_inside = threading.Barrier(2, timeout=15)
+        peer_finished = threading.Event()
+        worker = threading.local()
+        scopes = [None, None]
 
-        for entry, module, hook in (
-            (check, authority, "_check"),
-            (judge, judging, "_candidate_lineage"),
-        ):
-            with self.subTest(entry=entry.__name__):
-                both_inside = threading.Barrier(2, timeout=15)
-                peer_finished = threading.Event()
-                worker = threading.local()
-                scopes = [None, None]
+        def witness(*args):
+            index = worker.index
+            scope = getattr(rules._PARSE_SCOPE, "active", None)
+            scopes[index] = scope
+            both_inside.wait()
+            self.assertIsNotNone(scope)
+            self.assertIsNot(scope, scopes[1 - index])
+            with rules.parse_scope() as nested:
+                self.assertIs(nested, scope)
+                rules.header_fields(SAMPLE)
+            if index == 0:
+                self.assertTrue(peer_finished.wait(timeout=15))
+                self.assertIs(rules._PARSE_SCOPE.active, scope)
+                self.assertTrue(scope.entries)
+                self.assertFalse(scopes[1].entries)
+            return original_lineage(*args)
 
-                def witness(*args):
-                    index = worker.index
-                    scope = getattr(rules._PARSE_SCOPE, "active", None)
-                    scopes[index] = scope
-                    both_inside.wait()
-                    self.assertIsNotNone(scope)
-                    self.assertIsNot(scope, scopes[1 - index])
-                    with rules.parse_scope() as nested:
-                        self.assertIs(nested, scope)
-                        rules.header_fields(SAMPLE)
-                    if index == 0:
-                        self.assertTrue(peer_finished.wait(timeout=15))
-                        self.assertIs(rules._PARSE_SCOPE.active, scope)
-                        self.assertTrue(scope.entries)
-                        self.assertFalse(scopes[1].entries)
-                    if module is judging:
-                        return original_lineage(*args)
-                    return {}
+        def run(index):
+            worker.index = index
+            try:
+                judge()
+                self.assertIsNone(getattr(rules._PARSE_SCOPE, "active", None))
+                self.assertFalse(scopes[index].entries)
+            finally:
+                if index == 1:
+                    peer_finished.set()
 
-                def run(index):
-                    worker.index = index
-                    try:
-                        entry()
-                        self.assertIsNone(getattr(rules._PARSE_SCOPE, "active", None))
-                        self.assertFalse(scopes[index].entries)
-                    finally:
-                        if index == 1:
-                            peer_finished.set()
-
-                with mock.patch.object(module, hook, side_effect=witness):
-                    with ThreadPoolExecutor(max_workers=2) as pool:
-                        first = pool.submit(run, 0)
-                        second = pool.submit(run, 1)
-                        first.result()
-                        second.result()
+        with mock.patch.object(judging, "_candidate_lineage", side_effect=witness):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(run, 0)
+                second = pool.submit(run, 1)
+                first.result()
+                second.result()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "replay" and sys.argv[2] in ("judge", "authority"):
-        replay(sys.argv[2], Path(sys.argv[3]).resolve())
+    if len(sys.argv) == 4 and sys.argv[1] == "replay" and sys.argv[2] == "judge":
+        replay(Path(sys.argv[3]).resolve())
     elif sys.argv[1:] == ["measure"]:
         if os.environ.get("RELAY_JUDGE_MEMORY_LEGACY") == "1":
             with legacy_parse_caches():
@@ -343,4 +289,4 @@ if __name__ == "__main__":
         else:
             print(json.dumps(measure_submits()))
     else:
-        raise SystemExit("usage: test_judge_memory.py measure | replay {judge,authority} SNAPSHOT")
+        raise SystemExit("usage: test_judge_memory.py measure | replay judge SNAPSHOT")

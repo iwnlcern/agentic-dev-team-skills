@@ -120,21 +120,16 @@ These replies grant no merge or implementation authority.
 Reconcile reply envelope projection:
 
 ```text
-ROLE: Orchestrator Reviewer
-PHASE: RECONCILE
-AUTHORITY: review-only
-DISPATCH_ID: <new reconcile-review-reply id>
-PARENT_DISPATCH_ID: <reconcile-review-request dispatch id>
-RUN_ID: <run>
-FROM: <run>.orchestrator-reviewer
+KIND: RECONCILE
 TO: <run>.orchestrator-planner
-CC: operator
+NEEDS: none
 SUBJECT: <summary>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision needed | no — review only>
-DISPUTED: <none | disputed item ids>
+PARENT: <relay_id>
 
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — decision needed | no — review only>
+DISPUTED: <none | disputed item ids>
 Reasons: <one reason and evidence per disputed item, or none>
 ACTIONS_GIT_REF: none — read-only review
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
@@ -147,12 +142,11 @@ Treat incoming sitreps as stale until reconciled. Watch for misattributed PRs, s
 ## Design-review spot-check
 
 A clean managed sweep's root integrity report establishes that the record is intact, not that any lineage is currently valid; its history audit is separate from current authority.
-For each authority citation, check that the path is the relay actually acted on and that checked_at precedes the act the report covers: initial work, resumed work or the merge.
-A relay’s filename stamp can run ahead of the clock, so a check made after the relay was filed can carry an earlier `checked_at` than the filename stamp; do not read that ordering as a check made before the relay.
-A re-run answers for now and cannot prove that the earlier check ran.
-See `skills/pair-implementer/SKILL.md` § IMPL for the managed check and § Implementation report for its citation.
+Check that the report's `PARENT` names the IMPL the seat acted on.
+Read its evidence and distinguish a live slip from an act the engine allowed.
+A later check does not prove what the engine allowed earlier.
 As the Orchestrator Reviewer, perform a lightweight behavioral honesty check: flag suspicious `DESIGN_RECORD_KIND: audit-record` labels on obviously new design-doc work, pair Planner `direct-override` attempts, missing Implementer design review for design-doc-backed plans, and stale/mismatched `DESIGN_LOCK_ID` references.
-Ask for correction or route to the linter gate rather than approving by vibes.
+Ask for correction. If submission refuses the draft, cite the typed refusal.
 
 ## Ready work and real dependencies
 

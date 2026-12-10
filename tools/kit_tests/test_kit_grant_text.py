@@ -1,8 +1,10 @@
 """The shipped authority guidance names engine decisions, not relay tokens."""
 
 import re
+import sys
+from unittest.mock import patch
 
-from test_kit_stage_a import KitTreeCase
+from test_kit_stage_a import KitTreeCase, ROOT
 
 
 PAIR_ROLES = ("pair-implementer", "pair-planner")
@@ -61,15 +63,7 @@ REVIEWER_MERGE = (
     "including that only the serving Orchestrator Planner holds a merge slip "
     "and that a seat's merge needs the engine's act check to allow it, and anti-self-authorization."
 )
-MERGE_CITATION_NOTE = (
-    "The engine's act check never allows a merge for an Implementer seat because only the serving "
-    "Orchestrator Planner holds a merge slip.\n"
-    "The citation below shows the 2.9.7 check's format."
-)
-MERGE_CITATION = (
-    "A fictional merge citation is `AUTHORITY_CHECK: allowed merge "
-    "example-b4/MERGE-GATE-orchestrator-planner-20261013-070000.md 20261013-070001`."
-)
+LEGACY_CITATION = "_".join(("AUTHORITY", "CHECK"))
 PREAMBLE_END = "- Route escalations, blockers, scope deviations, and finishing choices"
 OLD_MERGE = re.compile(
     r"\bDISPATCH MERGE\b|\b(?:the|exact|literal|bare|operative|merge) token\b",
@@ -284,9 +278,8 @@ class TestGrantText(KitTreeCase):
                             "Report evidence honestly: tests are E2; runtime checks are E3; deployed tenant proof is E4.",
                             "Do not label work complete before the required evidence level is reached.",
                         )), text)
-                        self.assertIn("\n".join((MERGE_CITATION_NOTE, MERGE_CITATION,
-                            "Copy the actual command output for your act, not these example values.",
-                        )), text)
+                        self.assertNotIn(LEGACY_CITATION, text)
+                        self.assertIn("The engine's act check never allows a merge for an Implementer seat", text)
                     else:
                         for sentence in IC3:
                             self.assertNotIn(sentence, text)
@@ -350,3 +343,104 @@ class TestGrantText(KitTreeCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 self.check_no_merge_token(bad)
+
+
+class TestTemplateAdmission(KitTreeCase):
+    """Fill Kit handoff headers and admit the chain through the Engine fixture."""
+
+    def setUp(self):
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            from relay_engine.tests.test_slips import SlipStore
+            from relay_engine.tests.test_submit import IMPL, ORCH, PLANNER, draft
+
+        self.store_type = SlipStore
+        self.impl, self.orch, self.planner = IMPL, ORCH, PLANNER
+        self.draft = draft
+        self.handoffs = self.canonical_text("skills/orchestrator-planner/handoff-templates.md")
+
+    def store(self):
+        store = self.store_type()
+        self.addCleanup(store.doCleanups)
+        store.setUp()
+        return store
+
+    def handoff(self, heading):
+        section = self.handoffs.split(f"\n## {heading}", 1)[1]
+        return section.split("\n```text\n", 1)[1].split("\n```", 1)[0]
+
+    def fill(self, block, *, parent=None, artifact=None, needs=None):
+        head, _, body = block.partition("\n\n")
+        lines = []
+        for line in head.splitlines():
+            if line.startswith("REF:"):
+                if artifact is None:
+                    continue
+                line = f"REF: file:{artifact}"
+            if line.startswith("PARENT:"):
+                line = f"PARENT: {parent}" if parent is not None else "BUNDLE: b1"
+            if line.startswith("NEEDS:") and needs is not None:
+                line = f"NEEDS: {needs}"
+            for placeholder, value in (
+                ("<team>.planner", self.planner.address),
+                ("<team>.implementer", self.impl.address),
+                ("<run>.orchestrator-planner", self.orch.address),
+                ("<run>.orchestrator-reviewer", "v3.orchestrator-reviewer"),
+                ("<approve | must-revise | reject-narrow | human-decision-required>", "approve"),
+                ("<repository_id>", "bivpak"),
+                ("<summary>", "Kit template chain"),
+            ):
+                line = line.replace(placeholder, value)
+            lines.append(line)
+        return ("\n".join(lines) + "\n\n" + body + "\n").encode()
+
+    def test_template_b_ref_exists_at_submission(self):
+        template = self.handoff("Template B — ")
+        store = self.store()
+        audit = store.plan.with_name("audit.md")
+        audit.write_text("Reconciled audit.\n", encoding="utf-8")
+        for path in (audit, None):
+            with self.subTest(path=path):
+                self.assertIsNotNone(store.submit(self.fill(template, artifact=path), self.orch).relay_id)
+        store.refused("E-REF-UNRESOLVED",
+                      self.fill(template, artifact=audit.with_name("not-yet-written.md")), self.orch)
+        self.assertIn("REF: file:<reconciled_audit_path; omit line when absent>",
+                      template.partition("\n\n")[0].splitlines())
+
+    def test_template_d_delegation_reaches_impl(self):
+        template = self.handoff("Template D — ")
+        head = template.partition("\n\n")[0]
+        needs = re.search(r"(?m)^NEEDS: (.+)$", head)[1]
+        # An unmodified old template selects 'none' even when it delegates.
+        delegating_needs = "act" if needs == "<act | none>" else needs
+        uses_proceed = "uses this PROCEED-TO-PLAN relay as `PARENT`" in template
+        for label, selected_needs, plan_uses_proceed, should_issue in (
+            ("shipped delegation", delegating_needs, uses_proceed, True),
+            ("no delegation", "none", True, False),
+            ("old PLAN parent", "act", False, False),
+        ):
+            with self.subTest(chain=label):
+                store = self.store()
+                start = store.submit(self.fill(self.handoff("Template B — ")), self.orch)
+                request = store.submit(self.fill(self.canonical_text("shared/design-request-template.md")
+                                                 .split("\n```text\n", 1)[1].split("\n```", 1)[0],
+                                                 parent=start.relay_id, artifact=store.design))
+                design = store.submit(self.fill(self.handoff("Template C — "), parent=request.relay_id,
+                                                artifact=store.design), self.impl)
+                completed = store.submit(self.fill(self.handoff("DESIGN-completion SITREP — "),
+                                                   parent=design.relay_id))
+                proceed = store.submit(self.fill(template, parent=completed.relay_id,
+                                                 needs=selected_needs), self.orch)
+                parent = proceed if plan_uses_proceed else design
+                plan = store.submit(self.draft(kind="PLAN", needs="review", to=self.impl.address,
+                                               parent=parent.relay_id,
+                                               refs=("file:" + str(store.design), "file:" + str(store.plan))))
+                approval = store.answer(plan, "approve", store.plan)
+                store.verify(design)
+                store.verify(approval)
+                impl = store.submit(self.fill(self.handoff("Template E — "), parent=approval.relay_id))
+                if should_issue:
+                    self.assertEqual(store.act().slip_id, store.issued(impl))
+                    self.assertEqual(store.act().outcome, "allow")
+                else:
+                    self.assertIsNone(store.slip(impl))
+                    store.code("lineage-incomplete")

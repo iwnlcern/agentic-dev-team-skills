@@ -204,7 +204,6 @@ def run(args):
     counts={'source_root':str(args.source_root.resolve()),'snapshot_identity':snapshot_id,
             'snapshot_pairs':pairs,'source_snapshot_pairs':source_pairs,
             'relay_count':len(rows),'lock_consumer_count':sum(bool(f.get('DESIGN_LOCK_ID') or f.get('PLAN_LOCK_ID')) for f in fields),
-            'cross_root_declaration_count':sum(any(f.get(k) for k in (*rules.XROOT_TRIGGERS,'PLAN_SOURCE_REPO','PLAN_SOURCE_COMMIT')) for f in fields),
             'commission_carrier_count':sum(bool(f.get('COMMISSION_ID')) for f in fields),
             'lineage_count':args.lineages if args.workload=='B' else 0,'chain_depth':5 if args.workload=='B' else 0,
             'capture_time':datetime.now(timezone.utc).isoformat(),'engine_fingerprint':version.fingerprint(TOOLS),

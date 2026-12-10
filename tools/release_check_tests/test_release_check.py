@@ -1013,7 +1013,7 @@ class StartRefusals(unittest.TestCase):
         self.assertIn(literal, err)
 
     def test_release_refuses_lost_added_or_stale_members(self):
-        for stem in ("test_xroot", "test_b9_fold", "test_authority_b9"):
+        for stem in ("test_old_a", "test_old_b", "test_old_c"):
             with self.subTest(pattern=stem):
                 repo = FixtureRepo(self)
                 repo.passing(stem + "_a")
@@ -2381,12 +2381,6 @@ class RealTree(unittest.TestCase):
     def test_real_tree_release_policy(self):
         # Expected literals and reasons transcribed from the reviewed 142543 comparison.
         root = "tools/relay_engine/tests/"
-        names = (
-            "test_xroot", "test_xroot_b9_peer", "test_xroot_cache", "test_xroot_cache_differential",
-            "test_xroot_deadline", "test_xroot_narrow", "test_xroot_narrow_corpus", "test_xroot_reader",
-            "test_xroot_spawn", "test_b9_fold1", "test_b9_fold2", "test_b9_fold3", "test_b9_fold4",
-            "test_authority_b9", "test_authority_b9_ancestors",
-        )
         paths = ("tools/check-index-oracle.py", "tools/check-t11-closure.py",
                  "tools/check-dispatch-head.py", "tools/check-s375-escaped-rows.py")
         reason = "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"
@@ -2399,17 +2393,11 @@ class RealTree(unittest.TestCase):
             "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
             "removed with the battery at DD stage 4"
         )
-        expected.update({
-            root + name + ".py": (
-                "R250.5: cross-root reader replaced by brief 5.9 (operator O1); removed with its code "
-                "at DD stage 3; excluded so a leg's cap measures surviving code"
-            ) for name in names
-        })
         steps = rc.step_table(REPO)
         exclusions, problems = rc.release_preflight(REPO, steps, rc.EXCLUSIONS)
         self.assertEqual(problems, [])
         self.assertEqual([(entry.path, entry.reason) for entry in exclusions], sorted(expected.items()))
-        expected_omissions = sorted("relay_engine.tests." + name for name in (*names, "test_mtbattery_guard"))
+        expected_omissions = ["relay_engine.tests.test_mtbattery_guard"]
         observed = {}
         for leg in ("mac", "linux"):
             selected = rc._selected_steps(steps, leg, exclusions, exact_exclusions=True)

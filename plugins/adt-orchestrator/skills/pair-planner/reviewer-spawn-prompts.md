@@ -14,7 +14,8 @@ Follow `review-panels.md` § Verification rule for every spawned review.
 ```text
 Shared review context:
 PR / branch: <repo#PR or branch>
-DISPATCH_ID: <id>
+Parent relay ID: <relay_id>
+Artifact references: <REF values>
 DESIGN_LOCK_ID: <logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
