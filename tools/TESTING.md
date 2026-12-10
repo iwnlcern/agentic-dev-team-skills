@@ -264,6 +264,12 @@ List what the killed run left (set `OUT` first):
 Stop each listed container with `docker stop <id>`.
 For each `<pid> <marker>` line, check the group still runs that step (`ps -o pid,pgid,command -g <pid>`), stop it with `kill -TERM -- -<pid>`, which also reaches its members whose environment macOS hides, then stop by pid anything still carrying the marker, as listed by `ps -E -ww -o pid=,command= -U "$(id -u)" | grep -F "ADT_RELEASE_STEP=<marker>"`.
 
+If SIGKILL stops the bounded `guarded` runner, it cannot write its after-record or stop its child session.
+Read the child PID, process group ID and command from `guarded-child.json` in the evidence directory.
+Use `ps -o pid,pgid,command -g "$PGID"` to check that the recorded group still runs that command.
+If the group does not match or the receipt is absent, do not signal an unverified group.
+Stop the verified group with `kill -TERM -- "-$PGID"`.
+
 ## Trap list
 
 Each line names changed paths whose dependent tests live elsewhere, so a run of only the obvious modules would miss them.
@@ -274,6 +280,7 @@ The rows were measured on the tree against the v3 test audit's reverse map.
 - `plugins/**` → `test_version`, `test_e2e_chain`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay_engine/*.py` → `test_version`, `test_e2e_chain`, `test_cold_install`, `test_relay_monitor`, `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay` → `check-generate-plugins.py`, `test-adapter.sh`, `test_relay_monitor`, `tools/kit_tests`
+- `tools/**/*.py` → `test-adapter.sh`
 - `tools/**` → `check-generate-plugins.py`, `test_identity_matrix`, `test_version`
 - `tools/adapters/**` → `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay_engine/errors.py`, `tools/relay_engine/strings.py` → `test_errors`, `test_strings_gate`, `test_api_registry`

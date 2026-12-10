@@ -316,34 +316,49 @@ class SealGuard(unittest.TestCase):
         self.assertIn("changed", json.loads((evidence / "seal-after.json").read_text())["entries"])
 
     def test_guarded_signal_stops_child_before_final_record(self):
+        self.check_guarded_child_signal(signal.SIGTERM)
+
+    def test_guarded_hangup_respects_inherited_ignore(self):
+        for ignored in (True, False):
+            with self.subTest(ignored=ignored):
+                self.check_guarded_child_signal(signal.SIGHUP, ignored)
+
+    def check_guarded_child_signal(self, signum, ignored=False):
         import select
 
-        self.root.mkdir()
-        evidence = self.scratch / "signal-proof"
+        self.root.mkdir(exist_ok=True)
+        evidence = self.scratch / f"signal-proof-{signum}-{ignored}"
         launcher = textwrap.dedent("""
-            import runpy, sys
+            import runpy, signal, sys
             from pathlib import Path
             from relay_engine import approval_seal
-            runner, path, out = sys.argv[1:]
+            runner, path, out, sig, ignored = sys.argv[1:]
+            signal.signal(int(sig), signal.SIG_IGN if ignored == "True" else signal.SIG_DFL)
             approval_seal.production_root = lambda: Path(path)
             rc = runpy.run_path(runner)
             child = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
             raise SystemExit(rc["main"](["guarded", "--out", out, "--", sys.executable, "-B", "-c", child]))
         """)
         proc = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(SCRIPT),
-                                 str(self.root), str(evidence)], start_new_session=True,
+                                 str(self.root), str(evidence), str(signum), str(ignored)], start_new_session=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, "PYTHONPATH": str(REPO / "tools")})
         child = None
         try:
             self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "guarded child did not start")
             child = int(proc.stdout.readline())
-            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(signum)
+            if ignored:
+                with self.assertRaises(subprocess.TimeoutExpired, msg="ignored signal stopped the runner"):
+                    proc.wait(timeout=0.5)
+                self.assertTrue(alive(child), "ignored signal stopped the child")
+                signum = signal.SIGTERM
+                proc.send_signal(signum)
             code = proc.wait(timeout=15)
-            self.assertEqual(code, 128 + signal.SIGTERM)
+            self.assertEqual(code, 128 + signum)
             self.assertFalse(alive(child), "guarded child still runs")
             result = json.loads((evidence / "result.json").read_text())
-            self.assertEqual((result["signal"], result["command_exit"]), (signal.SIGTERM, -signal.SIGTERM))
+            self.assertEqual((result["signal"], result["command_exit"]), (signum, -signum))
             self.assertEqual((evidence / "seal-before.json").read_bytes(),
                              (evidence / "seal-after.json").read_bytes())
         finally:
@@ -352,6 +367,52 @@ class SealGuard(unittest.TestCase):
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate(timeout=5)
+
+    def test_guarded_preserves_inherited_hangup_and_interrupt_ignores(self):
+        for sig in (signal.SIGHUP, signal.SIGINT):
+            for inherited in (signal.SIG_IGN, signal.SIG_DFL):
+                with self.subTest(sig=sig, inherited=inherited):
+                    evidence = self.scratch / f"signal-{sig}-{inherited}"
+
+                    def child(*_):
+                        expected = inherited == signal.SIG_IGN
+                        self.assertEqual(signal.getsignal(sig) == signal.SIG_IGN, expected)
+                        return 0
+
+                    previous = signal.signal(sig, inherited)
+                    try:
+                        with mock.patch.object(rc, "_bounded_child", side_effect=child):
+                            self.assertEqual(self.guarded(evidence, "pass"), 0)
+                        self.assertEqual(signal.getsignal(sig), inherited)
+                    finally:
+                        signal.signal(sig, previous)
+
+    def test_guarded_after_record_classifies_interruption(self):
+        evidence = self.scratch / "interrupted"
+        evidence.mkdir()
+        outcome = {}
+        with mock.patch.object(rc, "_seal_finish", side_effect=InterruptedError("native signal")), \
+             self.assertRaisesRegex(InterruptedError, "native signal"):
+            with rc.seal_guard(evidence, outcome):
+                pass
+        self.assertEqual(outcome["kind"], "seal-interrupted")
+
+    def test_seal_guard_classifies_refused_output_without_writing_to_it(self):
+        self.root.mkdir()
+        outcome = {}
+        with self.assertRaisesRegex(rc.SetupError, "outside the seal folder"):
+            with rc.seal_guard(self.root / "refused", outcome):
+                self.fail("guard entered with a refused output")
+        self.assertEqual(outcome["kind"], "seal-output-refused")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_full_leg_records_after_when_setup_raises_after_before(self):
+        with mock.patch.object(rc, "_selected_steps", side_effect=RuntimeError("fixture setup")), \
+             self.assertRaisesRegex(RuntimeError, "fixture setup"):
+            rc.run_leg("mac", [], 1, 1, self.scratch, check_seal=True)
+        leg = self.scratch / "mac"
+        self.assertEqual((leg / "seal-before.json").read_bytes(),
+                         (leg / "seal-after.json").read_bytes())
 
     def test_batch_stage_stops_on_seal_difference(self):
         import release_check_batch as batch
@@ -2443,6 +2504,29 @@ class TestingDoc(unittest.TestCase):
                        "kill -TERM -- -<pid>", "docker stop"):
             self.assertIn(needle, section)
         self.assertNotIn("label=adt.release-check.run=", section)
+
+    def test_guarded_sigkill_recovery_pins_the_verified_group_stop(self):
+        text = TESTING_MD.read_text()
+        section = text.split("### After a SIGKILL", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("guarded-child.json", section)
+        self.assertIn('kill -TERM -- "-$PGID"', section)
+
+    def test_contributor_test_commands_use_the_guarded_runner(self):
+        commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
+        tool_names = ("check-relay-lint-fixtures.py", "check-timestamp-drift.py",
+                      "check-generate-plugins.py", "check-fixture-readme-census.py",
+                      "test-adapter.sh", "unittest discover", "relay-lint.py",
+                      "generate-plugins.py --check", "generate-api.py --check")
+        for name in tool_names:
+            with self.subTest(command=name):
+                commands_found = [cmd for cmd in TICKED.findall(commands) if name in cmd]
+                self.assertTrue(commands_found)
+                for cmd in commands_found:
+                    self.assertIn("python3 -B tools/release-check.py guarded --out ", cmd)
+                    self.assertIn(" -- ", cmd)
+
+    def test_trap_list_routes_python_changes_to_adapter_shell_suite(self):
+        self.assertEqual(self.row("`tools/**/*.py`"), ["test-adapter.sh"])
 
     def test_testing_md_trap_list_resolves(self):
         text = TESTING_MD.read_text()
