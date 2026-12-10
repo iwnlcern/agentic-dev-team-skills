@@ -130,7 +130,6 @@ class TestRulebook(KitTreeCase):
                 self.assertIn(match[1], definitions, row['target'])
 
     def test_census_moved_present(self):
-        text = self.canonical_text('shared/protocol.md')
         for row in read_census():
             number = int(row['line'])
             if row['disposition'] not in ('moved', 'rewritten', 'kept'):
@@ -138,14 +137,17 @@ class TestRulebook(KitTreeCase):
             with self.subTest(line=number, disposition=row['disposition']):
                 match = re.fullmatch(r'([^:]+):(\d+)(?: (.*))?', row['target'])
                 self.assertIsNotNone(match, row['target'])
-                path = ROOT / match[1]
-                target_line = int(match[2])
-                window = '\n'.join(path.read_text().splitlines()[max(0, target_line - 4):target_line + 3])
+                text = (ROOT / match[1]).read_text()
                 expected = match[3] if row['disposition'] == 'rewritten' else row['sentence']
                 if row['disposition'] == 'kept':
-                    self.assertIn(expected, path.read_text())
+                    self.assertIn(expected, text)
                 else:
-                    self.assertIn(expected, window, row['target'])
+                    lines = text.splitlines()
+                    target_line = int(match[2])
+                    self.assertTrue(1 <= target_line <= len(lines), row['target'])
+                    start = target_line - 1
+                    self.assertIn(expected, '\n'.join(lines[start:start + len(expected.splitlines())]),
+                                  row['target'])
 
     def test_rulebook_size(self):
         self.assertLess(len((ROOT / 'shared/protocol.md').read_bytes()), 15000)
@@ -365,7 +367,7 @@ Inert native offline syntax fixture; never submitted or used as a grant.
         row, = [row for row in read_census() if int(row['line']) == 722]
         self.assertEqual(row['disposition'], 'rewritten')
         duty = 'PLAN, PLAN-REVIEW, and IMPL each use their own unique handoff id at the parent edge; a reissued PLAN or PLAN-REVIEW increments its numeric suffix (`-2`, `-3`, …) without asking the orchestrator; the merge grant/claim pair shares its merge-handoff id; non-authority-chain status relays carry the cycle id, never a handoff id.'
-        self.assertEqual(row['target'], 'skills/sprint-doc-setup/SKILL.md:179 ' + duty)
+        self.assertEqual(row['target'], 'skills/sprint-doc-setup/SKILL.md:181 ' + duty)
         naming = self.canonical_text('skills/sprint-doc-setup/SKILL.md').split('## Naming conventions\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn(duty, naming)
 

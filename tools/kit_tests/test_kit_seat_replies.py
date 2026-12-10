@@ -1,5 +1,6 @@
 """Placement and shipped reply guidance for the eight Kit role skills."""
 
+from itertools import takewhile
 import sys
 from unittest.mock import patch
 
@@ -164,6 +165,12 @@ class TestSeatReplies(KitTreeCase):
                 self.assertNotIn("ANSWERS", path.read_text(encoding="utf-8"))
 
 
+    def _assert_nudge_has_no_number(self, paragraph):
+        self.assertNotRegex(
+            paragraph,
+            r"(?i)\d|(?<!\w['’])\bs\b|\b(?:secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b",
+        )
+
     def test_silent_counterpart_delivery_interval(self):
         for role, anchor in NUDGE_ANCHORS.items():
             for copy, text in self._role_copies(role):
@@ -172,11 +179,20 @@ class TestSeatReplies(KitTreeCase):
                     if anchor.startswith("## "):
                         at = lines.index(anchor)
                         self.assertEqual(lines[at + 1], "")
-                        nudge = lines[at + 2]
+                        start = at + 2
                     else:
-                        nudge, = (line for line in lines if line.startswith(anchor + " "))
-                    self.assertIn(NUDGE_INTERVAL_CLAUSE, nudge)
-                    self.assertNotRegex(nudge, r"(?i)\b(?:minutes?|seconds?)\b")
+                        start, = (i for i, line in enumerate(lines) if line.startswith(anchor + " "))
+                    paragraph = "\n".join(takewhile(str.strip, lines[start:]))
+                    self.assertIn(NUDGE_INTERVAL_CLAUSE, paragraph)
+                    self._assert_nudge_has_no_number(paragraph)
+
+    def test_numbered_nudge_controls(self):
+        nudge = ("When a relay is well past due, after you count the project's delivery interval, "
+                 "send one short relay.")
+        self._assert_nudge_has_no_number(nudge)
+        for phrase in ("after 10 minutes", "after 15 min", "after 300 s"):
+            with self.subTest(phrase=phrase), self.assertRaises(AssertionError):
+                self._assert_nudge_has_no_number(nudge.replace("after you count", f"{phrase}, after you count"))
 
     def test_live_go_ahead_line(self):
         for copy, text in self._role_copies("pair-planner"):

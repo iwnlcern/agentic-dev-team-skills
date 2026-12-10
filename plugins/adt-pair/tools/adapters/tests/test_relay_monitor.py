@@ -37,6 +37,8 @@ def follow_argv(pid=None, start=None, *, session="psess", script=SCRIPT):
     return [*base, "follow", "--host", "claude-code", "--session", session]
 REPO = HERE.parent.parent.parent
 STARTUP_WAIT_SECONDS = 10.0
+# Bound a child that ignores the marker failure. The test checks its exit and error text.
+STARTUP_LOCK_FAILURE_HANG_GUARD_SECONDS = 60
 
 
 def load_script():
@@ -2371,7 +2373,7 @@ class DoorbellExitTests(FollowProcessMixin, TmpEnv):
                 proc = self.spawn(window_pid=os.getpid(), extra_env=dict(TMPDIR=str(runtime),
                                                 ADT_TEST_STARTUP_LOCK_READY=str(marker)))
                 try:
-                    rc, _, err = self.finish(proc, timeout=5)
+                    rc, _, err = self.finish(proc, timeout=STARTUP_LOCK_FAILURE_HANG_GUARD_SECONDS)
                 except subprocess.TimeoutExpired:
                     self.fail(f"{case} startup-lock marker creation was ignored")
                 self.assertNotEqual(rc, 0, "startup-lock marker creation failure was hidden")

@@ -402,9 +402,9 @@ const { chromium } = require(process.argv[1]);
         origin = data['bridge_origin']
         cli = Path(__file__).resolve().parents[2] / 'adt'
         selected = subprocess.check_output(
-            [str(cli), 'console', 'open', '--store-root', str(self.root), '--print'], timeout=6)
+            [str(cli), 'console', 'open', '--store-root', str(self.root), '--print'], timeout=TEST_PROGRESS_S)
         explicit = subprocess.check_output(
-            [str(cli), 'console', 'open', '--ready', str(ready), '--print'], timeout=6)
+            [str(cli), 'console', 'open', '--ready', str(ready), '--print'], timeout=TEST_PROGRESS_S)
         self.assertTrue(selected.startswith(origin.encode() + b'/#launch='))
         self.assertEqual(selected, explicit)
         self.assertEqual(str(ready), lifecycle_paths.console_target(str(self.root)).ready_path)
@@ -502,7 +502,7 @@ const { chromium } = require(process.argv[1]);
         if browser_module:
             fresh_launch = subprocess.check_output(
                 [str(cli), 'console', 'open', '--store-root', str(self.root), '--print'],
-                text=True, timeout=6).strip()
+                text=True, timeout=TEST_PROGRESS_S).strip()
             payload = self.browser_reply(browser_module, fresh_launch, payload)
         else:
             status, _, body = self.request(origin, '/api/op/queue.answer', payload=payload, headers=signed)
@@ -1518,7 +1518,7 @@ store_layout.sqlite3.connect = refused
                 self.assertNotEqual(arm.owner.epoch, admission.idle.disposition.prior_epoch)
                 if bridge:
                     printed = subprocess.check_output([sys.executable, str(launcher), 'console', 'open',
-                        '--store-root', str(root), '--print'], timeout=5)
+                        '--store-root', str(root), '--print'], timeout=TEST_PROGRESS_S)
                     self.assertTrue(printed.startswith(observation['bridge_origin'].encode()))
                 child.terminate()
                 output, diagnostic = child.communicate(timeout=5)
@@ -1711,7 +1711,7 @@ elif sys.argv[1:3] == ['engine', 'serve']:
             return bool(seen)
 
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + TEST_PROGRESS_S
             while b'/ready.json' not in transcript and time.monotonic() < deadline:
                 if select.select([terminal], [], [], 0.1)[0]:
                     try:
@@ -1952,7 +1952,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
             return False
 
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + TEST_PROGRESS_S
             while b'/ready.json' not in transcript and time.monotonic() < deadline:
                 if select.select([terminal], [], [], 0.1)[0]:
                     try:
@@ -1980,7 +1980,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
                                  (live.store, 'production'))
             installed_launch = subprocess.check_output(
                 [sys.executable, str(launcher), 'console', 'open', '--store-root', str(root), '--print'],
-                env=dict(env, ADT_SYNTHETIC_ROUND='console'), timeout=5).decode().strip()
+                env=dict(env, ADT_SYNTHETIC_ROUND='console'), timeout=TEST_PROGRESS_S).decode().strip()
             self.assertEqual(urlsplit(installed_launch).netloc, urlsplit(metadata['bridge_origin']).netloc)
             os.write(terminal, b'\x03')
             self.wait_until(reap_terminal)
@@ -2031,7 +2031,7 @@ if os.environ.get('ADT_SYNTHETIC_REFUSAL'):
             with subprocess.Popen(command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   env=dict(env, ADT_SYNTHETIC_ROUND=round_tag)) as owner:
                 try:
-                    next_ready = self.ready_from(owner, timeout=30)
+                    next_ready = self.ready_from(owner, timeout=TEST_PROGRESS_S)
                     current = arm()
                     self.assertNotEqual(current.owner.epoch, live.owner.epoch)
                     self.assertEqual(current.lock, live.lock)
@@ -3300,7 +3300,7 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
         self.fail(f'owner did not print a ready line ({reason}): {json.dumps(details, sort_keys=True)}')
 
     def _ready(self, process):
-        if not select.select([process.stdout], [], [], 30)[0]:
+        if not select.select([process.stdout], [], [], TEST_PROGRESS_S)[0]:
             self._no_ready(process, 'wait expired')
         line = process.stdout.readline().strip()
         if not line:
@@ -3473,7 +3473,7 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
             os.execv(command[0], command)
         status = None
         try:
-            limit = time.monotonic() + 30
+            limit = time.monotonic() + TEST_PROGRESS_S
             output = bytearray()
             while b'/ready.json' not in output and time.monotonic() < limit:
                 if select.select([terminal], [], [], 0.1)[0]:
