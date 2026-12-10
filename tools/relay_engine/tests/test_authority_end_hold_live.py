@@ -254,6 +254,26 @@ class LiveEndHoldTests(unittest.TestCase):
         with closing(self.open_observer(fixture.root, job.project_id)) as conn:
             self.assertEqual(restore_cancel.row_of(conn, job.project_id), hold)
 
+    def test_end_hold_mapped_fault_after_reservation_keeps_prompt_void(self):
+        fixture, writer, job, hold, chain = self.held_service()
+        numbers = []
+        fault = approvals.RecordsFault('authority.store-reverted')
+        write_event = approvals._write_event
+
+        def write(conn, project, chain_id, number, kind, canonical):
+            if kind == 'restore-released':
+                self.assertIsNotNone(approvals.reserved_attempt(conn))
+                numbers.append(number)
+                raise fault
+            return write_event(conn, project, chain_id, number, kind, canonical)
+
+        with patch.object(approvals, '_write_event', side_effect=write):
+            with self.assertRaises(approvals.RecordsFault) as raised:
+                self.end_hold_route(writer, job.project_id)
+        self.assertIs(raised.exception, fault)
+        self.assertFalse(api_writer.rolled_back(fault))
+        self.assert_prompt_void(fixture.root, writer, job.project_id, hold, chain, numbers)
+
     def test_end_hold_mapped_release_fault_keeps_prior_settlement(self):
         fixture, writer, job, hold, chain = self.held_service()
         number = self.stop_release_after_reservation(fixture.root, writer, job, hold, chain)
@@ -267,7 +287,7 @@ class LiveEndHoldTests(unittest.TestCase):
                               {'engine_code': 'E-AUTHORITY-STORE-REVERTED'}))
             self.assert_prompt_void(fixture.root, writer, job.project_id, hold, chain, (number,))
 
-    def test_hold_release_question_refuses(self):
+    def test_end_hold_question_refuses_with_reservation_unresolved(self):
         fixture, _, job, hold, chain = self.held_service()
         self.assertEqual(fixture.service.stop(), 0)
         # A revoke of a nonexistent slip has no provable roll-forward effect.
@@ -276,9 +296,10 @@ class LiveEndHoldTests(unittest.TestCase):
             payload=b'{"by_principal":"operator","reason":"fixture","slip_id":"unknown-slip"}',
             transaction=1, declared_kinds=('slip-revoked',))
         with self.restarted_held(fixture) as (writer, job):
-            with self.assertRaises(approvals.RecordsFault) as raised:
-                writer.submit_hold_release(job.project_id, job)
-            self.assertEqual(raised.exception.cause, 'authority.reservation-unresolved')
+            refused = self.end_hold_route(writer, job.project_id)
+            self.assertEqual((refused.code, refused.cause_kind, refused.payload),
+                             ('E_API_ADMISSION', 'command',
+                              {'engine_code': 'E-AUTHORITY-RESERVATION-UNRESOLVED'}))
             self.assertEqual(approval_seal.counter_head(job.project_id, chain), number)
             with closing(self.open_observer(fixture.root, job.project_id)) as conn:
                 self.assertEqual(approvals.events_after(conn, job.project_id, chain, number - 1), ())
