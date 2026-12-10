@@ -287,6 +287,19 @@ class SealGuard(unittest.TestCase):
                 result = json.loads((evidence / "result.json").read_text())
                 self.assertEqual((result["command_exit"], result["exit"]), (code, code))
 
+    def test_guarded_writes_child_group_receipt(self):
+        evidence = self.scratch / "child-evidence"
+        identity = self.scratch / "child-identity.json"
+        code = ("import json, os; from pathlib import Path; "
+                f"Path({str(identity)!r}).write_text(json.dumps([os.getpid(), os.getpgrp()]))")
+        self.assertEqual(self.guarded(evidence, code), 0)
+        pid, pgid = json.loads(identity.read_text())
+        receipt = evidence / "guarded-child.json"
+        self.assertTrue(receipt.is_file(), "guarded child receipt missing")
+        self.assertEqual(json.loads(receipt.read_text()),
+                         {"pid": pid, "pgid": pgid, "argv": [sys.executable, "-B", "-c", code]})
+        self.assertEqual(pid, pgid)
+
     def test_guarded_fails_on_difference(self):
         self.root.mkdir()
         evidence = self.scratch / "evidence"
@@ -396,6 +409,21 @@ class SealGuard(unittest.TestCase):
             with rc.seal_guard(evidence, outcome):
                 pass
         self.assertEqual(outcome["kind"], "seal-interrupted")
+
+    def test_seal_after_record_keeps_interrupted_error_from_each_read(self):
+        self.root.mkdir()
+        for target, name in ((Path, "lstat"), (rc.os, "listdir")):
+            with self.subTest(read=name):
+                evidence = self.scratch / f"after-{name}"
+                evidence.mkdir()
+                outcome = {}
+                message = f"interrupted {name}"
+                with contextlib.ExitStack() as stack:
+                    with self.assertRaisesRegex(InterruptedError, message):
+                        with rc.seal_guard(evidence, outcome):
+                            stack.enter_context(mock.patch.object(target, name, side_effect=InterruptedError(message)))
+                self.assertEqual(outcome, {"kind": "seal-interrupted", "message": message})
+                self.assertEqual(json.loads((evidence / "seal-after.json").read_text()), {"error": message})
 
     def test_seal_guard_classifies_refused_output_without_writing_to_it(self):
         self.root.mkdir()
@@ -2509,21 +2537,30 @@ class TestingDoc(unittest.TestCase):
         text = TESTING_MD.read_text()
         section = text.split("### After a SIGKILL", 1)[1].split("\n## ", 1)[0]
         self.assertIn("guarded-child.json", section)
+        self.assertRegex(section, r"""PGID=.*\["pgid"\].*guarded-child\.json""")
+        self.assertLess(section.index("PGID="), section.index('ps -o pid,pgid,command -g "$PGID"'))
         self.assertIn('kill -TERM -- "-$PGID"', section)
 
     def test_contributor_test_commands_use_the_guarded_runner(self):
         commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
         tool_names = ("check-relay-lint-fixtures.py", "check-timestamp-drift.py",
                       "check-generate-plugins.py", "check-fixture-readme-census.py",
-                      "test-adapter.sh", "unittest discover", "relay-lint.py",
-                      "generate-plugins.py --check", "generate-api.py --check")
+                      "test-adapter.sh", "unittest discover")
         for name in tool_names:
             with self.subTest(command=name):
-                commands_found = [cmd for cmd in TICKED.findall(commands) if name in cmd]
+                commands_found = [cmd for cmd in TICKED.findall(commands)
+                                  if name in cmd and ("python3 " in cmd or "bash " in cmd)]
                 self.assertTrue(commands_found)
                 for cmd in commands_found:
                     self.assertIn("python3 -B tools/release-check.py guarded --out ", cmd)
                     self.assertIn(" -- ", cmd)
+
+    def test_contributor_checks_keep_the_non_test_commands_bare(self):
+        commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
+        for command in ("python3 tools/generate-plugins.py --check",
+                        "python3 tools/generate-api.py --check", "python3 tools/relay-lint.py <file>"):
+            with self.subTest(command=command):
+                self.assertIn(command, TICKED.findall(commands))
 
     def test_trap_list_routes_python_changes_to_adapter_shell_suite(self):
         self.assertEqual(self.row("`tools/**/*.py`"), ["test-adapter.sh"])

@@ -400,7 +400,11 @@ class BatchTests(unittest.TestCase):
     def test_native_stage_retains_remote_seal_stop(self):
         self.check_native_stage_receipt({"kind": "seal-interrupted", "message": "native signal"})
 
-    def check_native_stage_receipt(self, seal_stop=None):
+    def test_native_stage_retains_remote_seal_stop_on_pin_mismatch(self):
+        self.check_native_stage_receipt(
+            {"kind": "seal-interrupted", "message": "native signal"}, remote_tree="f" * 40)
+
+    def check_native_stage_receipt(self, seal_stop=None, *, remote_tree=TREE):
         base = Path(self.config["native_base"])
         (base / "records").mkdir(parents=True)
         baseline = {"status": "complete", "commit": BASE, "tree": TREE, "rows": [], "run": "/retained/base"}
@@ -421,18 +425,22 @@ class BatchTests(unittest.TestCase):
             transport.return_value.run_bundle.return_value = {**baseline, "commit": REPLAY, "run": "/retained/tip"}
             if seal_stop:
                 transport.return_value.run_bundle.return_value.update(
-                    status="stopped", seal_stop=seal_stop)
-                with self.assertRaisesRegex(batch.Refusal, "native comparison: stop"):
+                    status="stopped", seal_stop=seal_stop, tree=remote_tree)
+                blocker = "native execution has different commit/tree" if remote_tree != TREE else "native comparison: stop"
+                with self.assertRaisesRegex(batch.Refusal, blocker):
                     driver.run("native")
             else:
                 driver.run("native")
         native = driver.output / "native"
         batch.verify_seal(native, "NATIVE-SHA256SUMS")
+        if seal_stop:
+            self.assertEqual(batch.read_json(native / "stage.json").get("seal_stop"), seal_stop)
+        if remote_tree != TREE:
+            self.assertFalse((native / "comparison.json").exists())
+            return
         comparison = batch.read_json(native / "comparison.json")
         self.assertEqual(set(comparison), {"status", "new_red", "tip_only", "base_findings", "removed", "phases"})
         self.assertEqual(comparison["status"], "stop" if seal_stop else "pass")
-        if seal_stop:
-            self.assertEqual(batch.read_json(native / "stage.json").get("seal_stop"), seal_stop)
         self.assertEqual({key: phase["commit"] for key, phase in comparison["phases"].items()},
                          {"base": BASE, "tip": REPLAY})
 

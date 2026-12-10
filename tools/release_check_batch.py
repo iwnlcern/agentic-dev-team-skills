@@ -440,9 +440,9 @@ def native_leg(transport, expected, baseline_dir, baseline, tip, tree, bundle, r
     require(values.get("available_kib", 0) >= 100 * 1024**2, "native start requires 100 GiB")
     verify_seal(baseline_dir)
     result = transport.run_bundle(bundle, tip, tree, 50 * 1024**2)
-    require((result["commit"], result["tree"]) == (tip, tree), "native execution has different commit/tree")
     if seal_stop is not None and result.get("seal_stop"):
         seal_stop.update(result["seal_stop"])
+    require((result["commit"], result["tree"]) == (tip, tree), "native execution has different commit/tree")
     return compare_native(baseline, result, removed, added)
 
 
@@ -2025,9 +2025,6 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
     except release.seal_error as error:
         fallback = "seal-difference" if isinstance(error, release.seal_difference) else "seal-read"
         record.update(status="stop", stop=OrdinaryStop(seal_stop.get("kind", fallback), str(error)).record())
-    except InterruptedError as error:
-        kind = "seal-interrupted" if seal_stop.get("kind") == "seal-interrupted" else "driver-error"
-        record.update(status="stop", stop=OrdinaryStop(kind, str(error), exit=2).record())
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         exit_code = getattr(error, "returncode", None) or 2
         stop = OrdinaryStop("driver-error", str(error), exit=exit_code)

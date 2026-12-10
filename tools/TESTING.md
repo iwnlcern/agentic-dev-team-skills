@@ -266,6 +266,8 @@ For each `<pid> <marker>` line, check the group still runs that step (`ps -o pid
 
 If SIGKILL stops the bounded `guarded` runner, it cannot write its after-record or stop its child session.
 Read the child PID, process group ID and command from `guarded-child.json` in the evidence directory.
+Set `OUT` to the bounded run's evidence directory.
+Set `PGID` with `PGID=$(python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["pgid"])' "$OUT/guarded-child.json")`.
 Use `ps -o pid,pgid,command -g "$PGID"` to check that the recorded group still runs that command.
 If the group does not match or the receipt is absent, do not signal an unverified group.
 Stop the verified group with `kill -TERM -- "-$PGID"`.
