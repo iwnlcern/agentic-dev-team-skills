@@ -2698,7 +2698,14 @@ else:
             root = self.base / f'stop-report-{scenario}'
         result = subprocess.run([sys.executable, '-c', script, str(root), scenario],
                                 env=dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1'),
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, timeout=CHILD_START_S + 8)
+        returned_at = time.monotonic()
+        lines = result.stdout.splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith('run '):
+                self.assertLess(returned_at - float(lines[index + 1]), 8,
+                                'stop report child took 8 s or more after its origin')
+                break
         return result, root
 
     def test_stop_exit_line_from_report(self):
