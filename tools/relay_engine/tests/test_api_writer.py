@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_service, api_writer, store_layout, store_steps, strings, submit, catalogue, restore_cancel
+from relay_engine import api_service, api_writer, approvals, store_layout, store_steps, strings, submit, catalogue, restore_cancel
 from relay_engine.tests.writer_support import serve_for_test
 
 
@@ -682,6 +682,29 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
         self.assertEqual(diagnostics, [])
         self.assertEqual(self.value(), 'before')
+
+    def test_rollback_proof_does_not_survive_a_second_raise(self):
+        writer = self.writer()
+        original = RuntimeError('fixture job fault')
+        predicate = getattr(api_writer, 'rolled_back', lambda _: False)
+
+        def fail(conn):
+            raise original
+
+        with self.assertRaises(RuntimeError) as caught:
+            writer.submit(P, self.job(fail))
+        self.assertIs(caught.exception, original)
+        first = predicate(original)
+
+        def fail_rollback(conn):
+            self.deny_rollback(conn)
+            raise original
+
+        with self.assertRaises(RuntimeError) as caught:
+            writer.submit(P, self.job(fail_rollback))
+        self.assertIs(caught.exception, original)
+        self.assertFalse(predicate(original))
+        self.assertTrue(first)
 
     def test_rollback_diagnostic_sink_failure_preserves_stderr(self):
         writer = self.writer()
@@ -4351,6 +4374,59 @@ class HoldReleaseTests(GuardedWriterFixture):
         self.assertEqual(self.writer.join_project(Q).wait(time.monotonic() + 2).cause, 'restore_held')
         self.assertNotIn(Q, self.writer.served_projects())
 
+    def test_hold_release_rollback_proof_does_not_survive_a_second_raise(self):
+        original = RuntimeError('fixture hold release fault')
+        predicate = getattr(api_writer, 'rolled_back', lambda _: False)
+        denied = []
+
+        def deny_rollback(action, arg, *rest):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == 'ROLLBACK' and not denied:
+                denied.append(arg)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def fail(conn):
+            self.release(conn)
+            raise original
+
+        def fail_with_denied_rollback(conn):
+            conn.set_authorizer(deny_rollback)
+            fail(conn)
+
+        with self.assertRaises(RuntimeError) as first:
+            self.writer.submit_hold_release(Q, self.job(fail))
+        self.assertIs(first.exception, original)
+        first_proof = predicate(original)
+
+        with self.assertRaises(RuntimeError) as second:
+            self.writer.submit_hold_release(Q, self.job(fail_with_denied_rollback))
+        self.assertIs(second.exception, original)
+        self.assertEqual(denied, ['ROLLBACK'])
+        self.assertTrue(any(note.startswith('hold-release rollback failed: ')
+                            for note in original.__notes__))
+        self.assertIsNotNone(self.persisted_hold())
+        self.assertFalse(predicate(original))
+        self.assertTrue(first_proof)
+
+    def test_hold_release_close_failure_clears_rollback_proof(self):
+        original = RuntimeError('fixture hold release body failed')
+
+        def fail(conn):
+            self.release(conn)
+            raise original
+
+        with self.ledger_connects(Q, fail_close_once=True) as (handles, closed):
+            with self.assertRaises(RuntimeError) as raised:
+                self.writer.submit_hold_release(Q, self.job(fail))
+            self.assertIs(raised.exception, original)
+            self.assertEqual(len(handles), 1)
+            self.assertEqual(closed, [])
+            self.assertTrue(handles[0].close_attempted)
+            self.assertFalse(handles[0].in_transaction)
+        self.assertIn('hold-release close failed: OperationalError', original.__notes__)
+        self.assertFalse(api_writer.rolled_back(original))
+        self.assertIsNotNone(self.persisted_hold())
+
     def test_not_held_project_refused_before_job(self):
         run = mock.Mock()
         self.unavailable('project_not_restore_held',
@@ -4813,6 +4889,32 @@ class TransferModeTests(ProjectWriterFixture):
         with closing(sqlite3.connect(path)) as conn, closing(
                 conn.execute('SELECT COUNT(*) FROM commit_child')) as cursor:
             self.assertEqual(cursor.fetchone(), (0,))
+
+    def test_transfer_job_rollback_proof_requires_cleanup(self):
+        original = approvals.RecordsFault('authority.store-reverted')
+        predicate = getattr(api_writer, 'rolled_back', lambda _: False)
+
+        def fail(turn):
+            raise original
+
+        writer = self.writer()
+        with self.assertRaises(approvals.RecordsFault) as caught:
+            self.transfer(writer, fail)
+        self.assertIs(caught.exception, original)
+        first = predicate(original)
+
+        rollback = store_layout.rollback_declared
+
+        def fail_cleanup(conns):
+            if P in conns:
+                return {'catalogue': sqlite3.OperationalError('fixture rollback failure'),
+                        **rollback({P: conns[P]})}
+            return rollback(conns)
+
+        with mock.patch.object(store_layout, 'rollback_declared', side_effect=fail_cleanup):
+            self.assert_unavailable(lambda: self.transfer(writer, fail), 'rollback_failed')
+        self.assertFalse(predicate(original))
+        self.assertTrue(first)
 
     def test_transfer_deferred_constraint_commit_is_commit_failed(self):
         writer = self.writer()

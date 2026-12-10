@@ -102,6 +102,39 @@ class TestMergeApply(ApplyCases, merge_cases.TestMergeClaims):
         self.assert_operator_pending(self.request_merge(claim))
         return claim
 
+    def test_owning_apply_proof_does_not_survive_a_second_raise(self):
+        claim = self.requested()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        proof = getattr(approvals, 'known_unwritten', lambda _: False)
+        with mock.patch.object(approvals, '_check_current', side_effect=fault):
+            with self.assertRaises(approvals.RecordsFault) as raised:
+                self.queued(claim)
+        self.assertIs(raised.exception, fault)
+        first = proof(fault)
+        self.assertFalse(self.conn.in_transaction)
+
+        execute = approvals._execute
+        failure = sqlite3.OperationalError('fixture rollback failed')
+
+        def fail_rollback(conn, sql, args=()):
+            if sql == 'ROLLBACK':
+                self.assertIs(conn, self.conn)
+                self.assertTrue(conn.in_transaction)
+                raise failure
+            return execute(conn, sql, args)
+
+        try:
+            with (mock.patch.object(approvals, '_check_current', side_effect=fault),
+                  mock.patch.object(approvals, '_execute', side_effect=fail_rollback)):
+                with self.assertRaises(sqlite3.DatabaseError) as raised:
+                    self.queued(claim)
+            self.assertIs(raised.exception, failure)
+            self.assertFalse(proof(fault))
+        finally:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK').close()
+        self.assertTrue(first)
+
     def test_shared_authority_result_types(self):
         self.assertIs(approvals.ApplyOutcome, xproject.ApplyOutcome)
         self.assertIs(approvals.ApplyRefused, xproject.ApplyRefused)

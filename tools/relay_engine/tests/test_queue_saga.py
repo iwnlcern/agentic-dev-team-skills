@@ -669,13 +669,13 @@ class TestAuthoritySaga(unittest.TestCase):
                 self.port.catalogue(lambda c: saga.confirm(c, raised.item_id, result, self.f.clock))
                 self.assertEqual(self.phase(raised.item_id), (wanted[2], 'confirmed', None))
 
-    def test_go_ahead_reconciles_through_store_callee(self):
+    def store_callee(self, *, waiver=False):
         from relay_engine import api_submit, api_writer, store_layout
         from relay_engine.operator_queue.component import PlatformJobPort
         from relay_engine.tests import records_seal
         from relay_engine.tests.writer_support import serve_for_test
 
-        engine = authority_cases.TestMergeApply()
+        engine = (authority_cases.TestWaiverApply if waiver else authority_cases.TestMergeApply)()
         self.addCleanup(engine.doCleanups)
         engine.setUp()
         root = self.f.root / 'store'
@@ -683,11 +683,18 @@ class TestAuthoritySaga(unittest.TestCase):
             engine.conn.backup(ledger)
             # The Authority fixture has two projects. Store serves one per ledger.
             with ledger:
-                # Remove Q's chain start from the fixture copy and restore the guard.
+                # Store will mint a chain for the copy because the scratch seal
+                # points to the source file. Give the waiver one root chain.
                 guard, = records._one(ledger,
                     "SELECT sql FROM sqlite_master WHERE name='authority_events_kept'")
                 ledger.execute('DROP TRIGGER authority_events_kept').close()
                 ledger.execute('DELETE FROM authority_events WHERE project_id=?', (Q,)).close()
+                if waiver:
+                    self.assertEqual(records._rows(ledger,
+                        'SELECT kind FROM authority_events WHERE project_id=?', (P,)),
+                        [('chain-start',)])
+                    ledger.execute('DELETE FROM authority_events WHERE project_id=?', (P,)).close()
+                    ledger.execute('DELETE FROM approval_chains WHERE project_id=?', (P,)).close()
                 ledger.execute(guard).close()
                 for table in ('approval_chains', 'repositories'):
                     ledger.execute(f'DELETE FROM {table} WHERE project_id=?', (Q,)).close()
@@ -698,7 +705,14 @@ class TestAuthoritySaga(unittest.TestCase):
                 ledger.execute('DELETE FROM projects WHERE id=?', (Q,)).close()
             self.assertEqual(records._rows(ledger, 'PRAGMA foreign_key_check'), [])
             engine.conn = records_seal.bind_existing_ledger(engine, ledger)
-            claim, item = self.merge_item(engine)
+            if waiver:
+                _, prepared = engine.claim(bundle='waiver-fixture')
+                request, _ = engine.request(prepared)
+                claim = prepared.relay_id
+                self.assertEqual(claims.verification_state(ledger, claim), 'pending')
+                item = self.waive_item(claim, 'plan', request)
+            else:
+                claim, item = self.merge_item(engine)
 
         writer = api_writer.StoreWriter(root, runtime_instance_id='queue-authority-callee')
         writer.start()
@@ -706,6 +720,10 @@ class TestAuthoritySaga(unittest.TestCase):
         serve_for_test(writer, P)
         now = lambda: self.f.clock
         port = PlatformJobPort(api_submit.ServiceContext(writer, now, str(root)))
+        return claim, item, writer, port, now
+
+    def test_go_ahead_reconciles_through_store_callee(self):
+        claim, item, _, port, now = self.store_callee()
         job = port.read_catalogue(lambda conn: saga.load_apply_job(conn, item))
         report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
         self.assertEqual((report.visited, report.confirmed, report.transient), (1, 1, 0))
@@ -720,6 +738,142 @@ class TestAuthoritySaga(unittest.TestCase):
         event, = (e for e in events if f'{chain}:{e.number}' == receipt)
         self.assertEqual((event.kind, event.payload['claim_id'], event.payload['apply_key']),
                          ('merge-go-ahead', claim, job.apply_key))
+
+    def ledger_snapshot(self, port):
+        return port.read_ledger(P, lambda conn: tuple(conn.iterdump()))
+
+    def assert_records_refusal(self, item):
+        self.assertEqual(self.phase(item), ('refused', 'confirmed', None))
+        outcome, = records._one(self.c, 'SELECT outcome FROM queue_answers WHERE item_id=?', (item,))
+        self.assertEqual(json.loads(outcome)['code'], 'E-AUTHORITY-STORE-REVERTED')
+
+    def records_refusal(self, *, waiver):
+        _, item, _, port, now = self.store_callee(waiver=waiver)
+        before = self.ledger_snapshot(port)
+        with mock.patch.object(approvals, '_check_current',
+                               side_effect=approvals.RecordsFault('authority.store-reverted')) as check:
+            saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        check.assert_called_once()
+        self.assert_records_refusal(item)
+        self.assertEqual(self.ledger_snapshot(port), before)
+
+    def test_go_ahead_records_refusal(self):
+        self.records_refusal(waiver=False)
+
+    def test_waiver_records_refusal(self):
+        self.records_refusal(waiver=True)
+
+    def test_go_ahead_unmapped_records_fault_is_retried(self):
+        _, item, _, port, now = self.store_callee()
+        before = self.ledger_snapshot(port)
+        with mock.patch.object(approvals, '_check_current',
+                               side_effect=approvals.RecordsFault('authority.transaction-required')):
+            report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual(report.transient, 1)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'RecordsFault'))
+        self.assertEqual(self.ledger_snapshot(port), before)
+        self.assertEqual(saga.reconcile_pass(port, saga.QueueRuntime(), now).confirmed, 1)
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+
+    def test_go_ahead_real_counter_behind(self):
+        _, item, writer, port, now = self.store_callee()
+        seal = approval_seal._installed()
+        chain = seal.current_chain(P)
+        number = seal.counter_head(P, chain) + 1
+
+        def seed(conn):
+            conn.execute("INSERT INTO authority_events VALUES (?, ?, ?, 'void', '{}', 42)",
+                         (P, chain, number)).close()
+            return api_writer.JobOutcome(True, None)
+
+        path = writer.ledger_file(P)
+        writer.submit(P, test_api_writer.Job(seed, frozenset({path})))
+        before = self.ledger_snapshot(port)
+        mark = seal.folder._item(P, chain, '.broken')
+        self.assertFalse(mark.exists())
+        saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assert_records_refusal(item)
+        first_mark = mark.read_bytes()
+        self.assertEqual(json.loads(first_mark)['mark']['cause'], 'counter_behind')
+        authority = ServicePrincipal('authority_service')
+        condition, = records.open_condition_items(self.c, authority, P)
+        self.assertEqual(condition.item_id, item)
+        cleared = records.clear_condition(self.c, authority, item, 'merge_go_ahead',
+                                          None, P, condition.condition_key, now())
+        self.assertEqual(cleared.outcome, 'closed')
+        again = self.record('merge_go_ahead', condition.pins)
+        self.assertNotEqual(again, item)
+        report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual((report.visited, report.confirmed, report.transient), (1, 1, 0))
+        self.assert_records_refusal(again)
+        self.assert_records_refusal(item)
+        self.assertEqual(mark.read_bytes(), first_mark)
+        self.assertEqual(self.ledger_snapshot(port), before)
+
+    def test_go_ahead_reservation_recovery_keeps_fault_transient(self):
+        _, item, writer, port, now = self.store_callee()
+        test_records_slips.attach_renderer(self, P, Path(writer.ledger_file(P)))
+        original = approvals.RecordsFault('authority.store-reverted')
+        write_event = approvals._write_event
+        failed = []
+        offered = []
+        original_callee = port.callee_ledger
+
+        def write(conn, project, chain, number, kind, canonical):
+            if kind == 'merge-go-ahead' and not failed:
+                failed.append((chain, number))
+                raise original
+            return write_event(conn, project, chain, number, kind, canonical)
+
+        def call(project, fn):
+            try:
+                return original_callee(project, fn)
+            except approvals.RecordsFault as fault:
+                offered.append(fault)
+                raise
+
+        with (mock.patch.object(approvals, '_write_event', side_effect=write),
+              mock.patch.object(port, 'callee_ledger', side_effect=call)):
+            report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        chain, number = failed[0]
+        self.assertEqual(port.read_ledger(P, lambda conn: records._one(conn,
+            'SELECT kind FROM authority_events WHERE chain_id=? AND number=?',
+            (chain, number))), ('void',))
+        self.assertEqual(report.transient, 1)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'RecordsFault'))
+        if hasattr(approvals, 'known_unwritten'):
+            self.assertEqual(offered, [original])
+            self.assertFalse(approvals.known_unwritten(original))
+
+    def test_go_ahead_rollback_failure_keeps_recorded_answer(self):
+        _, item, _, port, now = self.store_callee()
+        original = approvals.RecordsFault('authority.store-reverted')
+        execute = approvals._execute
+        failed = []
+        answer_before = self.phase(item)
+        ledger_before = self.ledger_snapshot(port)
+        self.assertEqual(answer_before[:2], ('applying', 'recorded'))
+
+        def fail_first_rollback(conn, sql, args=()):
+            if sql == 'ROLLBACK' and not failed:
+                self.assertTrue(conn.in_transaction)
+                failed.append(conn)
+                raise sqlite3.OperationalError('fixture rollback failed')
+            return execute(conn, sql, args)
+
+        with (mock.patch.object(approvals, '_check_current', side_effect=original),
+              mock.patch.object(approvals, '_execute', side_effect=fail_first_rollback)):
+            with self.assertRaises(api_writer.CalleeLeftTransaction):
+                saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual(len(failed), 1)
+
+        def check_callee(conn):
+            self.assertIs(conn, failed[0])
+            self.assertFalse(conn.in_transaction)
+
+        port.callee_ledger(P, check_callee)
+        self.assertEqual(self.phase(item), answer_before)
+        self.assertEqual(self.ledger_snapshot(port), ledger_before)
 
     def test_stale_head_supersedes(self):
         engine = self.ledger(authority_cases.TestMergeApply)

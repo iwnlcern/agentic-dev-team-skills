@@ -626,6 +626,18 @@ INVENTORY.update({
     'store-continue-supply-roots': (
         'To continue migration {job}, give the store root in --store-root. '
         'Give the seal root this store was started with in --seal-root.'),
+    'store-migration-seal-root-required': (
+        'Job {job} requires --seal-root for this store. '
+        'Run adt store migrate continue {job} --store-root {root} --seal-root <seal-root>'),
+    'store-migration-seal-root-required-no-command': (
+        'Job {job} requires --seal-root for this store. '
+        'Give the store root in --store-root.'),
+    'store-migration-seal-root-refused': (
+        'Seal root {path} is not accepted. Use an absolute, already resolved path that is '
+        'not the store, is not inside it, does not contain it, and does not overlap the '
+        'production seal root.'),
+    'store-migration-seal-root-not-allowed': (
+        'The production store uses its own seal root. Run adt store migrate continue {job}'),
     'store-migration-refusal-store-reverted': (
         "The migration did not activate. This computer's approval record or the job journal "
         "does not match this migration."),

@@ -551,6 +551,21 @@ class _FaultedPort:
     request_project_stop = request_project_start = request_project_create = _refuse
 
 
+_WRITER_ROLLBACK_PROOF = object()
+
+
+def rolled_back(error: BaseException) -> bool:
+    """Report this writer job's completed rollback on the current raise."""
+    return getattr(error, '_writer_rollback_proof', None) is _WRITER_ROLLBACK_PROOF
+
+
+def _clear_rollback_proof(error: BaseException) -> None:
+    try:
+        del error._writer_rollback_proof
+    except AttributeError:
+        pass
+
+
 class CalleeLeftTransaction(Exception):
     """A callee returned without closing its transaction."""
 
@@ -2416,7 +2431,7 @@ class StoreWriter:
         except Exception:
             pass
 
-    def _rollback(self, original=None):
+    def _rollback(self, original=None, *, prove=False):
         failure = None
         try:
             self._conn.execute('ROLLBACK').close()
@@ -2429,6 +2444,8 @@ class StoreWriter:
                                   + ' ' + str(getattr(failure, 'sqlite_errorname', None)))
                 return original
             return _unavailable('rollback_failed', failure)
+        if prove and original is not None:
+            original._writer_rollback_proof = _WRITER_ROLLBACK_PROOF
         return original
 
     def _run_job(self, job, *, rollback=None, before_commit=None, commit=None, run=None):
@@ -2449,12 +2466,13 @@ class StoreWriter:
             outcome = (job.run if run is None else run)(self._conn)
             self._phase('finishing')
         except BaseException as error:
+            _clear_rollback_proof(error)
             original = error
         if not self._conn.in_transaction:
             value = original if original is not None else outcome.value
             return JobOutcome(False, value, True, 'job_ended_transaction'), None
         if original is not None:
-            return None, rollback(original)
+            return None, rollback(original, prove=True)
         try:
             if outcome.commit:
                 if before_commit is not None:
@@ -2479,6 +2497,7 @@ class StoreWriter:
                 if failure is not None:
                     return None, failure
         except BaseException as error:
+            _clear_rollback_proof(error)
             original = error
         if original is not None:
             if self._conn is not None and self._conn.in_transaction:
@@ -2528,7 +2547,7 @@ class StoreWriter:
             with self._lock:
                 request.committing = False
 
-        def rollback(original=None):
+        def rollback(original=None, *, prove=False):
             reservation = attempt or approvals.reserved_attempt(conn)
             try:
                 conn.execute('ROLLBACK').close()
@@ -2550,6 +2569,8 @@ class StoreWriter:
                     # The prompt void, even when committed, is not the release.
                     with self._lock:
                         request.committing = release_committing
+            if prove and original is not None and reservation is None:
+                original._writer_rollback_proof = _WRITER_ROLLBACK_PROOF
             return original
 
         result = error = None
@@ -2580,6 +2601,7 @@ class StoreWriter:
                 elif error is None:
                     raise
                 else:
+                    _clear_rollback_proof(error)
                     error.add_note('hold-release close failed: ' + type(failure).__name__)
             finally:
                 with self._lock:
@@ -2883,7 +2905,7 @@ class StoreWriter:
                         failures[label] = error
         return failures
 
-    def _finish_transfer(self, turn, original):
+    def _finish_transfer(self, turn, original, *, prove=False):
         failures = {}
         turn._closed = True
         for label, proxy in (('catalogue', turn.catalogue), (turn._request.project_id, turn.sender)):
@@ -2896,13 +2918,17 @@ class StoreWriter:
             self._retire_declared_file(label, turn._conns[label], error)
             if original is not None:
                 original.add_note(f'{label}: transfer cleanup failed: {type(error).__name__}')
+        guards_closed = True
         for project, catalogue in turn._guard_catalogues.items():
             try:
                 self._close_handle(catalogue)
             except BaseException as error:
+                guards_closed = False
                 with self._changed:
                     self._rollback_errors[project] = error
         turn._guard_catalogues.clear()
+        if prove and original is not None and not failures and guards_closed:
+            original._writer_rollback_proof = _WRITER_ROLLBACK_PROOF
         return next(iter(failures.values()), None)
 
     def _pin_transfer_catalogue(self, catalogue):
@@ -2926,6 +2952,7 @@ class StoreWriter:
             turn.catalogue._set_writer_authorizer(self._transfer_authorizer(turn, 'catalogue'))
             turn.sender._set_writer_authorizer(self._transfer_authorizer(turn, sender))
         except BaseException as error:
+            _clear_rollback_proof(error)
             self._finish_transfer(turn, error)
             for label, binding in bindings.items():
                 _require_identity(self._file_path(label), binding.identity)
@@ -2935,19 +2962,25 @@ class StoreWriter:
             raise
 
         original = None
+        job_raised = False
         outcome = None
         try:
             self._phase('began')
             self._require_declared_bindings(bindings)
             with self._changed:
                 self._require_transfer_running()
-            outcome = request.job.run(turn)
+            try:
+                outcome = request.job.run(turn)
+            except BaseException:
+                job_raised = True
+                raise
             turn.catalogue._clear_guards()
             turn.sender._clear_guards()
             if not isinstance(outcome, JobOutcome):
                 raise TypeError('transfer job must return JobOutcome')
             self._phase('finishing')
         except BaseException as error:
+            _clear_rollback_proof(error)
             original = error
 
         try:
@@ -2985,6 +3018,7 @@ class StoreWriter:
                     else:
                         outcome = JobOutcome(False, None, False, 'stop_unwritten')
                 except BaseException as error:
+                    _clear_rollback_proof(error)
                     if request.committing:
                         try:
                             sender_open = _sender_in_transaction(conns[sender])
@@ -2992,11 +3026,12 @@ class StoreWriter:
                             sender_open = None
                     original = error
 
-        failure = self._finish_transfer(turn, original)
+        failure = self._finish_transfer(turn, original, prove=job_raised and not request.committing)
         if original is not None:
             if request.committing:
                 return _transfer_commit_outcome(sender_open, original, failure)
             if self._stop_attempt() is not None:
+                _clear_rollback_proof(original)
                 return JobOutcome(False, None, False, 'stop_unwritten')
             if failure is None:
                 raise original

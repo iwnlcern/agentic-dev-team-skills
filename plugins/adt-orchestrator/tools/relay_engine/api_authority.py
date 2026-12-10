@@ -108,7 +108,7 @@ class _AuthorityPort:
         from relay_engine import approvals, errors, merges, submit
         from relay_engine.api_sessions import BindingUnavailable
         from relay_engine.api_submit import map_refusal
-        from relay_engine.api_writer import WriterUnavailable
+        from relay_engine.api_writer import WriterUnavailable, rolled_back
         from relay_engine.store_layout import LayoutFault
 
         if operation == PR_CLAIM and not 1 <= int(args['pr']) < 2**63:
@@ -128,6 +128,11 @@ class _AuthorityPort:
                 return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
             except errors.EngineError as error:
                 return map_refusal(error)
+            except approvals.RecordsFault as error:
+                refusal = approvals.records_refusal(error, project) if rolled_back(error) else None
+                if refusal is not None:
+                    return map_refusal(refusal)
+                raise
             if outcome.indeterminate:
                 return ComponentRefusal('E_API_INTERNAL', 'handler_fault')
             if outcome.fault is not None:
@@ -145,7 +150,8 @@ class _AuthorityPort:
 
     def end_hold(self, principal, args):
         from relay_engine import approvals
-        from relay_engine.api_writer import WriterUnavailable
+        from relay_engine.api_submit import map_refusal
+        from relay_engine.api_writer import WriterUnavailable, rolled_back
         from relay_engine.store_layout import LayoutFault
 
         if not isinstance(principal, OperatorPrincipal) or principal.surface != 'terminal':
@@ -171,9 +177,9 @@ class _AuthorityPort:
                 return ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
             return ComponentRefusal('E_API_INTERNAL', 'handler_fault')
         except approvals.RecordsFault as error:
-            if error.cause == 'authority.reservation-unresolved':
-                return ComponentRefusal('E_API_ADMISSION', 'policy',
-                                        {'engine_code': UNRESOLVED_RESERVATION})
+            refusal = approvals.records_refusal(error, project) if rolled_back(error) else None
+            if refusal is not None:
+                return map_refusal(refusal)
             raise
         if outcome.indeterminate or outcome.fault is not None:
             return ComponentRefusal('E_API_INTERNAL', 'handler_fault')

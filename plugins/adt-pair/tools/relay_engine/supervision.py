@@ -5,11 +5,14 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 import threading
 import time
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
 from relay_engine import strings
 from relay_engine.api_principals import ServicePrincipal
+
+if TYPE_CHECKING:
+    from relay_engine.api_writer import StorePort
 
 
 WORKER_NAMES = (
@@ -18,6 +21,7 @@ WORKER_NAMES = (
     "queue_notify",
     "queue_lifecycle_ingest",
     "engine_liveness",
+    "authority_raisers",
 )
 BACKOFF_CAP_S = 60
 STALL_RAISES = 5
@@ -96,6 +100,16 @@ class SupervisionQueue(Protocol):
                              project_id: str | None) -> Sequence[object] | object: ...
 
 
+class _QueueReadiness(Protocol):
+    @property
+    def ready(self) -> bool: ...
+
+
+class _RowQueue(SupervisionQueue, Protocol):
+    @property
+    def runtime(self) -> _QueueReadiness: ...
+
+
 @dataclass(frozen=True)
 class QueueEntry:
     principal: ServicePrincipal
@@ -110,6 +124,8 @@ class RowContext:
     operation_ports: Mapping[str, object]
     deliver: Callable[[Sequence[str]], None] | None
     notifier: str
+    store: "StorePort"
+    queue: _RowQueue | None
 
 
 @dataclass(frozen=True)
@@ -119,7 +135,7 @@ class RowOutput:
     alarm_argv: Callable[[str, str, str], list[str]] | None = None
 
 
-ROW_BUILDERS: Mapping[str, Callable[[RowContext], RowOutput]] = {}
+ROW_BUILDERS: dict[str, Callable[[RowContext], RowOutput]] = {}
 
 
 class SupervisionView(Protocol):
