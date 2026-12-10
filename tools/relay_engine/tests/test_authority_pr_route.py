@@ -3,14 +3,16 @@
 from contextlib import closing
 from dataclasses import replace
 from itertools import count
+import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
 
 from relay_engine import (
-    api_protocol, api_service, api_sessions, api_wire, api_writer, approvals, errors,
-    header, merges, restore_cancel, store_layout, submit,
+    api_protocol, api_service, api_sessions, api_wire, api_writer, approval_seal, approvals, errors,
+    header, merges, restore_cancel, store_create, store_layout, store_steps, submit,
 )
 from relay_engine.tests import records_seal
 from relay_engine.tests.test_api_service import P, admitted_store_fixture, wait_for_served
@@ -21,6 +23,25 @@ REQUEST = 'authority.pr-slip-request'
 
 
 class TestAuthorityPrRoute(unittest.TestCase):
+    def test_pr_claim_chain_missing_refused(self):
+        self.assertEqual(self.rows('SELECT chain_id FROM approval_chains'), [])
+        before = self.snapshot()
+        self.assert_refusal(self.claim(), 'E-AUTHORITY-STORE-REVERTED')
+        self.assertEqual(self.snapshot(), before)
+
+    @staticmethod
+    def finish_chainless_fixture(turns, project):
+        def project_only(conns):
+            name, created = conns['catalogue'].execute(
+                'SELECT name, created_at FROM project_routes WHERE project_id=?',
+                (project,)).fetchone()
+            conns[project].execute('INSERT INTO projects (id,name,created_at) VALUES (?, ?, ?)',
+                                   (project, name, created)).close()
+
+        turns.run(store_steps.Declared('read', {project: 'created'}), project_only)
+        turns.run(store_steps.Declared('written', {}),
+                  lambda conns: store_layout.activate_project(conns['catalogue'], project))
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -56,9 +77,13 @@ class TestAuthorityPrRoute(unittest.TestCase):
                     "INSERT INTO branch_bindings VALUES ('repo', 'work', 'implementer', 'bundle', 1)"
                 ).close()
                 conn.commit()
-                records_seal.bind_existing_ledger(self, conn)
+                if not chainless:
+                    records_seal.bind_existing_ledger(self, conn)
 
-        admission = admitted_store_fixture(self.root, P, project_name='project', seed=seed)
+        chainless = self._testMethodName == 'test_pr_claim_chain_missing_refused'
+        finish = self.finish_chainless_fixture if chainless else store_create.finish_creation
+        with mock.patch.object(store_create, 'finish_creation', finish):
+            admission = admitted_store_fixture(self.root, P, project_name='project', seed=seed)
         self.service = api_service.ApiService(str(self.root), clock=lambda: next(self.clock),
                                               admission=admission.receipt)
         self.addCleanup(self.service.stop)
@@ -112,6 +137,115 @@ class TestAuthorityPrRoute(unittest.TestCase):
         return tuple(self.rows(f'SELECT count(*) FROM {table}')[0][0] for table in (
             'relays', 'verification_requests', 'merge_claims', 'merge_requests',
             'merge_intents', 'slips', 'authority_events'))
+
+    def snapshot(self):
+        with self.ledger() as conn:
+            return tuple(conn.iterdump())
+
+    def assert_refusal(self, response, engine_code):
+        error = response['error']
+        self.assertEqual(error['code'], 'E_API_ADMISSION', response)
+        self.assertEqual(error['cause'], {
+            'kind': 'command', 'engine_code': engine_code,
+        }, response)
+
+    def assert_internal(self, response):
+        self.assertEqual(response['error']['code'], 'E_API_INTERNAL', response)
+        self.assertEqual(response['error']['cause']['kind'], 'handler_fault', response)
+
+    def test_pr_claim_records_causes_mapped(self):
+        before = self.snapshot()
+        for cause, code in (
+            ('authority.store-reverted', 'E-AUTHORITY-STORE-REVERTED'),
+            ('authority.counter-behind', 'E-AUTHORITY-STORE-REVERTED'),
+            ('authority.reservation-unresolved', 'E-AUTHORITY-RESERVATION-UNRESOLVED'),
+        ):
+            with self.subTest(cause=cause):
+                with mock.patch.object(approvals, '_check_current',
+                                       side_effect=approvals.RecordsFault(cause)):
+                    self.assert_refusal(self.claim(), code)
+                self.assertEqual(self.snapshot(), before)
+        self.claimed()
+
+    def test_pr_slip_request_store_reverted_refused(self):
+        claim = self.claimed()
+        before = self.snapshot()
+        with mock.patch.object(approvals, '_check_current',
+                               side_effect=approvals.RecordsFault('authority.store-reverted')):
+            self.assert_refusal(self.call(REQUEST, {'claim_id': claim}, 'issuer'),
+                                'E-AUTHORITY-STORE-REVERTED')
+        self.assertEqual(self.snapshot(), before)
+
+    def test_pr_claim_unmapped_cause_stays_internal(self):
+        before = self.snapshot()
+        with mock.patch.object(approvals, '_check_current',
+                               side_effect=approvals.RecordsFault('authority.transaction-required')):
+            self.assert_internal(self.claim())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_pr_claim_second_job_fault_keeps_close(self):
+        old = self.claimed()
+        original = self.writer.submit
+        starts = []
+
+        def run(project, job):
+            starts.append(self.snapshot())
+            if len(starts) == 2:
+                with mock.patch.object(approvals, '_check_current',
+                                       side_effect=approvals.RecordsFault('authority.store-reverted')):
+                    return original(project, job)
+            return original(project, job)
+
+        with mock.patch.object(self.writer, 'submit', side_effect=run):
+            self.assert_refusal(self.claim(head='b' * 40), 'E-AUTHORITY-STORE-REVERTED')
+        self.assertEqual(self.rows('SELECT id,state,close_reason FROM merge_claims'),
+                         [(old, 'closed', 'head-moved')])
+        self.assertEqual(self.snapshot(), starts[1])
+
+    def test_pr_claim_mapped_fault_commit_unknown_keeps_internal(self):
+        before = self.snapshot()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        for reason in ('commit_unknown', 'job_ended_transaction'):
+            with self.subTest(reason=reason), mock.patch.object(
+                self.writer, 'submit', return_value=api_writer.JobOutcome(False, fault, True, reason),
+            ):
+                self.assert_internal(self.claim())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_pr_claim_rollback_failed_keeps_internal(self):
+        before = self.snapshot()
+        denied = []
+
+        def authorizer(action, arg, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == 'ROLLBACK':
+                denied.append(True)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def fail(conn, *_args, **_kwargs):
+            conn.set_authorizer(authorizer)
+            raise approvals.RecordsFault('authority.store-reverted')
+
+        with mock.patch.object(merges, 'claim_step', side_effect=fail):
+            self.assert_internal(self.claim())
+        self.assertTrue(denied)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_pr_claim_real_counter_behind_refused(self):
+        seal = approval_seal._installed()
+        chain = seal.current_chain(P)
+        number = seal.counter_head(P, chain) + 1
+        self.change("INSERT INTO authority_events VALUES (?, ?, ?, 'void', '{}', 42)",
+                    (P, chain, number))
+        mark = seal.folder._item(P, chain, '.broken')
+        self.assertFalse(mark.exists())
+        before = self.snapshot()
+        self.assert_refusal(self.claim(), 'E-AUTHORITY-STORE-REVERTED')
+        first_mark = mark.read_bytes()
+        self.assertEqual(json.loads(first_mark)['mark']['cause'], 'counter_behind')
+        self.assert_refusal(self.claim(), 'E-AUTHORITY-STORE-REVERTED')
+        self.assertEqual(mark.read_bytes(), first_mark)
+        self.assertEqual(self.snapshot(), before)
 
     def test_pr_claim_operation_files_claim(self):
         cid = self.claimed()

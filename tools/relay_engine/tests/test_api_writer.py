@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from relay_engine import api_service, api_writer, store_layout, store_steps, strings, submit, catalogue, restore_cancel
+from relay_engine import api_service, api_writer, approvals, store_layout, store_steps, strings, submit, catalogue, restore_cancel
 from relay_engine.tests.writer_support import serve_for_test
 
 
@@ -682,6 +682,29 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), '')
         self.assertEqual(diagnostics, [])
         self.assertEqual(self.value(), 'before')
+
+    def test_rollback_proof_does_not_survive_a_second_raise(self):
+        writer = self.writer()
+        original = RuntimeError('fixture job fault')
+        predicate = getattr(api_writer, 'rolled_back', lambda _: False)
+
+        def fail(conn):
+            raise original
+
+        with self.assertRaises(RuntimeError) as caught:
+            writer.submit(P, self.job(fail))
+        self.assertIs(caught.exception, original)
+        first = predicate(original)
+
+        def fail_rollback(conn):
+            self.deny_rollback(conn)
+            raise original
+
+        with self.assertRaises(RuntimeError) as caught:
+            writer.submit(P, self.job(fail_rollback))
+        self.assertIs(caught.exception, original)
+        self.assertFalse(predicate(original))
+        self.assertTrue(first)
 
     def test_rollback_diagnostic_sink_failure_preserves_stderr(self):
         writer = self.writer()
@@ -4813,6 +4836,32 @@ class TransferModeTests(ProjectWriterFixture):
         with closing(sqlite3.connect(path)) as conn, closing(
                 conn.execute('SELECT COUNT(*) FROM commit_child')) as cursor:
             self.assertEqual(cursor.fetchone(), (0,))
+
+    def test_transfer_job_rollback_proof_requires_cleanup(self):
+        original = approvals.RecordsFault('authority.store-reverted')
+        predicate = getattr(api_writer, 'rolled_back', lambda _: False)
+
+        def fail(turn):
+            raise original
+
+        writer = self.writer()
+        with self.assertRaises(approvals.RecordsFault) as caught:
+            self.transfer(writer, fail)
+        self.assertIs(caught.exception, original)
+        first = predicate(original)
+
+        rollback = store_layout.rollback_declared
+
+        def fail_cleanup(conns):
+            if P in conns:
+                return {'catalogue': sqlite3.OperationalError('fixture rollback failure'),
+                        **rollback({P: conns[P]})}
+            return rollback(conns)
+
+        with mock.patch.object(store_layout, 'rollback_declared', side_effect=fail_cleanup):
+            self.assert_unavailable(lambda: self.transfer(writer, fail), 'rollback_failed')
+        self.assertFalse(predicate(original))
+        self.assertTrue(first)
 
     def test_transfer_deferred_constraint_commit_is_commit_failed(self):
         writer = self.writer()

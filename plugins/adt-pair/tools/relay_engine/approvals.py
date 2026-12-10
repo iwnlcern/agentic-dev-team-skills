@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Mapping
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from . import approval_seal, guardrail, lifecycle_outbox
+from . import approval_seal, errors, guardrail, lifecycle_outbox
 from .api_principals import OPERATOR_SURFACES
 from .jcs import jcs_encode
 from .seal_types import EventRow, ReservationEntry, SealUnusable
@@ -76,6 +76,32 @@ class RecordsFault(Exception):
     def __init__(self, cause: str):
         self.cause = cause
         super().__init__(cause)
+
+
+_RECORDS_REFUSALS = {
+    'authority.reservation-unresolved': 'E-AUTHORITY-RESERVATION-UNRESOLVED',
+    'authority.store-reverted': 'E-AUTHORITY-STORE-REVERTED',
+    'authority.counter-behind': 'E-AUTHORITY-STORE-REVERTED',
+    'authority.chain-missing': 'E-AUTHORITY-STORE-REVERTED',
+}
+_OWNING_ROLLBACK_PROOF = object()
+
+
+def records_refusal(fault: RecordsFault, project_id: str) -> errors.EngineError | None:
+    code = _RECORDS_REFUSALS.get(fault.cause)
+    return errors.error_for(code, project=project_id) if code is not None else None
+
+
+def known_unwritten(error: BaseException) -> bool:
+    """Report proof from the owning apply's rollback on this raise."""
+    return getattr(error, '_owning_rollback_proof', None) is _OWNING_ROLLBACK_PROOF
+
+
+def _clear_owning_proof(error: BaseException) -> None:
+    try:
+        del error._owning_rollback_proof
+    except AttributeError:
+        pass
 
 
 class OutcomeUnknown(RecordsFault):
@@ -165,9 +191,11 @@ def _apply(conn, call: str, project_id: str, apply_key: str, arguments: Mapping[
     if (not isinstance(apply_key, str) or '\0' in apply_key
             or not 1 <= len(apply_key.encode('utf-8')) <= 256):
         raise ValueError('invalid apply key')
-    _execute(conn, 'BEGIN IMMEDIATE')
+    began = False
     ordinal = None
     try:
+        _execute(conn, 'BEGIN IMMEDIATE')
+        began = True
         prior = _fetchone(conn, 'SELECT project_id,call,arguments_sha256,status,receipt_id,stale_pin'
                                 ' FROM apply_outcomes WHERE apply_key=?', (apply_key,))
         if not isinstance(by_principal, str):
@@ -208,8 +236,16 @@ def _apply(conn, call: str, project_id: str, apply_key: str, arguments: Mapping[
         commit(conn)
         return result
     except BaseException as fault:
-        if conn.in_transaction:
-            _execute(conn, 'ROLLBACK')
+        _clear_owning_proof(fault)
+        if began and conn.in_transaction:
+            try:
+                _execute(conn, 'ROLLBACK')
+            except BaseException as rollback_fault:
+                _clear_owning_proof(rollback_fault)
+                raise
+            if (ordinal is None and isinstance(fault, RecordsFault)
+                    and fault.cause in _RECORDS_REFUSALS):
+                fault._owning_rollback_proof = _OWNING_ROLLBACK_PROOF
         if ordinal is not None and isinstance(fault, Exception):
             try:
                 _execute(conn, 'BEGIN IMMEDIATE')

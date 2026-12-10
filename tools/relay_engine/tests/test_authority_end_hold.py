@@ -6,7 +6,7 @@ import runpy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from relay_engine import adt_cli, api_client, api_platform, api_terminal, approvals, restore_cancel
+from relay_engine import adt_cli, api_client, api_platform, api_terminal, api_writer, approvals, restore_cancel
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.tests import records_seal, test_schema
 PROJECT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -148,11 +148,12 @@ class EndHoldTests(test_schema.Store):
         before = self.snapshot()
         port = self.build.composition.port_factories['authority'](self.context())
         run = self.build.registry.handlers['authority.end-hold']
-        with patch.object(self, 'submit_hold_release',
-                          side_effect=approvals.RecordsFault('authority.reservation-unresolved')):
+        with (patch.object(self, 'submit_hold_release',
+                           side_effect=approvals.RecordsFault('authority.reservation-unresolved')),
+              patch.object(api_writer, 'rolled_back', return_value=True, create=True)):
             refused = run({'project_id': PROJECT}, OperatorPrincipal('terminal'), port)
         self.assertEqual((refused.code, refused.cause_kind, refused.payload),
-                         ('E_API_ADMISSION', 'policy',
+                         ('E_API_ADMISSION', 'command',
                           {'engine_code': 'E-AUTHORITY-RESERVATION-UNRESOLVED'}))
         answer = api_client.ApiErrorValue(refused.code, 'admission',
                                          {'kind': refused.cause_kind, **refused.payload},

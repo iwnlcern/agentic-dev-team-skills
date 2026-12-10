@@ -36,7 +36,7 @@ def authority_group(confirm, *, open_client=_open_client):
         finally:
             client.close()
         if isinstance(result, api_client.ApiErrorValue):
-            if (result.code == 'E_API_ADMISSION' and result.cause.get('kind') == 'policy'
+            if (result.code == 'E_API_ADMISSION'
                     and result.cause.get('engine_code') == UNRESOLVED_RESERVATION):
                 strings.emit('stderr', 'authority-end-hold-reservation-unresolved', project=project)
             else:

@@ -253,6 +253,10 @@ def apply_authority(target, job: ApplyJob, now_ms: int) -> ApplyResult:
         return ApplyResult('refused', None, None, exc.code, None)
     except ValueError:
         return ApplyResult('faulted', None, None, 'ValueError', None)
+    except approvals.RecordsFault as exc:
+        if job.kind != 'cross_project_permission':
+            raise
+        return ApplyResult('transient', None, None, None, type(exc).__name__)
     except Exception as exc:
         return ApplyResult('transient', None, None, None, type(exc).__name__)
 
@@ -325,6 +329,11 @@ def reconcile_pass(port: records.ReconcileJobPort, runtime: QueueRuntime, now_ms
                 result = port.callee_ledger(job.project_id,
                     lambda conn: (apply_question(conn, job, runtime.make_context) if job.kind == 'question'
                                   else apply_authority(conn, job, now_ms())))
+        except approvals.RecordsFault as exc:
+            refusal = (approvals.records_refusal(exc, job.project_id)
+                       if approvals.known_unwritten(exc) else None)
+            result = (ApplyResult('refused', None, None, refusal.code, None) if refusal is not None
+                      else ApplyResult('transient', None, None, None, type(exc).__name__))
         except records.JobUnavailable as exc:
             result = ApplyResult('transient', None, None, None, exc.reason)
         except sqlite3.OperationalError as exc:
