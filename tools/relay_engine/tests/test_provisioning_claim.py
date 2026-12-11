@@ -1,9 +1,11 @@
 """Claim an existing team's top seat through the local API and writer."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
+import errno
 from io import StringIO
 from itertools import repeat
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,8 +13,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_client, api_provisioning_service, identity_import, lifecycle_outbox
-from relay_engine import provisioning_cli, schema, store_layout, submit
+from relay_engine import api_client, api_provisioning_service, api_writer, approval_seal, approvals
+from relay_engine import identity_import, lifecycle_outbox, provisioning_cli, schema, store_layout
+from relay_engine import store_steps, strings, submit
 from relay_engine.tests import test_api_relay_read as fixture
 from relay_engine.tests.relay_reads_fixtures import _session
 from relay_engine.tests.test_submit import draft
@@ -310,3 +313,290 @@ class ClaimTests(unittest.TestCase):
         self.age_current_key(-1_000)
         self.refuse_claim(self.claim(), 'seat_claimed')
         self.assertEqual(self.occupants(), old)
+
+
+class CreateRouteFaultTests(unittest.TestCase):
+    """A records or seal fault while seat.claim creates a project (create-route note r9)."""
+
+    setUp = fixture.RelayReadTests.setUp
+    success = fixture.RelayReadTests.success
+    refuse = fixture.RelayReadTests.refuse
+
+    def start(self):
+        seal = self.enterContext(ExitStack())
+        fixture.RelayReadTests.start(self)
+        seal.enter_context(approval_seal.install_for_root(
+            (self.base / 'served-seal').resolve(),
+            clock_ms=lambda: next(self.clock), report=lambda _: None))
+        # After a fault no writer holds the ledger, so the tests learn each chain at its mint.
+        self.minted = []
+        real = approvals.mint_chain
+
+        def mint_chain(conn, project_id, **kwargs):
+            chain = real(conn, project_id, **kwargs)
+            self.minted.append((project_id, chain))
+            return chain
+
+        self.enterContext(patch.object(approvals, 'mint_chain', side_effect=mint_chain))
+
+    def request(self, name):
+        return dict(role='planner', project=name, team='new-team',
+                    key_id=submit.new_uuid7(next(self.clock)))
+
+    def claim(self, request):
+        with closing(api_client.ApiClient.open(self.ready)) as client:
+            return client.call('seat.claim', request)
+
+    def chains(self, project):
+        return [chain for owner, chain in self.minted if owner == project]
+
+    def state(self, name):
+        """The route, the seal folder and the seal's first pointer for one name."""
+        with closing(store_layout.open_catalogue_readonly(self.root)) as conn:
+            [(project, route)] = conn.execute(
+                'SELECT project_id,state FROM project_routes WHERE name=?', (name,)).fetchall()
+        folder = approval_seal.folder_state(project)
+        pointer = None if folder == 'absent' else approval_seal.current_chain(project)
+        return project, route, folder, pointer
+
+    def reverted(self, answer):
+        self.assertIsInstance(answer, api_client.ApiErrorValue, answer)
+        self.assertEqual((answer.code, answer.cause.get('engine_code')),
+                         ('E_API_ADMISSION', 'E-AUTHORITY-STORE-REVERTED'), answer)
+
+    def faulted(self, answer):
+        self.refuse(answer, 'E_API_INTERNAL', 'handler_fault')
+
+    def unbound_after_fault(self, name, folder):
+        project, route, actual_folder, pointer = self.state(name)
+        self.assertEqual((route, actual_folder, pointer), ('creating', folder, None))
+        [chain] = self.chains(project)
+        return project, chain
+
+    def retried(self, name, request, project, chain):
+        self.success(self.claim(request))
+        self.assertEqual(self.state(name), (project, 'active', 'present', chain))
+        self.assertEqual(self.chains(project), [chain])
+        with closing(store_layout.open_ledger_readonly(self.root, project)) as conn:
+            self.assertEqual(conn.execute('SELECT chain_id FROM approval_chains').fetchall(), [(chain,)])
+
+    # Red first.
+
+    def test_store_reverted_refused(self):
+        self.start()
+        request = self.request('reverted')
+        with patch.object(store_steps, 'ensure_first_pointer',
+                          side_effect=approvals.RecordsFault('authority.store-reverted')):
+            self.reverted(self.claim(request))
+        project, chain = self.unbound_after_fault('reverted', 'absent')
+        self.retried('reverted', request, project, chain)
+
+    def test_seal_unusable_unbound_unavailable(self):
+        self.start()
+        unusable = approval_seal.SealUnusable('folder_unusable', None)
+        cases = (('absent', patch.object(approval_seal, 'set_current', side_effect=unusable)),
+                 ('present', patch.object(approval_seal.SealService, '_write_pointer',
+                                          side_effect=unusable)))
+        for folder, force in cases:
+            with self.subTest(folder=folder):
+                name = 'unusable-' + folder
+                request = self.request(name)
+                with force:
+                    self.refuse(self.claim(request), 'E_API_UNAVAILABLE', 'seal_unusable')
+                project, chain = self.unbound_after_fault(name, folder)
+                self.retried(name, request, project, chain)
+
+    # Controls, the same answer on the base and after.
+
+    def test_foreign_pointer_stays_internal(self):
+        self.start()
+        now = next(self.clock)
+        project = submit.new_uuid7(now)
+        with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+            store_layout.reserve_project(conn, project, 'foreign', now)
+        foreign = submit.new_uuid7(next(self.clock))
+        scratch = self.base / 'foreign-ledger'
+        scratch.touch(mode=0o600)
+        fd = os.open(scratch, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        approval_seal.set_current(project, foreign, ledger_fd=fd, expected=None, bind='first')
+        request = self.request('foreign')
+        for _ in range(2):
+            # ensure_first_pointer raises store-reverted itself: the pointer names another chain.
+            self.faulted(self.claim(request))
+            self.assertEqual(self.state('foreign'), (project, 'creating', 'present', foreign))
+        self.assertEqual(len(self.chains(project)), 1)
+
+    def test_held_route_stays_internal(self):
+        self.start()
+        request = self.request('held')
+        holder = submit.new_uuid7(next(self.clock))
+        real = api_writer.StoreWriter.request_project_create
+
+        def create(writer, name, now_ms):
+            try:
+                return real(writer, name, now_ms)
+            except approvals.RecordsFault:
+                # A job takes the creating route after the fault and before the route reads it.
+                with closing(store_layout.open_catalogue(self.root)) as conn, conn:
+                    conn.execute('UPDATE project_routes SET held_by_job=? WHERE name=?',
+                                 (holder, name)).close()
+                raise
+
+        with patch.object(store_steps, 'ensure_first_pointer',
+                          side_effect=approvals.RecordsFault('authority.store-reverted')), \
+                patch.object(api_writer.StoreWriter, 'request_project_create', autospec=True,
+                             side_effect=create):
+            self.faulted(self.claim(request))
+        project, route, folder, pointer = self.state('held')
+        self.assertEqual((route, folder, pointer, len(self.chains(project))), ('creating', 'absent', None, 1))
+        with closing(store_layout.open_catalogue_readonly(self.root)) as conn:
+            self.assertEqual(conn.execute('SELECT held_by_job FROM project_routes WHERE name=?',
+                                          ('held',)).fetchall(), [(holder,)])
+
+    def test_seal_unreadable_folder_stays_internal(self):
+        self.start()
+        request = self.request('unreadable')
+        with patch.object(store_steps, 'ensure_first_pointer',
+                          side_effect=approvals.RecordsFault('authority.store-reverted')), \
+                patch.object(approval_seal, 'folder_state', return_value='unreadable'), \
+                patch.object(approval_seal, 'current_chain', return_value=None):
+            self.faulted(self.claim(request))
+        project, chain = self.unbound_after_fault('unreadable', 'absent')
+        self.retried('unreadable', request, project, chain)
+
+    def test_read_raise_reports_one_diagnostic(self):
+        self.start()
+        self.addCleanup(strings.set_diagnostic_sink, None)
+        for sink in ('recording', 'raising'):
+            with self.subTest(sink=sink):
+                seen = []
+
+                def record(error):
+                    seen.append(error)
+                    if sink == 'raising':
+                        raise OSError('sink failed')
+
+                strings.set_diagnostic_sink(record)
+                broken = RuntimeError('read failed')
+                name = 'diagnosed-' + sink
+                with patch.object(store_steps, 'ensure_first_pointer',
+                                  side_effect=approvals.RecordsFault('authority.store-reverted')), \
+                        patch.object(approval_seal, 'folder_state', side_effect=broken):
+                    self.faulted(self.claim(self.request(name)))
+                strings.set_diagnostic_sink(None)
+                self.assertEqual(seen, [broken])
+                self.assertEqual(self.state(name)[1:], ('creating', 'absent', None))
+
+    def test_seal_unusable_after_link_stays_internal(self):
+        self.start()
+        request = self.request('after-link')
+        real = os.unlink
+        stopped = []
+
+        def unlink(path, *args, **kwargs):
+            # The pointer is linked; its temporary name is removed next.
+            if isinstance(path, str) and path.startswith('.creating-pointer.') and not stopped:
+                stopped.append(path)
+                raise OSError(errno.EIO, 'forced after link')
+            return real(path, *args, **kwargs)
+
+        with patch.object(approval_seal.os, 'unlink', unlink):
+            self.faulted(self.claim(request))
+        self.assertEqual(len(stopped), 1)
+        project, route, folder, pointer = self.state('after-link')
+        [chain] = self.chains(project)
+        self.assertEqual((route, folder, pointer), ('creating', 'present', chain))
+        self.retried('after-link', request, project, chain)
+
+    def test_seal_read_fault_stays_internal(self):
+        self.start()
+        request = self.request('read-fault')
+        real = approval_seal.folder_state
+        calls = []
+
+        def folder_state(project):
+            calls.append(project)
+            if len(calls) > 1:
+                raise approval_seal.SealUnusable('folder_unusable', None)
+            return real(project)
+
+        with patch.object(approval_seal, 'set_current',
+                          side_effect=approval_seal.SealUnusable('folder_unusable', None)), \
+                patch.object(approval_seal, 'folder_state', side_effect=folder_state):
+            self.faulted(self.claim(request))
+        project, chain = self.unbound_after_fault('read-fault', 'absent')
+        self.retried('read-fault', request, project, chain)
+
+    def test_other_mapped_cause_stays_internal(self):
+        self.start()
+        self.assertIsNotNone(approvals.records_refusal(
+            approvals.RecordsFault('authority.counter-behind'), 'p'))
+        request = self.request('counter-behind')
+        with patch.object(approvals, '_current_chain',
+                          side_effect=approvals.RecordsFault('authority.counter-behind')):
+            self.faulted(self.claim(request))
+        project, chain = self.unbound_after_fault('counter-behind', 'absent')
+        self.retried('counter-behind', request, project, chain)
+
+    def test_unmapped_records_cause_stays_internal(self):
+        self.start()
+        self.assertIsNone(approvals.records_refusal(
+            approvals.RecordsFault('authority.transaction-required'), 'p'))
+        request = self.request('unmapped')
+        with patch.object(approvals, 'mint_chain',
+                          side_effect=approvals.RecordsFault('authority.transaction-required')):
+            self.faulted(self.claim(request))
+        project, route, folder, pointer = self.state('unmapped')
+        self.assertEqual((route, folder, pointer, self.chains(project)), ('creating', 'absent', None, []))
+        self.success(self.claim(request))
+        [chain] = self.chains(project)
+        self.assertEqual(self.state('unmapped'), (project, 'active', 'present', chain))
+
+    def test_join_fault_stays_internal(self):
+        self.start()
+        real = approval_seal.folder_state
+        joined = set()
+
+        def folder_state(project):
+            # Discrimination only: the bound pointer alone would already answer handler_fault.
+            return 'absent' if project in joined else real(project)
+
+        faults = (('records', approvals.RecordsFault('authority.store-reverted')),
+                  ('seal', approval_seal.SealUnusable('folder_unusable', None)))
+        for kind, fault in faults:
+            with self.subTest(fault=kind):
+                def join(writer, project):
+                    joined.add(project)
+                    raise fault
+
+                name = 'join-' + kind
+                with patch.object(approval_seal, 'folder_state', side_effect=folder_state), \
+                        patch.object(api_writer.StoreWriter, 'join_project', autospec=True,
+                                     side_effect=join):
+                    self.faulted(self.claim(self.request(name)))
+                with closing(store_layout.open_catalogue_readonly(self.root)) as conn:
+                    [(project, route)] = conn.execute(
+                        'SELECT project_id,state FROM project_routes WHERE name=?', (name,)).fetchall()
+                self.assertEqual(route, 'active')
+                self.assertIn(project, joined)
+
+    def test_store_reverted_pointer_bound_stays_internal(self):
+        self.start()
+        request = self.request('bound')
+        real = approval_seal.SealService._report
+        fired = []
+
+        def report(service, project, chain, cause, errno_name=None):
+            # set_current reports success only after the pointer write.
+            if cause is None and chain is not None and not fired:
+                fired.append(chain)
+                raise approvals.RecordsFault('authority.store-reverted')
+            return real(service, project, chain, cause, errno_name)
+
+        with patch.object(approval_seal.SealService, '_report', autospec=True, side_effect=report):
+            self.faulted(self.claim(request))
+        project, route, folder, pointer = self.state('bound')
+        [chain] = self.chains(project)
+        self.assertEqual((route, folder, pointer, fired), ('creating', 'present', chain, [chain]))
+        self.retried('bound', request, project, chain)
