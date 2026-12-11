@@ -331,53 +331,21 @@ class Exclusion:
 # The single place a discovered unit is not run; each entry names its R250.5
 # basis and the DD-v3-tests stage that removes the file.  A stale entry (its
 # path matches nothing) stops ordinary full. Release validates the exact policy below.
-EXCLUSIONS = (
-    Exclusion("tools/check-index-oracle.py",
-              "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"),
-    Exclusion("tools/check-t11-closure.py",
-              "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"),
-    Exclusion("tools/check-dispatch-head.py",
-              "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"),
-    Exclusion("tools/check-s375-escaped-rows.py",
-              "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"),
-    Exclusion("tools/mtbattery.py",
-              "R250.5: mutation battery retired once the live matrix cases move (operator O5); removed at DD stage 4"),
-    Exclusion("tools/relay_engine/tests/test_mtbattery_guard.py",
-              "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
-              "removed with the battery at DD stage 4"),
-)
+# Empty since DD-v3-tests stage 4 step B deleted every excluded file.
+EXCLUSIONS = ()
 
 
 # Batch 13 comparison policy reviewed in 142543. Keep the literal expansions
 # independent of the configured pattern table and the tree being checked.
-_RELEASE_ORACLE_REASON = (
-    "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"
-)
-RELEASE_POLICY = (
-    *((Exclusion(path, _RELEASE_ORACLE_REASON), (path,)) for path in (
-        "tools/check-index-oracle.py",
-        "tools/check-t11-closure.py",
-        "tools/check-dispatch-head.py",
-        "tools/check-s375-escaped-rows.py",
-    )),
-    (Exclusion("tools/mtbattery.py",
-               "R250.5: mutation battery retired once the live matrix cases move (operator O5); "
-               "removed at DD stage 4"),
-     ("tools/mtbattery.py",)),
-    (Exclusion("tools/relay_engine/tests/test_mtbattery_guard.py",
-               "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
-               "removed with the battery at DD stage 4"),
-     ("tools/relay_engine/tests/test_mtbattery_guard.py",)),
-)
+# Each row is (approved exclusion, its literal paths); empty, like EXCLUSIONS,
+# since DD-v3-tests stage 4 step B deleted every file the policy named.
+RELEASE_POLICY = ()
 
 # Checks the runner knows how to run, while their files exist (DD § 3.2 table).
 KNOWN_CHECKS = (
     ("tools/generate-plugins.py", ("--check",), BOTH),
     # Validates packaging bytes, which do not vary by OS: mac only (R250.5, DD § 3.2).
     ("tools/check-generate-plugins.py", (), MAC),
-    ("tools/check-relay-lint-fixtures.py", (), BOTH),
-    ("tools/check-timestamp-drift.py", (), BOTH),
-    ("tools/check-fixture-readme-census.py", (), BOTH),
 )
 
 
@@ -456,14 +424,12 @@ def _selected_steps(steps, leg, exclusions, *, exact_exclusions=False):
 
 
 def _discovered_units(repo):
-    """Every test_*.py under tools/ at any depth (plan r6 change 2), the checks, the battery,
+    """Every test_*.py under tools/ at any depth (plan r6 change 2), the checks,
     and the directory steps' directories."""
     repo = Path(repo)
     units = [_rel(repo, p) for p in sorted(repo.glob("tools/**/test_*.py"))
              if "__pycache__" not in p.relative_to(repo).parts]
     units.extend(_rel(repo, p) for p in sorted(repo.glob("tools/check-*.py")))
-    if (repo / "tools/mtbattery.py").is_file():
-        units.append("tools/mtbattery.py")
     for directory in ("tools/kit_tests", "tools/release_check_tests", "tools/release_check_sampler_tests"):
         if (repo / directory).is_dir():
             units.append(directory)

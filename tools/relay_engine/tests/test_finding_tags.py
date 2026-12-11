@@ -14,7 +14,6 @@ import unittest
 from unittest.mock import patch
 
 from relay_engine import rules
-from relay_engine.tests.capture_order_baseline import extract_fixture_archive
 from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
 
 REPO = Path(__file__).resolve().parents[3]
@@ -27,6 +26,23 @@ POPULATION = 'tools/relay-engine-fixtures/lint-population'
 # emit, so the order check, which compares the current rules with those, leaves them
 # out (ruling v3-engine-pr9-ruling-2); test_judging_agreement reads them.
 LATER_CASES = ('merge-token/MT10-field-grant-to-planner', 'merge-token/MT11-token-beside-denial')
+
+
+def extract_fixture_archive(stream, destination):
+    if hasattr(tarfile, "data_filter"):
+        stream.extractall(destination, filter="data")
+        return
+    # This is a pinned Git archive of fixtures, with only directories and regular files.
+    root = Path(destination).resolve()
+    members = stream.getmembers()
+    for member in members:
+        path = Path(member.name)
+        if (not (member.isdir() or member.isfile()) or path.is_absolute()
+                or ".." in path.parts or not (root / path).resolve().is_relative_to(root)):
+            raise ValueError(f"unexpected fixture archive member: {member.name!r}")
+    for member in members:
+        member.mode &= ~0o7022
+    stream.extractall(root, members=members)
 
 
 def snapshot(destination):

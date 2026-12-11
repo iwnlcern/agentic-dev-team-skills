@@ -1,4 +1,3 @@
-import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,26 +5,79 @@ import unittest
 from relay_engine import rules
 
 
-SCRIPT = Path(__file__).parents[2] / "relay-lint.py"
 MERGE_ERROR = "relay claims a merge/merge commit without an earlier MERGE-GATE authorization"
 
-
-def _standalone():
-    spec = importlib.util.spec_from_file_location("task5_relay_lint", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+# The commit the MERGE-GATE texts below were copied from, byte for byte, before
+# the old linter's fixture tree that held them was deleted (stage 4 step B).
+MERGE_GATE_SOURCE_COMMIT = "88f1bd8a35ac7260dd41df664fe87ab823310546"
+# (source path at MERGE_GATE_SOURCE_COMMIT, MERGE-GATE text, merge_authorized verdict)
+MERGE_GATE_CASES = (
+    ("tools/relay-lint-fixtures/merge-token/MT10-field-grant-to-planner/MERGE-GATE-20260611-110000.md",
+     "ROLE: Orchestrator Planner\n"
+     "PHASE: MERGE-GATE\n"
+     "AUTHORITY: merge-gated\n"
+     "DISPATCH_ID: mt10\n"
+     "CEREMONY_TIER: small\n"
+     "EVIDENCE_TARGET: E2\n"
+     "HUMAN_GATE_REQUIRED: yes\n"
+     "FROM: r.orchestrator-planner\n"
+     "TO: pair-1.planner\n"
+     "CC: pair-1.planner, r.orchestrator-reviewer\n"
+     "MERGE_AUTHORIZATION: approved\n"
+     "\n"
+     "\n",
+     False),
+    ("tools/relay-lint-fixtures/merge-token/MT11-token-beside-denial/MERGE-GATE-20260611-110000.md",
+     "ROLE: Orchestrator Planner\n"
+     "PHASE: MERGE-GATE\n"
+     "AUTHORITY: merge-gated\n"
+     "DISPATCH_ID: mt11\n"
+     "CEREMONY_TIER: small\n"
+     "EVIDENCE_TARGET: E2\n"
+     "HUMAN_GATE_REQUIRED: yes\n"
+     "FROM: r.orchestrator-planner\n"
+     "TO: pair-1.implementer\n"
+     "CC: pair-1.planner, r.orchestrator-reviewer\n"
+     "MERGE_AUTHORIZATION: denied\n"
+     "\n"
+     "DISPATCH MERGE\n",
+     False),
+    ("tools/relay-lint-fixtures/merge-token/MT1-valid-token-grant/MERGE-GATE-20260610-130000.md",
+     "ROLE: Orchestrator Planner\n"
+     "PHASE: MERGE-GATE\n"
+     "AUTHORITY: merge-gated\n"
+     "DISPATCH_ID: mt1\n"
+     "CEREMONY_TIER: small\n"
+     "EVIDENCE_TARGET: E2\n"
+     "HUMAN_GATE_REQUIRED: yes\n"
+     "FROM: operator\n"
+     "TO: pair-1.implementer\n"
+     "CC: pair-1.planner\n"
+     "\n"
+     "DISPATCH MERGE\n",
+     True),
+    ("tools/relay-lint-fixtures/merge/M2-merge-claim-with-auth/MERGE-GATE-20260610-105000.md",
+     "ROLE: Planner\n"
+     "PHASE: MERGE-GATE\n"
+     "AUTHORITY: merge-gated\n"
+     "DISPATCH_ID: m2-merge-with-auth\n"
+     "CEREMONY_TIER: medium\n"
+     "EVIDENCE_TARGET: E2\n"
+     "HUMAN_GATE_REQUIRED: yes \u2014 operator approved merge\n"
+     "FROM: operator\n"
+     "TO: pair-1.implementer\n"
+     "CC: pair-1.planner\n"
+     "MERGE_AUTHORIZATION: approved\n"
+     "\n"
+     "Operator approved merge after review.\n",
+     True),
+)
 
 
 class TestMergeClaim(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.linters = (rules, _standalone())
-
     def assert_claim(self, body, expected):
-        for module in self.linters:
-            with self.subTest(module=module.__name__, body=body):
-                self.assertIs(module.merge_claimed(body, module.header_fields(body)), expected)
+        with self.subTest(body=body):
+            self.assertIs(rules.merge_claimed(body, rules.header_fields(body)), expected)
 
     def test_no_action_ref_is_not_a_claim(self):
         self.assert_claim(
@@ -90,39 +142,16 @@ class TestMergeClaim(unittest.TestCase):
                 ("merge=abc123", True),
             ):
                 relay.write_text(header + "ACTIONS_GIT_REF: " + action + "\n")
-                for module in self.linters:
-                    with self.subTest(module=module.__name__, action=action):
-                        merge_errors = [error for error in module.lint_relay_root(root).errors
-                                        if MERGE_ERROR in error]
-                        self.assertIs(bool(merge_errors), expected)
+                with self.subTest(action=action):
+                    merge_errors = [error for error in rules.lint_relay_root(root).errors
+                                    if MERGE_ERROR in error]
+                    self.assertIs(bool(merge_errors), expected)
 
 
 class TestMergeAuthorityCorrection(unittest.TestCase):
-    def test_merge_predicate_both_linters(self):
-        tools = SCRIPT.parent
-        for module in (rules, _standalone()):
-            for fixture, expected in (('merge-token/MT10-field-grant-to-planner', False),
-                                      ('merge-token/MT11-token-beside-denial', False),
-                                      ('merge-token/MT1-valid-token-grant', True),
-                                      ('merge/M2-merge-claim-with-auth', True)):
-                path = next((tools/'relay-lint-fixtures'/fixture).glob('MERGE-GATE*'))
-                text = path.read_text()
-                with self.subTest(module=module.__name__, fixture=fixture):
-                    self.assertEqual(module.merge_authorized(text,module.header_fields(text)),expected)
-            text = 'PHASE: MERGE-GATE\nFROM: operator\nTO: p.implementer\nMERGE_AUTHORIZATION: approved\n'
-            self.assertTrue(module.merge_authorized(text,module.header_fields(text)))
-
-    def test_corrected_predicate_changes_no_existing_verdict(self):
-        import json
-        from relay_engine.tests.capture_order_baseline import snapshot
-        baseline = json.loads((SCRIPT.parent/'relay-engine-fixtures/judging/base-merge-cbc8f07.json').read_text())
-        with TemporaryDirectory() as directory:
-            root=Path(directory);snapshot(root)
-            for module in (rules,_standalone()):
-                accepted=[]
-                for rel in baseline['population']:
-                    text=(root/rel).read_text()
-                    if module.merge_authorized(text,module.header_fields(text)):
-                        accepted.append(rel)
-                self.assertEqual(accepted,baseline['accepted'])
-        self.assertFalse(any('MT10-' in p or 'MT11-' in p for p in baseline['population']))
+    def test_merge_predicate(self):
+        for source, text, expected in MERGE_GATE_CASES:
+            with self.subTest(fixture=source):
+                self.assertEqual(rules.merge_authorized(text,rules.header_fields(text)),expected)
+        text = 'PHASE: MERGE-GATE\nFROM: operator\nTO: p.implementer\nMERGE_AUTHORIZATION: approved\n'
+        self.assertTrue(rules.merge_authorized(text,rules.header_fields(text)))

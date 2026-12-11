@@ -7,7 +7,7 @@ Instructions for coding agents working on this repository.
 - `skills/`, `shared/`, `tools/`, and `vendor/` are the hand-edited canonical sources.
   The exception is `shared/reference.md`, which the plugin generator writes from the engine's `relay reference` output.
 - `plugins/` is generated output. Never hand-edit anything under `plugins/`; edit the canonical source and regenerate.
-- `tools/` carries the linter, the generator, the relay engine, their fixture matrices, and host adapters (setup guide: `tools/adapters/README.md`).
+- `tools/` carries the relay engine and its fixtures, the plugin generator, the release check, the test suites, and host adapters (setup guide: `tools/adapters/README.md`).
 - `docs/sprints/` holds working records (`active/` for running sprints, `archive/` for closed ones); a sprint's relay trees live under `.relays/` substrates that `.gitignore` excludes from tracking, and they are immutable history — never edit or delete a filed relay.
 
 ## Commands

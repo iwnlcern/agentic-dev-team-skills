@@ -65,8 +65,6 @@ def ruled_manifest():
     entries = []
     for member in ROSTER:
         entries.append((SOURCE_ROOT / "tools" / member, member))
-    standalone = SOURCE_ROOT / "tools/relay-lint.py"
-    entries.append((standalone, "tools/relay-lint.py"))
 
     installed_markdown = [
         path for path in SOURCE_ROOT.glob("skills/**/*.md") if path.is_file()
