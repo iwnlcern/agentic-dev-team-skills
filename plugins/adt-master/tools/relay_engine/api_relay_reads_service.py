@@ -10,7 +10,7 @@ import threading
 import time
 
 from relay_engine import addresses, api_definitions as d, api_registry as r, jcs
-from relay_engine import errors, queries, store_layout, store_steps, xproject
+from relay_engine import errors, queries, store_layout, store_steps, strings, xproject
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
 from relay_engine.api_relay_reads import MAX_RELAY_BODY_BYTES
 from relay_engine.api_sessions import BindingUnavailable, require_current_binding
@@ -408,6 +408,12 @@ class RelayReadsService:
         except (WriterUnavailable, BindingUnavailable, NestedWriterJob, UndeclaredFile,
                 store_layout.LayoutFault, OSError, sqlite3.Error, errors.EngineError):
             pass
+        except Exception as error:
+            # Design erratum 7 r3: the answer never changes on the settle job's result.
+            try:
+                strings.report_diagnostic(error)
+            except Exception:
+                pass
 
     def inbox(self, args: Mapping) -> Mapping | ComponentRefusal:
         try:

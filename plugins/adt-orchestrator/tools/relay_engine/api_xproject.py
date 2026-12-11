@@ -682,10 +682,14 @@ def _wake_receivers(writer, receivers):
         return
     try:
         store_id = writer.store_id()
-    except (api_writer.WriterUnavailable, store_layout.LayoutFault, sqlite3.Error, OSError):
+    except Exception:
         return
     for receiver in receivers:
-        delivery_state.notify_admitted(store_id, receiver)
+        # The catalogue write is durable; a wake is only a hint, so each receiver is tried.
+        try:
+            delivery_state.notify_admitted(store_id, receiver)
+        except Exception:
+            pass
 
 
 def xproject_project_pass(writer: api_writer.StorePort, sender: str, principal: ServicePrincipal,

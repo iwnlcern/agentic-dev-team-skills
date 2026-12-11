@@ -125,17 +125,15 @@ class DeliveryPort:
     def _foreign_part(self, seat, skip, known, room):
         """Offer confirmed foreign rows into the room the local page left (design r2 section 4)."""
         from relay_engine import xproject
-        from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+        from relay_engine.api_writer import WriterUnavailable
         from relay_engine.queries import FOREIGN_FEED_CONFIRMS, confirm_foreign_offers, foreign_inbox_scan
-        from relay_engine.store_layout import LayoutFault
-        import sqlite3
 
-        catalogue_faults = (WriterUnavailable, LayoutFault, UndeclaredFile, sqlite3.Error)
         room = min(max(room, 0), FOREIGN_FEED_CONFIRMS)
         try:
             scanned = self.store.read_catalogue(lambda conn: foreign_inbox_scan(
                 conn, self.project_id, seat, skip=skip, want=room + 1))
-        except catalogue_faults:
+        except Exception:
+            # Any catalogue fault ends only the foreign part; a local wait never fails on it.
             return [], True, ()
         candidates = scanned[:room]
         foreign_more = len(scanned) > room
@@ -160,8 +158,12 @@ class DeliveryPort:
             except _source_faults():
                 try:
                     self.store.read_catalogue(lambda _conn: None)
-                except catalogue_faults:
+                except Exception:
                     return [], True, ()
+                foreign_more = True
+                continue
+            except Exception:
+                # P's data must not fail Q's local page: drop only this source for this read.
                 foreign_more = True
                 continue
             if name is None:
@@ -192,6 +194,14 @@ class DeliveryPort:
         except (DeliveryBindingRefused, BindingUnavailable, WriterUnavailable, NestedWriterJob,
                 UndeclaredFile, LayoutFault, sqlite3.Error, OSError, EngineError):
             pass
+        except Exception as error:
+            # The answer never changes on the settle job's result.
+            from relay_engine import strings
+
+            try:
+                strings.report_diagnostic(error)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)

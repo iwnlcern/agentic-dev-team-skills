@@ -1,5 +1,6 @@
 """A delivered foreign relay reaches its addressed seat through delivery (xproject erratum 7)."""
 import contextlib
+import sqlite3
 from contextlib import closing
 import base64
 import threading
@@ -38,7 +39,8 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
         super().setUp()
         self.without_transfer_recovery()
         self.now = 40000
-        self.delivery = delivery_state.DeliveryState(self.clock, lambda _id: True)
+        self.connections_open = True
+        self.delivery = delivery_state.DeliveryState(self.clock, lambda _id: self.connections_open)
         delivery_state.install_state(STORE, self.delivery)
         self.addCleanup(delivery_state.remove_state, STORE)
         self.platform = SimpleNamespace(
@@ -127,10 +129,11 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
         self.assertIsInstance(result, dict, result)
         return result
 
-    def waiting(self, binding, limit=20, instance='doorbell'):
-        result = api_delivery._handle_wait({'instance_id': instance, 'timeout_ms': '0',
-                                            'limit': str(limit)}, binding, self.platform,
-                                           connection_id=instance)
+    def waiting(self, binding, limit=20, instance='doorbell', after=None):
+        args = {'instance_id': instance, 'timeout_ms': '0', 'limit': str(limit)}
+        if after is not None:
+            args['after_handle'] = str(after)
+        result = api_delivery._handle_wait(args, binding, self.platform, connection_id=instance)
         self.assertIsInstance(result, dict, result)
         return result
 
@@ -147,6 +150,19 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
             operation_ports={}, deliver=None, notifier='', store=self.writer, queue=None))
         [spec] = output.specs
         return spec
+
+    def rows_of(self, path):
+        """Every table's rows, read through a fresh read-only connection (WAL-safe)."""
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            tables = [name for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                " ORDER BY name")]
+            return {name: sorted(conn.execute('SELECT * FROM "%s"' % name).fetchall(), key=repr)
+                    for name in tables}
+
+    def outside_q(self):
+        return (self.rows_of(store_layout.ledger_path(self.root, P)),
+                self.rows_of(store_layout.catalogue_path(self.root)))
 
     def mark_step(self, relay, generation, at_ms):
         def run(conn):
@@ -213,12 +229,27 @@ class ForeignAcknowledgementTests(ForeignDeliveryFixture, unittest.TestCase):
     def test_foreign_acknowledgement_writes_nothing_outside_q(self):
         relay = self.first_relay()
         binding = self.sign_in()
-        p_before = self.ledger_bytes(P)
-        catalogue_before = self.catalogue_bytes()
+        before = self.outside_q()
         self.claim(binding, relay)
         self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
-        self.assertEqual(self.ledger_bytes(P), p_before)
-        self.assertEqual(self.catalogue_bytes(), catalogue_before)
+        self.assertEqual(self.outside_q(), before)
+
+    def test_foreign_acknowledgement_job_checks_the_claim_again(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.claim(binding, relay)
+        real_source = api_delivery._foreign_source
+
+        def then_lapse(*args):
+            source = real_source(*args)
+            # The drain claim's connection closes after the catalogue read, before the job.
+            self.connections_open = False
+            return source
+
+        with mock.patch.object(api_delivery, '_foreign_source', side_effect=then_lapse):
+            self.assertEqual(self.acknowledge(binding, relay),
+                             ComponentRefusal('E_API_CONFLICT', 'claim_not_held'))
+        self.assertEqual(self.marks(), [])
 
     def test_foreign_acknowledgement_on_catalogue_refusal_writes_nothing(self):
         relay = self.first_relay()
@@ -233,11 +264,6 @@ class ForeignAcknowledgementTests(ForeignDeliveryFixture, unittest.TestCase):
                 self.assertEqual(self.marks(), [])
         self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
 
-    def ledger_bytes(self, project):
-        return store_layout.ledger_path(self.root, project).read_bytes()
-
-    def catalogue_bytes(self):
-        return store_layout.catalogue_path(self.root).read_bytes()
 
 
 class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
@@ -392,6 +418,32 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
             self.assertEqual(sorted(self.ids(result)), sorted(expected), name)
             self.assertEqual((result['foreign_more'], result['more']), (more, '0'), name)
 
+    def test_unexpected_source_fault_drops_only_that_source(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        local = self.local_relay(binding, 1)
+        read = self.writer.read
+
+        def failing(project, fn):
+            if project == P:
+                raise ValueError('bad source data')
+            return read(project, fn)
+
+        with mock.patch.object(self.writer, 'read', side_effect=failing):
+            result = self.listing(binding)
+        self.assertEqual((self.ids(result), result['foreign_more'], result['more']), ([local], 'true', '0'))
+        self.assertEqual(self.ids(self.listing(binding)), [local, relay])
+
+    def test_catalogue_fault_never_fails_a_local_wait(self):
+        self.first_relay()
+        binding = self.sign_in()
+        local = self.local_relay(binding, 1)
+        for fault in (errors.error_for('E-SCHEMA-MISMATCH', found='x'), RuntimeError('catalogue')):
+            with self.subTest(type(fault).__name__), \
+                    mock.patch.object(self.writer, 'read_catalogue', side_effect=fault):
+                result = self.waiting(binding, instance=type(fault).__name__)
+            self.assertEqual((self.ids(result), result['foreign_more']), ([local], 'true'))
+
     def test_foreign_cc_row_is_not_offered(self):
         relay = self.first_relay()
         binding = self.sign_in()
@@ -409,33 +461,48 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         opened = self.clone(relay, 1)
         self.open_in_p(opened)
         binding = self.sign_in()
-        p_before = store_layout.ledger_path(self.root, P).read_bytes()
-        catalogue_before = store_layout.catalogue_path(self.root).read_bytes()
+        before = self.outside_q()
         self.assertEqual(self.ids(self.waiting(binding)), [relay])
         self.assertEqual(self.ids(self.listing(binding)), [relay])
         self.claim(binding, relay)
         self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
         self.assertEqual([row[0] for row in self.marks()], sorted([relay, opened]))
-        self.assertEqual(store_layout.ledger_path(self.root, P).read_bytes(), p_before)
-        self.assertEqual(store_layout.catalogue_path(self.root).read_bytes(), catalogue_before)
+        self.assertEqual(self.outside_q(), before)
 
     def test_local_page_fields_unchanged_with_foreign_rows_present(self):
         relay = self.first_relay()
         binding = self.sign_in()
-        local = [self.local_relay(binding, n) for n in (1, 2)]
+        local = [self.local_relay(binding, n) for n in (1, 2, 3)]
+        handle = self.q_rows('SELECT handle FROM relays WHERE id=?', (local[0],))[0][0]
+        port = self.platform.delivery.scoped(binding)
         local_fields = ('more', 'newest_handle', 'held')
-        with_foreign = self.waiting(binding, limit=1, instance='a')
+
+        def observe(instance):
+            wire = self.waiting(binding, limit=10, instance=instance, after=handle)
+            page = port.read_page(binding, instance, 10, handle)
+            return wire, page
+
+        with_wire, with_page = observe('a')
+        self.assertEqual(self.ids(with_wire), local[1:] + [relay])
         self.catalogue_rows(delete=[relay])
-        without = self.waiting(binding, limit=1, instance='b')
-        self.assertEqual(self.ids(with_foreign), [local[0]])
-        self.assertEqual({k: with_foreign[k] for k in local_fields},
-                         {k: without[k] for k in local_fields})
-        self.assertEqual(with_foreign['rows'], without['rows'])
-        self.assertEqual((with_foreign['foreign_more'], without['foreign_more']), ('true', 'false'))
+        without_wire, without_page = observe('b')
+        self.assertEqual(self.ids(without_wire), local[1:])
+        self.assertEqual({k: with_wire[k] for k in local_fields},
+                         {k: without_wire[k] for k in local_fields})
+        self.assertEqual(with_wire['held'], '1')
+        self.assertEqual((with_page.more, with_page.newest_handle, with_page.held,
+                          with_page.operator_pending),
+                         (without_page.more, without_page.newest_handle, without_page.held,
+                          without_page.operator_pending))
+        self.assertEqual((with_wire['foreign_more'], without_wire['foreign_more']), ('false', 'false'))
 
     def test_foreign_more_cases(self):
         relay = self.first_relay()
         binding = self.sign_in()
+        opened = self.clone(relay, 3)
+        self.open_in_p(opened)
+        settled = self.listing(binding, limit=5)
+        self.assertEqual((self.ids(settled), settled['foreign_more']), ([relay], 'false'))
         second = self.clone(relay, 1)
         exact = self.listing(binding, limit=2)
         self.assertEqual((self.ids(exact), exact['foreign_more']), ([relay, second], 'false'))
@@ -481,7 +548,7 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         self.open_in_p(relay)
         submit = self.writer.submit
         for fault in (OSError('disk'), errors.error_for('E-SCHEMA-MISMATCH', found='x'),
-                      api_writer.WriterUnavailable('stopped')):
+                      api_writer.WriterUnavailable('stopped'), RuntimeError('settle fails')):
             def failing(project, job, fault=fault):
                 if type(job).__name__ == '_ForeignOpenedJob':
                     raise fault
@@ -618,6 +685,40 @@ class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
         self.assertEqual(report.inbox_receivers, ())
         notify.assert_not_called()
 
+    def test_failed_wake_keeps_the_report(self):
+        reads_tests.ForeignReadTests.make_relay(self)
+        other = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+        real_reconcile = api_xproject._reconcile_projection
+        real_store_id = self.writer.store_id
+
+        def two_receivers(*args, **kwargs):
+            report = real_reconcile(*args, **kwargs)
+            return api_xproject.replace(report, inbox_receivers=(Q, other))
+
+        for case in ('first notify raises', 'store id raises'):
+            woken = []
+
+            def notify(store_id, project):
+                woken.append(project)
+                if project == Q:
+                    raise RuntimeError('wake fails')
+
+            def store_id():
+                if case == 'store id raises':
+                    raise api_writer.UndeclaredFile()
+                return real_store_id()
+
+            with self.subTest(case), \
+                    mock.patch.object(api_xproject, '_reconcile_projection', side_effect=two_receivers), \
+                    mock.patch.object(delivery_state, 'notify_admitted', side_effect=notify), \
+                    mock.patch.object(self.writer, 'store_id', side_effect=store_id):
+                report = api_xproject.xproject_project_pass(
+                    self.writer, P, api_xproject.ServicePrincipal('xproject_transfer'))
+            self.assertTrue(report.committed, report)
+            self.assertIsNone(report.fault)
+            self.assertEqual(report.inbox_receivers, (Q, other))
+            self.assertEqual(woken, [] if case == 'store id raises' else [Q, other])
+
 
 class ReadServiceSettleTests(ForeignDeliveryFixture, unittest.TestCase):
     def service_read(self, relay, binding):
@@ -640,14 +741,20 @@ class ReadServiceSettleTests(ForeignDeliveryFixture, unittest.TestCase):
         binding = self.sign_in()
         submit = self.writer.submit
 
-        def refusing(project, job):
-            if type(job).__name__ == '_ForeignOpenedSettleJob':
-                raise api_writer.WriterUnavailable('stopped')
-            return submit(project, job)
+        answers = []
+        for fault in (api_writer.WriterUnavailable('stopped'), RuntimeError('settle fails'),
+                      ValueError('settle fails')):
+            def refusing(project, job, fault=fault):
+                if type(job).__name__ == '_ForeignOpenedSettleJob':
+                    raise fault
+                return submit(project, job)
 
-        with mock.patch.object(self.writer, 'submit', side_effect=refusing):
-            refused = self.service_read(relay, binding)
-        self.assertEqual(self.marks(), [])
+            with self.subTest(type(fault).__name__), \
+                    mock.patch.object(self.writer, 'submit', side_effect=refusing):
+                answers.append(self.service_read(relay, binding))
+            self.assertEqual(self.marks(), [])
+        refused = answers[0]
+        self.assertEqual(answers, [refused] * 3)
         committed = self.service_read(relay, binding)
         self.assertEqual(refused, committed)
         self.assertIsNotNone(self.marks()[0][5])
@@ -732,7 +839,7 @@ class ConfirmOffersTests(ForeignDeliveryFixture, unittest.TestCase):
 
     def test_confirm_foreign_offers_reads_only(self):
         relay = self.first_relay()
-        before = store_layout.ledger_path(self.root, P).read_bytes()
+        before = self.rows_of(store_layout.ledger_path(self.root, P))
 
         def writing(conn, target):
             conn.execute("UPDATE xproject_recipients SET opened_at=1 WHERE relay_id=?",
@@ -741,7 +848,7 @@ class ConfirmOffersTests(ForeignDeliveryFixture, unittest.TestCase):
 
         result = self.offers([(P, relay, Q)], writing)
         self.assertEqual(result.dropped, frozenset({(P, relay, Q)}))
-        self.assertEqual(store_layout.ledger_path(self.root, P).read_bytes(), before)
+        self.assertEqual(self.rows_of(store_layout.ledger_path(self.root, P)), before)
         self.assertEqual(self.durable('SELECT opened_at FROM xproject_recipients WHERE relay_id=?',
                                       (relay,)), [(None,)])
 
