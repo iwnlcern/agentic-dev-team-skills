@@ -173,7 +173,7 @@ PREAMBLE_PATH = VARIANTS_ROOT / "subordination-preamble.md"
 PLUGINS = {
     "adt-pair": {
         "description": "Pair-tier planning and implementation skills for governed software work.",
-        "skills": ("pair-planner", "pair-implementer", "design-grill", "sprint-doc-setup"),
+        "skills": ("pair-planner", "pair-implementer", "design-grill", "sprint-doc-setup", "iterm-seats"),
         "keywords": ("agents", "pair", "planning", "review", "relays"),
     },
     "adt-orchestrator": {
@@ -185,6 +185,7 @@ PLUGINS = {
             "orchestrator-planner",
             "orchestrator-reviewer",
             "sprint-doc-setup",
+            "iterm-seats",
         ),
         "keywords": ("agents", "orchestration", "planning", "review", "relays"),
     },
@@ -201,6 +202,7 @@ PLUGINS = {
             "domain-reviewer",
             "master-planner",
             "master-reviewer",
+            "iterm-seats",
         ),
         "keywords": ("agents", "domain", "master", "orchestration", "relays"),
     },

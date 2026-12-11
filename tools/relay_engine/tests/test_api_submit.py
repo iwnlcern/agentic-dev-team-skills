@@ -8,6 +8,7 @@ import itertools
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -313,6 +314,47 @@ class SubmitServiceTests(unittest.TestCase):
             wake.assert_called_once_with(store_id, P)
         self.assertEqual(retry, first)
         self.assertEqual(self.rows("SELECT count(*) FROM relays WHERE kind='IMPL'"), [(1,)])
+
+    def test_local_grant_real_counter_behind_refuses_and_preserves_mark(self):
+        data = self.report_grant_draft()
+        seal = self.approval_service
+        chain = seal.current_chain(P)
+        number = seal.counter_head(P, chain) + 1
+        with closing(store_layout.open_ledger(self.root, P)) as conn:
+            conn.execute('BEGIN IMMEDIATE').close()
+            conn.execute("INSERT INTO authority_events VALUES (?, ?, ?, 'void', '{}', 42)",
+                         (P, chain, number)).close()
+            conn.commit()
+
+        def snapshot():
+            return (
+                self.rows('SELECT * FROM authority_events ORDER BY project_id,chain_id,number'),
+                self.rows('SELECT * FROM relays ORDER BY handle'),
+                self.rows('SELECT * FROM recipients ORDER BY rowid'),
+                self.rows('SELECT * FROM slips ORDER BY handle'),
+                self.rows('SELECT * FROM slip_events ORDER BY slip_id,revision'),
+            )
+
+        before = snapshot()
+        mark = seal.folder._item(P, chain, '.broken')
+        self.assertFalse(mark.exists())
+        first = self.call(data, 'counter-behind-first', 'orchestrator-planner').response
+        first_mark = mark.read_bytes()
+        self.assertEqual(json.loads(first_mark)['mark']['cause'], 'counter_behind')
+        self.assertEqual(snapshot(), before)
+        self.assertNotIn('result', first)
+        self.assertEqual(first['error']['code'], 'E_API_ADMISSION', first)
+        self.assertEqual(first['error']['cause'],
+                         {'kind': 'command', 'engine_code': 'E-AUTHORITY-STORE-REVERTED'})
+
+        second = self.call(data, 'counter-behind-second', 'orchestrator-planner').response
+        self.assertNotIn('result', second)
+        self.assertEqual(second['error']['code'], 'E_API_ADMISSION', second)
+        self.assertEqual(second['error']['cause'], first['error']['cause'])
+        self.assertEqual(mark.read_bytes(), first_mark)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.rows('SELECT code FROM refusals ORDER BY id'),
+                         [('E-AUTHORITY-STORE-REVERTED',)] * 2)
 
     def test_submit_reports_no_slip_with_reason(self):
         seat = slips._seat
@@ -956,6 +998,224 @@ class SubmitServiceTests(unittest.TestCase):
                 self.assertEqual(self.rows('SELECT count(*) FROM refusals'), [(index + 1,)])
                 first = self.admitted(self.call(key=key))
                 self.assertEqual(self.admitted(self.call(key=key)), first)
+
+    def records_transfer_grant(self):
+        # Import on use: the cross-project fixture also uses this module's setup.
+        from relay_engine.tests.test_xproject_admission import CrossProjectAdmission
+
+        CrossProjectAdmission.seed(self)
+        self.grants = {}
+        self.enterContext(approval_seal.install(self.approval_service))
+        CrossProjectAdmission.prepare(self)
+        return self.grants['a']
+
+    def assert_records_transfer_not_admitted(self):
+        self.assertEqual(self.rows("SELECT id FROM relays WHERE submission_key='records-fault'"), [])
+        self.assertEqual(self.rows('SELECT id FROM slips'), [])
+
+    def assert_records_transfer_refusal(self, response):
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['code'], 'E_API_ADMISSION')
+        self.assertEqual(response['error']['cause'],
+                         {'kind': 'command', 'engine_code': 'E-AUTHORITY-STORE-REVERTED'})
+
+    def test_transfer_records_fault_in_slip_hook_uses_follow_up(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        record = approvals.record
+        reserved = []
+
+        def refuse_after_record(conn, project_id, kind, payload, **kw):
+            number = record(conn, project_id, kind, payload, **kw)
+            if kind == 'slip-issued':
+                self.assertIsNotNone(kw['custody'].token)
+                reserved.append(number)
+                raise fault
+            return number
+
+        # Like the Records transfer fixture, check SQL settlement without a renderer.
+        with (patch.object(approvals, 'record', side_effect=refuse_after_record),
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow,
+              patch.object(approval_seal, 'drain') as drain):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        [number] = reserved
+        follow.assert_called_once()
+        self.assertEqual(follow.call_args.args[1].path, 'hook')
+        drain.assert_called_once_with(P, approval_seal.current_chain(P), through=number)
+        self.assert_records_transfer_refusal(response)
+        self.assert_records_transfer_not_admitted()
+        self.assertEqual(self.rows('SELECT code FROM refusals'), [('E-AUTHORITY-STORE-REVERTED',)])
+        self.assertEqual(self.rows('SELECT kind FROM authority_events WHERE number=?', (number,)),
+                         [('void',)])
+
+    def test_transfer_records_fault_before_slip_hook_uses_writer_proof(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        with (patch.object(submit, 'admit_in_turn', side_effect=fault),
+              patch.object(slips, 'on_admitted', side_effect=AssertionError('unexpected hook')) as hook,
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow,
+              patch.object(api_submit, 'map_refusal', wraps=api_submit.map_refusal) as mapper):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        self.assertTrue(api_writer.rolled_back(fault))
+        self.assert_records_transfer_refusal(response)
+        mapper.assert_called_once()
+        hook.assert_not_called()
+        follow.assert_not_called()
+        self.assert_records_transfer_not_admitted()
+        self.assertEqual(self.rows('SELECT code FROM refusals'), [])
+
+    def test_transfer_records_fault_follow_up_write_keeps_unknown(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        follow_fault = approvals.RecordsFault('authority.reservation-unresolved')
+        with (patch.object(approvals, 'record', side_effect=fault) as record,
+              patch.object(submit, '_refusal_row', side_effect=follow_fault) as write,
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        record.assert_called_once()
+        write.assert_called_once()
+        follow.assert_called_once()
+        self.assertEqual(follow.call_args.args[1].path, 'hook')
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'admission_unknown'})
+        self.assert_records_transfer_not_admitted()
+        self.assertEqual(self.rows('SELECT code FROM refusals'), [])
+
+    def test_transfer_records_fault_unknown_commit_keeps_unknown(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        real_transfer = self.writer.submit_transfer
+        outcomes = []
+
+        def transfer(job):
+            outcome = real_transfer(job)
+            outcomes.append(outcome)
+            return outcome
+
+        with (patch.object(self.writer, 'submit_transfer', side_effect=transfer),
+              patch.object(api_writer, '_commit_sender', side_effect=fault),
+              patch.object(api_writer, '_sender_in_transaction', side_effect=sqlite3.Error('probe lost')),
+              patch.object(self.writer, 'submit_callee',
+                           side_effect=api_writer.WriterUnavailable('stopped')) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        [outcome] = outcomes
+        self.assertEqual(outcome.fault, 'commit_unknown')
+        self.assertTrue(outcome.indeterminate)
+        self.assertIs(outcome.value, fault)
+        self.assertFalse(api_writer.rolled_back(fault))
+        follow.assert_called_once()
+        self.assertEqual(follow.call_args.args[1].path, 'commit')
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'admission_unknown'})
+        self.assert_records_transfer_not_admitted()
+
+    def test_transfer_records_fault_unknown_commit_before_hook_keeps_unknown(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        refusal = errors.error_for('E-SUBMISSION-KEY-REUSED')
+        real_transfer = self.writer.submit_transfer
+        outcomes = []
+
+        def transfer(job):
+            outcome = real_transfer(job)
+            outcomes.append(outcome)
+            return outcome
+
+        with (patch.object(self.writer, 'submit_transfer', side_effect=transfer),
+              patch.object(submit, '_admit', side_effect=refusal) as admit,
+              patch.object(slips, 'on_admitted', side_effect=AssertionError('unexpected hook')) as hook,
+              patch.object(api_writer, '_commit_sender', side_effect=fault),
+              patch.object(api_writer, '_sender_in_transaction', side_effect=sqlite3.Error('probe lost')),
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        admit.assert_called_once()
+        hook.assert_not_called()
+        follow.assert_not_called()
+        [outcome] = outcomes
+        self.assertEqual(outcome.fault, 'commit_unknown')
+        self.assertTrue(outcome.indeterminate)
+        self.assertIs(outcome.value, fault)
+        self.assertFalse(api_writer.rolled_back(fault))
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'admission_unknown'})
+        self.assert_records_transfer_not_admitted()
+
+    def test_transfer_records_fault_rollback_failed_keeps_unavailable(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        pragma = store_layout._pragma
+        reached = []
+        denied = []
+
+        def fail_admission(*args, **kwargs):
+            reached.append(True)
+            raise fault
+
+        def deny_sender_rollback(conn, sql):
+            if sql == 'ROLLBACK' and reached and not denied:
+                with closing(conn.execute('PRAGMA database_list')) as cursor:
+                    filename = Path(cursor.fetchone()[2]).resolve()
+                if filename == store_layout.ledger_path(self.root, P).resolve():
+                    denied.append(sql)
+                    raise sqlite3.OperationalError('fixture sender rollback refused')
+            return pragma(conn, sql)
+
+        with (patch.object(submit, 'admit_in_turn', side_effect=fail_admission) as run,
+              patch.object(store_layout, '_pragma', side_effect=deny_sender_rollback),
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        run.assert_called_once()
+        self.assertEqual(denied, ['ROLLBACK'])
+        self.assertFalse(api_writer.rolled_back(fault))
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'runtime_not_ready'})
+        follow.assert_not_called()
+        self.assert_records_transfer_not_admitted()
+
+    def test_transfer_unproved_records_fault_keeps_internal(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        # The API can receive a raw raise, but only the writer can prove rollback.
+        with (patch.object(self.writer, 'submit_transfer', side_effect=fault) as transfer,
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        transfer.assert_called_once()
+        self.assertFalse(api_writer.rolled_back(fault))
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'handler_fault'})
+        follow.assert_not_called()
+        self.assert_records_transfer_not_admitted()
+
+    def test_transfer_unmapped_records_fault_keeps_internal(self):
+        data = self.records_transfer_grant()
+        fault = approvals.RecordsFault('authority.transaction-required')
+        with patch.object(submit, 'admit_in_turn', side_effect=fault):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        self.assertTrue(api_writer.rolled_back(fault))
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'handler_fault'})
+        self.assert_records_transfer_not_admitted()
+
+    def test_transfer_plain_hook_fault_keeps_authority_unavailable(self):
+        data = self.records_transfer_grant()
+        with (patch.object(slips, 'on_admitted', side_effect=RuntimeError('fixture')),
+              patch.object(self.writer, 'submit_callee', wraps=self.writer.submit_callee) as follow):
+            response = self.call(data, 'records-fault', 'orchestrator-planner').response
+
+        self.assertNotIn('result', response)
+        self.assertEqual(response['error']['cause'], {'kind': 'authority_unavailable'})
+        follow.assert_called_once()
+        self.assertEqual(follow.call_args.args[1].path, 'hook')
+        self.assertEqual(self.rows('SELECT code FROM refusals'), [('E-ADMISSION-HOOK',)])
+        self.assert_records_transfer_not_admitted()
 
     def test_refusal_hides_draft_text(self):
         data = draft(to='absent.planner', body='distinctive-private-draft-token')

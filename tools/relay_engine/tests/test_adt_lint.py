@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -22,6 +23,10 @@ from relay_engine.tests.test_header import BASE, draft, replace
 
 
 ADT = Path(__file__).resolve().parents[2] / "adt"
+# The children keep an empty environment to witness that lint reads no
+# environment variable. That also drops PYTHONDONTWRITEBYTECODE, so -B keeps
+# them from writing bytecode into the checkout. Every child starts from here.
+CHILD_PYTHON = (sys.executable, "-B")
 REVIEW = ["KIND: REVIEW", "TO: v3-engine.planner", "NEEDS: act", "SUBJECT: s",
           "PARENT: #3", "VERDICT: must-revise"]
 FOLD = replace("KIND", "REVIEW-FOLD", BASE)
@@ -180,9 +185,13 @@ def lint_in_process(path):
     raise AssertionError("adt did not exit")
 
 
-def lint_in_child(path):
-    result = subprocess.run([sys.executable, str(ADT), "lint", str(path)],
-                            env={}, capture_output=True, text=True, check=False, timeout=30)
+def adt_child(*args, adt=ADT):
+    return subprocess.run([*CHILD_PYTHON, str(adt), *args],
+                          env={}, capture_output=True, text=True, check=False, timeout=30)
+
+
+def lint_in_child(path, adt=ADT):
+    result = adt_child("lint", str(path), adt=adt)
     return result.returncode, result.stdout, result.stderr
 
 
@@ -268,11 +277,29 @@ class LocalLintTests(unittest.TestCase):
             self.assertEqual(lint_in_process(self.path), (0, "", ""))
 
     def test_adt_lint_help_does_not_promise_admission(self):
-        result = subprocess.run([sys.executable, str(ADT), "lint", "--help"],
-                                env={}, capture_output=True, text=True, check=False, timeout=30)
+        result = adt_child("lint", "--help")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertIn("Exit 0 means no draft-only refusal. It does not mean submit will accept the draft.",
                       " ".join(result.stdout.split()))
+
+    def test_adt_lint_children_write_no_bytecode(self):
+        # A fresh copy of tools/ with no bytecode, so bytecode already in the
+        # checkout cannot hide a write.
+        tools = self.path.parent / "tools"
+        shutil.copytree(ADT.parent, tools, symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        adt = tools / ADT.name
+
+        def bytecode():
+            return sorted(str(found.relative_to(tools)) for found in tools.rglob("*")
+                          if found.name == "__pycache__" or found.suffix == ".pyc")
+
+        self.assertEqual(bytecode(), [])
+        self.path.write_bytes(draft())
+        self.assertEqual(lint_in_child(self.path, adt=adt), (0, "", ""))
+        result = adt_child("lint", "--help", adt=adt)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(bytecode(), [])
 
 
 class SubmitParityTests(test_submit.Store):

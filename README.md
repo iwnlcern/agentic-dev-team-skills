@@ -44,14 +44,14 @@ ledgers, and charters. It does not claim these provisional boundaries are mechan
 2. downward ruling distribution remains explicit — follow `adopt_ruling` in `tools/relay_engine/supersede.py` for the mechanical effect of an adopted parent ruling; continue the amendment cascade by relay (auto-delivered to armed seats, hand-relayed otherwise) and operator retire-and-reboot of stale sessions;
 3. no containment — tier words state who implements; nothing confines a seat's writes.
 
-### Three nested plugins, ten skills
+### Three nested plugins, eleven skills
 
 Each higher plugin contains the complete lower-tier bundle, so installing one plugin is enough for
 that tier and everything below it.
 
 | Plugin | Skills in its generated bundle |
 |---|---|
-| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup` |
+| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup`, `iterm-seats` |
 | `adt-orchestrator` | Everything in `adt-pair`, plus `orchestrator-planner`, `orchestrator-reviewer` |
 | `adt-master` | Everything in `adt-orchestrator`, plus `domain-planner`, `domain-reviewer`, `master-planner`, `master-reviewer` |
 
@@ -231,7 +231,7 @@ implementation into governance seats.
 
 1. After a top planner's window dies without signing out, a new session cannot take its seat until you unseat the dead one, on the page or at the terminal, or replace its key with `adt seat replace-top`.
 2. A project whose creation was finished by a restore, with no claim, has no team and no top planner until a session claims one.
-3. A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to assign one or waive its claims.
+3. A new project's first team at pair, domain or master level has no reviewer by default: each of its design and plan claims waits in your queue as a verification item 15 minutes after its review is requested, which you can waive there, and each of its pull requests waits for your go-ahead, which you can give without review.
    In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.
 4. Until Authority's guard is built, an agent already working as another seat is not stopped from running `adt seat claim`.
 5. Any program running as your account can read a seat's key file, an agent included.

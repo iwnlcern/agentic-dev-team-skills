@@ -48,10 +48,30 @@ IC3 = (
     "The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.",
     "Filing a claim authorizes no merge, and a request that waits authorizes none either.",
     "A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.",
-    "In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.",
+    'A waiting request appears on the operator\'s page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.',
     "After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.",
     "A seat's merge needs the engine's act check to allow it at the PR's head and target.",
     "No text in a relay and no green test stands in for the slip.",
+)
+# R1's raisers make the old sentence 5 and its CHANGELOG repeat false.
+OLD_IC3_GO_AHEAD = "In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting."
+OLD_CHANGELOG_GO_AHEAD = "no page item or command gives the go-ahead"
+OWN_KEY = "- Do not proxy-author relays for another seat. Submit each relay with your own seat's key."
+OLD_OWN_ADDRESS = "`FROM` is your own address."
+LINEAGE_BULLET = (
+    "- The gated design-doc PLAN's `PARENT` names the PROCEED-TO-PLAN relay.",
+    "  The approving DESIGN-REVIEW stays in the lineage through the design completion SITREP.",
+)
+LEGACY_BULLET_LABEL = "For the 2.9.7 relay engine only"
+STEP6_PLANNER_ACTS = (
+    "   The pair Planner sets that PLAN's `PARENT` to the PROCEED-TO-PLAN relay.",
+    "   The pair Planner cites the locked design in `REF`.",
+)
+STEP6_REVIEWER = "   Keep the orchestrator reviewer, `<run>.orchestrator-reviewer`, on CC."
+OLD_STEP6 = (
+    "   Set that PLAN's `PARENT` to the PROCEED-TO-PLAN relay.",
+    "   Cite the locked design in `REF`.",
+    "   Keep the reviewer on CC.",
 )
 MERGE_EXIT = "Exit IMPL with branch, PR and report."
 PLANNER_MERGE = (
@@ -225,6 +245,7 @@ class TestGrantText(KitTreeCase):
 
     def check_ic3(self, text):
         self.check_merge_instruction_limits(text)
+        self.assertNotIn(OLD_IC3_GO_AHEAD, text)
         lines = [line.strip() for line in text.splitlines()]
         for sentence in IC3:
             self.assertEqual(lines.count(sentence), 1, sentence)
@@ -235,7 +256,9 @@ class TestGrantText(KitTreeCase):
             with self.subTest(where=where):
                 self.check_merge_instruction_limits(text)
         with self.subTest(where="CHANGELOG.md"):
-            self.check_merge_instruction_limits(self.canonical_text("CHANGELOG.md"))
+            changelog = self.canonical_text("CHANGELOG.md")
+            self.check_merge_instruction_limits(changelog)
+            self.assertNotIn(OLD_CHANGELOG_GO_AHEAD, changelog)
         preamble = "skills/variants/subordination-preamble.md"
         with self.subTest(where=preamble):
             self.check_ic3(self.canonical_text(preamble))
@@ -332,6 +355,79 @@ class TestGrantText(KitTreeCase):
         planner = self.canonical_text("skills/orchestrator-planner/SKILL.md")
         self.assertNotIn("human-gated merge", planner)
         self.assertIn("    " + IC3[3] + "\n    " + IC3[4], planner)
+
+    @staticmethod
+    def bullets(text):
+        """Split top-level `- ` bullets with their two-space continuation lines."""
+        groups, current = [], None
+        for line in text.splitlines():
+            if line.startswith("- "):
+                current = [line]
+                groups.append(current)
+            elif current is not None and line.startswith("  ") and line.strip():
+                current.append(line)
+            else:
+                current = None
+        return groups
+
+    @staticmethod
+    def bare(line):
+        """A bullet line's text without its indent or its leading dash."""
+        return line.strip().removeprefix("- ")
+
+    def check_lineage_bullet(self, text):
+        bullets = self.bullets(text)
+        self.assertIn(list(LINEAGE_BULLET), bullets, "Lineage bullet missing")
+        lineage = [self.bare(line) for line in LINEAGE_BULLET]
+        for bullet in bullets:
+            if LEGACY_BULLET_LABEL in bullet[0]:
+                parts = [self.bare(part) for part in bullet]
+                for line in lineage:
+                    self.assertNotIn(line, parts, "Lineage line inside a 2.9.7-only bullet")
+        self.assertEqual([self.bare(line) for line in text.splitlines()].count(lineage[0]), 1,
+                         "PARENT lineage line repeated")
+
+    def test_sprint_doc_setup_own_key_and_lineage(self):
+        for where, text in self.copies("sprint-doc-setup"):
+            with self.subTest(where=where):
+                self.assertEqual(text.splitlines().count(OWN_KEY), 1)
+                self.assertNotIn(OLD_OWN_ADDRESS, text)
+                self.check_lineage_bullet(text)
+
+    def test_lineage_bullet_control(self):
+        rel = "skills/sprint-doc-setup/SKILL.md"
+        text = self.canonical_text(rel)
+        lines = text.splitlines()
+        start = lines.index(LINEAGE_BULLET[0])
+        previous = max(i for i in range(start) if lines[i].startswith("- "))
+        self.assertIn(LEGACY_BULLET_LABEL, lines[previous])
+        # Folding the two lines back under the preceding 2.9.7-only bullet must fail.
+        moved = lines[:start] + ["  " + LINEAGE_BULLET[0][2:]] + lines[start + 1:]
+        with self.assertRaisesRegex(AssertionError, "Lineage bullet missing"):
+            self.check_lineage_bullet("\n".join(moved))
+
+    def test_lineage_duplicate_in_legacy_bullet_control(self):
+        rel = "skills/sprint-doc-setup/SKILL.md"
+        lines = self.canonical_text(rel).splitlines()
+        start = lines.index(LINEAGE_BULLET[0])
+        # Keep the new bullet and also leave the PARENT line in the 2.9.7-only bullet.
+        duplicated = lines[:start] + ["  " + LINEAGE_BULLET[0][2:]] + lines[start:]
+        with self.assertRaisesRegex(AssertionError, "Lineage line inside a 2.9.7-only bullet"):
+            self.check_lineage_bullet("\n".join(duplicated))
+
+    def test_orchestrator_planner_step6_actors(self):
+        for where, text in self.copies("orchestrator-planner"):
+            with self.subTest(where=where):
+                step = text.split("6. **DESIGN completion -> PROCEED-TO-PLAN**", 1)[1].split("\n7. ", 1)[0]
+                lines = step.splitlines()
+                for line in (*STEP6_PLANNER_ACTS, STEP6_REVIEWER):
+                    self.assertEqual(lines.count(line), 1, line)
+                for line in OLD_STEP6:
+                    self.assertNotIn(line, lines)
+        # Step 6 names the reviewer as Template D's CC line does.
+        templates = self.canonical_text("skills/orchestrator-planner/handoff-templates.md")
+        template_d = templates.split("\n## Template D — ", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("<run>.orchestrator-reviewer", template_d)
 
     def test_merge_token_controls(self):
         for bad in (

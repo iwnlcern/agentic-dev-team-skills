@@ -24,11 +24,22 @@ BEFORE_GUARD = "Until Authority's guard is built, an agent already working as an
 LIMITATIONS = (
     "After a top planner's window dies without signing out, a new session cannot take its seat until you unseat the dead one, on the page or at the terminal, or replace its key with `adt seat replace-top`.",
     "A project whose creation was finished by a restore, with no claim, has no team and no top planner until a session claims one.",
-    "A new project's first team at pair, domain or master level has no reviewer by default, and this alpha has no way to assign one or waive its claims."
+    "A new project's first team at pair, domain or master level has no reviewer by default: each of its design and plan claims waits in your queue as a verification item 15 minutes after its review is requested, which you can waive there, and each of its pull requests waits for your go-ahead, which you can give without review."
     "\n   In an existing project the service can also use the project's sole eligible orchestrator reviewer, even in another team.",
     BEFORE_GUARD,
     "Any program running as your account can read a seat's key file, an agent included.",
 )
+# R1's raisers make the old "no way to assign one or waive" limit false.
+NO_REVIEWER_LINE = (
+    "If there is none, the team's design and plan claims wait in the operator's queue as verification items "
+    "the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator."
+)
+STANDALONE_NO_REVIEWER = (
+    "Its design and plan claims wait in the operator's queue as verification items "
+    "the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator."
+)
+OLD_NO_WAY = re.compile(r"no way to assign (?:one|it a reviewer) or waive")
+NO_REVIEWER_ROLES = {"pair-planner": 1, "domain-planner": 1, "master-planner": 1}
 
 
 class TestFirstProject(KitTreeCase):
@@ -98,6 +109,31 @@ class TestFirstProject(KitTreeCase):
             self.assertLess(managed.index(connect), managed.index(issue))
         with self.subTest(section="README guard branch"):
             self.check_readme(self.canonical_text("README.md"))
+
+    def check_no_reviewer_lines(self, role, text):
+        lines = text.splitlines()
+        self.assertEqual(lines.count(NO_REVIEWER_LINE), NO_REVIEWER_ROLES[role])
+        self.assertEqual(lines.count(STANDALONE_NO_REVIEWER), int(role == "pair-planner"))
+        self.assertNotRegex(text, OLD_NO_WAY)
+
+    def test_no_reviewer_role_lines(self):
+        for role in NO_REVIEWER_ROLES:
+            path = f"skills/{role}/SKILL.md"
+            copies = {path: self.canonical_text(path), **self.installed_texts(path)}
+            if role == "pair-planner":
+                variant = "skills/variants/pair-planner/SKILL.md"
+                copies[variant] = self.canonical_text(variant)
+            for where, text in copies.items():
+                with self.subTest(where=where):
+                    self.check_no_reviewer_lines(role, text)
+        self.assertNotRegex(self.canonical_text("README.md"), OLD_NO_WAY)
+
+    def test_control_rejects_old_no_reviewer_line(self):
+        text = self.canonical_text("skills/domain-planner/SKILL.md")
+        old = "If there is none, this alpha has no way to assign one or waive the team's claims; tell the operator."
+        self.assertEqual(text.count(NO_REVIEWER_LINE), 1)
+        with self.assertRaises(AssertionError):
+            self.check_no_reviewer_lines("domain-planner", text.replace(NO_REVIEWER_LINE, old))
 
     def test_control_rejects_connect_before_claim(self):
         path = "skills/orchestrator-planner/SKILL.md"

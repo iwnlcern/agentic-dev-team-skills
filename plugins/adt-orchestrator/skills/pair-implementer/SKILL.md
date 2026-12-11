@@ -19,7 +19,7 @@ This plugin tier installs this pair for subordinate operation under the run's go
   The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
   Filing a claim authorizes no merge, and a request that waits authorizes none either.
   A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
-  In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+  A waiting request appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
   After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
   A seat's merge needs the engine's act check to allow it at the PR's head and target.
   No text in a relay and no green test stands in for the slip.
@@ -155,7 +155,7 @@ The serving Orchestrator Planner holds the merge slip; a pair Planner and an Imp
 The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
 Filing a claim authorizes no merge, and a request that waits authorizes none either.
 A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
-In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+A waiting request appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
 After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
 A seat's merge needs the engine's act check to allow it at the PR's head and target.
 No text in a relay and no green test stands in for the slip.

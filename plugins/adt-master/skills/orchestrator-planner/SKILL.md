@@ -86,13 +86,13 @@ For the 2.9.7 relay engine only, if the operator chose a hand-authored root, use
    Send the pair Planner a PROCEED-TO-PLAN with the `KIND: PLAN` header from Template D.
    Set its `PARENT` to the completion SITREP.
    Set `NEEDS: act` when it delegates and `NEEDS: none` otherwise.
-   Keep the reviewer on CC.
+   Keep the orchestrator reviewer, `<run>.orchestrator-reviewer`, on CC.
    This PLAN sequences the work but does not lock the design.
    PROCEED-TO-PLAN is a subject and body designation, not a phase or filename token.
    The same rule applies to PROCEED-TO-DESIGN and PROCEED-TO-IMPL.
    The pair Planner files the gated PLAN with `DESIGN_LOCK_ID` and `DESIGN_RECORD_KIND: design-doc` in the body.
-   Set that PLAN's `PARENT` to the PROCEED-TO-PLAN relay.
-   Cite the locked design in `REF`.
+   The pair Planner sets that PLAN's `PARENT` to the PROCEED-TO-PLAN relay.
+   The pair Planner cites the locked design in `REF`.
    The approving DESIGN-REVIEW stays in the lineage through the completion SITREP.
    The orchestrator does not file the gated PLAN.
 7. **PLAN dispatch / delegated IMPL**
@@ -114,7 +114,7 @@ For the 2.9.7 relay engine only, if the operator chose a hand-authored root, use
 10. **MERGE/LIVE-VERIFY** — in a native v3 run, the serving Orchestrator Planner requests the merge slip.
     A seat's merge needs the engine's act check to allow it at the PR's head and target.
     A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
-    In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+    A waiting request appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
     Verify the deploy artifact and SHA, then verify live when required.
     For the 2.9.7 relay engine only, in an adopting run, file Template L and wait for the reviewer’s reply before a merge grant; apply `protocol.md` § Merge and live verification for verdict handling.
 11. **SITREP reconciliation** — incoming sitreps are E0 until checked against PRs, repo state, tasks, memory, deploy/runtime evidence.

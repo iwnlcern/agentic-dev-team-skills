@@ -505,6 +505,10 @@ def _run_hook(conn, ctx, admitted, draft):
                     failure = errors.error_for("E-ADMISSION-HOOK", variant="ended-transaction",
                                                hook=name)
                 else:
+                    if isinstance(exc, approvals.RecordsFault):
+                        refusal = approvals.records_refusal(exc, ctx.sender.project_id)
+                        if refusal is not None:
+                            raise refusal from exc
                     kind = type(exc).__name__
                     if not errors._is_hook_kind(kind):
                         kind = "Exception"

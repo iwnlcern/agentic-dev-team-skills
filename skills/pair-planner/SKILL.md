@@ -152,7 +152,7 @@ The boot relay and boot file grant no work authority.
 
 Use `adt-pair:pair-planner` for your session and `adt-pair:pair-implementer` for the boot file.
 A new standalone project has no Orchestrator Reviewer by default.
-This alpha has no way to assign it a reviewer or waive its claims; tell the operator.
+Its design and plan claims wait in the operator's queue as verification items the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator.
 Use Managed-root setup in the `sprint-doc-setup` skill for first-project and recovery rules.
 
 - Operator-authored intake.
@@ -183,7 +183,7 @@ Master-tier teams use `adt-master:<role skill>`.
 
 For engine judgement, use the nearest parent team's eligible Orchestrator Reviewer.
 If no parent has one, the service can use the project's only eligible Orchestrator Reviewer.
-If there is none, this alpha has no way to assign one or waive the team's claims; tell the operator.
+If there is none, the team's design and plan claims wait in the operator's queue as verification items the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator.
 
 If a seat you issued loses its key, file a new boot relay to that seat, then run `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that relay's id.
 If your window closes, reclaim the top seat from a fresh session when the seat is free.

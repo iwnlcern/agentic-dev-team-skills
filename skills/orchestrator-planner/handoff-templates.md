@@ -526,7 +526,7 @@ Recommendation:
 <merge-ready | merge-blocked | human-decision-required>
 ```
 
-## Template L — addressed gate review (2.9.7 relay engine only)
+## Template L — addressed gate review (2.9.7 checkpoint and native v3 drafts)
 
 For the 2.9.7 relay engine only, use the legacy checkpoint enforced by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
 The separate visibility rule is checked by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`.

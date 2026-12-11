@@ -36,7 +36,7 @@ KIT_VERSION = "3.0.0-alpha.1"
 MANIFEST_PATH = "PROVENANCE.json"
 
 PLUGINS = {
-    "adt-pair": {"pair-planner", "pair-implementer", "design-grill", "sprint-doc-setup"},
+    "adt-pair": {"pair-planner", "pair-implementer", "design-grill", "sprint-doc-setup", "iterm-seats"},
     "adt-orchestrator": {
         "pair-planner",
         "pair-implementer",
@@ -44,6 +44,7 @@ PLUGINS = {
         "orchestrator-planner",
         "orchestrator-reviewer",
         "sprint-doc-setup",
+        "iterm-seats",
     },
     "adt-master": {
         "pair-planner",
@@ -56,6 +57,7 @@ PLUGINS = {
         "domain-reviewer",
         "master-planner",
         "master-reviewer",
+        "iterm-seats",
     },
 }
 ROLE_SKILLS = {
@@ -951,7 +953,7 @@ def check_inventory() -> None:
         )
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     expected_rows = (
-        "| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup` |",
+        "| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup`, `iterm-seats` |",
         "| `adt-orchestrator` | Everything in `adt-pair`, plus `orchestrator-planner`, `orchestrator-reviewer` |",
         "| `adt-master` | Everything in `adt-orchestrator`, plus `domain-planner`, `domain-reviewer`, `master-planner`, `master-reviewer` |",
     )
@@ -1286,7 +1288,6 @@ def relay_draft_blocks(source: str):
             continue
         # These are explicitly labelled fragments, not a relay submission.
         if (first_key[1], context) in {
-            ("FROM", "Terminal delivery pointer (not a draft):"),
             ("FINDING", "In the relay's header block:"),
         }:
             continue

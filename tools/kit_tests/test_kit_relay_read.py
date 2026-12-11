@@ -208,7 +208,11 @@ class TestRelayRead(KitTreeCase):
                 self.assertEqual(len(lines), 4)
                 self.assertIn(f"The separate visibility rule is checked by `orchestrator_review_gate_errors` in `{rules}`.", text)
                 self.assertTrue(all("For the 2.9.7 relay engine only" in line for line in lines))
-                self.assertIn("## Template L — addressed gate review (2.9.7 relay engine only)", text)
+                # The section holds the 2.9.7 checkpoint and the native v3 drafts.
+                self.assertIn("## Template L — addressed gate review (2.9.7 checkpoint and native v3 drafts)\n", text)
+                self.assertNotIn("## Template L — addressed gate review (2.9.7 relay engine only)", text)
+                section = text.split("## Template L — ", 1)[1].split("\n## Template ", 1)[0]
+                self.assertIn("\n### Native v3 gate drafts\n", section)
 
     def test_no_unshipped_lint_directives(self):
         forbidden = re.compile(r"\bRELAY_LINT\b|Stop on a hand-authored governing relay lint error")
