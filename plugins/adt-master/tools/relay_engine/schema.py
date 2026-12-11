@@ -173,6 +173,7 @@ TABLE_OWNERS: dict[str, str] = {
     "recipients": "engine",
     "edges": "engine",
     "foreign_edges": "engine",
+    "foreign_deliveries": "engine",
     "bundles": "engine",
     "findings": "engine",
     "finding_events": "engine",
@@ -632,6 +633,17 @@ _TABLES = _PLATFORM_TABLES + _AUTHORITY_TABLES + _STORE_HELD_TABLES + (
     target_handle INTEGER NOT NULL CHECK (target_handle > 0),
     spelling TEXT NOT NULL,
     PRIMARY KEY (relay_id, kind, ordinal)
+) STRICT""",
+    """CREATE TABLE IF NOT EXISTS foreign_deliveries (
+    relay_id TEXT NOT NULL,
+    source_project_id TEXT NOT NULL,
+    seat_id TEXT NOT NULL REFERENCES seats (id),
+    delivered_at INTEGER,
+    delivered_generation INTEGER,
+    opened_seen_at INTEGER,
+    PRIMARY KEY (relay_id, seat_id),
+    CHECK ((delivered_at IS NULL) = (delivered_generation IS NULL)),
+    CHECK (delivered_at IS NOT NULL OR opened_seen_at IS NOT NULL)
 ) STRICT""",
     """CREATE TABLE IF NOT EXISTS bundles (
     id TEXT PRIMARY KEY,

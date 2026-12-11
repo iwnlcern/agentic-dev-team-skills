@@ -18,6 +18,7 @@ _NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 _INVALID_ARGS = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
 _HANDLER_FAULT = ComponentRefusal('E_API_INTERNAL', 'handler_fault')
 _NOT_A_RECIPIENT = ComponentRefusal('E_API_CONFLICT', 'not_a_recipient')
+_CLAIM_NOT_HELD = ComponentRefusal('E_API_CONFLICT', 'claim_not_held')
 
 
 class DeliveryBindingRefused(Exception):
@@ -127,6 +128,64 @@ class _AcknowledgementJob:
         return JobOutcome(True, (word, at_ms))
 
 
+def _foreign_source(port, binding, relay_id):
+    """Read the catalogue's TO row for this seat outside any writer job (erratum 7 r5)."""
+    def read(conn):
+        with closing(conn.execute(
+                "SELECT source_project_id FROM xproject_inbox WHERE relay_id=? AND receiver_project_id=?"
+                " AND seat_id=? AND role='to' ORDER BY inbox_seq LIMIT 1",
+                (relay_id, port.project_id, binding.seat_id))) as cursor:
+            row = cursor.fetchone()
+        return None if row is None else row[0]
+
+    return port.store.read_catalogue(read)
+
+
+@dataclass(frozen=True)
+class _ForeignAcknowledgementJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    relay_id: str
+    holder: str
+    source_project_id: str
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import mark_foreign_delivered_step
+
+        current = delivery_binding(conn, self.binding)
+        try:
+            self.port.state.require_holder(self.port.project_id, current.seat_id, self.relay_id,
+                                           current.session_id, current.generation, self.holder)
+        except delivery_state.ClaimNotHeld:
+            return JobOutcome(False, _CLAIM_NOT_HELD)
+        at_ms = self.port.clock()
+        word = mark_foreign_delivered_step(conn, self.relay_id, self.source_project_id,
+                                           current.seat_id, current.generation, at_ms)
+        return JobOutcome(True, (word, at_ms))
+
+
+def _foreign_acknowledgement(port, binding, relay_id, holder):
+    """The foreign path: a catalogue read, then a Q-only job through the existing submit."""
+    import sqlite3
+
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+    from relay_engine.store_layout import LayoutFault
+
+    try:
+        source = _foreign_source(port, binding, relay_id)
+    except (WriterUnavailable, LayoutFault, UndeclaredFile, sqlite3.Error):
+        return _NOT_READY
+    if source is None:
+        return _NOT_A_RECIPIENT
+    return port.store.submit(port.project_id,
+                             _ForeignAcknowledgementJob(port, binding, relay_id, holder, source))
+
+
 @dataclass(frozen=True)
 class _DoorbellReportJob:
     port: DeliveryPort
@@ -170,9 +229,13 @@ def _acknowledge(port, args, binding, _connection):
         port.state.require_holder(port.project_id, binding.seat_id, relay, binding.session_id,
                                   binding.generation, holder)
     except delivery_state.ClaimNotHeld:
-        return ComponentRefusal('E_API_CONFLICT', 'claim_not_held')
+        return _CLAIM_NOT_HELD
     outcome = port.store.submit(port.project_id, _AcknowledgementJob(port, binding, relay))
     refusal = _job_refusal(outcome)
+    if refusal is _NOT_A_RECIPIENT:
+        # The local job is unchanged; only its not_a_recipient reaches the catalogue.
+        outcome = _foreign_acknowledgement(port, binding, relay, holder)
+        refusal = outcome if isinstance(outcome, ComponentRefusal) else _job_refusal(outcome)
     if refusal is not None:
         return refusal
     word, at_ms = outcome.value

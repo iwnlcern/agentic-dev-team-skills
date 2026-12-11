@@ -692,6 +692,39 @@ def mark_delivered_step(conn, relay_id: str, seat_id: str, generation: int,
     return "first" if delivered_at is None else "reoffer"
 
 
+def mark_foreign_delivered_step(conn_q, relay_id: str, source_project_id: str, seat_id: str,
+                                generation: int, at_ms: int
+                                ) -> Literal["first", "reoffer", "repeat", "stale"]:
+    """Record a foreign arrival's acknowledgement in Q's open write transaction.
+
+    The words follow mark_delivered_step: the first delivered_at stays, and
+    delivered_generation only rises. opened_seen_at is left as it is.
+    """
+    if not conn_q.in_transaction:
+        raise ValueError("delivery step needs an open write transaction")
+    params = {"relay": relay_id, "source": source_project_id, "seat": seat_id,
+              "gen": generation, "at": at_ms}
+    with closing(conn_q.execute(
+        "SELECT delivered_at, delivered_generation FROM foreign_deliveries"
+        " WHERE relay_id = :relay AND seat_id = :seat", params,
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        conn_q.execute(
+            "INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, delivered_at,"
+            " delivered_generation, opened_seen_at) VALUES (:relay, :source, :seat, :at, :gen, NULL)",
+            params).close()
+        return "first"
+    delivered_at, previous = row
+    if previous is not None and previous >= generation:
+        return "repeat" if previous == generation else "stale"
+    conn_q.execute(
+        "UPDATE foreign_deliveries SET delivered_at = coalesce(delivered_at, :at),"
+        " delivered_generation = :gen WHERE relay_id = :relay AND seat_id = :seat"
+        " AND (delivered_generation IS NULL OR delivered_generation < :gen)", params).close()
+    return "first" if delivered_at is None else "reoffer"
+
+
 def mark_delivered(conn, relay_id, seat_id, generation, at_ms):
     """Commit the delivery step, as the standalone delivery path used to."""
     own_transaction = not conn.in_transaction
