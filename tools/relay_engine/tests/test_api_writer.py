@@ -1,7 +1,7 @@
 """Slice A's worker transaction, failure and thread ownership contract."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, redirect_stderr
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
 import fcntl
@@ -6051,3 +6051,753 @@ class GuardedTransferModeTests(GuardedWriterFixture):
                     self.doCleanups()
                     self.setUp()
                 self.stopped_guard_snapshot_case(case)
+
+
+# Task note r3 (PL-v3-store-stop-interrupt): a running statement crosses the
+# stop's own interrupt, because SQLite does not interrupt a statement that
+# starts after interrupt() returns.
+INTERRUPT_ROWS = ('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n '
+                  'WHERE x < 50) SELECT x FROM n')
+STOP_UNWRITTEN = api_writer.JobOutcome(False, None, False, 'stop_unwritten')
+
+
+def interrupt_at(conn, matches):
+    """Interrupt the first statement that matches, as it starts, from the connection's own thread.
+
+    The busy wait at BEGIN IMMEDIATE ignores an interrupt, so the stop cannot
+    meet a begin step while it waits; an interrupt at the statement's start
+    raises the same SQLITE_INTERRUPT there (test_queries uses this form).
+    """
+    fired = []
+
+    def trace(statement):
+        if not fired and matches(statement):
+            fired.append(statement)
+            conn.interrupt()
+
+    conn.set_trace_callback(trace)
+    return fired
+
+
+class StopInterruptSupport:
+    def watch_interrupt(self):
+        sent = threading.Event()
+        real = api_writer.StoreWriter._interrupt
+
+        def interrupt(connections):
+            real(connections)
+            sent.set()
+
+        patcher = mock.patch.object(api_writer.StoreWriter, '_interrupt', staticmethod(interrupt))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def hold(self, conn, opened, release, *, pin=False):
+        if pin:
+            # A second running statement keeps SQLite's interrupt set after the
+            # held fetch fails, so the stop branch's ROLLBACK meets it too.
+            pinned = conn.execute(INTERRUPT_ROWS)
+            self.assertEqual(pinned.fetchone(), (1,))
+            if not hasattr(self, 'pinned'):
+                self.pinned = []
+                self.addCleanup(self.pinned.clear)
+            self.pinned.append(pinned)
+        cursor = conn.execute(INTERRUPT_ROWS)
+        try:
+            self.assertEqual(cursor.fetchone(), (1,))
+            opened.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the cursor')
+            return cursor.fetchall()
+        finally:
+            cursor.close()
+
+    def stopped(self, writer, epoch, start, sent):
+        """Start a request, stop while it holds a cursor, and end it before the active deadline."""
+        opened, release = threading.Event(), threading.Event()
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                answer = start(pool, lambda conn: self.hold(conn, opened, release))
+                self.assertTrue(opened.wait(3))
+                now = time.monotonic()
+                attempt = SimpleNamespace(active=now + 10, work=now + 11,
+                                          diagnostic=now + 12, hard=now + 13)
+                epoch.attempt = attempt
+                epoch.admission_closed = True
+                fence = pool.submit(writer.fence_for_stop, attempt)
+                self.assertTrue(sent.wait(3))
+                release.set()
+                try:
+                    result = answer()
+                except BaseException as error:
+                    result = error
+                self.assertTrue(fence.result(5))
+                self.assertLess(time.monotonic(), attempt.active)
+            finally:
+                release.set()
+        return result
+
+    def stopped_pinned(self, writer, epoch, start):
+        """stopped() for a job that holds its own cursors through self.opened and self.release."""
+        self.opened, self.release = threading.Event(), threading.Event()
+        opened, release = self.opened, self.release
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                answer = start(pool, None)
+                self.assertTrue(opened.wait(3))
+                now = time.monotonic()
+                attempt = SimpleNamespace(active=now + 10, work=now + 11,
+                                          diagnostic=now + 12, hard=now + 13)
+                epoch.attempt = attempt
+                epoch.admission_closed = True
+                fence = pool.submit(writer.fence_for_stop, attempt)
+                self.assertTrue(self.sent.wait(3))
+                release.set()
+                try:
+                    result = answer()
+                except BaseException as error:
+                    result = error
+                self.assertTrue(fence.result(5))
+                self.assertLess(time.monotonic(), attempt.active)
+            finally:
+                release.set()
+        return result
+
+    def assert_not_raw(self, answer):
+        if isinstance(answer, sqlite3.OperationalError):
+            self.assertEqual(getattr(answer, 'sqlite_errorname', None), 'SQLITE_INTERRUPT', answer)
+            self.fail(f'raw SQLITE_INTERRUPT reached the caller: {answer}')
+
+    def assert_stop_outcome(self, answer, outcome=STOP_UNWRITTEN):
+        self.assert_not_raw(answer)
+        self.assertEqual(answer, outcome)
+
+    def assert_rollback_failed(self, answer, recorded):
+        self.assert_not_raw(answer)
+        self.assertIsInstance(answer, api_writer.WriterUnavailable, answer)
+        self.assertEqual(answer.reason, 'rollback_failed')
+        # The recorded ROLLBACK failure itself: the interrupt error has the same name.
+        self.assertIs(answer.__cause__, recorded)
+        self.assertEqual(getattr(recorded, 'sqlite_errorname', None), 'SQLITE_INTERRUPT')
+
+    def assert_stopped_read(self, answer):
+        self.assert_not_raw(answer)
+        self.assertIsInstance(answer, api_writer.WriterUnavailable)
+        self.assertEqual(answer.reason, 'stopped')
+        self.assertEqual(getattr(answer.__cause__, 'sqlite_errorname', None), 'SQLITE_INTERRUPT')
+
+
+class StopInterruptTests(StopInterruptSupport, ProjectWriterFixture):
+    record_receipt = WriterTests.record_receipt
+    receipts = staticmethod(WriterTests.receipts)
+
+    def setUp(self):
+        super().setUp()
+        self.sent = self.watch_interrupt()
+
+    def served(self, hook=None):
+        writer = self.writer(hook)
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        return writer, epoch
+
+    def joined(self, call):
+        """A service writer whose join of P runs call(port) once armed."""
+        armed, done, answers = threading.Event(), threading.Event(), []
+
+        def join(port, project):
+            if not armed.is_set():
+                return
+            try:
+                answers.append(call(port, project))
+            except BaseException as error:
+                answers.append(error)
+            finally:
+                done.set()
+
+        writer = api_writer.StoreWriter(self.root, runtime_instance_id='stop-interrupt-join')
+        self.addCleanup(writer.close)
+        writer.start(mode='service', project_join=join)
+        self.assertEqual(writer.wait_started().state, 'serving')
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        writer.bind_service_owner(None, epoch)
+        armed.set()
+
+        def start(pool, hold):
+            self.join_hold = hold
+            writer.join_project(P)
+
+            def answer():
+                self.assertTrue(done.wait(5))
+                result, = answers
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return answer
+        return writer, epoch, start
+
+    def watch_rollback(self, writer):
+        # The writer closes its handles at the stop, and another connection
+        # cannot see an uncommitted write, so the check reads the writer's own
+        # handle on its own thread, right after the stop branch's rollback.
+        rollbacks, real = [], writer._rollback
+
+        def rollback(original=None, **kwargs):
+            conn = writer._conn
+            returned = real(original, **kwargs)
+            rollbacks.append((getattr(original, 'sqlite_errorname', original), returned is original,
+                              conn.in_transaction))
+            return returned
+
+        patcher = mock.patch.object(writer, '_rollback', side_effect=rollback)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return rollbacks
+
+    def assert_rolled_back(self, rollbacks):
+        self.assertEqual(rollbacks, [('SQLITE_INTERRUPT', True, False)])
+
+    def catalogue_receipts(self):
+        with closing(sqlite3.connect(store_layout.catalogue_path(self.root))) as conn:
+            return self.receipts(conn)
+
+    def test_declared_catalogue_job_answers_stop_unwritten(self):
+        writer, epoch = self.served()
+
+        def start(pool, hold):
+            def run(conns):
+                self.record_receipt(conns['catalogue'])
+                hold(conns['catalogue'])
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit_declared, self.declared(run)).result
+
+        self.assert_stop_outcome(self.stopped(writer, epoch, start, self.sent))
+        self.assertEqual(self.catalogue_receipts(), [])
+
+    def test_worker_job_answers_stop_unwritten(self):
+        writer, epoch = self.served()
+        rollbacks = self.watch_rollback(writer)
+
+        def start(pool, hold):
+            def run(conn):
+                self.change(conn)
+                hold(conn)
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit, P, self.job(run)).result
+
+        self.assert_stop_outcome(self.stopped(writer, epoch, start, self.sent))
+        self.assert_rolled_back(rollbacks)
+        self.assertEqual(self.value(), 'before')
+
+    def test_callee_answers_stop_commit_unknown(self):
+        writer, epoch = self.served()
+        rollbacks = self.watch_rollback(writer)
+
+        def start(pool, hold):
+            def run(conn):
+                conn.execute('BEGIN IMMEDIATE').close()
+                self.change(conn)
+                hold(conn)
+                conn.execute('COMMIT').close()
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit_callee, P, self.job(run)).result
+
+        self.assert_stop_outcome(self.stopped(writer, epoch, start, self.sent),
+                                 api_writer.JobOutcome(False, None, True, 'stop_commit_unknown'))
+        self.assert_rolled_back(rollbacks)
+        self.assertEqual(self.value(), 'before')
+
+    def test_join_submit_answers_stop_unwritten(self):
+        def call(port, project):
+            def run(conn):
+                self.change(conn)
+                self.join_hold(conn)
+                return api_writer.JobOutcome(True, None)
+            return port.submit(self.job(run, project))
+
+        writer, epoch, start = self.joined(call)
+        rollbacks = self.watch_rollback(writer)
+        self.assert_stop_outcome(self.stopped(writer, epoch, start, self.sent))
+        self.assert_rolled_back(rollbacks)
+        self.assertEqual(self.value(), 'before')
+
+    def test_worker_job_failed_rollback_answers_rollback_failed(self):
+        writer, epoch = self.served()
+
+        def start(pool, hold):
+            def run(conn):
+                self.change(conn)
+                self.hold(conn, self.opened, self.release, pin=True)
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit, P, self.job(run)).result
+
+        self.assert_rollback_failed(self.stopped_pinned(writer, epoch, start), writer._rollback_errors.get(P))
+        self.assertEqual(self.value(), 'before')
+
+    def test_callee_failed_rollback_answers_rollback_failed(self):
+        writer, epoch = self.served()
+
+        def start(pool, hold):
+            def run(conn):
+                conn.execute('BEGIN IMMEDIATE').close()
+                self.change(conn)
+                self.hold(conn, self.opened, self.release, pin=True)
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit_callee, P, self.job(run)).result
+
+        self.assert_rollback_failed(self.stopped_pinned(writer, epoch, start), writer._rollback_errors.get(P))
+        self.assertEqual(self.value(), 'before')
+
+    def test_declared_read_raises_stopped(self):
+        writer, epoch = self.served()
+
+        def start(pool, hold):
+            declared = store_steps.Declared('read', {P: 'read'})
+            return pool.submit(writer.read_declared, declared, lambda conns: hold(conns[P])).result
+
+        self.assert_stopped_read(self.stopped(writer, epoch, start, self.sent))
+
+    def test_join_read_raises_stopped(self):
+        writer, epoch, start = self.joined(lambda port, _project: port.read(self.join_hold))
+        self.assert_stopped_read(self.stopped(writer, epoch, start, self.sent))
+
+    def test_join_read_catalogue_raises_stopped(self):
+        writer, epoch, start = self.joined(lambda port, _project: port.read_catalogue(self.join_hold))
+        self.assert_stopped_read(self.stopped(writer, epoch, start, self.sent))
+
+    def test_read_catalogue_raises_stopped(self):
+        writer, epoch = self.served()
+        self.assert_stopped_read(self.stopped(
+            writer, epoch, lambda pool, hold: pool.submit(writer.read_catalogue, hold).result,
+            self.sent))
+
+    def test_served_read_raises_stopped(self):
+        writer, epoch = self.served()
+        self.assert_stopped_read(self.stopped(
+            writer, epoch, lambda pool, hold: pool.submit(writer.read, P, hold).result, self.sent))
+
+    def test_transfer_keeps_its_stop_unwritten(self):
+        writer, epoch = self.served()
+
+        def start(pool, hold):
+            def run(turn):
+                hold(turn.catalogue)
+                return api_writer.JobOutcome(True, None)
+            return pool.submit(writer.submit_transfer, api_writer.TransferJob(P, run)).result
+
+        self.assert_stop_outcome(self.stopped(writer, epoch, start, self.sent))
+
+    def answer(self, call):
+        try:
+            return call()
+        except BaseException as error:
+            return error
+
+    def test_declared_begin_step_answers_stop_unwritten(self):
+        real_begin = store_layout.begin_declared
+        for stop in (True, False):
+            with self.subTest(stop=stop):
+                fired = []
+
+                def begin(conns, **kwargs):
+                    armed = interrupt_at(conns['catalogue'], lambda sql: sql.startswith('BEGIN'))
+                    try:
+                        return real_begin(conns, **kwargs)
+                    finally:
+                        conns['catalogue'].set_trace_callback(None)
+                        fired.extend(armed)
+
+                writer, epoch = self.served()
+                epoch.attempt = SimpleNamespace(active=time.monotonic() + 10) if stop else None
+                with mock.patch.object(store_layout, 'begin_declared', side_effect=begin):
+                    answer = self.answer(lambda: writer.submit_declared(
+                        self.declared(lambda _: self.fail('job ran'))))
+                self.assertTrue(fired)
+                if stop:
+                    self.assert_stop_outcome(answer)
+                else:
+                    self.assertEqual(getattr(answer, 'sqlite_errorname', None), 'SQLITE_INTERRUPT', answer)
+                self.assertEqual(self.catalogue_receipts(), [])
+                writer.close()
+
+    def test_declared_begin_step_failed_cleanup_answers_rollback_failed(self):
+        # M1 of root's 173350: the catalogue BEGIN succeeds, the stop's
+        # interrupt lands on the ledger's BEGIN, and a running catalogue
+        # statement keeps the catalogue's interrupt set, so its ROLLBACK fails.
+        real_begin = store_layout.begin_declared
+        fired = []
+
+        def begin(conns, **kwargs):
+            catalogue, ledger = conns['catalogue'], conns[P]
+
+            def trace(statement):
+                if not fired and statement == 'BEGIN IMMEDIATE' and catalogue.in_transaction:
+                    fired.append(statement)
+                    pinned = catalogue.execute(INTERRUPT_ROWS)
+                    self.assertEqual(pinned.fetchone(), (1,))
+                    self.pinned = [pinned]
+                    self.addCleanup(self.pinned.clear)
+                    catalogue.interrupt()
+                    ledger.interrupt()
+
+            ledger.set_trace_callback(trace)
+            try:
+                return real_begin(conns, **kwargs)
+            finally:
+                ledger.set_trace_callback(None)
+
+        writer, epoch = self.served()
+        epoch.attempt = SimpleNamespace(active=time.monotonic() + 10)
+        with mock.patch.object(store_layout, 'begin_declared', side_effect=begin):
+            answer = self.answer(lambda: writer.submit_declared(
+                self.declared(lambda _: self.fail('job ran'), project=P)))
+        self.assertEqual(fired, ['BEGIN IMMEDIATE'])
+        self.assertIsNotNone(writer._catalogue_fault)
+        self.assert_rollback_failed(answer, writer._catalogue_fault)
+        self.assertEqual(self.catalogue_receipts(), [])
+
+    def test_worker_begin_step_answers_stop_unwritten(self):
+        for stop in (True, False):
+            with self.subTest(stop=stop):
+                holder = {}
+
+                def hook(phase):
+                    if phase == 'dequeued' and 'fired' not in holder:
+                        holder['fired'] = interrupt_at(holder['writer']._conn,
+                                                       lambda sql: sql == 'BEGIN IMMEDIATE')
+
+                writer, epoch = self.served(hook)
+                holder['writer'] = writer
+                epoch.attempt = SimpleNamespace(active=time.monotonic() + 10) if stop else None
+                answer = self.answer(lambda: writer.submit(P, self.job(lambda _: self.fail('job ran'))))
+                self.assertEqual(holder['fired'], ['BEGIN IMMEDIATE'])
+                if stop:
+                    self.assert_stop_outcome(answer)
+                else:
+                    self.assertEqual(getattr(answer, 'sqlite_errorname', None), 'SQLITE_INTERRUPT', answer)
+                self.assertFalse(writer._connections[P].in_transaction)
+                self.assertEqual(self.value(), 'before')
+                writer.close()
+
+    def test_transfer_begin_step_answers_stop_unwritten(self):
+        for stop in (True, False):
+            with self.subTest(stop=stop):
+                holder = {}
+
+                def hook(phase):
+                    if phase == 'dequeued' and 'fired' not in holder:
+                        holder['conn'] = holder['writer']._active_request.bindings['catalogue'].conn
+                        holder['fired'] = interrupt_at(holder['conn'], lambda sql: sql == 'BEGIN')
+
+                writer, epoch = self.served(hook)
+                holder['writer'] = writer
+                epoch.attempt = SimpleNamespace(active=time.monotonic() + 10) if stop else None
+                answer = self.answer(lambda: writer.submit_transfer(
+                    api_writer.TransferJob(P, lambda turn: self.fail('job ran'))))
+                self.assertEqual(holder['fired'], ['BEGIN'])
+                if stop:
+                    self.assert_stop_outcome(answer)
+                else:
+                    self.assertEqual(getattr(answer, 'sqlite_errorname', None), 'SQLITE_INTERRUPT', answer)
+                writer.close()
+
+    def test_interrupt_after_commit_permit_keeps_commit_unknown(self):
+        # The interrupt lands as the COMMIT starts, once the commit is
+        # permitted. No cursor stays open, so the writer's ROLLBACK succeeds and
+        # the case cannot pass through the rollback-failed path.
+        for kind in ('declared', 'worker'):
+            with self.subTest(kind=kind):
+                held = {}
+
+                def hook(phase):
+                    if phase == 'commit_permitted' and 'conn' in held:
+                        held['fired'] = interrupt_at(held['conn'], lambda sql: sql == 'COMMIT')
+
+                writer, epoch = self.served(hook)
+                epoch.attempt = SimpleNamespace(active=time.monotonic() + 10)
+                if kind == 'declared':
+                    def run(conns):
+                        held['conn'] = conns['catalogue']
+                        self.record_receipt(conns['catalogue'])
+                        return api_writer.JobOutcome(True, None)
+                    outcome = writer.submit_declared(self.declared(run))
+                else:
+                    def run(conn):
+                        held['conn'] = conn
+                        self.change(conn)
+                        return api_writer.JobOutcome(True, None)
+                    outcome = writer.submit(P, self.job(run))
+                self.assertEqual(held['fired'], ['COMMIT'])
+                self.assertEqual((outcome.commit, outcome.indeterminate, outcome.fault),
+                                 (False, True, 'commit_unknown'))
+                self.assertEqual(outcome.value.sqlite_errorname, 'SQLITE_INTERRUPT')
+                self.assertEqual(writer._rollback_errors, {})
+                self.assertIsNone(writer._catalogue_fault)
+                self.assertFalse(held['conn'].in_transaction)
+                self.assertEqual(self.catalogue_receipts(), [])
+                self.assertEqual(self.value(), 'before')
+                writer.close()
+
+    def test_interrupt_without_stop_stays_raw(self):
+        writer, epoch = self.served()
+        opened, release = threading.Event(), threading.Event()
+
+        def run(conn):
+            self.change(conn)
+            self.hold(conn, opened, release)
+            return api_writer.JobOutcome(True, None)
+
+        with self.pool(1, release) as pool:
+            pending = pool.submit(writer.submit, P, self.job(run))
+            self.assertTrue(opened.wait(3))
+            writer._connections[P].interrupt()
+            release.set()
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                pending.result(5)
+        self.assertEqual(caught.exception.sqlite_errorname, 'SQLITE_INTERRUPT')
+        self.assertIsNone(epoch.attempt)
+        self.assertEqual(self.value(), 'before')
+
+    def test_other_error_under_stop_stays_raw(self):
+        writer, epoch = self.served()
+        epoch.attempt = SimpleNamespace(active=time.monotonic() + 10)
+
+        def run(conn):
+            self.change(conn)
+            conn.execute('SELECT * FROM no_such_table').close()
+            return api_writer.JobOutcome(True, None)
+
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            writer.submit(P, self.job(run))
+        self.assertEqual(caught.exception.sqlite_errorname, 'SQLITE_ERROR')
+        self.assertEqual(self.value(), 'before')
+
+
+class HoldReleaseStopInterruptTests(StopInterruptSupport, GuardedWriterFixture):
+    writer_mode = 'service'
+    job = HoldReleaseTests.job
+    release = HoldReleaseTests.release
+    persisted_hold = HoldReleaseTests.persisted_hold
+
+    def setUp(self):
+        super().setUp()
+        self.admit_second()
+        self.ledger = store_layout.ledger_path(self.root, Q)
+        with closing(store_layout.open_ledger(self.root, Q)) as conn:
+            restore_cancel.cancel_all(conn, Q, 'restore', 11)
+        joined = self.writer.join_project(Q).wait(time.monotonic() + 2)
+        self.assertEqual(joined, api_writer.JoinOutcome('held', 'other', 'restore_held'))
+        self.sent = self.watch_interrupt()
+
+    def test_hold_release_answers_stop_unwritten(self):
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        self.writer.bind_service_owner(None, epoch)
+
+        def start(pool, hold):
+            def run(conn):
+                outcome = self.release(conn)
+                hold(conn)
+                return outcome
+            return pool.submit(self.writer.submit_hold_release, Q, self.job(run)).result
+
+        self.assert_stop_outcome(self.stopped(self.writer, epoch, start, self.sent))
+        self.assertIsNotNone(self.persisted_hold())
+
+    def test_failed_rollback_in_job_body_answers_rollback_failed(self):
+        # The hold-release rollback closure records the failed ROLLBACK and
+        # returns the interrupt error itself; the record decides the answer.
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        self.writer.bind_service_owner(None, epoch)
+        self.opened, self.release_cursor = threading.Event(), threading.Event()
+
+        def start(pool, hold):
+            def run(conn):
+                outcome = self.release(conn)
+                self.hold(conn, self.opened, self.release_cursor, pin=True)
+                return outcome
+            return pool.submit(self.writer.submit_hold_release, Q, self.job(run)).result
+
+        self.assert_rollback_failed(self.stopped_own(epoch, start), self.writer._rollback_errors.get(Q))
+        self.assertIsNotNone(self.persisted_hold())
+
+    def test_failed_rollback_in_before_commit_answers_rollback_failed(self):
+        # The stop branch after the job body: before_release_commit's check holds the cursors.
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        self.writer.bind_service_owner(None, epoch)
+        self.opened, self.release_cursor = threading.Event(), threading.Event()
+        real_held = restore_cancel.held
+        held_once = []
+
+        def held(conn, project_id):
+            active = self.writer._active_request
+            if not held_once and conn.in_transaction and active is not None and active.transient is conn:
+                held_once.append(1)
+                self.hold(conn, self.opened, self.release_cursor, pin=True)
+            return real_held(conn, project_id)
+
+        def start(pool, hold):
+            return pool.submit(self.writer.submit_hold_release, Q, self.job(self.release)).result
+
+        with mock.patch.object(restore_cancel, 'held', side_effect=held):
+            answer = self.stopped_own(epoch, start)
+        self.assertEqual(held_once, [1])
+        self.assert_rollback_failed(answer, self.writer._rollback_errors.get(Q))
+        self.assertIsNotNone(self.persisted_hold())
+
+    def stopped_own(self, epoch, start):
+        with ThreadPoolExecutor(2) as pool:
+            try:
+                answer = start(pool, None)
+                self.assertTrue(self.opened.wait(3))
+                now = time.monotonic()
+                attempt = SimpleNamespace(active=now + 10, work=now + 11,
+                                          diagnostic=now + 12, hard=now + 13)
+                epoch.attempt = attempt
+                epoch.admission_closed = True
+                fence = pool.submit(self.writer.fence_for_stop, attempt)
+                self.assertTrue(self.sent.wait(3))
+                self.release_cursor.set()
+                try:
+                    result = answer()
+                except BaseException as error:
+                    result = error
+                self.assertTrue(fence.result(5))
+                self.assertLess(time.monotonic(), attempt.active)
+            finally:
+                self.release_cursor.set()
+        return result
+
+    def test_check_before_the_release_pass_answers_stop_unwritten(self):
+        # S1 of root's 160104: the check between the settle pass and the
+        # release pass is the release's begin step.
+        self.check_before_the_release_pass(stop=True)
+
+    def test_check_before_the_release_pass_without_stop_stays_raw(self):
+        self.check_before_the_release_pass(stop=False)
+
+    def check_before_the_release_pass(self, *, stop):
+        # One request per fixture: after an interrupted read on the guarded
+        # handle, with or without a stop, the next hold release on this
+        # writer is refused with journal-unresolved, at the base as well.
+        epoch = SimpleNamespace(attempt=None, admission_closed=False)
+        self.writer.bind_service_owner(None, epoch)
+        real_held = restore_cancel.held
+        fired = {}
+
+        def held(conn, project_id):
+            # The guarded open's own read comes before the handle is the
+            # request's transient, out of the fence's reach; the first
+            # read on the transient handle is the check before the release pass.
+            active = self.writer._active_request
+            if 'sql' in fired or active is None or active.transient is not conn:
+                return real_held(conn, project_id)
+            fired['sql'] = interrupt_at(conn, lambda sql: sql.lstrip().upper().startswith('SELECT'))
+            try:
+                return real_held(conn, project_id)
+            finally:
+                conn.set_trace_callback(None)
+
+        epoch.attempt = SimpleNamespace(active=time.monotonic() + 10) if stop else None
+        with mock.patch.object(restore_cancel, 'held', side_effect=held):
+            try:
+                answer = self.writer.submit_hold_release(Q, self.job(lambda _: self.fail('job ran')))
+            except BaseException as error:
+                answer = error
+        self.assertIn('sql', fired, answer)
+        self.assertEqual(len(fired['sql']), 1)
+        if stop:
+            self.assert_stop_outcome(answer)
+        else:
+            self.assertEqual(getattr(answer, 'sqlite_errorname', None), 'SQLITE_INTERRUPT', answer)
+        self.assertIsNotNone(self.persisted_hold())
+
+
+class HoldReleaseStopVoidTests(StopInterruptSupport, unittest.TestCase):
+    """M1 of root's 160104: the stop branch gives hold-release's rollback the error, so it voids the release."""
+
+    def setUp(self):
+        from relay_engine.tests import test_authority_end_hold_live as end_hold
+        live = end_hold.LiveEndHoldTests
+        self.open_observer = live.open_observer.__get__(self)
+        self.held_service = live.held_service.__get__(self)
+        self.start_held = live.start_held.__get__(self)
+
+    def release_stopped_in_before_commit(self, *, settle=None, past_deadline=False):
+        """Hold before_release_commit's check after the reservation, fence, and return what the caller gets."""
+        from relay_engine import approval_seal
+
+        fixture, writer, job, hold, chain = self.held_service()
+        sent = self.watch_interrupt()
+        project = job.project_id
+        opened, release = threading.Event(), threading.Event()
+        numbers, current = [], {}
+        real_held = restore_cancel.held
+        stop_attempt = writer._stop_attempt
+
+        def held(conn, project_id):
+            # before_release_commit's check_turn: the release has taken its reservation.
+            if not numbers and conn.in_transaction and approvals.reserved_attempt(conn) is not None:
+                numbers.append(approval_seal.counter_head(project_id, chain))
+                self.hold(conn, opened, release)
+            return real_held(conn, project_id)
+
+        patches = [mock.patch.object(restore_cancel, 'held', side_effect=held),
+                   mock.patch.object(writer, '_stop_attempt',
+                                     side_effect=lambda: current.get('attempt') or stop_attempt())]
+        if settle is not None:
+            patches.append(mock.patch.object(restore_cancel, 'settle_refused_release', side_effect=settle))
+        with ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            with ThreadPoolExecutor(2) as pool:
+                pending = pool.submit(writer.submit_hold_release, project, job)
+                try:
+                    self.assertTrue(opened.wait(3))
+                    now = time.monotonic()
+                    attempt = SimpleNamespace(active=now + 10, work=now + 11,
+                                              diagnostic=now + 12, hard=now + 13)
+                    current['attempt'] = attempt
+                    fence = pool.submit(writer.fence_for_stop, attempt)
+                    self.assertTrue(sent.wait(3))
+                    if past_deadline:
+                        # The settle's commit gate now finds the active deadline passed.
+                        current['attempt'] = SimpleNamespace(active=time.monotonic() - 1, work=now + 11,
+                                                             diagnostic=now + 12, hard=now + 13)
+                    release.set()
+                    try:
+                        answer = pending.result(5)
+                    except BaseException as error:
+                        answer = error
+                    self.assertTrue(fence.result(5))
+                    self.assertLess(time.monotonic(), attempt.active)
+                finally:
+                    release.set()
+        self.assertEqual(len(numbers), 1)
+        with closing(self.open_observer(fixture.root, project)) as conn:
+            events = approvals.events_after(conn, project, chain, numbers[0] - 1)
+            self.assertEqual(restore_cancel.row_of(conn, project), hold)
+        return answer, writer, project, chain, numbers[0], [(row.number, row.kind) for row in events]
+
+    def test_stop_in_before_commit_voids_the_reserved_release(self):
+        answer, _, _, _, number, events = self.release_stopped_in_before_commit()
+        self.assert_stop_outcome(answer)
+        self.assertEqual(events, [(number, 'void')])
+
+    def test_unknown_settle_outcome_reaches_the_caller(self):
+        # S-1 of root's 170156.
+        unknown = approvals.OutcomeUnknown('authority.outcome-unknown')
+        answer, *_ = self.release_stopped_in_before_commit(settle=unknown)
+        self.assertIs(answer, unknown)
+
+    def test_settle_past_the_active_deadline_leaves_the_reservation_for_restart(self):
+        # S-2 of root's 170156: the commit gate publishes the stop, the void
+        # rolls back, and the reservation waits for the restart settle.
+        from relay_engine import approval_seal
+
+        answer, writer, project, chain, number, events = self.release_stopped_in_before_commit(
+            past_deadline=True)
+        self.assert_stop_outcome(answer)
+        self.assertEqual(events, [])
+        self.assertEqual([entry.number for entry in approval_seal.reservations_above(project, chain, number - 1)],
+                         [number])

@@ -1864,3 +1864,202 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertNotEqual(first_id, submit_once(second_ready, 2))
         written = bytecode_written(Path(__file__).resolve().parents[2], bytecode)
         self.assertEqual(written, [], bytecode_message(written))
+
+
+class ServeStopInterruptTests(unittest.TestCase):
+    """Task note r3: an engine stop that lands inside the queue pass's question ingest."""
+
+    # P9's window: adt engine stop commits the durable Store stop through the
+    # writer, and only after the reply does a thread publish the stop and
+    # fence the writer. A queue pass that starts in that window holds its
+    # catalogue job's cursor, as store_layout.route's PRAGMA database_list
+    # cursor does, when the fence interrupts. The child bootstrap makes the
+    # window exact: the first question ingest after the durable stop holds a
+    # cursor open, and the reply's stop thread starts once that cursor is
+    # open. The hold reads on as soon as the interrupt returns. Files in PROBE
+    # carry each step back: armed, opened, interrupted, the fetch error's
+    # name, whether the fence saw the job end before the stop's active
+    # deadline, and the error that left serve_forever, if any. Past that
+    # deadline the stop's own publish answers the job, and the base exits 0 too.
+    CHILD = """
+import os
+from pathlib import Path
+import runpy
+import sys
+import threading
+import time
+from relay_engine import api_service, api_writer, operator_terminal
+from relay_engine.operator_queue import ingest
+probe = Path(os.environ.pop('STOP_INTERRUPT_PROBE'))
+def verify(message, signature, **kwargs):
+    if signature != b'test-signature':
+        raise operator_terminal.OperatorCheckRefused('bad_signature')
+operator_terminal._verify_signature = verify
+real_interrupt = api_writer.StoreWriter._interrupt
+interrupted = threading.Event()
+def interrupt(connections):
+    real_interrupt(connections)
+    # In-process, so no cross-process poll runs inside the stop's active window.
+    interrupted.set()
+    (probe / 'interrupted').touch()
+api_writer.StoreWriter._interrupt = staticmethod(interrupt)
+real_fence = api_writer.StoreWriter.fence_for_stop
+def fence_for_stop(self, attempt):
+    fenced = real_fence(self, attempt)
+    (probe / 'fence').write_text(f'{fenced} {time.monotonic() < attempt.active}')
+    return fenced
+api_writer.StoreWriter.fence_for_stop = fence_for_stop
+def hold(conn):
+    cursor = conn.execute('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n '
+                          'WHERE x < 50) SELECT x FROM n')
+    try:
+        cursor.fetchone()
+        (probe / 'opened').touch()
+        interrupted.wait(20)
+        try:
+            return cursor.fetchall()
+        except BaseException as error:
+            (probe / 'fetch-error').write_text(str(getattr(error, 'sqlite_errorname', type(error).__name__)))
+            raise
+    finally:
+        cursor.close()
+def wait_for(name):
+    deadline = time.monotonic() + 20
+    while not (probe / name).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+passes = []
+def question_ingest_pass(port, projects, now_ms, **kwargs):
+    if passes or not (probe / 'armed').exists():
+        return 0
+    passes.append(1)
+    port.catalogue(hold)
+    return 0
+ingest.question_ingest_pass = question_ingest_pass
+real_arm = api_service.ApiService._arm_lifecycle_stop
+def arm_lifecycle_stop(self):
+    real_arm(self)
+    (probe / 'armed').touch()
+api_service.ApiService._arm_lifecycle_stop = arm_lifecycle_stop
+real_finish = api_service.ApiService._finish_lifecycle_reply
+def finish_lifecycle_reply(self):
+    if (probe / 'armed').exists():
+        wait_for('opened')
+    return real_finish(self)
+api_service.ApiService._finish_lifecycle_reply = finish_lifecycle_reply
+real_serve = api_service.ApiService.serve_forever
+def serve_forever(self, *args, **kwargs):
+    try:
+        return real_serve(self, *args, **kwargs)
+    except BaseException as error:
+        (probe / 'serve-error').write_text(
+            f"{type(error).__name__} {getattr(error, 'sqlite_errorname', None)}")
+        raise
+api_service.ApiService.serve_forever = serve_forever
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+
+    def test_engine_stop_inside_question_ingest_exits_zero(self):
+        import runpy
+        import select
+        import threading
+
+        with ExitStack() as lifetime:
+            temporary = lifetime.enter_context(tempfile.TemporaryDirectory(prefix='lc-si-', dir='/tmp'))
+            scratch = Path(temporary).resolve()
+            home, temporary, probe = scratch / 'home', scratch / 'tmp', scratch / 'probe'
+            for folder in (home, temporary, probe):
+                folder.mkdir(mode=0o700)
+            root = scratch / 'store'
+            tools = Path(__file__).resolve().parents[2]
+            adt = tools / 'adt'
+            env = {k: v for k, v in os.environ.items() if not k.startswith(('ADT_', 'PYTHON'))}
+            # The serve's notifier custodian starts without -B; this keeps it
+            # from writing bytecode under tools/.
+            env.update(HOME=str(home), TMPDIR=str(temporary), PYTHONPATH=str(tools),
+                       PYTHONDONTWRITEBYTECODE='1')
+            if 'XDG_RUNTIME_DIR' in env:
+                xdg_runtime = scratch / 'xdg'
+                xdg_runtime.mkdir(mode=0o700)
+                env['XDG_RUNTIME_DIR'] = str(xdg_runtime)
+            lifetime.enter_context(patch.dict(os.environ, env, clear=True))
+            lifetime.enter_context(patch.object(tempfile, 'tempdir', str(temporary)))
+            admission = service.admitted_store_fixture(root, service.P, project_name='sender')
+            confirm_live = runpy.run_path(str(adt))['confirm_with_service']
+
+            def prove(message, line):
+                return b'test-signature'
+
+            reader, writer = os.pipe()
+            lifetime.callback(os.close, reader)
+            try:
+                with service.private_idle(admission, env) as (idle, child_env):
+                    process = subprocess.Popen(
+                        [sys.executable, '-B', '-c', self.CHILD, str(adt), 'engine', 'serve',
+                         '--store-root', str(root), '--seal-root', str(root.with_name(root.name + '-seal')),
+                         '--bridge-port', '0'],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        env=dict(child_env, ADT_PRIVATE_RETIREMENT_FD=str(writer),
+                                 STOP_INTERRUPT_PROBE=str(probe)),
+                        pass_fds=(idle, writer))
+            finally:
+                os.close(writer)
+
+            def reap():
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=5)
+
+            lifetime.callback(reap)
+            self.assertTrue(select.select([process.stdout], [], [], 15)[0], 'Engine readiness timed out')
+            self.assertTrue(os.fsdecode(process.stdout.readline()).strip(), process.poll())
+
+            def wait_for(name, seconds):
+                deadline = time.monotonic() + seconds
+                while not (probe / name).exists():
+                    if time.monotonic() > deadline or process.poll() is not None:
+                        return False
+                    time.sleep(0.02)
+                return True
+
+            stopped = {}
+
+            def stop():
+                out, err = io.StringIO(), io.StringIO()
+                try:
+                    with (patch.object(lifecycle_cli, '_tty_prove', return_value=prove),
+                          redirect_stdout(out), redirect_stderr(err)):
+                        stopped['code'] = adt_cli.main(
+                            ['engine', 'stop', '--store-root', str(root)],
+                            lifecycle_hooks={'prove': prove, 'confirm_live': confirm_live,
+                                             'manager_start': None})
+                except BaseException as error:
+                    stopped['error'] = error
+                stopped['output'] = (out.getvalue(), err.getvalue())
+
+            stopping = threading.Thread(target=stop)
+            stopping.start()
+            opened = wait_for('opened', 15)
+            interrupted = opened and wait_for('interrupted', 15)
+            stopping.join(30)
+            self.assertFalse(stopping.is_alive())
+            _, error = process.communicate(timeout=30)
+            error = os.fsdecode(error)
+            steps = sorted(path.name for path in probe.iterdir())
+            self.assertTrue(opened, ('the queue pass did not hold the ingest cursor', steps, error))
+            self.assertTrue(interrupted, ('the stop did not interrupt the writer', steps, error))
+            self.assertEqual((probe / 'fetch-error').read_text(), 'SQLITE_INTERRUPT')
+            self.assertEqual((probe / 'fence').read_text(), 'True True',
+                             'the job must end before the active deadline, or the publish answers it')
+            serve_error = probe / 'serve-error'
+            self.assertFalse(serve_error.exists(),
+                             f'serve_forever ended on {serve_error.read_text() if serve_error.exists() else ""}, '
+                             f'exit {process.returncode}, stderr {error!r}')
+            self.assertNotIn('unexpected error', error)
+            self.assertEqual(process.returncode, 0, error)
+            self.assertNotIn('error', stopped, stopped)
+            self.assertEqual(stopped['code'], 0, stopped['output'])
