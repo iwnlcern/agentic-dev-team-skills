@@ -142,12 +142,15 @@ def read_foreign_source(store, source, fn, *, probe=None):
         return False, None
 
 
-def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None) -> bool:
+def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None,
+                          held_probes=None) -> bool:
     """The doorbell's confirm_opened: True only when the source shows the TO row opened.
 
     A source dropped for this read counts as not opened (design erratum 7 r4
     section 2). Runs outside any writer job. Inside a read_catalogue callback,
-    pass its connection as catalogue: the source-fault probe then reads it.
+    pass its connection as catalogue: the source-fault probe then reads it, and
+    each probe that passes appends to held_probes, so that the caller can run
+    the real catalogue probe after the callback returns.
     """
     from relay_engine import xproject
     from relay_engine.queries import confirm_foreign_offers
@@ -155,6 +158,8 @@ def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id,
     def probe():
         with closing(catalogue.execute('SELECT 1 FROM xproject_inbox LIMIT 1')) as cursor:
             cursor.fetchall()
+        if held_probes is not None:
+            held_probes.append(source)
 
     key = (source, relay_id, seat_id)
     read, result = read_foreign_source(store, source, lambda conn: confirm_foreign_offers(

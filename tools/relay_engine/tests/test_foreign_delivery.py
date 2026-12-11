@@ -838,6 +838,32 @@ class DoorbellTests(ForeignDeliveryFixture, unittest.TestCase):
         self.assertTrue(complete)
         self.assertEqual([(row.seat_id, row.relay_id) for row in wanted], [(Q, relay)])
 
+    def test_held_probe_is_checked_after_the_callback(self):
+        relay = self.first_relay()
+        self.sign_in()
+        read, read_catalogue = self.writer.read, self.writer.read_catalogue
+        calls = []
+
+        def faulted(project, fn):
+            if project == P:
+                raise store_layout.LayoutFault('missing')
+            return read(project, fn)
+
+        def catalogue_then_refuse(fn):
+            # The tick's read runs; the real probe after it meets a store-wide refusal.
+            calls.append(fn)
+            if len(calls) > 1:
+                raise api_writer.WriterUnavailable('stopped')
+            return read_catalogue(fn)
+
+        with mock.patch.object(self.writer, 'read', side_effect=faulted), \
+                mock.patch.object(self.writer, 'read_catalogue', side_effect=catalogue_then_refuse), \
+                mock.patch.object(strings, 'report_diagnostic') as report:
+            wanted, complete = self.served_doorbell(31000)
+        report.assert_not_called()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((wanted, complete), ([], False))
+
     def test_walk_passes_an_opened_candidate_to_a_newer_one(self):
         relay = self.first_relay()
         newer = self.clone(relay, 65)

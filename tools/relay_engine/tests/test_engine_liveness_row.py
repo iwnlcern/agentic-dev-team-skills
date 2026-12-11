@@ -243,11 +243,7 @@ class LivenessTests(test_submit.Store):
                 " role, delivered_at) VALUES (?,?,?,?,'to',?)", (Q, relay_id, P, seat.seat_id, delivered_at)).close()
 
     def wanted(self, after_ms=900_001):
-        def confirm(source, relay_id, seat_id):
-            return api_delivery.foreign_source_opened(self.store, P, source, relay_id, seat_id)
-
-        return self.store.read_catalogue(lambda catalogue: self.store.read(
-            P, lambda conn: engine_liveness_row._wanted(conn, catalogue, P, self.now() + after_ms, confirm)))
+        return engine_liveness_row._read_wanted(self.store, P, self.now() + after_ms)
 
     def test_doorbell_takes_older_condition_once(self):
         row = self.build()
@@ -351,7 +347,7 @@ class SchedulingTests(unittest.TestCase):
 
         queue = SimpleNamespace(open_condition_items=queue_read)
         # The doorbell read answers no condition from a complete walk; P9 finds no evidence in it.
-        store = SimpleNamespace(served_projects=lambda: (P,), read=lambda *args: ([], True),
+        store = SimpleNamespace(served_projects=lambda: (P,), read=lambda *args: ([], [], True),
                                 read_catalogue=lambda fn: fn(None))
         row = supervision.ROW_BUILDERS['engine_liveness'](
             supervision.RowContext({}, None, 'off', store, queue))
