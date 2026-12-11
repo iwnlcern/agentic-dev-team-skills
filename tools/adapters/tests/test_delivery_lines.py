@@ -30,5 +30,26 @@ class DeliveryLinesTests(unittest.TestCase):
         self.assertEqual(actual, "relay: relay-01 from team.planner@project: "
                          r"Review\u000a\u001b[2Jready" + TAIL)
 
+    def test_foreign_row_line_names_project_and_read_option(self):
+        render = self.module().arrival_line
+        self.assertEqual(render({**ROW, "source_project": "alpha"}),
+                         "relay: relay-01 from team.planner@project in project alpha: Review ready"
+                         " — read it with adt read relay-01 --source-project alpha")
+
+    def test_local_row_line_is_unchanged(self):
+        render = self.module().arrival_line
+        for sender, label in [(ROW["sender"], ROW["sender"]), (None, "a closed team"),
+                              ("operator", "operator")]:
+            with self.subTest(sender=sender):
+                self.assertEqual(render({**ROW, "sender": sender}),
+                                 f"relay: relay-01 from {label}: Review ready" + TAIL)
+
+    def test_foreign_project_name_is_made_printable(self):
+        render = self.module().arrival_line
+        self.assertEqual(render({**ROW, "source_project": "al\npha\x1b"}),
+                         "relay: relay-01 from team.planner@project in project "
+                         r"al\u000apha\u001b: Review ready"
+                         r" — read it with adt read relay-01 --source-project al\u000apha\u001b")
+
     def test_overflow_line_names_adt(self):
         self.assertEqual(self.module().overflow_line(7), "and 7 more — run adt connect --list")

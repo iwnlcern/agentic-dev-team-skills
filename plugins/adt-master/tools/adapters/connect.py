@@ -131,7 +131,13 @@ def _count_deliverable(client, service_end, clock):
         return None
     if isinstance(answer, ApiErrorValue):
         return None
-    return len(answer["rows"]) + int(answer["more"])
+    return len(answer["rows"]) + int(answer["more"]), _foreign_more(answer)
+
+
+def _foreign_more(page):
+    """Engine's optional Flag: unsettled foreign arrivals remain past this read."""
+    value = page.get("foreign_more")
+    return value == "true" or value is True
 
 
 def run_connect(args, environ, *, open_client, home, clock=time):
@@ -334,7 +340,12 @@ def run_connect(args, environ, *, open_client, home, clock=time):
         except Exception:
             pass
     seat, project = identified["seat_address"], identified["project_id"]
-    count_cell = "deliverable now unknown" if count is None else f"{count} deliverable now"
+    if count is None:
+        count_cell = "deliverable now unknown"
+    elif count[1]:
+        count_cell = f"at least {count[0]} deliverable now"
+    else:
+        count_cell = f"{count[0]} deliverable now"
     doorbell_cell = "doorbell unavailable" if without_monitor_tool else "doorbell starts with the host's monitor"
     print(f"connected as {seat} in {project}: {count_cell}; {doorbell_cell}")
     if without_monitor_tool:
@@ -418,7 +429,7 @@ def run_list(args, environ, *, open_client, home, clock=time):
                         return _render(result, None)
                 else:
                     advanced = True
-            if not advanced or int(page["more"]) == 0:
+            if not advanced or (int(page["more"]) == 0 and not _foreign_more(page)):
                 break
         share = min(2.0, end - 0.5 - clock.monotonic())
         if share > 0:

@@ -446,7 +446,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/connect.py",
-    "sha256": "e4a67a25f77afc43dc6c2a7f293be1a0f6cc284b49711e6d6d679236fcf44d27",
+    "sha256": "66d68db7a206cc74076594e4a1a4dbd57a9dd7aa6e75712e791ce7189fefbd2d",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -458,7 +458,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/delivery_lines.py",
-    "sha256": "446bd137fdeb317180bea031375355b81f7f1b4da415c5f85038eeb0c2c675f6",
+    "sha256": "f6c2dd2dbc714fe2a61df03432c92cda133f806869b658bef8ff1661c633a734",
     "source": "tools/adapters/delivery_lines.py"
   },
   {
@@ -650,7 +650,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_connect.py",
-    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
+    "sha256": "c7e5a7aa0ecfc96cedfb879e0772d2812c061f7cda8dd9aefeebd917adb9c250",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
@@ -662,7 +662,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_delivery_lines.py",
-    "sha256": "b6f7002a7affe3517688bcbfa1c570631c270f55ee9eb96e87da23abc1bd4fc1",
+    "sha256": "930080f09cc9dad7edf04e5343838ac84dd15b462fc72ef8db5872a490f94668",
     "source": "tools/adapters/tests/test_delivery_lines.py"
   },
   {
@@ -704,7 +704,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "071ebbd24ab04dabca8de087b5f019ce2372f75ebf2022f5f8c3fcbbc9bb7434",
+    "sha256": "5ee5d7d8da4519c6c0594a0b25c0b999ec657cbfa9b64ec0ecdf3439e7024994",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -1940,7 +1940,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/connect.py",
-    "sha256": "e4a67a25f77afc43dc6c2a7f293be1a0f6cc284b49711e6d6d679236fcf44d27",
+    "sha256": "66d68db7a206cc74076594e4a1a4dbd57a9dd7aa6e75712e791ce7189fefbd2d",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -1952,7 +1952,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/delivery_lines.py",
-    "sha256": "446bd137fdeb317180bea031375355b81f7f1b4da415c5f85038eeb0c2c675f6",
+    "sha256": "f6c2dd2dbc714fe2a61df03432c92cda133f806869b658bef8ff1661c633a734",
     "source": "tools/adapters/delivery_lines.py"
   },
   {
@@ -2144,7 +2144,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_connect.py",
-    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
+    "sha256": "c7e5a7aa0ecfc96cedfb879e0772d2812c061f7cda8dd9aefeebd917adb9c250",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
@@ -2156,7 +2156,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_delivery_lines.py",
-    "sha256": "b6f7002a7affe3517688bcbfa1c570631c270f55ee9eb96e87da23abc1bd4fc1",
+    "sha256": "930080f09cc9dad7edf04e5343838ac84dd15b462fc72ef8db5872a490f94668",
     "source": "tools/adapters/tests/test_delivery_lines.py"
   },
   {
@@ -2198,7 +2198,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "071ebbd24ab04dabca8de087b5f019ce2372f75ebf2022f5f8c3fcbbc9bb7434",
+    "sha256": "5ee5d7d8da4519c6c0594a0b25c0b999ec657cbfa9b64ec0ecdf3439e7024994",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {
@@ -3338,7 +3338,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/connect.py",
-    "sha256": "e4a67a25f77afc43dc6c2a7f293be1a0f6cc284b49711e6d6d679236fcf44d27",
+    "sha256": "66d68db7a206cc74076594e4a1a4dbd57a9dd7aa6e75712e791ce7189fefbd2d",
     "source": "tools/adapters/connect.py"
   },
   {
@@ -3350,7 +3350,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/delivery_lines.py",
-    "sha256": "446bd137fdeb317180bea031375355b81f7f1b4da415c5f85038eeb0c2c675f6",
+    "sha256": "f6c2dd2dbc714fe2a61df03432c92cda133f806869b658bef8ff1661c633a734",
     "source": "tools/adapters/delivery_lines.py"
   },
   {
@@ -3542,7 +3542,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_connect.py",
-    "sha256": "30f59a4a0005b31c3f0e9d770fdace16bbd80f067bd9dde270a4aaaee862edec",
+    "sha256": "c7e5a7aa0ecfc96cedfb879e0772d2812c061f7cda8dd9aefeebd917adb9c250",
     "source": "tools/adapters/tests/test_connect.py"
   },
   {
@@ -3554,7 +3554,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_delivery_lines.py",
-    "sha256": "b6f7002a7affe3517688bcbfa1c570631c270f55ee9eb96e87da23abc1bd4fc1",
+    "sha256": "930080f09cc9dad7edf04e5343838ac84dd15b462fc72ef8db5872a490f94668",
     "source": "tools/adapters/tests/test_delivery_lines.py"
   },
   {
@@ -3596,7 +3596,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_relay_monitor.py",
-    "sha256": "071ebbd24ab04dabca8de087b5f019ce2372f75ebf2022f5f8c3fcbbc9bb7434",
+    "sha256": "5ee5d7d8da4519c6c0594a0b25c0b999ec657cbfa9b64ec0ecdf3439e7024994",
     "source": "tools/adapters/tests/test_relay_monitor.py"
   },
   {

@@ -3046,7 +3046,7 @@ class DrainTests(TmpEnv):
         except Exception as exc:
             return self.rm.RootResult("failed", exc=exc)
 
-    def _stop_claim(self, *, acks=(), timeout_clock=None):
+    def _stop_claim(self, *, acks=(), timeout_clock=None, row=None):
         from window_record import WindowRecord, write
 
         api = self.rm._session_api()
@@ -3068,7 +3068,8 @@ class DrainTests(TmpEnv):
                     return {"session_id": "api-session", "generation": "1", "project_id": "p", "seat_id": "seat-a"}
                 if op == "delivery.list":
                     args = request
-                    return {"rows": [{"relay_id": "abc", "sender": "lane.planner", "subject": "Example"}], "more": "0"}
+                    return {"rows": [row or {"relay_id": "abc", "sender": "lane.planner", "subject": "Example"}],
+                            "more": "0"}
                 if op == "delivery.acknowledge":
                     self.assertEqual(request, {"relay_id": "abc", "holder_id": args["holder_id"]})
                     doc = json.loads(bytes(sink.buf))
@@ -3106,6 +3107,21 @@ class DrainTests(TmpEnv):
         self.assertEqual(trace, ["session.resume", "delivery.list", "delivery.acknowledge", "closed"])
         self.assertEqual(args["holder_kind"], "drain")
         self.assertEqual(args["claim"], "true")
+
+    def test_stop_drain_prints_foreign_row_with_foreign_line(self):
+        foreign = {"relay_id": "abc", "sender": "lane.planner", "subject": "Example", "source_project": "alpha"}
+        # A stamped live doorbell holder keeps the arming text out, so the whole document is pinned.
+        lock = self.rm.WindowLock("cx-sess")
+        self.addCleanup(lock.release)
+        self.assertTrue(lock.acquire())
+        self.assertTrue(lock.stamp("test-instance", os.getpid(), self.rm.process_start_time(os.getpid())))
+        rc, trace, _, acks, doc = self._stop_claim(row=foreign)
+        self.assertEqual(rc, 0)
+        self.assertEqual(doc, {"decision": "block", "reason": (
+            "relay: abc from lane.planner in project alpha: Example"
+            " — read it with adt read abc --source-project alpha")})
+        self.assertEqual(trace, ["session.resume", "delivery.list", "delivery.acknowledge", "closed"])
+        self.assertEqual(len(acks), 1)
 
     def test_stop_ack_hangs_leave_startup_and_exit_reserve(self):
         clock = mock.Mock(wraps=time)
@@ -5627,6 +5643,23 @@ class ApiDoorbellTests(unittest.TestCase):
                          ["20"] * 3)
         self.assertEqual(sum(op == "session.doorbell-state" for op, _, _ in self.calls), 2,
                          "subsequent pages do not report armed backlog")
+
+    def test_doorbell_rings_foreign_row_with_foreign_line(self):
+        foreign = {**self.row(1), "sender": "alpha.planner", "source_project": "alpha"}
+        self.answers.extend((self.answer([foreign], bound="12"), self.answer(bound="12", held="0")))
+        self.loop.arm()
+        self.loop.ring()
+        self.loop.ring()
+        self.assertEqual(self.lines, ["relay: relay-1 from alpha.planner in project alpha: Notice 1"
+                                      " — read it with adt read relay-1 --source-project alpha"])
+        self.assertEqual([(op, args["relay_id"]) for op, args, _ in self.calls
+                          if op in ("delivery.claim", "delivery.acknowledge")],
+                         [("delivery.claim", "relay-1"), ("delivery.acknowledge", "relay-1")])
+        waits = [args for op, args, _ in self.calls if op == "delivery.wait"]
+        self.assertEqual([args.get("after_handle") for args in waits], [None, "12"])
+        states = [(args["state"], args.get("reason")) for op, args, _ in self.calls
+                  if op == "session.doorbell-state"]
+        self.assertEqual(states, [("armed", None)])
 
     def test_held_rows_ring_as_the_wait_gives_them(self):
         self.answers.extend((self.answer(bound="8"), self.answer([self.row(9)], bound="9", held="2")))
