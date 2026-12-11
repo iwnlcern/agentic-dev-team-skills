@@ -243,7 +243,8 @@ def apply_authority(target, job: ApplyJob, now_ms: int) -> ApplyResult:
             except api_writer.WriterUnavailable as exc:
                 return ApplyResult('transient', None, None, None, exc.reason)
             except (api_xproject.AnswerIndeterminate, api_xproject.AnswerNotWritten) as exc:
-                return ApplyResult('transient', None, None, None, exc.fault)
+                # A transient reason is never null: with no fault, name the class.
+                return ApplyResult('transient', None, None, None, exc.fault or type(exc).__name__)
         else:
             outcome = _apply_owning_ledger(target, job.kind, name, kwargs, now_ms)
         if outcome.status == 'applied':
@@ -316,6 +317,8 @@ def confirm(catalogue_conn, item_id, result: ApplyResult, now_ms) -> None:
 
 def reconcile_pass(port: records.ReconcileJobPort, runtime: QueueRuntime, now_ms,
                    *, stopping=lambda: False) -> ReconcileReport:
+    from relay_engine import api_writer
+
     items = port.read_catalogue(lambda conn: records._rows(conn,
         "SELECT item_id FROM queue_answers WHERE phase='recorded' ORDER BY item_id"))
     visited = confirmed = transient = 0
@@ -338,6 +341,9 @@ def reconcile_pass(port: records.ReconcileJobPort, runtime: QueueRuntime, now_ms
                       else ApplyResult('transient', None, None, None, type(exc).__name__))
         except records.JobUnavailable as exc:
             result = ApplyResult('transient', None, None, None, exc.reason)
+        except api_writer.CalleeLeftTransaction as exc:
+            # The callee job ended with its transaction open. The answer stays recorded for the next pass.
+            result = ApplyResult('transient', None, None, None, type(exc).__name__)
         except sqlite3.OperationalError as exc:
             if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
                 raise

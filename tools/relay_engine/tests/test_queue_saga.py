@@ -7,7 +7,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from relay_engine import api_writer, api_xproject, approval_seal, approvals, claims, header, merges, store_layout, xproject
+from relay_engine import api_writer, api_xproject, approval_seal, approvals, claims, header, merges, queries, store_layout, xproject
 from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
 from relay_engine.operator_queue import component, ingest, kinds, operations, records, saga
 from relay_engine.seal_types import SealUnusable
@@ -519,6 +519,53 @@ class TestAuthoritySaga(unittest.TestCase):
                         else:
                             self.assertEqual(result['code'], detail)
 
+    def two_cross_project_items(self):
+        return [self.record_cross_project('allow_once')[0] for _ in range(2)]
+
+    def test_cross_project_catalogue_only_port_holds_answer(self):
+        items = self.two_cross_project_items()
+        held = component.catalogue_only(self.port)
+        with (mock.patch.object(api_xproject, 'xproject_answer',
+                                side_effect=AssertionError('answer entry called')) as entry,
+              mock.patch.object(self.port, 'callee_ledger',
+                                side_effect=AssertionError('callee job ran')),
+              mock.patch.object(self.port, 'read_ledger',
+                                side_effect=AssertionError('ledger read ran'))):
+            report = saga.reconcile_pass(held, saga.QueueRuntime(), lambda: self.f.clock)
+        entry.assert_not_called()
+        self.assertEqual((report.visited, report.confirmed, report.transient), (2, 0, 2))
+        for item in items:
+            self.assertEqual(self.phase(item), ('applying', 'recorded', 'store_held'))
+
+    def test_cross_project_unexpected_answer_error_is_transient(self):
+        class UnexpectedAnswerError(Exception):
+            pass
+
+        self.port.store_port = object()
+        items = self.two_cross_project_items()
+        applied = xproject.ApplyOutcome('applied', 'answer-receipt', None)
+        with mock.patch.object(api_xproject, 'xproject_answer',
+                               side_effect=[UnexpectedAnswerError('fixture'), applied]):
+            report = self.reconcile()
+        self.assertEqual((report.visited, report.confirmed, report.transient), (2, 1, 1))
+        self.assertCountEqual([self.phase(item) for item in items],
+                              [('applying', 'recorded', 'UnexpectedAnswerError'),
+                               ('resolved', 'confirmed', None)])
+
+    def cross_project_without_fault(self, error):
+        self.port.store_port = object()
+        item, _ = self.record_cross_project('allow_once')
+        with mock.patch.object(api_xproject, 'xproject_answer', side_effect=error):
+            report = self.reconcile()
+        self.assertEqual((report.visited, report.confirmed, report.transient), (1, 0, 1))
+        self.assertEqual(self.phase(item), ('applying', 'recorded', type(error).__name__))
+
+    def test_cross_project_indeterminate_without_fault_names_class(self):
+        self.cross_project_without_fault(api_xproject.AnswerIndeterminate('unused', None))
+
+    def test_cross_project_not_written_without_fault_names_class(self):
+        self.cross_project_without_fault(api_xproject.AnswerNotWritten('unused', None))
+
     def test_large_finding_set_raises(self):
         from relay_engine import api_definitions, api_platform, api_registry
 
@@ -847,12 +894,19 @@ class TestAuthoritySaga(unittest.TestCase):
 
     def test_go_ahead_rollback_failure_keeps_recorded_answer(self):
         _, item, _, port, now = self.store_callee()
+        # Raise the second item one millisecond later, so its id sorts after the first and
+        # the pass visits the CalleeLeftTransaction item first.
+        self.f.clock += 1
+        other, _ = self.record_cross_project('allow_once')
+        self.assertLess(item, other)
         original = approvals.RecordsFault('authority.store-reverted')
         execute = approvals._execute
         failed = []
-        answer_before = self.phase(item)
+        raised = []
+        visits = []
+        original_callee = port.callee_ledger
+        self.assertEqual(self.phase(item)[:2], ('applying', 'recorded'))
         ledger_before = self.ledger_snapshot(port)
-        self.assertEqual(answer_before[:2], ('applying', 'recorded'))
 
         def fail_first_rollback(conn, sql, args=()):
             if sql == 'ROLLBACK' and not failed:
@@ -861,18 +915,41 @@ class TestAuthoritySaga(unittest.TestCase):
                 raise sqlite3.OperationalError('fixture rollback failed')
             return execute(conn, sql, args)
 
+        def call(project, fn):
+            visits.append(item)
+            try:
+                return original_callee(project, fn)
+            except BaseException as error:
+                raised.append(error)
+                raise
+
+        applied = xproject.ApplyOutcome('applied', 'answer-receipt', None)
+
+        def answer(*args, **kwargs):
+            visits.append(other)
+            return applied
+
         with (mock.patch.object(approvals, '_check_current', side_effect=original),
-              mock.patch.object(approvals, '_execute', side_effect=fail_first_rollback)):
-            with self.assertRaises(api_writer.CalleeLeftTransaction):
-                saga.reconcile_pass(port, saga.QueueRuntime(), now)
+              mock.patch.object(approvals, '_execute', side_effect=fail_first_rollback),
+              mock.patch.object(port, 'callee_ledger', side_effect=call),
+              mock.patch.object(api_xproject, 'xproject_answer', side_effect=answer)):
+            report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        # The pass answers the CalleeLeftTransaction item, then goes on to the second item.
+        self.assertEqual(visits, [item, other])
+        self.assertEqual((report.visited, report.confirmed, report.transient), (2, 1, 1))
         self.assertEqual(len(failed), 1)
+        error, = raised
+        self.assertIsInstance(error, api_writer.CalleeLeftTransaction)
+        self.assertFalse(approvals.known_unwritten(error))
+        self.assertFalse(api_writer.rolled_back(error))
 
         def check_callee(conn):
             self.assertIs(conn, failed[0])
             self.assertFalse(conn.in_transaction)
 
         port.callee_ledger(P, check_callee)
-        self.assertEqual(self.phase(item), answer_before)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'CalleeLeftTransaction'))
+        self.assertEqual(self.phase(other), ('resolved', 'confirmed', None))
         self.assertEqual(self.ledger_snapshot(port), ledger_before)
 
     def test_stale_head_supersedes(self):
@@ -1584,6 +1661,30 @@ class TestQueueApply(unittest.TestCase):
     def change_draft(self, item, data):
         self.c.execute('UPDATE queue_answers SET draft=? WHERE item_id=?', (data, item.item_id)).close()
         self.c.commit()
+
+    def test_question_records_fault_is_transient(self):
+        first, second = self.recorded(), self.recorded()
+        fault = approvals.RecordsFault('authority.store-reverted')
+        admission = queries.operator_admission
+        calls = []
+
+        def admit(conn, key, draft):
+            calls.append(key)
+            if len(calls) == 1:
+                raise fault
+            return admission(conn, key, draft)
+
+        with mock.patch.object(queries, 'operator_admission', side_effect=admit):
+            report = self.reconcile()
+        self.assertEqual((report.visited, report.confirmed, report.transient), (2, 1, 1))
+        self.assertFalse(approvals.known_unwritten(fault))
+        answers = [records._one(self.c, 'SELECT i.state,a.phase,a.last_reason FROM queue_items i '
+                                'JOIN queue_answers a USING(item_id) WHERE i.item_id=?', (item.item_id,))
+                   for item in (first, second)]
+        self.assertCountEqual(answers, [('applying', 'recorded', 'RecordsFault'),
+                                        ('resolved', 'confirmed', None)])
+        self.assertEqual(records._one(self.c,
+            "SELECT COUNT(*) FROM queue_events WHERE event_kind='refused'"), (0,))
 
     def test_faulted_notice_refused_raise_rolls_back(self):
         from unittest import mock
