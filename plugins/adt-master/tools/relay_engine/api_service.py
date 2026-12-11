@@ -37,6 +37,7 @@ REQUEST_BUDGET_UNBOUND = 16384
 REQUEST_BUDGET_BOUND = 262144
 MAX_CONNECTIONS = 128
 QUEUE_INTERVAL = 1.0
+NOTIFIER_ACK_WINDOW_S = 30
 _ALPHA_SUPERVISION_ROWS = (('engine_liveness', 'platform'), ('authority', 'authority'))
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
@@ -1327,8 +1328,10 @@ class ApiService:
             deliver(argv)
 
         try:
-            if custody is not None and not custody.acknowledge(custody.spawned_at + 2, self.is_stopping):
-                return
+            if custody is not None:
+                deadline = custody.spawned_at + NOTIFIER_ACK_WINDOW_S
+                if not custody.acknowledge(deadline, self.is_stopping):
+                    return
             while not self.is_stopping():
                 if custody is None:
                     notifier.notify_pass(self._queue.port, send, self.clock(), notifier=program)

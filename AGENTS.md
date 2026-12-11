@@ -12,18 +12,22 @@ Instructions for coding agents working on this repository.
 
 ## Commands
 
+Replace `<run>` with a new name for each run because the guarded runner refuses an existing evidence folder.
+
 - Regenerate plugin trees: `python3 tools/generate-plugins.py`
 - Verify generated trees match canonical sources: `python3 tools/generate-plugins.py --check`
-- Self-tests: `python3 tools/check-relay-lint-fixtures.py`, `python3 tools/check-timestamp-drift.py`, `python3 tools/check-generate-plugins.py`, `python3 tools/check-fixture-readme-census.py`, and `bash tools/adapters/claude-code/test-adapter.sh`
-- Engine test suite, contributor entry point (assumes a POSIX shell, `python3` at 3.11 or newer and Git 2.47 or newer on `PATH`, and for `test_api_schema` the pinned toolchains `tools/TESTING.md` names): `PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(python3 -c 'import tempfile; print(tempfile.mkdtemp())')" RELAY_ENGINE_MATRIX_RUN="$(python3 -c 'import uuid; print(uuid.uuid4())')" python3 -m unittest discover -s tools/relay_engine/tests -t tools`
+- Self-tests: `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-lint-fixtures-<run>" -- python3 -B tools/check-relay-lint-fixtures.py`, `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-timestamp-check-<run>" -- python3 -B tools/check-timestamp-drift.py`, `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-plugins-test-<run>" -- python3 -B tools/check-generate-plugins.py`, `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-fixture-census-<run>" -- python3 -B tools/check-fixture-readme-census.py`, and `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-adapter-test-<run>" -- bash tools/adapters/claude-code/test-adapter.sh`
+- Engine test suite, contributor entry point (assumes a POSIX shell, `python3` at 3.11 or newer and Git 2.47 or newer on `PATH`, and for `test_api_schema` the pinned toolchains `tools/TESTING.md` names): `PYTHONPATH=tools PYTHONWARNINGS=error::ResourceWarning RELAY_ENGINE_RESULTS_ROOT="$(python3 -c 'import tempfile; print(tempfile.mkdtemp())')" RELAY_ENGINE_MATRIX_RUN="$(python3 -c 'import uuid; print(uuid.uuid4())')" python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-engine-test-<run>" -- python3 -B -m unittest discover -s tools/relay_engine/tests -t tools`
   Check out under umask 022 to preserve the tracked file modes Git records, because `generate-plugins.py --check` and `check-generate-plugins.py` refuse mode drift.
-  Inspect the unittest result summary for `OK` with no skipped tests; diagnostic stdout may follow it.
+  Inspect the unittest result summary for `OK` with no skipped tests.
+  Diagnostic stdout may follow it.
   `TestCensus.test_census_artifact_schema` in `tools/relay_engine/tests/test_e2e_chain.py` checks the required results environment.
-  The run leaves an unretained temporary directory under the system temp root; it does not produce the engine lane's persisted acceptance artifacts, whose retained-environment proof sequence lives in that lane's plan.
+  The run leaves an unretained temporary directory under the system temp root.
+  It does not produce the engine lane's persisted acceptance artifacts, whose retained-environment proof sequence lives in that lane's plan.
   On a Linux host, also set `RELAY_ENGINE_ACL_DIR` to a folder on a file system that accepts a default ACL (the release image uses `/var/tmp`); the ACL tests fail, never skip, without it.
 - Regenerate the API schema and bindings after any change to the API registry, its definitions or `tools/generate-api.py`, before regenerating plugin trees: `python3 tools/generate-api.py --write`
 - Verify the generated API files match the registry: `python3 tools/generate-api.py --check`
-- Kit tests: `python3 -m unittest discover -s tools/kit_tests`
+- Kit tests: `python3 -B tools/release-check.py guarded --out "$HOME/.cache/adt-kit-test-<run>" -- python3 -B -m unittest discover -s tools/kit_tests`
 - Lint one relay: `python3 tools/relay-lint.py <file>`
 
 ## Rules

@@ -15,10 +15,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_release_check import REPO, rc
-from relay_engine import approval_seal
-
 sys.path.insert(0, str(REPO / "tools"))
 try:
+    from relay_engine import approval_seal
+
     try:
         import release_check_batch as batch
     except ModuleNotFoundError as exc:
@@ -33,6 +33,7 @@ BASE = "b" * 40
 DONOR = "c" * 40
 TREE = "d" * 40
 REPLAY = "e" * 40
+TEST_PROGRESS_S = 30
 HOST = {"os": "Linux", "python": "3.11.2", "git": "git version 2.39.5", "uid": 1000}
 
 
@@ -384,7 +385,26 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(git.call_args.args[:3], ("bundle-verify", "bundle", "list-heads"))
             transport.assert_not_called()
 
+    def test_test_batch_loads_without_pythonpath(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", "import test_batch"],
+            cwd=Path(__file__).parent,
+            env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
+            capture_output=True, text=True, timeout=TEST_PROGRESS_S,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_native_stage_writes_comparison_under_batch49_manifest_name(self):
+        self.check_native_stage_receipt()
+
+    def test_native_stage_retains_remote_seal_stop(self):
+        self.check_native_stage_receipt({"kind": "seal-interrupted", "message": "native signal"})
+
+    def test_native_stage_retains_remote_seal_stop_on_pin_mismatch(self):
+        self.check_native_stage_receipt(
+            {"kind": "seal-interrupted", "message": "native signal"}, remote_tree="f" * 40)
+
+    def check_native_stage_receipt(self, seal_stop=None, *, remote_tree=TREE):
         base = Path(self.config["native_base"])
         (base / "records").mkdir(parents=True)
         baseline = {"status": "complete", "commit": BASE, "tree": TREE, "rows": [], "run": "/retained/base"}
@@ -403,12 +423,24 @@ class BatchTests(unittest.TestCase):
              patch.object(batch, "NativeTransport") as transport:
             transport.return_value.preflight.return_value = {**HOST, "available_kib": 100 * 1024**2}
             transport.return_value.run_bundle.return_value = {**baseline, "commit": REPLAY, "run": "/retained/tip"}
-            driver.run("native")
+            if seal_stop:
+                transport.return_value.run_bundle.return_value.update(
+                    status="stopped", seal_stop=seal_stop, tree=remote_tree)
+                blocker = "native execution has different commit/tree" if remote_tree != TREE else "native comparison: stop"
+                with self.assertRaisesRegex(batch.Refusal, blocker):
+                    driver.run("native")
+            else:
+                driver.run("native")
         native = driver.output / "native"
         batch.verify_seal(native, "NATIVE-SHA256SUMS")
+        if seal_stop:
+            self.assertEqual(batch.read_json(native / "stage.json").get("seal_stop"), seal_stop)
+        if remote_tree != TREE:
+            self.assertFalse((native / "comparison.json").exists())
+            return
         comparison = batch.read_json(native / "comparison.json")
         self.assertEqual(set(comparison), {"status", "new_red", "tip_only", "base_findings", "removed", "phases"})
-        self.assertEqual(comparison["status"], "pass")
+        self.assertEqual(comparison["status"], "stop" if seal_stop else "pass")
         self.assertEqual({key: phase["commit"] for key, phase in comparison["phases"].items()},
                          {"base": BASE, "tip": REPLAY})
 

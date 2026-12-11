@@ -92,6 +92,10 @@ class SetupError(Exception):
     """A leg could not start: exit 2."""
 
 
+class SealOutputRefused(SetupError):
+    """Seal records cannot be written inside the observed folder."""
+
+
 class SealDifference(SetupError):
     """The before and after seal metadata differ."""
 
@@ -131,6 +135,8 @@ def seal_record():
         info = path.lstat()
     except FileNotFoundError:
         return {"exists": False}
+    except InterruptedError:
+        raise
     except OSError as error:
         raise SetupError(f"cannot stat approval seal folder: {error}") from error
     if not stat.S_ISDIR(info.st_mode):
@@ -151,6 +157,8 @@ def seal_record():
             return record
         finally:
             os.close(top)
+    except InterruptedError:
+        raise
     except OSError as error:
         raise SetupError(f"cannot list approval seal metadata: {error}") from error
 
@@ -163,13 +171,13 @@ def _seal_output(out):
     path = _seal_path()
     if (Path(os.path.abspath(out)).is_relative_to(path)
             or Path(out).resolve().is_relative_to(path.parent.resolve() / path.name)):
-        raise SetupError("approval seal evidence output must be outside the seal folder")
+        raise SealOutputRefused("approval seal evidence output must be outside the seal folder")
 
 
 def _seal_snapshot(out, phase):
     try:
         record = seal_record()
-    except SetupError as error:
+    except (InterruptedError, SetupError) as error:
         _write_json(out / f"seal-{phase}.json", {"error": str(error)})
         raise
     _write_json(out / f"seal-{phase}.json", record)
@@ -186,8 +194,15 @@ def seal_guard(out, outcome=None):
     """Retain both observations and record seal errors without masking run failures."""
     def record(error):
         if outcome is not None:
-            outcome.update(kind="seal-difference" if isinstance(error, SealDifference) else "seal-read",
-                           message=str(error))
+            if isinstance(error, SealDifference):
+                kind = "seal-difference"
+            elif isinstance(error, SealOutputRefused):
+                kind = "seal-output-refused"
+            elif isinstance(error, InterruptedError):
+                kind = "seal-interrupted"
+            else:
+                kind = "seal-read"
+            outcome.update(kind=kind, message=str(error))
 
     try:
         _seal_output(out)
@@ -212,10 +227,17 @@ def seal_guard(out, outcome=None):
             raise
 
 
-def _bounded_child(command, environ, pending):
+def _bounded_child(command, environ, pending, out):
     if pending:
         return None
     with subprocess.Popen(command, env=environ, start_new_session=True) as child:
+        try:
+            # start_new_session makes the child's PID its process group ID.
+            _write_json(out / "guarded-child.json",
+                        {"pid": child.pid, "pgid": child.pid, "argv": command})
+        except BaseException:
+            _signal(child.pid, signal.SIGKILL, group=True)
+            raise
         while not pending:
             try:
                 code = child.wait(timeout=POLL_SECONDS)
@@ -252,11 +274,13 @@ def _run_bounded(args, parser, environ):
 
     previous = {}
     if threading.current_thread() is threading.main_thread():
-        previous = {sig: signal.signal(sig, request) for sig in STOP_SIGNALS}
+        for sig in STOP_SIGNALS:
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                previous[sig] = signal.signal(sig, request)
     try:
         try:
             with seal_guard(out, seal_stop):
-                code = _bounded_child(command, environ, pending)
+                code = _bounded_child(command, environ, pending, out)
         except (OSError, SetupError) as problem:
             error = str(problem)
             print(f"release-check guarded: {error}", file=sys.stderr)
@@ -1034,13 +1058,35 @@ def _publish_leg_result(path, results, sampler, sampler_note):
 def run_leg(leg, steps, workers, cap_seconds, out, *, repo=REPO, environ=None, exclusions=EXCLUSIONS,
             leg_dir=None, exact_exclusions=False, check_seal=False):
     """Run one leg's steps under the cap; write out/<leg>/results.json and one log per step."""
-    environ = dict(os.environ if environ is None else environ)
-    repo = Path(repo)
     leg_out = Path(leg_dir) if leg_dir is not None else Path(out) / leg
+    finish_seal = None
+    after_attempted = False
     if check_seal:
         _seal_output(leg_out)
         leg_out.mkdir(parents=True, exist_ok=True)
         seal_before = _seal_snapshot(leg_out, "before")
+
+        def finish_seal():
+            nonlocal after_attempted
+            after_attempted = True
+            _seal_finish(leg_out, seal_before)
+
+    try:
+        return _run_leg(leg, steps, workers, cap_seconds, leg_out, repo, environ, exclusions,
+                        exact_exclusions, finish_seal)
+    except BaseException:
+        if finish_seal is not None and not after_attempted:
+            try:
+                finish_seal()
+            except BaseException as error:
+                print(f"release-check: {error}", file=sys.stderr)
+        raise
+
+
+def _run_leg(leg, steps, workers, cap_seconds, leg_out, repo, environ, exclusions,
+             exact_exclusions, finish_seal):
+    environ = dict(os.environ if environ is None else environ)
+    repo = Path(repo)
     logs = leg_out / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     engine_results = leg_out / "engine-results"
@@ -1120,9 +1166,9 @@ def run_leg(leg, steps, workers, cap_seconds, out, *, repo=REPO, environ=None, e
         results["unattributed"] = _unattributed(since, (repo, leg_out))
     except Exception as error:  # noqa: BLE001
         errors.append(f"unattributed scan: {type(error).__name__}: {error}")
-    if check_seal:
+    if finish_seal is not None:
         try:
-            _seal_finish(leg_out, seal_before)
+            finish_seal()
         except (SetupError, OSError) as error:
             errors.append(str(error))
     results["error"] = "; ".join(errors) or None

@@ -1343,6 +1343,122 @@ class ApiServiceTests(QuietStderrTestCase):
     def test_valid_ready_after_the_deadline_stays_disabled(self):
         self._check_ready_after_boundary('deadline')
 
+    @contextmanager
+    def _real_ack_custodian(self, command):
+        import runpy
+
+        cls = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'adt'))['_NotifierCustodian']
+        reader, writer = os.pipe()
+        gate = self.m._NotifierGate(writer)
+        custody = None
+        try:
+            os.set_blocking(reader, False)
+            custody = cls(command, 'fixture', gate, reader, self.service.is_stopping, 'real-ack')
+            yield custody
+        finally:
+            os.close(reader)
+            gate.retire()
+            if custody is not None and not custody.retire(time.monotonic() + CHILD_START_S):
+                custody._process.kill()
+                custody._process.wait(timeout=2)
+                self.fail('acknowledgement test custodian did not retire')
+
+    def _run_notify_with_custody(self, custody, notify_pass, diagnostics):
+        from types import SimpleNamespace
+
+        service = self.service
+        worker = threading.Thread(target=service._notify_queue, name='adt-queue-notify', daemon=True)
+        with (patch.object(service, '_notifier_custodian', custody),
+              patch.object(service, '_queue', SimpleNamespace(port=object())),
+              patch.object(self.m.notifier, 'notify_pass', notify_pass),
+              redirect_stderr(diagnostics)):
+            try:
+                worker.start()
+                self._join_ack(worker)
+            finally:
+                service._stopping.set()
+                worker.join(CHILD_START_S)
+                service._stopping.clear()
+
+    def test_slow_custodian_start_within_window_enables_notices(self):
+        launcher = Path(__file__).resolve().parents[2] / 'adt'
+        delay_start = 'import os, sys, time; time.sleep(3); os.execv(sys.executable, [sys.executable, *sys.argv[1:]])'
+        command = [sys.executable, '-c', delay_start, str(launcher), '--private-notifier-custodian', '']
+        with self._real_ack_custodian(command) as custody:
+            diagnostics = StringIO()
+            notify = Mock(side_effect=lambda *a, **kw: self.service._stopping.set())
+            self._run_notify_with_custody(custody, notify, diagnostics)
+            self.assertIsNone(self.service._notify_error)
+            self.assertEqual((custody._disabled, diagnostics.getvalue()),
+                             (False, ''), 'delayed valid acknowledgement left notices unavailable')
+            notify.assert_called_once()
+
+    def test_closed_channel_fails_acknowledgement_at_once(self):
+        from types import SimpleNamespace
+
+        with self._real_ack_custodian([sys.executable, '-c', 'pass']) as custody:
+            self.assertEqual(custody._process.wait(timeout=CHILD_START_S), 0)
+            diagnostics = StringIO()
+            now = custody.spawned_at
+            ready = custody.acknowledge.__globals__['_poll_ready']
+            polls = 0
+
+            def advance(sock, events, timeout):
+                nonlocal now, polls
+                now += 0.05 if polls == 0 else 1.0
+                polls += 1
+                return ready(sock, events, 0)
+
+            # Exercise real EOF. Use the controlled clock for the elapsed assertion.
+            with (patch.dict(custody.acknowledge.__globals__, _poll_ready=advance,
+                             time=SimpleNamespace(monotonic=lambda: now)),
+                  redirect_stderr(diagnostics)):
+                self.assertFalse(custody.acknowledge(custody.spawned_at + 30, self.service.is_stopping))
+            self.assertLess(now - custody.spawned_at, 1, 'EOF did not return inside one second')
+            self.assertEqual(diagnostics.getvalue().count('notifier issue capability unavailable'), 1)
+            self.assertTrue(custody._disabled)
+
+    def test_silent_custodian_disables_at_spawn_plus_thirty_seconds(self):
+        from types import SimpleNamespace
+        from relay_engine.operator_queue.notifier import NotifierIssueUnavailable
+
+        with self._custodian_socket() as (custody, peer, _):
+            custody._stopping = self.service.is_stopping
+            expected_cutoff = custody.spawned_at + 30
+            now = custody.spawned_at
+            diagnostics = StringIO()
+            notify = Mock(side_effect=lambda *a, **kw: self.service._stopping.set())
+            pending = []
+            calls = 0
+
+            def advance(sock, events, timeout):
+                nonlocal now, calls
+                calls += 1
+                if calls == 1:
+                    now = expected_cutoff - 0.01
+                elif calls == 2:
+                    pending.append((now, diagnostics.getvalue(), notify.call_count, custody._disabled))
+                    with self.assertRaises(NotifierIssueUnavailable):
+                        custody.offer(None, [])
+                    now = expected_cutoff
+                else:
+                    raise AssertionError('silent acknowledgement polled past spawn plus 30 seconds')
+                return False
+
+            with patch.dict(custody.acknowledge.__globals__, _poll_ready=advance,
+                            time=SimpleNamespace(monotonic=lambda: now)):
+                self._run_notify_with_custody(custody, notify, diagnostics)
+            self.assertEqual(pending, [(expected_cutoff - 0.01, '', 0, True)],
+                             'silent custodian was no longer pending before spawn plus 30 seconds')
+            self.assertEqual(diagnostics.getvalue().count('notifier issue capability unavailable'), 1,
+                             'silent acknowledgement did not fail at spawn plus 30 seconds')
+            self.assertIsNone(self.service._notify_error)
+            notify.assert_not_called()
+            self.assertTrue(custody._disabled)
+            with self.assertRaises(NotifierIssueUnavailable):
+                custody.offer(None, [])
+            self.assertEqual(select.select([peer], [], [], 0)[0], [])
+
     def test_custodian_ready_buffered_before_deadline_is_read_after_deadline(self):
         from contextlib import redirect_stderr
         import io
@@ -1390,7 +1506,7 @@ class ApiServiceTests(QuietStderrTestCase):
             with patch.dict(cls.__init__.__globals__, subprocess=SimpleNamespace(
                     Popen=launch, DEVNULL=subprocess.DEVNULL)):
                 custody = cls(command, 'fixture', gate, reader, lambda: False, 'real-custodian')
-            deadline = custody.spawned_at + 2
+            deadline = custody.spawned_at + self.m.NOTIFIER_ACK_WINDOW_S
             sock = custody._channel.socket
             expected = {'epoch': 'real-custodian', 'kind': 'ready', 'gate': custody._read_identity}
             if select.select([sock], [], [], max(0, deadline - time.monotonic()))[0] != [sock]:
@@ -1475,7 +1591,7 @@ class ApiServiceTests(QuietStderrTestCase):
                     with (redirect_stderr(diagnostics),
                           patch.dict(custody.acknowledge.__globals__, json=SimpleNamespace(loads=decode)),
                           patch.object(self.m.notifier, 'notify_pass') as notify):
-                        custody.spawned_at = time.monotonic() - 3
+                        custody.spawned_at = time.monotonic() - (self.m.NOTIFIER_ACK_WINDOW_S + 1)
                         path = service.start()
                         self.assertIsNotNone(path)
                         self._join_ack(service._notify_thread)
@@ -2582,7 +2698,14 @@ else:
             root = self.base / f'stop-report-{scenario}'
         result = subprocess.run([sys.executable, '-c', script, str(root), scenario],
                                 env=dict(os.environ, PYTHONPATH=str(tools), PYTHONDONTWRITEBYTECODE='1'),
-                                capture_output=True, text=True, timeout=8)
+                                capture_output=True, text=True, timeout=CHILD_START_S + 8)
+        returned_at = time.monotonic()
+        lines = result.stdout.splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith('run '):
+                self.assertLess(returned_at - float(lines[index + 1]), 8,
+                                'stop report child took 8 s or more after its origin')
+                break
         return result, root
 
     def test_stop_exit_line_from_report(self):

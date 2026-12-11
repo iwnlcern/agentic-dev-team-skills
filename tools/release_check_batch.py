@@ -432,13 +432,16 @@ def compare_native(base, tip, removed, added=frozenset()):
             "new_red": red, "tip_only": tip_only, "phases": {"base": summary(base), "tip": summary(tip)}}
 
 
-def native_leg(transport, expected, baseline_dir, baseline, tip, tree, bundle, removed, added=frozenset()):
+def native_leg(transport, expected, baseline_dir, baseline, tip, tree, bundle, removed, added=frozenset(),
+               *, seal_stop=None):
     values = transport.preflight()
     for name, value in expected.items():
         require(values.get(name) == value, f"native {name}: expected {value}, observed {values.get(name)}")
     require(values.get("available_kib", 0) >= 100 * 1024**2, "native start requires 100 GiB")
     verify_seal(baseline_dir)
     result = transport.run_bundle(bundle, tip, tree, 50 * 1024**2)
+    if seal_stop is not None and result.get("seal_stop"):
+        seal_stop.update(result["seal_stop"])
     require((result["commit"], result["tree"]) == (tip, tree), "native execution has different commit/tree")
     return compare_native(baseline, result, removed, added)
 
@@ -532,7 +535,10 @@ class Batch:
                 stage_guard = (self.release.seal_guard(dest, seal_stop)
                                if stage in ("entry", "mac-checks", "full-ordinary") else nullcontext())
                 with stage_guard:
-                    method()
+                    if stage == "native":
+                        method(seal_stop=seal_stop)
+                    else:
+                        method()
                 record["status"] = "pass"
         except BaseException as exc:
             record["blocker"] = str(exc)
@@ -949,7 +955,7 @@ class Batch:
             write_json(records / "summary.json", receipt)
             seal(records)
 
-    def native(self):
+    def native(self, *, seal_stop=None):
         tip, tree = self.expect_tip()
         baseline_path = Path(self.config["native_base"])
         verify_seal(baseline_path)
@@ -975,7 +981,7 @@ class Batch:
         transport = NativeTransport(self.runner, self.dest, self.config["native"],
                                     self.config["kit_modules"], baseline)
         comparison = native_leg(transport, self.config["native"]["expected"], baseline_path, baseline,
-                                tip, tree, bundle, removed, added)
+                                tip, tree, bundle, removed, added, seal_stop=seal_stop)
         write_json(self.dest / "comparison.json", comparison)
         require(comparison["status"] == "pass", f"native comparison: {comparison['status']}")
 
@@ -1283,7 +1289,7 @@ def verify_native_remote_receipts(directory):
 # and receipts. These two stages run independently on their native hosts.
 ORDINARY_STAGES = ("debianhome", "mac-witness")
 ORDINARY_KINDS = {"verified-red", "custody-fault", "incomplete-run", "driver-error",
-                  "seal-difference", "seal-read"}
+                  "seal-difference", "seal-read", "seal-interrupted", "seal-output-refused"}
 ORDINARY_SCANNERS = {"relay_engine.tests." + name for name in (
     "test_adt_lint", "test_api_registry", "test_catalogue", "test_e2e_chain",
     "test_records_census", "test_strings_gate",
@@ -2017,8 +2023,8 @@ def run_ordinary(release, repo, root, config, stage, environ, *, linux_evidence=
     except OrdinaryStop as stop:
         record.update(status="stop", stop=stop.record())
     except release.seal_error as error:
-        kind = "seal-difference" if isinstance(error, release.seal_difference) else "seal-read"
-        record.update(status="stop", stop=OrdinaryStop(kind, str(error)).record())
+        fallback = "seal-difference" if isinstance(error, release.seal_difference) else "seal-read"
+        record.update(status="stop", stop=OrdinaryStop(seal_stop.get("kind", fallback), str(error)).record())
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         exit_code = getattr(error, "returncode", None) or 2
         stop = OrdinaryStop("driver-error", str(error), exit=exit_code)
