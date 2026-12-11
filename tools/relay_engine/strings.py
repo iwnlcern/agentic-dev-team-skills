@@ -117,6 +117,11 @@ INVENTORY = {
     "adt-inbox-row": "#{handle} {relay_id} {state} {needs} {sender} {stamp} {subject}",
     "adt-inbox-row-hidden": ("#{handle} {relay_id} {state} {needs} {sender} {stamp} "
                              "(subject not shown: over 16,384 characters or holding a character v3 cannot send)"),
+    "adt-inbox-foreign-counts": "{shown} cross-project relays to this seat shown",
+    "adt-inbox-foreign-counts-more": "{shown} cross-project relays to this seat shown; next: --before-seq {next}",
+    "adt-inbox-foreign-row": "#{handle} {relay_id} {state} {needs} {sender} {stamp} from {source_project}: {subject}",
+    "adt-inbox-foreign-row-hidden": ("#{handle} {relay_id} {state} {needs} {sender} {stamp} from {source_project} "
+                                     "(subject not shown: over 16,384 characters or holding a character v3 cannot send)"),
     "adt-ready": "{path}",
     "serve-open-file-soft-limit": "adt engine serve: open-file soft limit {limit}",
     "serve-open-file-raise-failed": "adt engine serve: open-file limit raise failed",
@@ -506,12 +511,16 @@ _VALIDATORS.update({
         ("adt-inbox-counts-range-more", "seat_address total answered unanswered imported shown lowest"),
         ("adt-inbox-row", "handle relay_id state needs sender stamp subject"),
         ("adt-inbox-row-hidden", "handle relay_id state needs sender stamp"),
+        ("adt-inbox-foreign-counts", "shown"),
+        ("adt-inbox-foreign-counts-more", "shown next"),
+        ("adt-inbox-foreign-row", "handle relay_id state needs sender stamp source_project subject"),
+        ("adt-inbox-foreign-row-hidden", "handle relay_id state needs sender stamp source_project"),
     )
     for field in fields.split()
 })
 _VALIDATORS[("adt-read-field", "key")] = lambda value: isinstance(value, str) and value in {
     "handle", "kind", "sender", "to", "cc", "subject", "parent", "parent_id",
-    "verdict", "needs", "created_at", "imported",
+    "verdict", "needs", "created_at", "imported", "source_project", "parent_project",
 }
 
 

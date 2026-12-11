@@ -93,6 +93,7 @@ def _parser(groups):
     sign_out.add_argument('--operation-key')
     read = commands.add_parser('read')
     read.add_argument('relay_id')
+    read.add_argument('--source-project', metavar='P')
     inbox = commands.add_parser('inbox')
     inbox.add_argument('seat_address')
     inbox.add_argument('--since', type=local_midnight_ms, metavar='YYYYMMDD')
@@ -100,7 +101,12 @@ def _parser(groups):
     inbox.add_argument('--limit', type=_decimal_arg, default='100', metavar='N')
     inbox.add_argument('--json', action='store_true')
     inbox.add_argument('--ready')
-    for command in (submit, sign_out, read):
+    inbox_foreign = commands.add_parser('inbox-foreign')
+    inbox_foreign.add_argument('--since', type=local_midnight_ms, metavar='YYYYMMDD')
+    inbox_foreign.add_argument('--before-seq', type=_decimal_arg, metavar='N')
+    inbox_foreign.add_argument('--limit', type=_decimal_arg, default='100', metavar='N')
+    inbox_foreign.add_argument('--json', action='store_true')
+    for command in (submit, sign_out, read, inbox_foreign):
         command.add_argument('--session-id')
         command.add_argument('--key')
         command.add_argument('--ready')
@@ -186,7 +192,10 @@ def read_command(args: argparse.Namespace, resolver: WindowResolver | None) -> i
         })
         if isinstance(resumed, api_client.ApiErrorValue):
             return _refusal(resumed)
-        result = client.call('relay.read', {'relay_id': args.relay_id})
+        request = {'relay_id': args.relay_id}
+        if args.source_project is not None:
+            request['source_project'] = args.source_project
+        result = client.call('relay.read', request)
     finally:
         client.close()
     if isinstance(result, api_client.ApiErrorValue):
@@ -198,6 +207,12 @@ def read_command(args: argparse.Namespace, resolver: WindowResolver | None) -> i
             value = ', '.join(value)
         strings.emit('stdout', 'adt-read-field', key=key,
                      value=printable('-' if value is None else value))
+    if args.source_project is not None:
+        strings.emit('stdout', 'adt-read-field', key='source_project',
+                     value=printable(args.source_project))
+    if result['envelope'].get('parent_project') is not None:
+        strings.emit('stdout', 'adt-read-field', key='parent_project',
+                     value=printable(result['envelope']['parent_project']))
     for pointer in result['unopened']:
         strings.emit('stdout', 'adt-read-unopened', relay_id=printable(pointer['relay_id']),
                      handle=printable(pointer['handle']))
@@ -299,6 +314,10 @@ def _pr_command(args, *, resolve_checkout, run_gh, resolver):
     return 0 if result.get('outcome') == 'claimed' or result.get('decision') in {'allow', 'held'} else 1
 
 
+def _inbox_stamp(row):
+    return time.strftime('%Y%m%d-%H%M%S', time.localtime(int(row['created_at']) // 1000))
+
+
 def _print_inbox(seat_address, result, ranged):
     counts = {key: printable(result[key]) for key in ('total', 'answered', 'unanswered', 'imported')}
     counts['seat_address'] = printable(seat_address)
@@ -314,9 +333,8 @@ def _print_inbox(seat_address, result, ranged):
     else:
         strings.emit('stdout', 'adt-inbox-counts', **counts)
     for row in rows:
-        stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(int(row['created_at']) // 1000))
         visible = {key: printable(row[key]) for key in ('handle', 'relay_id', 'state', 'needs', 'sender')}
-        visible['stamp'] = printable(stamp)
+        visible['stamp'] = printable(_inbox_stamp(row))
         if row['subject_over_bound'] == 'true':
             strings.emit('stdout', 'adt-inbox-row-hidden', **visible)
         else:
@@ -528,6 +546,8 @@ def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_proce
             return read_command(args, resolver)
         if args.command == 'inbox':
             return inbox_command(args, resolver)
+        if args.command == 'inbox-foreign':
+            return inbox_foreign_command(args, resolver)
         key_path, session_id, ready_path = _resolve(args, resolver)
         key = api_client.read_key_file(key_path)
         credentials = {'key_id': key.key_id, 'key_secret': key.key_secret, 'session_id': session_id}
@@ -574,3 +594,47 @@ def _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_proce
         return int(error.code)
     except Exception as error:
         return _unexpected_error(error)
+
+
+def _print_inbox_foreign(result):
+    rows = result['rows']
+    if result['next_before_seq'] is None:
+        strings.emit('stdout', 'adt-inbox-foreign-counts', shown=str(len(rows)))
+    else:
+        strings.emit('stdout', 'adt-inbox-foreign-counts-more', shown=str(len(rows)),
+                     next=printable(result['next_before_seq']))
+    for row in rows:
+        visible = {key: printable(row[key])
+                   for key in ('handle', 'relay_id', 'state', 'needs', 'sender', 'source_project')}
+        visible['stamp'] = printable(_inbox_stamp(row))
+        if row['subject_over_bound'] == 'true':
+            strings.emit('stdout', 'adt-inbox-foreign-row-hidden', **visible)
+        else:
+            strings.emit('stdout', 'adt-inbox-foreign-row', subject=printable(row['subject']), **visible)
+
+
+def inbox_foreign_command(args: argparse.Namespace, resolver: WindowResolver | None) -> int:
+    key_path, session_id, ready_path = _resolve(args, resolver)
+    key = api_client.read_key_file(key_path)
+    request = {'limit': args.limit}
+    if args.since is not None:
+        request['since_ms'] = str(args.since)
+    if args.before_seq is not None:
+        request['before_seq'] = args.before_seq
+    client = _open_read_endpoint(ready_path)
+    try:
+        resumed = client.call('session.resume', {
+            'key_id': key.key_id, 'key_secret': key.key_secret, 'session_id': session_id,
+        })
+        if isinstance(resumed, api_client.ApiErrorValue):
+            return _refusal(resumed)
+        result = client.call('relay.inbox-foreign', request)
+    finally:
+        client.close()
+    if isinstance(result, api_client.ApiErrorValue):
+        return _refusal(result)
+    if args.json:
+        _refusal(result)
+    else:
+        _print_inbox_foreign(result)
+    return 3 if any(row['state'] == 'unanswered' for row in result['rows']) else 0
