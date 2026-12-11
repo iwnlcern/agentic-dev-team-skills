@@ -8,7 +8,12 @@ def arrival_line(row: Mapping) -> str:
     relay_id = printable(row["relay_id"])
     sender = "a closed team" if row["sender"] is None else printable(row["sender"])
     subject = printable(row["subject"])
-    return f"relay: {relay_id} from {sender}: {subject} — read it with adt read {relay_id}"
+    source = row.get("source_project")
+    if source is None:
+        return f"relay: {relay_id} from {sender}: {subject} — read it with adt read {relay_id}"
+    project = printable(source)
+    return (f"relay: {relay_id} from {sender} in project {project}: {subject}"
+            f" — read it with adt read {relay_id} --source-project {project}")
 
 
 def overflow_line(more: int) -> str:

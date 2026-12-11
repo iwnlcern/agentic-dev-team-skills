@@ -188,6 +188,27 @@ class ConnectTests(unittest.TestCase):
         self.assertEqual([args["holder_id"] for op, args, _ in trace if op == "delivery.list"], [holder, holder])
         self.assertEqual([args["relay_id"] for op, args, _ in trace if op == "delivery.acknowledge"], ["a", "b"])
 
+    def test_connect_list_pages_on_foreign_more(self):
+        from adapters.delivery_lines import arrival_line
+        rows = [{"relay_id": "a", "sender": None, "subject": "Review", "source_project": "alpha"},
+                {"relay_id": "b", "sender": "beta.planner", "subject": "More", "source_project": "beta"}]
+        pages = [{"rows": [rows[0]], "more": "0", "foreign_more": "true"},
+                 {"rows": [rows[1]], "more": "0", "foreign_more": "false"}]
+        rc, out, err, trace, holder = self._run_list(rows, pages=pages)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out.splitlines(), [arrival_line(row) for row in rows])
+        self.assertEqual([args["holder_id"] for op, args, _ in trace if op == "delivery.list"], [holder, holder])
+        self.assertEqual([args["relay_id"] for op, args, _ in trace if op == "delivery.acknowledge"], ["a", "b"])
+
+    def test_connect_list_stops_when_nothing_advances_despite_foreign_more(self):
+        rows = [{"relay_id": "a", "sender": None, "subject": "Review", "source_project": "alpha"}]
+        pages = [{"rows": rows, "more": "0", "foreign_more": "true"},
+                 {"rows": rows, "more": "0", "foreign_more": "true"}]
+        refusal = api_client.ApiErrorValue("E_API_CONFLICT", "conflict", {"kind": "claim_not_held"}, "retry")
+        rc, out, err, trace, _ = self._run_list(rows, pages=pages, acks=(refusal,))
+        self.assertEqual((rc, err, len(out.splitlines())), (0, "", 1))
+        self.assertEqual(sum(op == "delivery.list" for op, _, _ in trace), 1)
+
     def test_connect_list_refuses_unconnected_without_wire_calls(self):
         disconnected = window_record.WindowRecord(WINDOW, HOST, HOST_SESSION, SIGNED["seat_id"],
                                                    IDENTITY["seat_address"], SIGNED["project_id"], str(self.key),
@@ -517,6 +538,27 @@ class ConnectTests(unittest.TestCase):
                 calls = [row[0] for row in self.trace]
                 self.assertEqual([op for op in calls if op.startswith("delivery.")], ["delivery.list"])
                 self.assertLess(calls.index("delivery.list"), calls.index("replay"))
+
+    def _count_line(self, page):
+        self.trace.clear()
+        clock = SimpleNamespace(monotonic=lambda: 100.0, time=time.time)
+        rc, out, err = self.run_connect(deliverable=lambda args, deadline: page, clock=clock)
+        self.assertEqual((rc, err), (0, ""))
+        return out
+
+    def test_connect_count_says_at_least_when_foreign_more(self):
+        row = {"relay_id": "local", "sender": "operator", "subject": "Local", "reoffer": "false"}
+        out = self._count_line({"rows": [row], "more": "2", "foreign_more": "true"})
+        self.assertEqual(out, "connected as lane-b.implementer in project-b: at least 3 deliverable now; "
+                              "doorbell starts with the host's monitor\n")
+
+    def test_connect_count_keeps_todays_cell_without_foreign_more(self):
+        row = {"relay_id": "local", "sender": "operator", "subject": "Local", "reoffer": "false"}
+        for extra in ({"foreign_more": "false"}, {}):
+            with self.subTest(extra=extra):
+                out = self._count_line({"rows": [row], "more": "2", **extra})
+                self.assertEqual(out, "connected as lane-b.implementer in project-b: 3 deliverable now; "
+                                      "doorbell starts with the host's monitor\n")
 
     def test_count_refusal_fault_skip_and_closed_report_leave_success(self):
         from relay_engine.api_protocol import api_error
