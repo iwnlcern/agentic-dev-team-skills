@@ -117,11 +117,7 @@ PDC_CODEX_FORWARD_POINTER = (
     "`~/.codex/skills` remains a working deprecated destination."
 )
 LOCKED_TOOLS_SET = (
-    "relay-lint.py",
-    "check-relay-lint-fixtures.py",
     "xrootfixgen.py",
-    "check-timestamp-drift.py",
-    "relay-lint-fixtures",
     "adapters",
 )
 LOCKED_ENGINE_SET = (
@@ -270,16 +266,12 @@ EXACT_INVENTORY_SENTINELS = {
         "skills/orchestrator-planner/handoff-templates.md",
         "skills/orchestrator-planner/orchestration-moves.md",
         "skills/orchestrator-planner/sitrep-reconciliation.md",
-        "tools/check-relay-lint-fixtures.py",
-        "tools/check-timestamp-drift.py",
     },
     "adt-master": {
         "skills/orchestrator-planner/handoff-templates.md",
         "skills/orchestrator-planner/orchestration-moves.md",
         "skills/orchestrator-planner/sitrep-reconciliation.md",
         "skills/master-planner/charter-template.md",
-        "tools/check-relay-lint-fixtures.py",
-        "tools/check-timestamp-drift.py",
     },
 }
 VOCABULARY = (
@@ -978,13 +970,13 @@ def check_adjacency() -> None:
                 expect(plugin == "adt-master", f"{plugin}/{skill} is a master-only skill outside adt-master")
                 expect((skill_root / "master-tier-boundary.md").is_file(), f"{plugin}/{skill} lacks master-tier-boundary.md")
         for required in (
-            "tools/relay-lint.py",
+            "tools/relay",
             "vendor/mattpocock/grill-me/SKILL.md",
             "vendor/obra/superpowers/brainstorming.md",
             "LICENSE",
         ):
             expect((plugin_root / required).is_file(), f"{plugin} lacks file {required}")
-        for required in ("tools/relay-lint-fixtures", "tools/adapters", "LICENSES"):
+        for required in ("tools/relay_engine", "tools/adapters", "LICENSES"):
             expect((plugin_root / required).is_dir(), f"{plugin} lacks directory {required}")
     with tempfile.TemporaryDirectory(prefix="check-generate-plugins-exact-inventory-") as temporary:
         fixture = Path(temporary) / "adt-orchestrator"
@@ -1048,11 +1040,37 @@ def check_install_metadata_refusal() -> None:
             PLUGINS_ROOT = original_root
 
 
-def run_linter(linter: Path, relay: Path, empty_cwd: Path, *, no_freshness: bool = False) -> subprocess.CompletedProcess[str]:
-    arguments = [PYTHON, str(linter), str(relay)]
-    if no_freshness:
-        arguments.append("--no-freshness")
-    return subprocess.run(arguments, cwd=empty_cwd, text=True, capture_output=True)
+def run_engine_lint(scratch: Path, relay: Path, empty_cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Lint one relay with the installed engine CLI, from an empty working directory."""
+    environment = os.environ.copy()
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        [PYTHON, str(scratch / "tools" / "relay"), "lint", str(relay)],
+        cwd=empty_cwd,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+
+
+def check_engine_lint_witness(plugin: str, scratch: Path, empty_cwd: Path, witness_root: Path) -> None:
+    """The installed engine lint accepts a relay the check writes, and refuses it with one header removed."""
+    witness_root.mkdir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    text = relay_text("Pair Implementer", "t-x.pair-implementer")
+    accepted = witness_root / f"AUDIT-witness-{stamp}.md"
+    accepted.write_text(text, encoding="utf-8")
+    expect_success(run_engine_lint(scratch, accepted, empty_cwd), f"{plugin} cold-install engine lint witness")
+    removed = "EVIDENCE_TARGET"
+    lines = [line for line in text.split("\n") if not line.startswith(f"{removed}: ")]
+    expect(len(lines) == len(text.split("\n")) - 1, f"{plugin} witness relay lacks {removed}")
+    refused = witness_root / f"AUDIT-witness-missing-{stamp}.md"
+    refused.write_text("\n".join(lines), encoding="utf-8")
+    result = run_engine_lint(scratch, refused, empty_cwd)
+    expect(
+        result.returncode != 0 and f"missing required header field {removed}" in result.stdout,
+        f"{plugin} cold-install engine lint accepted a relay without {removed}: {output(result)}",
+    )
 
 
 def check_cold_install(scratch_base: Path) -> dict[str, Path]:
@@ -1076,13 +1094,8 @@ def check_cold_install(scratch_base: Path) -> dict[str, Path]:
         expect((scratch / "vendor" / "obra" / "superpowers" / "brainstorming.md").is_file(), f"{plugin} cold install lacks vendored brainstorming")
         expect((scratch / "LICENSES" / "obra-superpowers-MIT.txt").is_file(), f"{plugin} cold install lacks vendored Superpowers MIT license")
         expect((scratch / "LICENSE").is_file(), f"{plugin} cold install lacks kit license")
-        linter = scratch / "tools" / "relay-lint.py"
-        fixture = scratch / "tools" / "relay-lint-fixtures" / "claude" / "A1-valid-audit.md"
-        expect(linter.is_file(), f"{plugin} cold install lacks tools/relay-lint.py")
-        expect(fixture.is_file(), f"{plugin} cold install lacks claude/A1-valid-audit.md")
         empty_cwd = scratch_base / f"empty-cwd-{plugin}"
         empty_cwd.mkdir()
-        expect_success(run_linter(linter, fixture, empty_cwd, no_freshness=True), f"{plugin} cold-install linter")
         tools_dir = scratch / "tools"
         launcher = tools_dir / "relay"
         expect(launcher.is_file(), f"{plugin} cold install lacks tools/relay")
@@ -1119,6 +1132,7 @@ def check_cold_install(scratch_base: Path) -> dict[str, Path]:
             },
             f"{plugin} cold-install relay version triad differs: {output(relay_version)}",
         )
+        check_engine_lint_witness(plugin, scratch, empty_cwd, scratch_base / f"witness-{plugin}")
         excluded_engine_entries = [
             path.relative_to(tools_dir).as_posix()
             for path in (tools_dir / "relay_engine").rglob("*")
@@ -1128,13 +1142,6 @@ def check_cold_install(scratch_base: Path) -> dict[str, Path]:
             not excluded_engine_entries,
             f"{plugin} cold install creates excluded engine entries: {sorted(excluded_engine_entries)}",
         )
-        self_test = subprocess.run(
-            [PYTHON, str(scratch / "tools" / "check-relay-lint-fixtures.py")],
-            cwd=empty_cwd,
-            text=True,
-            capture_output=True,
-        )
-        expect_success(self_test, f"{plugin} shipped relay-fixture self-test")
     return installations
 
 
@@ -1362,12 +1369,11 @@ def check_protocol_linter_coherence(installations: dict[str, Path], scratch_base
         relay_root.mkdir()
         empty_cwd = scratch_base / f"coherence-empty-cwd-{plugin}"
         empty_cwd.mkdir()
-        linter = scratch / "tools" / "relay-lint.py"
         for role, address in VOCABULARY:
             filename_role = role.lower().replace(" ", "-")
             relay = relay_root / f"AUDIT-{filename_role}-{stamp}.md"
             relay.write_text(relay_text(role, address), encoding="utf-8")
-            expect_success(run_linter(linter, relay, empty_cwd), f"{plugin} vocabulary {role}/{address}")
+            expect_success(run_engine_lint(scratch, relay, empty_cwd), f"{plugin} vocabulary {role}/{address}")
 
 
 def check_no_json_banner() -> None:

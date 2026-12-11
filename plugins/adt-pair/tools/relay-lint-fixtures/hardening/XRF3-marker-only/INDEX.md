@@ -1,3 +1,0 @@
-# INDEX — marker only
-
-root: .
