@@ -182,6 +182,7 @@ class DeliveryPort:
 
         from relay_engine.api_sessions import BindingUnavailable
         from relay_engine.api_writer import NestedWriterJob, UndeclaredFile, WriterUnavailable
+        from relay_engine.errors import EngineError
         from relay_engine.store_layout import LayoutFault
 
         if not opened:
@@ -189,7 +190,7 @@ class DeliveryPort:
         try:
             self.store.submit(self.project_id, _ForeignOpenedJob(self, binding, tuple(opened)))
         except (DeliveryBindingRefused, BindingUnavailable, WriterUnavailable, NestedWriterJob,
-                UndeclaredFile, LayoutFault, sqlite3.Error):
+                UndeclaredFile, LayoutFault, sqlite3.Error, OSError, EngineError):
             pass
 
 

@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_submit, api_writer
-from relay_engine import api_platform, api_registry, api_xproject, delivery_state, queries, store_layout, xproject
+from relay_engine import api_platform, api_registry, api_xproject, delivery_state, errors
+from relay_engine import queries, store_layout, xproject
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
@@ -138,6 +139,14 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
 
     def subject(self, relay):
         return self.durable('SELECT subject FROM relays WHERE id=?', (relay,))[0][0]
+
+    def sweep_worker(self):
+        from relay_engine import supervision
+
+        output = supervision.ROW_BUILDERS['xproject_sweep'](supervision.RowContext(
+            operation_ports={}, deliver=None, notifier='', store=self.writer, queue=None))
+        [spec] = output.specs
+        return spec
 
     def mark_step(self, relay, generation, at_ms):
         def run(conn):
@@ -331,11 +340,25 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         relay = self.first_relay()
         binding = self.sign_in()
         local = self.local_relay(binding, 1)
+        # A second source, R, whose read the test answers, so P's refusal decides the outcome.
+        other_source, other_relay = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', str(UUID(int=11))
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
+                " seat_id, role, delivered_at) VALUES (?,?,?,?,'to',30000)",
+                (other_source, other_relay, Q, Q)).close()
+            conn.commit()
         read, read_catalogue = self.writer.read, self.writer.read_catalogue
+        other_answer = ('other', queries.OfferResult(
+            {(other_source, other_relay, Q): queries.ForeignOffer(
+                other_relay, 7, 'SITREP', 31000, 'other.planner', 'from R')},
+            frozenset(), frozenset()))
 
-        def source_refuses(fault):
+        def sources(fault):
             def run(project, fn):
-                if project == P:
+                if project == other_source:
+                    return other_answer
+                if project == P and fault is not None:
                     raise fault
                 return read(project, fn)
             return run
@@ -351,21 +374,23 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
                 return read_catalogue(fn)
             return run
 
-        for name, source_fault, probe_fault in (
-                ('stopped', api_writer.WriterUnavailable('stopped'), None),
-                ('store held', api_writer.WriterUnavailable('store_held'), None),
+        store_wide, one_source = [local], [local, other_relay]
+        for name, source_fault, probe_fault, expected, more in (
+                ('healthy', None, None, [local, relay, other_relay], 'false'),
+                ('stopped', api_writer.WriterUnavailable('stopped'), None, store_wide, 'true'),
+                ('store held', api_writer.WriterUnavailable('store_held'), None, store_wide, 'true'),
+                ('not served', api_writer.WriterUnavailable('project_not_served'), None, one_source, 'true'),
                 ('layout, catalogue refuses', store_layout.LayoutFault('missing'),
-                 api_writer.WriterUnavailable('stopped')),
-                ('layout, one source', store_layout.LayoutFault('missing'), None),
-                ('undeclared, one source', api_writer.UndeclaredFile(), None)):
+                 api_writer.WriterUnavailable('stopped'), store_wide, 'true'),
+                ('layout, one source', store_layout.LayoutFault('missing'), None, one_source, 'true'),
+                ('undeclared, one source', api_writer.UndeclaredFile(), None, one_source, 'true')):
             with self.subTest(name), \
-                    mock.patch.object(self.writer, 'read', side_effect=source_refuses(source_fault)), \
+                    mock.patch.object(self.writer, 'read', side_effect=sources(source_fault)), \
                     mock.patch.object(self.writer, 'read_catalogue',
                                       side_effect=probe_refuses(probe_fault)):
                 result = self.listing(binding)
-            self.assertEqual((self.ids(result), result['foreign_more']), ([local], 'true'))
-            self.assertEqual(result['more'], '0')
-        self.assertEqual(self.ids(self.listing(binding)), [local, relay])
+            self.assertEqual(sorted(self.ids(result)), sorted(expected), name)
+            self.assertEqual((result['foreign_more'], result['more']), (more, '0'), name)
 
     def test_foreign_cc_row_is_not_offered(self):
         relay = self.first_relay()
@@ -450,6 +475,49 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         self.assertEqual((kept, generation), (delivered_at, first.generation))
         self.assertIsNotNone(opened_seen)
 
+    def test_feed_answer_survives_a_failed_settle(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.open_in_p(relay)
+        submit = self.writer.submit
+        for fault in (OSError('disk'), errors.error_for('E-SCHEMA-MISMATCH', found='x'),
+                      api_writer.WriterUnavailable('stopped')):
+            def failing(project, job, fault=fault):
+                if type(job).__name__ == '_ForeignOpenedJob':
+                    raise fault
+                return submit(project, job)
+
+            with self.subTest(type(fault).__name__), \
+                    mock.patch.object(self.writer, 'submit', side_effect=failing):
+                self.assertEqual(self.listing(binding)['rows'], [])
+                self.assertEqual(self.waiting(binding)['rows'], [])
+        self.assertEqual(self.marks(), [])
+
+    def test_inbox_scan_returns_each_relay_once(self):
+        relay = self.first_relay()
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
+                " seat_id, role, delivered_at) VALUES (?,?,?,?,'to',30000)",
+                ('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', relay, Q, Q)).close()
+            conn.commit()
+            scanned = queries.foreign_inbox_scan(conn, Q, Q, skip=frozenset(), want=5)
+        self.assertEqual([rid for _, rid in scanned], [relay])
+
+    def test_reply_reaches_the_sender_seat(self):
+        target = self.first_relay()
+        handle = self.durable('SELECT handle FROM relays WHERE id=?', (target,))[0][0]
+        binding = self.sign_in()
+        reads_tests.ForeignInboxTests.allow_reply(self)
+        reply = reads_tests.ForeignInboxTests.reply(
+            self, binding, 'reply', parent='#' + str(handle) + '@project')
+        self.sweep_worker().run_pass(50000, stop=threading.Event(), cause='tick')
+        planner = self.states['planner'].binding
+        result = self.listing(planner)
+        self.assertIn({'relay_id': reply, 'sender': 'remote.implementer',
+                       'subject': self.q_rows('SELECT subject FROM relays WHERE id=?', (reply,))[0][0],
+                       'reoffer': 'false', 'source_project': 'receiver'}, result['rows'])
+
     def test_feed_settle_runs_outside_the_condition(self):
         relay = self.first_relay()
         binding = self.sign_in()
@@ -464,12 +532,23 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
             return submit(project, job)
 
         notified = threading.Event()
+        errors = []
+
+        def guarded(call):
+            def run():
+                try:
+                    call()
+                except BaseException as error:  # reported by the assertion below
+                    errors.append(error)
+                    entered.set()
+            return run
+
         with mock.patch.object(self.writer, 'submit', side_effect=held):
             for number, (name, call) in enumerate((('list', lambda: self.listing(binding)),
                                                    ('wait', lambda: self.waiting(binding))), 11):
                 with self.subTest(name):
                     entered.clear(); release.clear(); notified.clear()
-                    reader = threading.Thread(target=call)
+                    reader = threading.Thread(target=guarded(call))
                     reader.start()
                     self.assertTrue(entered.wait(10), 'the settle job never started')
                     producer = threading.Thread(target=lambda: (
@@ -479,6 +558,8 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
                     release.set()
                     reader.join(10)
                     producer.join(10)
+                    self.assertFalse(reader.is_alive() or producer.is_alive())
+                    self.assertEqual(errors, [])
                     self.open_in_p(self.clone(relay, number))
 
 
@@ -493,14 +574,6 @@ class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
         self.addCleanup(delivery_state.remove_state, store)
         self.platform = SimpleNamespace(
             delivery=api_delivery.DeliveryService(self.writer, self.clock, store))
-
-    def sweep_worker(self):
-        from relay_engine import supervision
-
-        output = supervision.ROW_BUILDERS['xproject_sweep'](supervision.RowContext(
-            operation_ports={}, deliver=None, notifier='', store=self.writer, queue=None))
-        [spec] = output.specs
-        return spec
 
     def test_foreign_arrival_wakes_a_parked_wait(self):
         relay = reads_tests.ForeignReadTests.make_relay(self)

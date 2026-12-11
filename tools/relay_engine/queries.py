@@ -867,28 +867,37 @@ def foreign_settlement(conn_q, seat_id: str, generation: int
 
 def foreign_inbox_scan(conn_catalogue, receiver_project_id: str, seat_id: str, *,
                        skip: frozenset[str], want: int) -> tuple[tuple[str, str], ...]:
-    """Read the seat's TO rows oldest first, skipping ids in skip, until want are found.
+    """Read the seat's TO rows oldest first in one snapshot, skipping ids in skip, until want are found.
 
-    The rows are candidates only. Each settled row costs one catalogue row.
+    The rows are candidates only, one per relay id. Each settled row costs one catalogue row.
     """
     found = []
+    seen = set(skip)
     after = 0
-    while len(found) < want:
-        with closing(conn_catalogue.execute(
-            "SELECT inbox_seq, source_project_id, relay_id FROM xproject_inbox"
-            " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to' AND inbox_seq > ?"
-            " ORDER BY inbox_seq LIMIT ?",
-            (receiver_project_id, seat_id, after, FOREIGN_FEED_CONFIRMS),
-        )) as cursor:
-            rows = cursor.fetchall()
-        for seq, source, relay_id in rows:
-            after = seq
-            if relay_id not in skip:
-                found.append((source, relay_id))
-                if len(found) == want:
-                    break
-        if len(rows) < FOREIGN_FEED_CONFIRMS:
-            break
+    own_snapshot = not conn_catalogue.in_transaction
+    if own_snapshot:
+        conn_catalogue.execute("BEGIN").close()
+    try:
+        while len(found) < want:
+            with closing(conn_catalogue.execute(
+                "SELECT inbox_seq, source_project_id, relay_id FROM xproject_inbox"
+                " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to' AND inbox_seq > ?"
+                " ORDER BY inbox_seq LIMIT ?",
+                (receiver_project_id, seat_id, after, FOREIGN_FEED_CONFIRMS),
+            )) as cursor:
+                rows = cursor.fetchall()
+            for seq, source, relay_id in rows:
+                after = seq
+                if relay_id not in seen:
+                    seen.add(relay_id)
+                    found.append((source, relay_id))
+                    if len(found) == want:
+                        break
+            if len(rows) < FOREIGN_FEED_CONFIRMS:
+                break
+    finally:
+        if own_snapshot and conn_catalogue.in_transaction:
+            conn_catalogue.execute("ROLLBACK").close()
     return tuple(found)
 
 

@@ -884,7 +884,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_delivery.py",
-    "sha256": "52529e15f5efbb3d078eb20cdca14d89bafa4388668545081121bbea74d06989",
+    "sha256": "0e37804247f8e60d4e0029395d74957f674c8dd8ce866eb94d148fb59dfad105",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -1400,7 +1400,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/queries.py",
-    "sha256": "c915aa91dd4c7f99fbf11587cd4b0c2121be5e1a0d307b0513f44525568e3592",
+    "sha256": "0f1f4a36f3a830ab4c63fc2e95d1861962c999f81fe9b528ca29833ab808e54c",
     "source": "tools/relay_engine/queries.py"
   },
   {
@@ -2384,7 +2384,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_delivery.py",
-    "sha256": "52529e15f5efbb3d078eb20cdca14d89bafa4388668545081121bbea74d06989",
+    "sha256": "0e37804247f8e60d4e0029395d74957f674c8dd8ce866eb94d148fb59dfad105",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -2900,7 +2900,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/queries.py",
-    "sha256": "c915aa91dd4c7f99fbf11587cd4b0c2121be5e1a0d307b0513f44525568e3592",
+    "sha256": "0f1f4a36f3a830ab4c63fc2e95d1861962c999f81fe9b528ca29833ab808e54c",
     "source": "tools/relay_engine/queries.py"
   },
   {
@@ -3788,7 +3788,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_delivery.py",
-    "sha256": "52529e15f5efbb3d078eb20cdca14d89bafa4388668545081121bbea74d06989",
+    "sha256": "0e37804247f8e60d4e0029395d74957f674c8dd8ce866eb94d148fb59dfad105",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -4304,7 +4304,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/queries.py",
-    "sha256": "c915aa91dd4c7f99fbf11587cd4b0c2121be5e1a0d307b0513f44525568e3592",
+    "sha256": "0f1f4a36f3a830ab4c63fc2e95d1861962c999f81fe9b528ca29833ab808e54c",
     "source": "tools/relay_engine/queries.py"
   },
   {
