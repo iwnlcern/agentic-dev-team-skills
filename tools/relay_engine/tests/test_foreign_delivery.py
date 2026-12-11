@@ -755,6 +755,140 @@ class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
             self.assertEqual(woken, [Q, other] if case == 'first notify raises' else [])
 
 
+class DoorbellTests(ForeignDeliveryFixture, unittest.TestCase):
+    def inbox(self, relay, delivered_at, *, role='to', seat=Q, source=P):
+        """Replace the relay's catalogue row: the inbox is insert-or-delete only."""
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute('DELETE FROM xproject_inbox WHERE relay_id=? AND source_project_id=?',
+                         (relay, source)).close()
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id, seat_id,'
+                ' role, delivered_at) VALUES (?,?,?,?,?,?)', (source, relay, Q, seat, role, delivered_at)).close()
+            conn.commit()
+
+    def doorbell(self, now_ms, threshold_ms=1000):
+        def confirm(source, relay_id, seat_id):
+            return api_delivery.foreign_source_opened(self.writer, Q, source, relay_id, seat_id)
+
+        return self.writer.read_catalogue(lambda catalogue: self.writer.read(
+            Q, lambda conn: queries.foreign_doorbell_off(conn, catalogue, Q, now_ms, threshold_ms,
+                                                         confirm_opened=confirm)))
+
+    def named(self, now_ms):
+        result = self.doorbell(now_ms)
+        self.assertTrue(result.complete)
+        return [(row.seat_id, row.relay_id) for row in result.conditions]
+
+    def test_foreign_doorbell_off_names_an_untaken_old_arrival(self):
+        relay = self.first_relay()
+        # An older CC row: a walk that read it would name it first.
+        cc = self.clone(relay, 61)
+        self.write(lambda conn: conn.execute(
+            "UPDATE xproject_recipients SET role='cc' WHERE relay_id=?", (cc,)).close())
+        self.inbox(cc, 29000, role='cc')
+        binding = self.sign_in()
+        self.assertEqual(self.named(30999), [])
+        self.assertEqual(self.named(31000), [(Q, relay)])
+        [condition] = self.doorbell(31000).conditions
+        self.assertEqual((condition.generation, condition.created_at_ms), (binding.generation, 30000))
+        self.claim(binding, relay)
+        self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
+        self.assertEqual(self.named(40000), [])
+
+    def test_foreign_doorbell_off_clears_for_a_hand_opened_relay(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.assertEqual(self.named(31000), [(Q, relay)])
+        # The seat opens it by hand: the source shows opened_at before Q's settle job lands.
+        self.open_in_p(relay)
+        self.assertEqual(self.marks(), [])
+        self.assertEqual(self.named(31000), [])
+        ReadServiceSettleTests.service_read(self, relay, binding)
+        self.assertIsNotNone(self.marks()[0][5])
+        self.assertEqual(self.named(31000), [])
+        later = self.clone(relay, 62)
+        self.inbox(later, 50000)
+        self.assertEqual(self.named(50999), [])
+        self.assertEqual(self.named(51000), [(Q, later)])
+
+    def served_doorbell(self, now_ms):
+        """The liveness pass's own read, through the real writer, with a 1000 ms threshold."""
+        from relay_engine import engine_liveness_row
+
+        with mock.patch.object(queries, 'project_settings', return_value=SimpleNamespace(
+                values={'doorbell_off_minutes': 1})), \
+                mock.patch.object(engine_liveness_row, '_MINUTE_MS', 1000):
+            return engine_liveness_row._read_wanted(self.writer, Q, now_ms)
+
+    def test_one_source_fault_counts_as_not_opened(self):
+        relay = self.first_relay()
+        self.sign_in()
+        self.open_in_p(relay)
+        read = self.writer.read
+
+        def faulted(project, fn):
+            if project == P:
+                raise store_layout.LayoutFault('missing')
+            return read(project, fn)
+
+        with mock.patch.object(self.writer, 'read', side_effect=faulted), \
+                mock.patch.object(strings, 'report_diagnostic') as report:
+            wanted, complete = self.served_doorbell(31000)
+        report.assert_not_called()
+        self.assertTrue(complete)
+        self.assertEqual([(row.seat_id, row.relay_id) for row in wanted], [(Q, relay)])
+
+    def test_walk_passes_an_opened_candidate_to_a_newer_one(self):
+        relay = self.first_relay()
+        newer = self.clone(relay, 65)
+        self.inbox(newer, 30500)
+        self.sign_in()
+        self.open_in_p(relay)
+        self.assertEqual(self.marks(), [])
+        self.assertEqual(self.named(31500), [(Q, newer)])
+        with mock.patch.object(queries, 'FOREIGN_DOORBELL_CONFIRMS', 1):
+            self.assertEqual(self.named(31500), [])
+
+    def test_walk_ages_the_first_row_of_a_relay(self):
+        relay = self.first_relay()
+        self.sign_in()
+        # A later catalogue row from another source is older, but the relay's first row decides.
+        self.inbox(relay, 29000, source='dddddddd-dddd-4ddd-8ddd-dddddddddddd')
+        self.assertEqual(self.named(30500), [])
+        self.assertEqual(self.named(31000), [(Q, relay)])
+
+    def test_every_offered_foreign_row_is_acknowledgeable(self):
+        relay = self.first_relay()
+        # The catalogue says CC while the source says TO: only the catalogue filter keeps it out.
+        cc = self.clone(relay, 63)
+        self.inbox(cc, 30000, role='cc')
+        other_seat = self.clone(relay, 64)
+        self.inbox(other_seat, 30000, seat='other-seat')
+        source, other_relay, answer = self.second_source()
+        # One relay id with TO rows from both sources; P's row is first by inbox_seq.
+        self.inbox(relay, 30000, source=source)
+        binding = self.sign_in()
+        read = self.writer.read
+
+        def sources(project, fn):
+            return answer if project == source else read(project, fn)
+
+        with mock.patch.object(self.writer, 'read', side_effect=sources):
+            offered = {}
+            for result in (self.listing(binding), self.waiting(binding)):
+                for row in result['rows']:
+                    offered.setdefault(row['relay_id'], set()).add(row['source_project'])
+        # The rule first: each offered row is acknowledged, and its mark names the offered source.
+        names = {'project': P, 'other': source}
+        for number, rid in enumerate(sorted(offered)):
+            holder = f'holder-{number}'
+            self.claim(binding, rid, holder)
+            self.assertEqual(self.acknowledge(binding, rid, holder), {'outcome': 'first'}, rid)
+        marks = {rid: source_id for rid, source_id, *_ in self.marks()}
+        self.assertEqual(marks, {rid: names[next(iter(n))] for rid, n in offered.items()})
+        self.assertEqual(offered, {relay: {'project'}, other_relay: {'other'}})
+
+
 class ReadServiceSettleTests(ForeignDeliveryFixture, unittest.TestCase):
     def service_read(self, relay, binding):
         service = reads_tests.RelayReadsService(self.context)

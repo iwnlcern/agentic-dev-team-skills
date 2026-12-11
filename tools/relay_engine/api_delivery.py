@@ -87,6 +87,11 @@ def _expected_faults():
     return (WriterUnavailable, EngineError, *_source_faults())
 
 
+def expected_store_faults():
+    """The store faults that the foreign readers expect, for callers outside this module."""
+    return _expected_faults()
+
+
 def _diagnose(error):
     from relay_engine import strings
 
@@ -94,6 +99,68 @@ def _diagnose(error):
         strings.report_diagnostic(error)
     except Exception:
         pass
+
+
+def read_foreign_source(store, source, fn, *, probe=None):
+    """Read one source ledger under Store's outage rule (design r2 section 4 item 6).
+
+    Returns (True, value), or (False, None) when only this source is dropped
+    for this read. Raises ForeignSourceOutage when a store-wide refusal, from
+    the source or from the catalogue probe, ends the foreign part. Faults that
+    the feed does not expect are reported. probe replaces the catalogue read
+    that classifies a source fault; a caller inside read_catalogue passes one
+    that uses the catalogue connection it holds, since a nested read_catalogue
+    is refused.
+    """
+    from relay_engine.api_writer import WriterUnavailable
+    from relay_engine.queries import ForeignSourceOutage
+
+    try:
+        return True, store.read(source, fn)
+    except WriterUnavailable as error:
+        if error.reason != 'project_not_served':
+            raise ForeignSourceOutage(error.reason) from error
+        return False, None
+    except _source_faults():
+        try:
+            if probe is None:
+                store.read_catalogue(lambda _conn: None)
+            else:
+                probe()
+        except _expected_faults() as error:
+            raise ForeignSourceOutage(type(error).__name__) from error
+        except Exception as error:
+            _diagnose(error)
+            raise ForeignSourceOutage(type(error).__name__) from error
+        return False, None
+    except _expected_faults():
+        # An EngineError from one source drops only that source for this read.
+        return False, None
+    except Exception as error:
+        # P's data must not fail Q's read: drop only this source, and report it.
+        _diagnose(error)
+        return False, None
+
+
+def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None) -> bool:
+    """The doorbell's confirm_opened: True only when the source shows the TO row opened.
+
+    A source dropped for this read counts as not opened (design erratum 7 r4
+    section 2). Runs outside any writer job. Inside a read_catalogue callback,
+    pass its connection as catalogue: the source-fault probe then reads it.
+    """
+    from relay_engine import xproject
+    from relay_engine.queries import confirm_foreign_offers
+
+    def probe():
+        with closing(catalogue.execute('SELECT 1 FROM xproject_inbox LIMIT 1')) as cursor:
+            cursor.fetchall()
+
+    key = (source, relay_id, seat_id)
+    read, result = read_foreign_source(store, source, lambda conn: confirm_foreign_offers(
+        conn, receiver_project_id, [key], release=xproject.release),
+        probe=None if catalogue is None else probe)
+    return read and key in result.opened
 
 
 @dataclass(frozen=True)
@@ -142,8 +209,8 @@ class DeliveryPort:
     def _foreign_part(self, seat, skip, known, room):
         """Offer confirmed foreign rows into the room the local page left (design r2 section 4)."""
         from relay_engine import xproject
-        from relay_engine.api_writer import WriterUnavailable
-        from relay_engine.queries import FOREIGN_FEED_CONFIRMS, confirm_foreign_offers, foreign_inbox_scan
+        from relay_engine.queries import (FOREIGN_FEED_CONFIRMS, ForeignSourceOutage, confirm_foreign_offers,
+                                          foreign_inbox_scan)
 
         room = min(max(room, 0), FOREIGN_FEED_CONFIRMS)
         try:
@@ -169,31 +236,13 @@ class DeliveryPort:
                         confirm_foreign_offers(conn, self.project_id, keys, release=xproject.release))
 
             try:
-                name, result = self.store.read(source, confirm)
-            except WriterUnavailable as error:
-                if error.reason != 'project_not_served':
-                    return [], True, ()
+                read, answer = read_foreign_source(self.store, source, confirm)
+            except ForeignSourceOutage:
+                return [], True, ()
+            if not read:
                 foreign_more = True
                 continue
-            except _source_faults():
-                try:
-                    self.store.read_catalogue(lambda _conn: None)
-                except _expected_faults():
-                    return [], True, ()
-                except Exception as error:
-                    _diagnose(error)
-                    return [], True, ()
-                foreign_more = True
-                continue
-            except _expected_faults():
-                # An EngineError from one source drops only that source for this read.
-                foreign_more = True
-                continue
-            except Exception as error:
-                # P's data must not fail Q's local page: drop only this source, and report it.
-                _diagnose(error)
-                foreign_more = True
-                continue
+            name, result = answer
             if name is None:
                 foreign_more = True
                 continue

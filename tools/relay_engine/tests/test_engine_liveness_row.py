@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from relay_engine import (api_platform, api_service, api_writer, engine_liveness_row, queries, store_layout,
-                          strings, submit, supervision)
+from relay_engine import (api_delivery, api_platform, api_service, api_writer, engine_liveness_row, queries,
+                          store_layout, strings, submit, supervision)
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.operator_queue import component, ingest, kinds, liveness, records
 from relay_engine.tests import (test_api_service, test_queue_ingest, test_queue_liveness, test_queue_records,
@@ -28,8 +28,9 @@ PRINCIPAL = ServicePrincipal('engine_liveness')
 
 
 class ReadPort:
-    def __init__(self, conn):
+    def __init__(self, conn, catalogue=None):
         self.conn = conn
+        self.catalogue = catalogue
         self.projects = {P}
         self.reads = []
         self.snapshots = 0
@@ -43,8 +44,9 @@ class ReadPort:
         return fn(self.conn)
 
     def read_catalogue(self, fn):
-        # These doorbell tests leave the P9 pass without evidence; P9PassTests drives it.
-        return liveness.Unavailable('doorbell fixture'), {}
+        # The doorbell pass reads Q inside this callback. LivenessTests patch the P9 pass
+        # out; P9PassTests drive it.
+        return fn(self.catalogue)
 
 
 class LivenessTests(test_submit.Store):
@@ -58,7 +60,10 @@ class LivenessTests(test_submit.Store):
             self.fixture.conn.executemany(
                 'INSERT INTO project_routes(project_id,name,state,created_at) VALUES (?,?,?,?)',
                 [(P, 'p', 'active', 0), (Q, 'q', 'active', 0)]).close()
-        self.store = ReadPort(self.conn)
+        self.store = ReadPort(self.conn, self.fixture.conn)
+        p9 = patch.object(engine_liveness_row, '_p9_pass')
+        p9.start()
+        self.addCleanup(p9.stop)
         self.job_port = test_queue_records.FileJobPort(self.fixture.root)
         tag, = (row.enabled_in for row in kinds.RAISER_MATRIX
                 if (row.kind, row.subkind, row.principal)
@@ -230,6 +235,94 @@ class LivenessTests(test_submit.Store):
                 report.assert_not_called()
                 self.assertEqual(self.fixture.snapshot(), before)
 
+    def foreign_arrival(self, relay_id, delivered_at, seat=SEAT):
+        """A catalogue TO row from Q for a seat of P; Q's ledger has no such relay, so it is not opened."""
+        with self.fixture.conn:
+            self.fixture.conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id, seat_id,'
+                " role, delivered_at) VALUES (?,?,?,?,'to',?)", (Q, relay_id, P, seat.seat_id, delivered_at)).close()
+
+    def wanted(self, after_ms=900_001):
+        def confirm(source, relay_id, seat_id):
+            return api_delivery.foreign_source_opened(self.store, P, source, relay_id, seat_id)
+
+        return self.store.read_catalogue(lambda catalogue: self.store.read(
+            P, lambda conn: engine_liveness_row._wanted(conn, catalogue, P, self.now() + after_ms, confirm)))
+
+    def test_doorbell_takes_older_condition_once(self):
+        row = self.build()
+        foreign = 'f0000000-0000-4000-8000-000000000901'
+        self.foreign_arrival(foreign, self.now() - 1000)
+        local = self.arrival()
+        self.run_pass(row)
+        item, = self.items()
+        [condition], complete = self.wanted()
+        self.assertTrue(complete)
+        self.assertEqual((condition.seat_id, condition.relay_id), (SEAT.seat_id, foreign))
+        # The older, foreign condition settles; the newer, local one holds the same item.
+        with self.conn:
+            self.conn.execute(
+                'INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, opened_seen_at)'
+                ' VALUES (?,?,?,?)', (foreign, Q, SEAT.seat_id, self.now())).close()
+        self.run_pass(row)
+        self.assertEqual(self.items(), [item])
+        [condition], _ = self.wanted()
+        self.assertEqual(condition.relay_id, local.relay_id)
+        self.assertEqual(self.fixture.conn.execute('SELECT count(*) FROM queue_items').fetchone(), (1,))
+        with self.conn:
+            self.conn.execute('UPDATE recipients SET delivered_at=? WHERE relay_id=?',
+                              (self.now(), local.relay_id)).close()
+        self.run_pass(row)
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.wanted(), ([], True))
+
+    def test_doorbell_foreign_outage_clears_nothing(self):
+        row = self.build()
+        self.foreign_arrival('f0000000-0000-4000-8000-000000000902', self.now() - 1000)
+        self.run_pass(row)
+        standing, = self.items()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO seat_sessions(id,seat_id,occupant_id,host,host_session_id,generation,"
+                "signed_in_at,last_seen_at) VALUES ('planner-1',?,?,'codex','planner-host',1,?,?)",
+                (test_submit.PLANNER.seat_id, f'o-{test_submit.PLANNER.seat_id}', self.now(),
+                 self.now())).close()
+        self.submit(test_submit.draft(kind='SITREP', to=test_submit.PLANNER.address, needs='none'))
+        real_read = self.store.read
+
+        def read(project, fn):
+            if project == Q:
+                raise api_writer.WriterUnavailable('stopped')
+            return real_read(project, fn)
+
+        with patch.object(self.store, 'read', side_effect=read), \
+                patch.object(strings, 'report_diagnostic') as report:
+            self.assertEqual(self.wanted()[1], False)
+            self.run_pass(row)
+        report.assert_not_called()
+        items = {item.condition_key['seat_id']: item for item in self.items()}
+        self.assertEqual(set(items), {SEAT.seat_id, test_submit.PLANNER.seat_id})
+        self.assertEqual(items[SEAT.seat_id], standing)
+
+    def test_doorbell_catalogue_refusal_keeps_local(self):
+        row = self.build()
+        self.foreign_arrival('f0000000-0000-4000-8000-000000000903', self.now() - 1000)
+        self.run_pass(row)
+        standing, = self.items()
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO seat_sessions(id,seat_id,occupant_id,host,host_session_id,generation,"
+                "signed_in_at,last_seen_at) VALUES ('planner-2',?,?,'codex','planner-host-2',1,?,?)",
+                (test_submit.PLANNER.seat_id, f'o-{test_submit.PLANNER.seat_id}', self.now(),
+                 self.now())).close()
+        self.submit(test_submit.draft(kind='SITREP', to=test_submit.PLANNER.address, needs='none'))
+        with patch.object(self.store, 'read_catalogue',
+                          side_effect=api_writer.WriterUnavailable('catalogue_faulted')):
+            self.run_pass(row)
+        items = {item.condition_key['seat_id']: item for item in self.items()}
+        self.assertEqual(set(items), {SEAT.seat_id, test_submit.PLANNER.seat_id})
+        self.assertEqual(items[SEAT.seat_id], standing)
+
     def test_queue_without_doorbell_tag_refuses_without_writing(self):
         self.arrival()
         disabled = component.QueueService(self.job_port, SimpleNamespace(ready=True), self.now,
@@ -257,8 +350,9 @@ class SchedulingTests(unittest.TestCase):
             return []
 
         queue = SimpleNamespace(open_condition_items=queue_read)
-        store = SimpleNamespace(served_projects=lambda: (P,), read=lambda *args: [],
-                                read_catalogue=lambda fn: (liveness.Unavailable('fixture'), {}))
+        # The doorbell read answers no condition from a complete walk; P9 finds no evidence in it.
+        store = SimpleNamespace(served_projects=lambda: (P,), read=lambda *args: ([], True),
+                                read_catalogue=lambda fn: fn(None))
         row = supervision.ROW_BUILDERS['engine_liveness'](
             supervision.RowContext({}, None, 'off', store, queue))
         driver.supervisor.start((row,), {'platform'})

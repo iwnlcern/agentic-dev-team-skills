@@ -1827,6 +1827,77 @@ def doorbell_off(conn, project_id: str, now_ms: int, threshold_ms: int) -> list[
     return conditions
 
 
+class ForeignSourceOutage(Exception):
+    """A store-wide refusal ended the foreign walk (design erratum 7 r4 section 2)."""
+
+
+class ForeignDoorbell(NamedTuple):
+    conditions: list[DoorbellCondition]
+    complete: bool
+
+
+def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, threshold_ms: int, *,
+                         confirm_opened: Callable[[str, str, str], bool]) -> ForeignDoorbell:
+    """Oldest unsettled foreign TO arrival that is not shown opened, for each seat with an open session.
+
+    Age is the catalogue's delivered_at. For each seat the walk asks
+    confirm_opened(source, relay, seat) oldest first: an opened candidate is
+    skipped, and the walk stops at the first one not shown opened or after
+    FOREIGN_DOORBELL_CONFIRMS asks, a bound that keeps the result complete.
+    A relay id keeps its first row by inbox_seq before the age test, as the
+    feed's scan and the acknowledgement's read do (erratum 3).
+    confirm_opened raises ForeignSourceOutage on a store-wide refusal; the walk
+    then ends for the whole project and returns complete False. The catalogue
+    rows have the filters of the feed's scan. Foreign conditions carry handle
+    0: a foreign relay has no handle in this ledger.
+    """
+    if type(threshold_ms) is not int or threshold_ms <= 0:
+        raise ValueError("threshold_ms is a positive integer")
+    with closing(conn_q.execute(
+        "SELECT ss.seat_id, ss.generation, ti.name, s.role, ti.closed_at"
+        " FROM seat_sessions ss JOIN seats s ON s.id = ss.seat_id"
+        " JOIN team_instances ti ON ti.id = s.team_instance_id"
+        " WHERE ss.ended_at IS NULL AND ti.project_id = ? AND ss.generation = (SELECT max(latest.generation)"
+        " FROM seat_sessions latest WHERE latest.seat_id = ss.seat_id AND latest.ended_at IS NULL)"
+        " ORDER BY ss.seat_id", (project_id,))) as cursor:
+        seats = cursor.fetchall()
+    conditions = []
+    own_snapshot = not conn_catalogue.in_transaction
+    if own_snapshot:
+        conn_catalogue.execute("BEGIN").close()
+    try:
+        for seat_id, generation, team, role, closed_at in seats:
+            settled, _known = foreign_settlement(conn_q, seat_id, generation)
+            with closing(conn_catalogue.execute(
+                "SELECT inbox_seq, source_project_id, relay_id, delivered_at FROM xproject_inbox"
+                " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to'"
+                " ORDER BY inbox_seq", (project_id, seat_id))) as cursor:
+                rows = cursor.fetchall()
+            first = {}
+            for seq, source, relay_id, delivered_at in rows:
+                if relay_id not in settled and relay_id not in first:
+                    first[relay_id] = (delivered_at, seq, source)
+            asked = 0
+            for relay_id, (delivered_at, _seq, source) in sorted(first.items(), key=lambda item: item[1][:2]):
+                if now_ms - delivered_at < threshold_ms or asked == FOREIGN_DOORBELL_CONFIRMS:
+                    break
+                asked += 1
+                try:
+                    opened = confirm_opened(source, relay_id, seat_id)
+                except ForeignSourceOutage:
+                    return ForeignDoorbell(conditions, False)
+                if opened:
+                    continue
+                address = (addresses.render(addresses.Address(team=team, role=role))
+                           if closed_at is None else None)
+                conditions.append(DoorbellCondition(seat_id, generation, relay_id, 0, delivered_at, address))
+                break
+    finally:
+        if own_snapshot and conn_catalogue.in_transaction:
+            conn_catalogue.execute("ROLLBACK").close()
+    return ForeignDoorbell(conditions, True)
+
+
 @dataclass(frozen=True)
 class SettingSpec:
     value_type: type
