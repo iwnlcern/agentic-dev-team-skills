@@ -44,14 +44,14 @@ ledgers, and charters. It does not claim these provisional boundaries are mechan
 2. downward ruling distribution remains explicit — follow `adopt_ruling` in `tools/relay_engine/supersede.py` for the mechanical effect of an adopted parent ruling; continue the amendment cascade by relay (auto-delivered to armed seats, hand-relayed otherwise) and operator retire-and-reboot of stale sessions;
 3. no containment — tier words state who implements; nothing confines a seat's writes.
 
-### Three nested plugins, ten skills
+### Three nested plugins, eleven skills
 
 Each higher plugin contains the complete lower-tier bundle, so installing one plugin is enough for
 that tier and everything below it.
 
 | Plugin | Skills in its generated bundle |
 |---|---|
-| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup` |
+| `adt-pair` | `pair-planner`, `pair-implementer`, `design-grill`, `sprint-doc-setup`, `iterm-seats` |
 | `adt-orchestrator` | Everything in `adt-pair`, plus `orchestrator-planner`, `orchestrator-reviewer` |
 | `adt-master` | Everything in `adt-orchestrator`, plus `domain-planner`, `domain-reviewer`, `master-planner`, `master-reviewer` |
 

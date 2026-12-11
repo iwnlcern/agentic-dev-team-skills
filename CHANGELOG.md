@@ -7,6 +7,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 Kit 3.0 is a large change, not a patch; its migration steps will be listed here before the release.
 
+### Added
+
+- The `iterm-seats` skill opens a v3-engine project's seats in a new iTerm window, one tab per team and one pane per seat, from a seat file of the address and key path lines that the engine printed, after the operator confirms each seat's client, model, effort and permission mode.
+
 ### Changed
 
 - Explain the project delivery hold and the operator exception, and count the delivery interval before nudging a seat.

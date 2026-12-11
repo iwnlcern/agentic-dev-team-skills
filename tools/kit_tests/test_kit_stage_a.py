@@ -171,6 +171,12 @@ def _base_text(rel: str) -> str:
     ).stdout
 
 
+def _in_base(rel: str) -> bool:
+    return subprocess.run(
+        ["git", "cat-file", "-e", f"{BASE_COMMIT}:{rel}"], cwd=ROOT, capture_output=True
+    ).returncode == 0
+
+
 def _description(text: str) -> str:
     for line in text.splitlines():
         if line.startswith("description: "):
@@ -217,17 +223,24 @@ class TestSuperpowersOut(KitTreeCase):
     def test_descriptions_keep_use_when(self):
         suffix = " Requires Superpowers."
         edited = 0
+        new_since_base = set()
         for path in sorted((ROOT / "skills").glob("*/SKILL.md")):
             rel = path.relative_to(ROOT).as_posix()
-            base = _description(_base_text(rel))
             now = _description(path.read_text(encoding="utf-8"))
             self.assertNotIn("Superpowers", now, rel)
+            if not _in_base(rel):
+                # A skill added after stage A has no base description to compare.
+                new_since_base.add(path.parent.name)
+                self.assertTrue(now.lstrip('"').startswith("Use when"), rel)
+                continue
+            base = _description(_base_text(rel))
             if base.endswith(suffix):
                 edited += 1
                 self.assertEqual(now, base[: -len(suffix)], rel)
             else:
                 self.assertEqual(now, base, rel)
         self.assertEqual(edited, 9)
+        self.assertEqual(new_since_base, {"iterm-seats"})
 
 
 PLANNER_SKILLS = ("orchestrator-planner", "pair-planner", "master-planner", "domain-planner")
