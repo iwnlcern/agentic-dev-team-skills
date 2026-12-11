@@ -1,1 +1,0 @@
-t11-closure: plan lock path is absolute

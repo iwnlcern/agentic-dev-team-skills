@@ -69,13 +69,10 @@ def ruled_manifest():
     entries.append((standalone, "tools/relay-lint.py"))
 
     installed_markdown = [
-        path for pattern in ("skills/**/*.md",
-                             "tools/relay-lint-fixtures/**/*.md")
-        for path in SOURCE_ROOT.glob(pattern) if path.is_file()
+        path for path in SOURCE_ROOT.glob("skills/**/*.md") if path.is_file()
     ]
     for plugin in ("adt-master", "adt-orchestrator", "adt-pair"):
         prefix = "plugins/" + plugin + "/"
-        entries.append((standalone, prefix + "tools/relay-lint.py"))
         for member in ROSTER:
             entries.append((SOURCE_ROOT / "tools" / member,
                             prefix + "tools/" + member))

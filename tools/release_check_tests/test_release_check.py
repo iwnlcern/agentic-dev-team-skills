@@ -2531,9 +2531,7 @@ class TestingDoc(unittest.TestCase):
 
     def test_contributor_test_commands_use_the_guarded_runner(self):
         commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
-        tool_names = ("check-relay-lint-fixtures.py", "check-timestamp-drift.py",
-                      "check-generate-plugins.py", "check-fixture-readme-census.py",
-                      "test-adapter.sh", "unittest discover")
+        tool_names = ("check-generate-plugins.py", "test-adapter.sh", "unittest discover")
         for name in tool_names:
             with self.subTest(command=name):
                 commands_found = [cmd for cmd in TICKED.findall(commands)
@@ -2542,11 +2540,14 @@ class TestingDoc(unittest.TestCase):
                 for cmd in commands_found:
                     self.assertIn("python3 -B tools/release-check.py guarded --out ", cmd)
                     self.assertIn(" -- ", cmd)
+        for retired in ("check-relay-lint-fixtures", "check-timestamp-drift", "check-fixture-readme-census"):
+            with self.subTest(retired=retired):
+                self.assertEqual([cmd for cmd in TICKED.findall(commands) if retired in cmd], [])
 
     def test_contributor_checks_keep_the_non_test_commands_bare(self):
         commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
         for command in ("python3 tools/generate-plugins.py --check",
-                        "python3 tools/generate-api.py --check", "python3 tools/relay-lint.py <file>"):
+                        "python3 tools/generate-api.py --check", "tools/relay lint <file>"):
             with self.subTest(command=command):
                 self.assertIn(command, TICKED.findall(commands))
 
