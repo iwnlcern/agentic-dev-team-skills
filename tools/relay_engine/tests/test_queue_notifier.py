@@ -671,6 +671,24 @@ class TestQueueNotifier(unittest.TestCase):
         self.assertEqual(found, {item: ('billing-service: authority_service', text)
                                  for item, text in expected.items()})
 
+    def test_registered_doorbell_titles_seat(self):
+        sentence = 'v3 has no record that this agent got a relay sent to it; look at its window to see why.'
+        for actor, title in [('billing.implementer', 'billing.implementer'),
+                             (None, 'engine_liveness')]:
+            with self.subTest(actor=actor):
+                item, _, _ = self.raise_it('notice', 'doorbell_off', actor=actor,
+                                           texts={'sentence': 'Different producer text.'})
+                stored, = self.conn.execute('SELECT texts FROM queue_items WHERE item_id=?',
+                                            (item.item_id,)).fetchone()
+                self.assertEqual(json.loads(stored), {'sentence': sentence})
+                self.assertEqual(len(sentence.encode('ascii')), 87)
+                self.assertEqual(self.conn.execute(
+                    'SELECT count(*) FROM queue_notifications WHERE item_id=?',
+                    (item.item_id,)).fetchone(), (1,))
+                calls = []
+                self.run_pass(calls.append)
+                self.assertEqual(calls, [['notify-send', '--', 'billing-service: ' + title, sentence]])
+
     def test_popup_text_choice(self):
         question, _, _ = self.raise_it(texts={'subject': 'Subject', 'body': 'Body'})
         ring, _, _ = self.raise_it('notice', 'doorbell_off')

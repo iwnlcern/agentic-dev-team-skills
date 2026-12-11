@@ -191,10 +191,12 @@ class TestQueueRecords(unittest.TestCase):
         for texts in invalid:
             with self.subTest(texts=repr(texts)[:80]):
                 self.refusal(self.engine, self.request(texts=texts))
+        # Use a notice with no fixed text for the caller-text round trip.
         for index, texts in enumerate([{'sentence': 'x'},
                 {'sentence': 'x', 'subject': 's', 'caused_by': 'c', 'ring_text': 'r'},
                 {'sentence': 'é' * 2048}]):
-            item = self.raise_it(request=self.request(key=str(index), texts=texts))
+            item = self.raise_it(self.internal, self.request(
+                subkind='seat_registered', key=str(index), texts=texts))
             self.assertEqual(self.conn.execute('SELECT texts FROM queue_items WHERE item_id=?',
                                               (item.item_id,)).fetchone()[0],
                              jcs_encode(texts).decode())

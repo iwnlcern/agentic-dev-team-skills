@@ -324,8 +324,14 @@ class QueueService:
             if isinstance(normalized, records.QueueRefusal):
                 return normalized
             request = records.RaiseRequest(**normalized)
+            quiet_host = None
+            if request.kind == 'notice' and request.subkind == 'doorbell_off':
+                from relay_engine.operator_queue import host_notice
+
+                quiet_host = host_notice.quiet_host_at_raise(
+                    getattr(self.runtime, 'read_sessions', None), request)
             result = self.port.catalogue(lambda conn: records.raise_item(
-                conn, principal, request, now, enabled=self.enabled))
+                conn, principal, request, now, enabled=self.enabled, quiet_host=quiet_host))
             if isinstance(result, records.QueueRefusal):
                 return result
             return dict(item_id=result.item_id, revision=result.revision, state=result.state,

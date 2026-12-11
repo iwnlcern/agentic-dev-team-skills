@@ -32,7 +32,7 @@ STATES = frozenset({'pending', 'applying', 'resolved', 'superseded', 'refused', 
 EVENT_KINDS = frozenset({'raised', 'answered', 'applied', 'superseded', 'refused', 'faulted',
     'withdrawn', 'opened', 'dismissed', 'dismissed_all', 'cleared', 'clear_requested',
     'condition_closed', 'retired'})
-NOTIFICATION_STATES = frozenset({'pending', 'delivered', 'retired'})
+NOTIFICATION_STATES = frozenset({'held', 'pending', 'delivered', 'retired'})
 RETIRE_REASONS = frozenset({'project_undone'})
 NO_PROJECT_SUBKINDS = frozenset({'notifier_unhealthy', 'worker_stalled', 'bridge_refused',
     'panel_key_enrolled', 'engine_updated', 'engine_update_failed', 'instruction_carried',
@@ -44,7 +44,7 @@ NO_CLEAR_SUBKINDS = frozenset({'bridge_refused', 'panel_key_enrolled', 'instruct
 OPERATOR_CLOSED_SUBKINDS = frozenset({'instruction_carried'})
 STALL_WORKERS = ('queue_reconcile', 'queue_question_ingest', 'queue_lifecycle_ingest', 'engine_liveness', 'store_backup_daily')
 SURFACES = frozenset({'page', 'frank_panel', 'terminal'})
-ENABLED_TAGS = frozenset({'pr1', 'pr2', 'pr2x', 'pr3', 'pr3e', 'host_notice', 'pr8'})
+ENABLED_TAGS = frozenset({'pr1', 'pr2', 'pr2x', 'pr3', 'pr3e', 'pr5', 'host_notice', 'pr8'})
 SESSION_HOSTS = frozenset({'claude-code', 'codex', 'frank', 'other'})
 UNAVAILABLE_REASONS = frozenset({'monitor-tool'})
 HOST_NOTICE_SEAT_LIMIT = 20
@@ -106,7 +106,10 @@ RING_SET = frozenset({'question', 'cross_project_permission', 'merge_go_ahead', 
 _SEAT_AMBIGUOUS_RING = ("An agent's session is open twice, so it is blocked from commits and merges. "
                         "Have it sign in again: if the refusal names a seat in another project, start that "
                         "project if stopped and unseat that seat.")
-FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({('worker_stalled', 'queue_question_ingest'): "v3 has stopped turning agents' questions into "
+FIXED_TEXTS: Mapping[tuple[str, str], str] = MappingProxyType({
+ ('doorbell_off', '*'): 'v3 has no record that this agent got a relay sent to it; '
+                       'look at its window to see why.',
+ ('worker_stalled', 'queue_question_ingest'): "v3 has stopped turning agents' questions into "
                                               'items, so new questions are not shown. Run adt '
                                               'engine status.',
  ('worker_stalled', 'queue_lifecycle_ingest'): 'v3 has stopped reading notices from projects, so '

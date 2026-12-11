@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import replace
 from http.client import HTTPConnection
+import itertools
 import json
 from pathlib import Path
 from queue import Queue
@@ -13,7 +14,8 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from relay_engine import api_platform, api_writer, raisers, store_layout, strings, supervision
+from relay_engine import (api_delivery, api_platform, api_writer, raisers, store_layout,
+                          strings, supervision)
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.operator_queue import component, kinds
 from relay_engine.operator_queue.records import QueueRefusal
@@ -307,6 +309,112 @@ class ServiceTests(unittest.TestCase):
         advance.release()
         self.assertEqual(waits.get(timeout=3), 60)
         self.assertEqual(items(), [])
+
+    def test_served_engine_raises_doorbell_off(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                # Each arm gets a separate service, store and deduplication state.
+                fixture = ServiceTests('test_served_engine_raises_doorbell_off')
+                try:
+                    fixture.setUp()
+                    fixture._served_doorbell_arm(enabled)
+                finally:
+                    fixture.doCleanups()
+
+    def _served_doorbell_arm(self, enabled):
+        self.service.bridge_port = 0
+        ticks = itertools.count(1_000_000)
+        self.service.clock = lambda: next(ticks)
+        with closing(store_layout.open_ledger(self.root, P)) as conn, conn:
+            conn.execute(
+                "INSERT INTO seat_sessions(id,seat_id,occupant_id,host,host_session_id,"
+                "generation,signed_in_at,last_seen_at) SELECT 'session',seat_id,id,"
+                "'codex','host-session',1,2,2 FROM seat_occupants WHERE seat_id='implementer'").close()
+            conn.execute(
+                "INSERT INTO relays(id,handle,project_id,kind,needs,subject,sender_special,"
+                "created_at,body_sha256,meta_sha256,body_bytes,header_bytes)"
+                " VALUES ('relay',1,?,'SITREP','none','Fixture','operator',1,?,?,0,0)",
+                (P, 'a' * 64, 'b' * 64)).close()
+            conn.execute(
+                "INSERT INTO recipients(relay_id,seat_id,role)"
+                " VALUES ('relay','implementer','to')").close()
+        waits = Queue()
+        advance = threading.Semaphore(0)
+        parent = supervision.Supervisor
+
+        class DrivenSupervisor(parent):
+            def __init__(self, **kwargs):
+                super().__init__(**dict(kwargs, tick=self.tick))
+
+            @staticmethod
+            def tick(stop, seconds):
+                if threading.current_thread().name != 'engine_liveness':
+                    return stop.wait(seconds)
+                waits.put(seconds)
+                while not stop.is_set():
+                    if advance.acquire(timeout=0.02):
+                        return stop.is_set()
+                return True
+
+        reads = []
+        open_session_states = api_delivery.open_session_states
+
+        def record_read(port, project_ids):
+            reads.append((port, tuple(project_ids)))
+            return open_session_states(port, project_ids)
+
+        read_patch = patch.object(api_delivery, 'open_session_states', record_read)
+        read_patch.start()
+        self.addCleanup(read_patch.stop)
+        with patch.object(supervision, 'Supervisor', DrivenSupervisor):
+            ready = Path(self.service.start())
+        self.assertEqual(waits.get(timeout=3), 60)
+        queue = self.service._queue
+        if not enabled:
+            queue.enabled = queue.enabled - {'pr5'}
+        thread = threading.Thread(target=self.service.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.service.stop)
+        service_tests.wait_for_served(self.service, P)
+        until = time.monotonic() + 3
+        while not queue.runtime.ready and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertTrue(queue.runtime.ready)
+        origin = json.loads(ready.read_bytes())['bridge_origin']
+        bridge = self.service._bridge._server
+        session, _ = bridge.create_session(bridge.launch_page._page_secret.value)
+        headers = {'Origin': origin, 'Cookie': f'{bridge.cookie_name}={session}'}
+        client = HTTPConnection(urlsplit(origin).netloc, timeout=3)
+        self.addCleanup(client.close)
+
+        def items():
+            client.request('GET', '/api/read/queue.list?scope=machine&state=pending&kind=notice',
+                           headers=headers)
+            reply = client.getresponse()
+            data = json.loads(reply.read())
+            self.assertEqual(reply.status, 200, data)
+            return [item for item in data['result']['items'] if item['subkind'] == 'doorbell_off']
+
+        self.assertEqual(items(), [])
+        with patch.object(strings, 'report_diagnostic') as report:
+            advance.release()
+            self.assertEqual(waits.get(timeout=3), 60)
+        if enabled:
+            found = items()
+            self.assertEqual(len(found), 1, 'production liveness did not raise doorbell_off')
+            item, = found
+            self.assertEqual((item['kind'], item['state'], item['actor_address']),
+                             ('notice', 'pending', 'platform.implementer'))
+            self.assertEqual(json.loads(item['texts'])['sentence'].encode('ascii'),
+                             b'v3 has no record that this agent got a relay sent to it; '
+                             b'look at its window to see why.')
+            # The started service wires the queue's session read; without it no read happens.
+            self.assertIn((self.service.writer, (P,)), reads)
+        else:
+            self.assertEqual(items(), [])
+            report.assert_called_once()
+            self.assertEqual(str(report.call_args.args[0]), 'kind_not_raisable')
 
     def seed_pending_claim(self):
         with closing(store_layout.open_ledger(self.root, P)) as conn, conn:

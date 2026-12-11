@@ -213,7 +213,7 @@ class TestCatalogue(unittest.TestCase):
         conn = self.opened()
         definitions = conn.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name").fetchall()
         digest = hashlib.sha256('\n'.join(sql for (sql,) in definitions).encode()).hexdigest()
-        self.assertEqual(digest, '862f1c46cbdc414c42a01062acfbd628ff207110070ae514ce641dfbd2200734')
+        self.assertEqual(digest, '0e97c6b416f39205aa1049221004904fa5498f5cb3d47c8339ffb79d12713204')
 
     def test_store_operator_items_append_only(self):
         conn = self.opened()
@@ -623,6 +623,8 @@ class TestQueueCatalogue(unittest.TestCase):
                 conn.execute('RELEASE due').close()
         insert('queue_notifications', dict(rows['queue_notifications'],
                                            state='retired', next_attempt_at_ms=None))
+        insert('queue_notifications', dict(rows['queue_notifications'], revision=2,
+                                           state='held', next_attempt_at_ms=None))
 
     def test_older_catalogue_refuses(self):
         for label, statements in (('pre-queue', D689B0A_TABLES),

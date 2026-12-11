@@ -35,6 +35,7 @@ SEAT_AMBIGUOUS_TEXT = (SEAT_AMBIGUOUS_RING_TEXT + " If it names this agent's own
                        "project's files may be damaged: adt store restore BACKUP can put back the whole store from "
                        "a backup made before the damage; it cancels go-aheads and approvals and can hold projects "
                        "until you end the hold, and its report says which.")
+EXPECTED[('doorbell_off', '*')] = 'v3 has no record that this agent got a relay sent to it; look at its window to see why.'
 EXPECTED[('seat_record_missing', '*')] = SEAT_RECORD_MISSING_TEXT
 EXPECTED[('seat_ambiguous', '*')] = SEAT_AMBIGUOUS_TEXT
 LENGTHS = {('worker_stalled', 'queue_question_ingest'): 107,
@@ -46,6 +47,7 @@ LENGTHS = {('worker_stalled', 'queue_question_ingest'): 107,
  ('notifier_unhealthy', 'notify_worker'): 134}
 LENGTHS[('backup_missed', 'daily')] = 168
 LENGTHS[('worker_stalled', 'store_backup_daily')] = 96
+LENGTHS[('doorbell_off', '*')] = 87
 LENGTHS[('seat_record_missing', '*')] = 152
 LENGTHS[('seat_ambiguous', '*')] = 484
 ALARM_TITLE = 'v3'
@@ -60,9 +62,8 @@ class TestQueueTexts(unittest.TestCase):
             self.assertEqual(len(kinds.FIXED_TEXTS[key].encode('utf-8')), LENGTHS[key])
             self.assertEqual(kinds.fixed_text(key[0], key[1]), text)
         self.assertEqual(set(kinds.FIXED_TEXTS), set(EXPECTED))
-        self.assertEqual(len(kinds.FIXED_TEXTS), 11)
+        self.assertEqual(len(kinds.FIXED_TEXTS), 12)
         self.assertEqual(dict(kinds.FIXED_RING_TEXTS), {('seat_ambiguous', '*'): SEAT_AMBIGUOUS_RING_TEXT})
-        self.assertIsNone(kinds.fixed_text('doorbell_off', 'anything'))
         self.assertEqual(kinds.fixed_text('bridge_refused', 'another-key'), EXPECTED[('bridge_refused', '*')])
         self.assertEqual(kinds.ALARM_TITLE, ALARM_TITLE)
         self.assertEqual(kinds.ALARM_TEXT.encode('utf-8'), ALARM_TEXT.encode('utf-8'))

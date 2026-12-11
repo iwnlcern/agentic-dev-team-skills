@@ -221,13 +221,13 @@ class LivenessTests(test_submit.Store):
                 report.assert_not_called()
                 self.assertEqual(self.fixture.snapshot(), before)
 
-    def test_default_queue_refuses_without_writing(self):
+    def test_queue_without_doorbell_tag_refuses_without_writing(self):
         self.arrival()
-        default = component.QueueService(self.job_port, SimpleNamespace(ready=True), self.now)
-        self.assertIs(default.enabled, kinds.ENABLED_TAGS)
+        disabled = component.QueueService(self.job_port, SimpleNamespace(ready=True), self.now,
+                                          enabled=kinds.ENABLED_TAGS - {'pr5'})
         before = self.fixture.snapshot()
         with patch.object(strings, 'report_diagnostic') as report:
-            self.run_pass(self.build(default))
+            self.run_pass(self.build(disabled))
         diagnostic, = report.call_args.args
         report.assert_called_once()
         self.assertEqual(str(diagnostic), 'kind_not_raisable')
@@ -292,7 +292,6 @@ class ServiceTests(unittest.TestCase):
         def enable_doorbell(context):
             port = factory(context)
             self.assertEqual(port.enabled, kinds.ENABLED_TAGS)
-            self.assertNotIn(tag, port.enabled)
             port.enabled = port.enabled | {tag}
             return port
 

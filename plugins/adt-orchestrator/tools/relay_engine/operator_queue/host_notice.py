@@ -1,6 +1,8 @@
 """Keep one machine-wide notice per host and unavailable reason."""
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import closing
+import json
 from uuid import uuid4
 
 from relay_engine.operator_queue import kinds, notice_text, records
@@ -19,19 +21,100 @@ def _raise_with_project_names(conn, writer, request, now_ms):
                               fields={'project_names': names})
 
 
-def host_notice_pass(port: records.JobPort, project_ids, now_ms, read_sessions) -> None:
-    """A failed delivery read is not evidence that any condition recovered."""
+def _session_read(read_sessions, project_ids):
+    if read_sessions is None:
+        return None
     try:
-        sessions = read_sessions(project_ids)
+        return tuple(read_sessions(project_ids))
     except Exception:
+        # A failed read is unknown, not evidence of recovery.
+        return None
+
+
+def _unavailable_pair(row):
+    if (row.state == 'unavailable' and row.host_kind in kinds.SESSION_HOSTS
+            and row.reason in kinds.UNAVAILABLE_REASONS):
+        return row.host_kind, row.reason
+    return None
+
+
+def quiet_host_at_raise(read_sessions, request):
+    key = request.condition_key
+    if (request.project_id is None or not isinstance(key, Mapping)
+            or not isinstance(key.get('seat_id'), str) or type(key.get('generation')) is not int):
+        return None
+    sessions = _session_read(read_sessions, (request.project_id,))
+    matches = [row for row in sessions or ()
+               if (row.project_id, row.seat_id, row.generation)
+               == (request.project_id, key['seat_id'], key['generation'])]
+    return _unavailable_pair(matches[0]) if len(matches) == 1 else None
+
+
+def _held_doorbells(conn):
+    return records._rows(conn,
+        'SELECT n.item_id,n.revision,c.project_id,c.condition_key,c.closed_at_ms '
+        'FROM queue_notifications n JOIN queue_conditions c ON c.item_id=n.item_id '
+        "WHERE n.state='held' AND c.kind='notice' AND c.subkind='doorbell_off'")
+
+
+def _settle_held(conn, retire, release, now_ms):
+    for item, revision in retire:
+        records._write(conn, "UPDATE queue_notifications SET state='retired' "
+                       "WHERE item_id=? AND revision=? AND state='held'", (item, revision))
+    for item, revision in release:
+        # A concurrent liveness clear wins in the write job too.
+        closed, = records._one(conn, 'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (item,))
+        state, due = ('retired', None) if closed is not None else ('pending', now_ms)
+        records._write(conn, 'UPDATE queue_notifications SET state=?,next_attempt_at_ms=? '
+                       "WHERE item_id=? AND revision=? AND state='held'", (state, due, item, revision))
+
+
+def _advance_held(port, sessions, served, active, now_ms, gone_since):
+    rows = port.read_catalogue(_held_doorbells)
+    for stale in gone_since.keys() - {(item, rev) for item, rev, *_ in rows}:
+        del gone_since[stale]
+    current = defaultdict(list)
+    for row in sessions or ():
+        if row.project_id in served:
+            current[row.project_id, row.seat_id, row.generation].append(row)
+    retire, release = [], []
+    for item, rev, project, raw_key, closed_at in rows:
+        identity = item, rev
+        if closed_at is not None:
+            retire.append(identity)
+            continue
+        key = json.loads(raw_key)
+        if not isinstance(key, dict):
+            continue
+        seat, generation = key.get('seat_id'), key.get('generation')
+        if not isinstance(seat, str) or type(generation) is not int:
+            continue
+        matches = current[project, seat, generation]
+        if len(matches) != 1:
+            continue
+        if _unavailable_pair(matches[0]) in active:
+            gone_since.pop(identity, None)
+        elif now_ms - gone_since.setdefault(identity, now_ms) >= 60_000:
+            release.append(identity)
+    if retire or release:
+        port.catalogue(lambda conn: _settle_held(conn, retire, release, now_ms))
+        for identity in retire + release:
+            gone_since.pop(identity, None)
+
+
+def host_notice_pass(port: records.JobPort, project_ids, now_ms, read_sessions, *, gone_since=None) -> None:
+    sessions = _session_read(read_sessions, project_ids)
+    served = frozenset(project_ids)
+    gone_since = {} if gone_since is None else gone_since
+    if sessions is None:
+        _advance_held(port, sessions, served, set(), now_ms, gone_since)
         return
 
     groups = defaultdict(list)
-    served = frozenset(project_ids)
     for row in sessions:
-        if (row.project_id in served and row.state == 'unavailable'
-                and row.host_kind in kinds.SESSION_HOSTS and row.reason in kinds.UNAVAILABLE_REASONS):
-            groups[row.host_kind, row.reason].append((row.project_id, row.seat_address))
+        pair = _unavailable_pair(row)
+        if row.project_id in served and pair is not None:
+            groups[pair].append((row.project_id, row.seat_address))
     active = {key for key, seats in groups.items() if len(seats) >= 2}
 
     writer = records.InternalWriter()
@@ -56,3 +139,5 @@ def host_notice_pass(port: records.JobPort, project_ids, now_ms, read_sessions) 
         result = port.catalogue(lambda conn: _raise_with_project_names(conn, writer, request, now_ms))
         if isinstance(result, records.QueueRefusal):
             raise RuntimeError('host notice raise refused: ' + result.cause_kind)
+
+    _advance_held(port, sessions, served, active, now_ms, gone_since)

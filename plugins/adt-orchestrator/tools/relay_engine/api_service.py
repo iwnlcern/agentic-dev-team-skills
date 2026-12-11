@@ -1090,6 +1090,8 @@ class ApiService:
                 raise ServiceStartRefused('start_fault') from None
             self._queue = (owner_ports.get('console')
                            if serving and self.bridge_port is not None else None)
+            if self._queue is not None:
+                self._queue.runtime.read_sessions = self._read_queue_sessions
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
             self.operation_ports = {}
             for operation in operations:
@@ -1303,15 +1305,20 @@ class ApiService:
             after_page_reply=self._finish_lifecycle_reply, page_files=page_files)
         return self._bridge.start()
 
-    def _queue_pass(self, projects):
+    def _read_queue_sessions(self, projects):
         from relay_engine import api_delivery
+
+        return api_delivery.open_session_states(self.writer, projects)
+
+    def _queue_pass(self, projects):
         from relay_engine.operator_queue import host_notice
 
         queue = self._queue
         try:
             ingest.question_ingest_pass(queue.port, sorted(projects), self.clock())
             host_notice.host_notice_pass(queue.port, sorted(projects), self.clock(),
-                                         lambda selected: api_delivery.open_session_states(self.writer, selected))
+                                         queue.runtime.read_sessions,
+                                         gone_since=queue.runtime.doorbell_gone_since)
             saga.reconcile_pass(queue.port, queue.runtime, self.clock, stopping=self.is_stopping)
         except records.JobUnavailable:
             queue.runtime.ready = False
