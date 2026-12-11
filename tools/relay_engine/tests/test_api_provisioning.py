@@ -24,6 +24,31 @@ from relay_engine.tests import test_api_relay_read as read_fixture
 from relay_engine.tests.test_submit import draft
 
 
+def bytecode_state(tools):
+    """Each .pyc file under tools/, with its inode and modification time."""
+    state = {}
+    for path in tools.rglob('*.pyc'):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        state[path.relative_to(tools).as_posix()] = (info.st_ino, info.st_mtime_ns)
+    return state
+
+
+def bytecode_written(tools, before):
+    """The .pyc files under tools/ that are new, or whose inode or modification time changed."""
+    after = bytecode_state(tools)
+    return sorted(name for name, row in after.items() if before.get(name) != row)
+
+
+def bytecode_message(written):
+    return (f'this run left {len(written)} new or rewritten .pyc file(s) under tools/: '
+            + ', '.join(written)
+            + '. Another module running at the same time in the same clone may have written them; '
+              "the batch's closing .pyc check names each file and its time.")
+
+
 TARGET = 'b30dece0-2fd8-4040-96c8-61649fad200c'
 OTHER = 'c1b4db12-6a9e-419c-8002-7c3a918d2c41'
 ALTERNATE = 'b7c4858f-a89e-4a2b-bfd9-3577a6acac8f'
@@ -448,13 +473,16 @@ class ProvisioningTests(unittest.TestCase):
         self.assertEqual(repeated['body_base64'], first['body_base64'])
 
     def test_boot_relay_live_cases(self):
+        tools = Path(__file__).resolve().parents[2]
+        bytecode = bytecode_state(tools)
+        # The check is for the children's writes; this process writes none until the cleanup restores it.
+        self.enterContext(patch.object(sys, 'dont_write_bytecode', True))
         older = self.setup_issue(older=25)
         self.success(self.issue())
         boot_lines = self.boot_path().read_text().splitlines()
         connect, read = (shlex.split(boot_lines[index]) for index in (2, 3))
         self.assertEqual(connect[:3], ['adt', 'connect', '--key'])
         self.assertEqual(read, ['adt', 'read', self.boot])
-        tools = Path(__file__).resolve().parents[2]
         home = self.base / 'home'
         home.mkdir(mode=0o700)
         temp = self.base / 'tmp'
@@ -474,8 +502,9 @@ class ProvisioningTests(unittest.TestCase):
             return self.observe(state)
 
         def ring(session, expected, *, overflow=None, after=None):
+            # The monitor's own children inherit this environment and must not write bytecode.
             env = {'HOME': str(home), 'TMPDIR': str(temp), 'PATH': os.defpath, 'ADT_HOST': 'codex',
-                   'ADT_READY_FILE': str(self.ready.path),
+                   'PYTHONDONTWRITEBYTECODE': '1', 'ADT_READY_FILE': str(self.ready.path),
                    'CODEX_THREAD_ID': session, 'CODEX_SESSION_ID': session}
             self.assertIn(f'connected as platform.reviewer in {read_fixture.PROJECT}:'.encode(),
                           invoke(connect, env))
@@ -538,6 +567,8 @@ class ProvisioningTests(unittest.TestCase):
         self.assertEqual(markers(self.boot), (None, opened))
         self.assertEqual(invoke(read, second), first_read)
         self.assertEqual(markers(self.boot), (None, opened))
+        written = bytecode_written(tools, bytecode)
+        self.assertEqual(written, [], bytecode_message(written))
 
     def test_boot_relay_check_metadata_only(self):
         self.setup_issue()
