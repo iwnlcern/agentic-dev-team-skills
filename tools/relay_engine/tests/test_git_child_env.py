@@ -162,19 +162,13 @@ class TestGitChildEnv(unittest.TestCase):
                           lambda result: self.assertTrue((Path(result[0]) / ".git").is_dir()))
 
     def test_cross_root_reader_answers_named_repository(self):
-        # Breaks: either reader answers the caller's HEAD instead of target's.
+        # Breaks: the reader answers the caller's HEAD instead of target's.
         target = make_target(self.base)
         expected = caller_state(target, target)[0]
         self.assertNotEqual(expected, caller_state(self.main, self.linked)[0])
-        spec = importlib.util.spec_from_file_location(
-            "standalone_git_env_linter", Path(__file__).parents[2] / "relay-lint.py")
-        standalone = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(standalone)
-        for module in (rules, standalone):
-            with self.subTest(module=module.__name__):
-                self.checked_site(lambda: module.xroot_git(target, "rev-parse", "HEAD"),
-                                  lambda result: self.assertEqual(result, expected),
-                                  error_type=module.XrootAxisError)
+        self.checked_site(lambda: rules.xroot_git(target, "rev-parse", "HEAD"),
+                          lambda result: self.assertEqual(result, expected),
+                          error_type=rules.XrootAxisError)
 
     def test_local_env_sets_pinned(self):
         # Breaks: a file's removal set changes or Git adds a repository variable.
@@ -191,16 +185,13 @@ class TestGitChildEnv(unittest.TestCase):
             "tools/relay_engine/tests/test_refs.py",
             "tools/relay_engine/tests/test_bootstrap_tools.py",
             "tools/adapters/tests/test_scope_proof.py",
-            "tools/relay_engine/rules.py", "tools/relay-lint.py",
+            "tools/relay_engine/rules.py",
         ]
         reader_expected = {"GIT_CONFIG", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS"}
-        reader_paths = {"tools/relay-lint.py"}
         for path in paths:
             with self.subTest(path=path):
                 tree = ast.parse((root / path).read_text())
                 names = ["_GIT_LOCAL_ENV_VARS"]
-                if path in reader_paths:
-                    names.append("_XROOT_READER_ENV_VARS")
                 sets = {}
                 for name in names:
                     assignments = [node for node in tree.body
@@ -218,13 +209,7 @@ class TestGitChildEnv(unittest.TestCase):
                     self.assertTrue(all(isinstance(n, ast.Constant) and isinstance(n.value, str)
                                         for n in value.args[0].elts))
                     sets[name] = {n.value for n in value.args[0].elts}
-                if path in reader_paths:
-                    self.assertEqual(sets["_XROOT_READER_ENV_VARS"], reader_expected)
-                    self.assertTrue(sets["_GIT_LOCAL_ENV_VARS"].isdisjoint(
-                        sets["_XROOT_READER_ENV_VARS"]))
-                    self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"] |
-                                     sets["_XROOT_READER_ENV_VARS"], expected)
-                elif path == "tools/relay_engine/rules.py":
+                if path == "tools/relay_engine/rules.py":
                     self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"], expected - reader_expected)
                 else:
                     self.assertEqual(sets["_GIT_LOCAL_ENV_VARS"], expected)

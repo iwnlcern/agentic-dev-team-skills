@@ -2379,25 +2379,14 @@ class RealTree(unittest.TestCase):
         self.assertEqual(rc.uncovered(REPO, rc.step_table(REPO), rc.EXCLUSIONS), [])
 
     def test_real_tree_release_policy(self):
-        # Expected literals and reasons transcribed from the reviewed 142543 comparison.
-        root = "tools/relay_engine/tests/"
-        paths = ("tools/check-index-oracle.py", "tools/check-t11-closure.py",
-                 "tools/check-dispatch-head.py", "tools/check-s375-escaped-rows.py")
-        reason = "R250.5: argument-driven v2.9 oracle called by nothing (audit Q1); removed at DD stage 4"
-        expected = {path: reason for path in paths}
-        expected["tools/mtbattery.py"] = (
-            "R250.5: mutation battery retired once the live matrix cases move (operator O5); "
-            "removed at DD stage 4"
-        )
-        expected[root + "test_mtbattery_guard.py"] = (
-            "R250.5: checks only the excluded mutation battery's structure, so its result changes no decision; "
-            "removed with the battery at DD stage 4"
-        )
+        # The reviewed 142543 rows all named files that DD-v3-tests stage 4 step B deleted,
+        # so the real tree has no exclusions and omits no step on either leg.
+        expected = {}
         steps = rc.step_table(REPO)
         exclusions, problems = rc.release_preflight(REPO, steps, rc.EXCLUSIONS)
         self.assertEqual(problems, [])
         self.assertEqual([(entry.path, entry.reason) for entry in exclusions], sorted(expected.items()))
-        expected_omissions = ["relay_engine.tests.test_mtbattery_guard"]
+        expected_omissions = []
         observed = {}
         for leg in ("mac", "linux"):
             selected = rc._selected_steps(steps, leg, exclusions, exact_exclusions=True)
@@ -2417,14 +2406,14 @@ class RealTree(unittest.TestCase):
                 "observed": observed,
             }, indent=2) + "\n")
 
-    def test_release_refuses_battery_guard_exclusion_without_policy(self):
-        guard = "tools/relay_engine/tests/test_mtbattery_guard.py"
-        self.assertIn(guard, {row.path for row in rc.EXCLUSIONS})
-        without_guard = tuple(item for item in rc.RELEASE_POLICY if item[0].path != guard)
-        self.assertEqual(len(without_guard), len(rc.RELEASE_POLICY) - 1)
-        with mock.patch.object(rc, "RELEASE_POLICY", without_guard):
-            _, problems = rc.release_preflight(REPO, rc.step_table(REPO), rc.EXCLUSIONS)
-        self.assertEqual(problems, [f"{guard}: unknown exclusion row"])
+    def test_release_refuses_real_tree_exclusion_without_policy(self):
+        # A real, tracked module's exclusion row with no release-policy row is refused.
+        module = "tools/relay_engine/tests/test_header.py"
+        self.assertTrue((REPO / module).is_file())
+        exclusions = (*rc.EXCLUSIONS, rc.Exclusion(module, "R250.5: synthetic row with no policy row"))
+        with mock.patch.object(rc, "RELEASE_POLICY", ()):
+            _, problems = rc.release_preflight(REPO, rc.step_table(REPO), exclusions)
+        self.assertEqual(problems, [f"{module}: unknown exclusion row"])
 
     def test_sampler_directory_is_covered_on_linux_only(self):
         directory = "tools/release_check_sampler_tests"
@@ -2540,9 +2529,16 @@ class TestingDoc(unittest.TestCase):
                 for cmd in commands_found:
                     self.assertIn("python3 -B tools/release-check.py guarded --out ", cmd)
                     self.assertIn(" -- ", cmd)
-        for retired in ("check-relay-lint-fixtures", "check-timestamp-drift", "check-fixture-readme-census"):
+        # "check-relay-lint" is a prefix of the retired fixture check's name, so it catches every
+        # command the full name caught; gate 2 of stage 4 step B lists the full name.
+        for retired in ("check-relay-lint", "check-timestamp-drift", "check-fixture-readme-census"):
             with self.subTest(retired=retired):
                 self.assertEqual([cmd for cmd in TICKED.findall(commands) if retired in cmd], [])
+        # Every tools/ path a command names exists, so no retired check stays named.
+        for cmd in TICKED.findall(commands):
+            for path in re.findall(r"tools/[\w./-]+", cmd):
+                with self.subTest(path=path):
+                    self.assertTrue((REPO / path).exists(), cmd)
 
     def test_contributor_checks_keep_the_non_test_commands_bare(self):
         commands = (REPO / "AGENTS.md").read_text().split("## Commands", 1)[1].split("\n## ", 1)[0]
@@ -2580,8 +2576,7 @@ class TestingDoc(unittest.TestCase):
 
     # Rows measured by the one rule TESTING.md states (direct or through an imported helper,
     # minus the runner's exclusion table); reader counts may shrink as modules retire.
-    MEASURED_ROWS = {"`tools/relay-lint.py`", "`tools/relay-engine-fixtures/**`",
-                     "`tools/relay-lint-fixtures/**`", "`tools/check-relay-lint-fixtures.py`",
+    MEASURED_ROWS = {"`tools/relay-engine-fixtures/**`",
                      "`tools/relay`", "`tools/measure-plan-shape.py`", "`tools/**`"}
 
     def row(self, glob):
@@ -2606,8 +2601,8 @@ class TestingDoc(unittest.TestCase):
     def test_trap_row_drop_is_not_a_failure(self):
         text = TESTING_MD.read_text()
         row = next(line for line in trap_lines(text)
-                   if line.startswith("- `tools/relay-lint.py` → "))
-        dropped = text.replace(row, row.replace(", `test_version`", "", 1), 1)
+                   if line.startswith("- `tools/relay-engine-fixtures/**` → "))
+        dropped = text.replace(row, row.replace(", `test_jcs`", "", 1), 1)
         self.assertNotEqual(dropped, text)
         with tempfile.TemporaryDirectory() as directory:
             document = Path(directory) / "TESTING.md"
@@ -2619,15 +2614,19 @@ class TestingDoc(unittest.TestCase):
     def test_trap_row_duplicate_or_excluded_is_a_failure(self):
         text = TESTING_MD.read_text()
         row = next(line for line in trap_lines(text)
-                   if line.startswith("- `tools/relay-lint.py` → "))
-        with tempfile.TemporaryDirectory() as directory:
-            document = Path(directory) / "TESTING.md"
-            for target in ("test_version", "mtbattery.py"):
-                with self.subTest(target=target):
-                    document.write_text(text.replace(row, row + f", `{target}`", 1))
-                    with mock.patch(__name__ + ".TESTING_MD", document):
-                        with self.assertRaises(AssertionError):
-                            self.test_trap_rows_follow_the_measured_rule()
+                   if line.startswith("- `tools/relay-engine-fixtures/**` → "))
+        # The real exclusion table is empty, so the excluded case adds one row for a real module.
+        excluded = rc.Exclusion("tools/relay_engine/tests/test_header.py", "R250.5: synthetic exclusion")
+        with mock.patch.object(rc, "EXCLUSIONS", (*rc.EXCLUSIONS, excluded)):
+            self.test_trap_rows_follow_the_measured_rule()
+            with tempfile.TemporaryDirectory() as directory:
+                document = Path(directory) / "TESTING.md"
+                for target in ("test_finding_tags", "test_header"):
+                    with self.subTest(target=target):
+                        document.write_text(text.replace(row, row + f", `{target}`", 1))
+                        with mock.patch(__name__ + ".TESTING_MD", document):
+                            with self.assertRaises(AssertionError):
+                                self.test_trap_rows_follow_the_measured_rule()
 
     def test_descendant_rule_states_the_macos_residual(self):
         text = TESTING_MD.read_text()
