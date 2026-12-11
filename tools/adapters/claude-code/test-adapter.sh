@@ -935,7 +935,10 @@ assert_case_engine_json_origin "e3-plugin-repoint-new-hook-engine-json" "$engine
 assert_relay_version "e3-plugin-repoint-new-version-triad" "$e3_plugin_new/tools/relay" "$e3_plugin_new/tools" "$e3_expected_kit" "$e3_plugin_new_fingerprint" || fail=1
 
 adapter_client_log="$tmp/adapter-client-unittest.log"
-if (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_resolver tools.adapters.tests.test_pending_end_senders tools.adapters.tests.test_sign_in tools.adapters.tests.test_store_locks tools.adapters.tests.test_connect tools.adapters.tests.test_window_key_upgrade tools.adapters.tests.test_delivery_lines >"$adapter_client_log" 2>&1) &&
+adapter_client_pyc_before="$tmp/adapter-client-pyc-before"
+adapter_client_pyc_after="$tmp/adapter-client-pyc-after"
+find "$ROOT/tools" -name '*.pyc' -print | LC_ALL=C sort >"$adapter_client_pyc_before"
+if (cd "$ROOT" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/tools" python3 -B -m unittest tools.adapters.tests.test_resolver tools.adapters.tests.test_pending_end_senders tools.adapters.tests.test_sign_in tools.adapters.tests.test_store_locks tools.adapters.tests.test_connect tools.adapters.tests.test_window_key_upgrade tools.adapters.tests.test_delivery_lines >"$adapter_client_log" 2>&1) &&
   awk '
     /^Ran / {
       waiting = ran = ($0 ~ /^Ran [1-9][0-9]* tests? in [0-9]+([.][0-9]+)?s$/)
@@ -952,6 +955,15 @@ else
   fail=1
 fi
 cat "$adapter_client_log" >&2
+find "$ROOT/tools" -name '*.pyc' -print | LC_ALL=C sort >"$adapter_client_pyc_after"
+adapter_client_pyc_new="$(LC_ALL=C comm -13 "$adapter_client_pyc_before" "$adapter_client_pyc_after")"
+if [ -z "$adapter_client_pyc_new" ]; then
+  echo "PASS adapter-client unittest writes no bytecode under tools"
+else
+  echo "FAIL adapter-client unittest writes no bytecode under tools: new .pyc files:" >&2
+  printf '%s\n' "$adapter_client_pyc_new" >&2
+  fail=1
+fi
 
 hook_files_log="$tmp/hook-files-unittest.log"
 if (cd "$ROOT" && PYTHONPATH="$ROOT/tools" python3 -m unittest tools.adapters.tests.test_hook_files tools.adapters.tests.test_hooks_cli >"$hook_files_log" 2>&1) &&

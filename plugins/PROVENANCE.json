@@ -434,7 +434,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
+    "sha256": "759453b0f1aa99db3d8b2ac3c676880f5330c4ecddd81eebaf9fb659086352a7",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -710,7 +710,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/adapters/tests/test_resolver.py",
-    "sha256": "4e082e064ea2a53f58d44129e806bd26b928c2b2aee7ccfc331c5f7a82ad2654",
+    "sha256": "d29c26ce3f029d62c8c93c7fd2559d9a686874836ba443117b094e0326a7bb58",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
@@ -1934,7 +1934,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
+    "sha256": "759453b0f1aa99db3d8b2ac3c676880f5330c4ecddd81eebaf9fb659086352a7",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -2210,7 +2210,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/adapters/tests/test_resolver.py",
-    "sha256": "4e082e064ea2a53f58d44129e806bd26b928c2b2aee7ccfc331c5f7a82ad2654",
+    "sha256": "d29c26ce3f029d62c8c93c7fd2559d9a686874836ba443117b094e0326a7bb58",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
@@ -3338,7 +3338,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/claude-code/test-adapter.sh",
-    "sha256": "ebaa1dc9a4e93dac13d9fe489b3641fe146b9b98665252bae36da7f51754dcd8",
+    "sha256": "759453b0f1aa99db3d8b2ac3c676880f5330c4ecddd81eebaf9fb659086352a7",
     "source": "tools/adapters/claude-code/test-adapter.sh"
   },
   {
@@ -3614,7 +3614,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/adapters/tests/test_resolver.py",
-    "sha256": "4e082e064ea2a53f58d44129e806bd26b928c2b2aee7ccfc331c5f7a82ad2654",
+    "sha256": "d29c26ce3f029d62c8c93c7fd2559d9a686874836ba443117b094e0326a7bb58",
     "source": "tools/adapters/tests/test_resolver.py"
   },
   {
