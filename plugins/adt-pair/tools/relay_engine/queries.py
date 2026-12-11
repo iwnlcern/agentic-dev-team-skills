@@ -1836,14 +1836,20 @@ class ForeignDoorbell(NamedTuple):
     complete: bool
 
 
-def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, threshold_ms: int, *,
-                         confirm_opened: Callable[[str, str, str], bool]) -> ForeignDoorbell:
-    """Oldest unsettled foreign TO arrival that is not shown opened, for each seat with an open session.
+FOREIGN_CANDIDATE_STATES = frozenset({"opened", "untaken", "skip"})
 
+
+def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, threshold_ms: int, *,
+                         confirm_opened: Callable[[str, str, str], str]) -> ForeignDoorbell:
+    """Oldest untaken foreign TO arrival, for each seat with an open session.
+
+    A relay the seat acknowledged or opened in any generation is skipped, as
+    doorbell_off skips a row with delivered_at or opened_at set (erratum 7 r7).
     Age is the catalogue's delivered_at. For each seat the walk asks
-    confirm_opened(source, relay, seat) oldest first: an opened candidate is
-    skipped, and the walk stops at the first one not shown opened or after
-    FOREIGN_DOORBELL_CONFIRMS asks, a bound that keeps the result complete.
+    confirm_opened(source, relay, seat) oldest first. It answers "opened",
+    "untaken" or "skip" (the source drops the candidate); the walk names the
+    first untaken one and stops, or stops after FOREIGN_DOORBELL_CONFIRMS asks,
+    a bound that keeps the result complete.
     A relay id keeps its first row by inbox_seq before the age test, as the
     feed's scan and the acknowledgement's read do (erratum 3).
     confirm_opened raises ForeignSourceOutage on a store-wide refusal; the walk
@@ -1867,7 +1873,10 @@ def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, t
         conn_catalogue.execute("BEGIN").close()
     try:
         for seat_id, generation, team, role, closed_at in seats:
-            settled, _known = foreign_settlement(conn_q, seat_id, generation)
+            with closing(conn_q.execute(
+                "SELECT relay_id FROM foreign_deliveries WHERE seat_id = ?"
+                " AND (delivered_at IS NOT NULL OR opened_seen_at IS NOT NULL)", (seat_id,))) as cursor:
+                settled = {relay_id for (relay_id,) in cursor}
             with closing(conn_catalogue.execute(
                 "SELECT inbox_seq, source_project_id, relay_id, delivered_at FROM xproject_inbox"
                 " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to'"
@@ -1883,10 +1892,12 @@ def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, t
                     break
                 asked += 1
                 try:
-                    opened = confirm_opened(source, relay_id, seat_id)
+                    state = confirm_opened(source, relay_id, seat_id)
                 except ForeignSourceOutage:
                     return ForeignDoorbell(conditions, False)
-                if opened:
+                if state not in FOREIGN_CANDIDATE_STATES:
+                    raise ValueError(f"unknown foreign candidate state {state!r}")
+                if state != "untaken":
                     continue
                 address = (addresses.render(addresses.Address(team=team, role=role))
                            if closed_at is None else None)

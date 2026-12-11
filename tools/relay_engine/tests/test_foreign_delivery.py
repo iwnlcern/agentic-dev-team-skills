@@ -768,7 +768,7 @@ class DoorbellTests(ForeignDeliveryFixture, unittest.TestCase):
 
     def doorbell(self, now_ms, threshold_ms=1000):
         def confirm(source, relay_id, seat_id):
-            return api_delivery.foreign_source_opened(self.writer, Q, source, relay_id, seat_id)
+            return api_delivery.foreign_candidate_state(self.writer, Q, source, relay_id, seat_id)
 
         return self.writer.read_catalogue(lambda catalogue: self.writer.read(
             Q, lambda conn: queries.foreign_doorbell_off(conn, catalogue, Q, now_ms, threshold_ms,
@@ -863,6 +863,48 @@ class DoorbellTests(ForeignDeliveryFixture, unittest.TestCase):
         report.assert_not_called()
         self.assertEqual(len(calls), 2)
         self.assertEqual((wanted, complete), ([], False))
+
+    def test_doorbell_ignores_an_arrival_acknowledged_in_an_older_session(self):
+        relay = self.first_relay()
+        first = self.sign_in('first')
+        self.claim(first, relay)
+        self.assertEqual(self.acknowledge(first, relay), {'outcome': 'first'})
+        second = self.sign_in('second')
+        self.assertGreater(second.generation, first.generation)
+        self.assertEqual(self.named(31000), [])
+
+    def test_doorbell_skips_a_candidate_the_source_drops(self):
+        untaken = self.first_relay()
+        self.sign_in()
+        cc = self.clone(untaken, 70)
+        self.write(lambda conn: conn.execute(
+            "UPDATE xproject_recipients SET role='cc' WHERE relay_id=?", (cc,)).close())
+        denied = self.clone(untaken, 71)
+        other_digest = self.clone(untaken, 72, body_sha256='0' * 64)
+        missing = str(UUID(int=73))
+        release = xproject.release
+
+        def deny(conn, target):
+            return False if target.relay_id == denied else release(conn, target)
+
+        for name, dropped in (('cc row', cc), ('denied release', denied),
+                              ('other digest', other_digest), ('missing relay', missing)):
+            with self.subTest(name), mock.patch.object(xproject, 'release', side_effect=deny):
+                self.catalogue_rows(delete=[cc, denied, other_digest, missing])
+                self.inbox(dropped, 29000)
+                self.assertEqual(self.named(31000), [(Q, untaken)], name)
+        self.catalogue_rows(delete=[cc, denied, other_digest, missing])
+
+    def test_doorbell_counts_an_unserved_source_as_untaken(self):
+        source, relay = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', str(UUID(int=74))
+        # first_relay serves P and Q; its own catalogue row leaves, so only R's row is walked.
+        self.catalogue_rows(delete=[self.first_relay()])
+        self.sign_in()
+        self.inbox(relay, 29000, source=source)
+        with self.assertRaises(api_writer.WriterUnavailable) as refused:
+            self.writer.read(source, lambda conn: None)
+        self.assertEqual(refused.exception.reason, 'project_not_served')
+        self.assertEqual(self.named(31000), [(Q, relay)])
 
     def test_walk_passes_an_opened_candidate_to_a_newer_one(self):
         relay = self.first_relay()

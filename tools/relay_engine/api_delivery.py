@@ -142,12 +142,13 @@ def read_foreign_source(store, source, fn, *, probe=None):
         return False, None
 
 
-def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None,
-                          held_probes=None) -> bool:
-    """The doorbell's confirm_opened: True only when the source shows the TO row opened.
+def foreign_candidate_state(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None,
+                            held_probes=None) -> str:
+    """The doorbell's confirm_opened: "opened", "untaken" or "skip" (design erratum 7 r7 section 3).
 
-    A source dropped for this read counts as not opened (design erratum 7 r4
-    section 2). Runs outside any writer job. Inside a read_catalogue callback,
+    "opened" when the source shows the TO row opened, "untaken" when it would
+    offer the row, "skip" when it drops the candidate itself. A source dropped
+    for this read answers "untaken" (r4 section 2). Runs outside any writer job. Inside a read_catalogue callback,
     pass its connection as catalogue: the source-fault probe then reads it, and
     each probe that passes appends to held_probes, so that the caller can run
     the real catalogue probe after the callback returns.
@@ -165,7 +166,9 @@ def foreign_source_opened(store, receiver_project_id, source, relay_id, seat_id,
     read, result = read_foreign_source(store, source, lambda conn: confirm_foreign_offers(
         conn, receiver_project_id, [key], release=xproject.release),
         probe=None if catalogue is None else probe)
-    return read and key in result.opened
+    if not read or key in result.offers:
+        return 'untaken'
+    return 'opened' if key in result.opened else 'skip'
 
 
 @dataclass(frozen=True)

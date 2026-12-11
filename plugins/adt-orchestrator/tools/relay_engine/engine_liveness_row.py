@@ -46,7 +46,11 @@ def _wanted(conn, catalogue, project: str, now_ms: int, confirm_opened):
             # A catalogue fault is store-wide: raise what the local read names, clear nothing.
             return local, [], False
         except Exception as error:
-            strings.report_diagnostic(error)
+            # The doorbell keeps its local conditions even when the report fails.
+            try:
+                strings.report_diagnostic(error)
+            except Exception:
+                pass
             return local, [], False
         return local, foreign.conditions, foreign.complete
     finally:
@@ -72,8 +76,8 @@ def _read_wanted(store, project: str, now_ms: int):
         entered = True
 
         def confirm_opened(source, relay_id, seat_id):
-            return api_delivery.foreign_source_opened(store, project, source, relay_id, seat_id,
-                                                      catalogue=catalogue, held_probes=held_probes)
+            return api_delivery.foreign_candidate_state(store, project, source, relay_id, seat_id,
+                                                        catalogue=catalogue, held_probes=held_probes)
 
         return store.read(project, lambda conn: _wanted(conn, catalogue, project, now_ms, confirm_opened))
 

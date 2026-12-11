@@ -25,12 +25,14 @@ P = test_submit.PROJECT
 Q = test_submit.PROJECT_Q
 SEAT = test_submit.IMPL
 PRINCIPAL = ServicePrincipal('engine_liveness')
+UNSERVED = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
 
 
 class ReadPort:
     def __init__(self, conn, catalogue=None):
         self.conn = conn
         self.catalogue = catalogue
+        self.unserved = set()
         self.projects = {P}
         self.reads = []
         self.snapshots = 0
@@ -41,6 +43,8 @@ class ReadPort:
 
     def read(self, project, fn):
         self.reads.append(project)
+        if project in self.unserved:
+            raise api_writer.WriterUnavailable('project_not_served')
         return fn(self.conn)
 
     def read_catalogue(self, fn):
@@ -236,11 +240,13 @@ class LivenessTests(test_submit.Store):
                 self.assertEqual(self.fixture.snapshot(), before)
 
     def foreign_arrival(self, relay_id, delivered_at, seat=SEAT):
-        """A catalogue TO row from Q for a seat of P; Q's ledger has no such relay, so it is not opened."""
+        """A catalogue TO row for a seat of P from a source this engine does not serve: it is untaken."""
+        self.store.unserved.add(UNSERVED)
         with self.fixture.conn:
             self.fixture.conn.execute(
                 'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id, seat_id,'
-                " role, delivered_at) VALUES (?,?,?,?,'to',?)", (Q, relay_id, P, seat.seat_id, delivered_at)).close()
+                " role, delivered_at) VALUES (?,?,?,?,'to',?)",
+                (UNSERVED, relay_id, P, seat.seat_id, delivered_at)).close()
 
     def wanted(self, after_ms=900_001):
         return engine_liveness_row._read_wanted(self.store, P, self.now() + after_ms)
@@ -259,7 +265,7 @@ class LivenessTests(test_submit.Store):
         with self.conn:
             self.conn.execute(
                 'INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, opened_seen_at)'
-                ' VALUES (?,?,?,?)', (foreign, Q, SEAT.seat_id, self.now())).close()
+                ' VALUES (?,?,?,?)', (foreign, UNSERVED, SEAT.seat_id, self.now())).close()
         self.run_pass(row)
         self.assertEqual(self.items(), [item])
         [condition], _ = self.wanted()
@@ -287,7 +293,7 @@ class LivenessTests(test_submit.Store):
         real_read = self.store.read
 
         def read(project, fn):
-            if project == Q:
+            if project == UNSERVED:
                 raise api_writer.WriterUnavailable('stopped')
             return real_read(project, fn)
 
@@ -299,6 +305,15 @@ class LivenessTests(test_submit.Store):
         items = {item.condition_key['seat_id']: item for item in self.items()}
         self.assertEqual(set(items), {SEAT.seat_id, test_submit.PLANNER.seat_id})
         self.assertEqual(items[SEAT.seat_id], standing)
+
+    def test_doorbell_survives_a_raising_sink(self):
+        local = self.arrival()
+        with patch.object(queries, 'foreign_doorbell_off', side_effect=RuntimeError('walk fails')), \
+                patch.object(strings, 'report_diagnostic', side_effect=RuntimeError('sink fails')) as report:
+            wanted, complete = self.wanted()
+        report.assert_called_once()
+        self.assertFalse(complete)
+        self.assertEqual([row.relay_id for row in wanted], [local.relay_id])
 
     def test_doorbell_catalogue_refusal_keeps_local(self):
         row = self.build()
