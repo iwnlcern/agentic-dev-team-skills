@@ -12,7 +12,7 @@ from unittest import mock
 
 from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_submit, api_writer
 from relay_engine import api_platform, api_registry, api_xproject, delivery_state, errors
-from relay_engine import queries, store_layout, xproject
+from relay_engine import queries, store_layout, strings, xproject
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
@@ -163,6 +163,20 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
     def outside_q(self):
         return (self.rows_of(store_layout.ledger_path(self.root, P)),
                 self.rows_of(store_layout.catalogue_path(self.root)))
+
+    def second_source(self):
+        """Add a catalogue row for source R, whose read the test answers with one offer."""
+        source, relay = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', str(UUID(int=11))
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
+                " seat_id, role, delivered_at) VALUES (?,?,?,?,'to',30000)",
+                (source, relay, Q, Q)).close()
+            conn.commit()
+        answer = ('other', queries.OfferResult(
+            {(source, relay, Q): queries.ForeignOffer(relay, 7, 'SITREP', 31000, 'other.planner', 'from R')},
+            frozenset(), frozenset()))
+        return source, relay, answer
 
     def mark_step(self, relay, generation, at_ms):
         def run(conn):
@@ -367,18 +381,8 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         binding = self.sign_in()
         local = self.local_relay(binding, 1)
         # A second source, R, whose read the test answers, so P's refusal decides the outcome.
-        other_source, other_relay = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', str(UUID(int=11))
-        with closing(store_layout.open_catalogue(self.root)) as conn:
-            conn.execute(
-                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
-                " seat_id, role, delivered_at) VALUES (?,?,?,?,'to',30000)",
-                (other_source, other_relay, Q, Q)).close()
-            conn.commit()
+        other_source, other_relay, other_answer = self.second_source()
         read, read_catalogue = self.writer.read, self.writer.read_catalogue
-        other_answer = ('other', queries.OfferResult(
-            {(other_source, other_relay, Q): queries.ForeignOffer(
-                other_relay, 7, 'SITREP', 31000, 'other.planner', 'from R')},
-            frozenset(), frozenset()))
 
         def sources(fault):
             def run(project, fn):
@@ -422,27 +426,53 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
         relay = self.first_relay()
         binding = self.sign_in()
         local = self.local_relay(binding, 1)
+        other_source, other_relay, other_answer = self.second_source()
+        read = self.writer.read
+        for fault in (ValueError('bad source data'), TypeError('bad source data')):
+            def failing(project, fn, fault=fault):
+                if project == other_source:
+                    return other_answer
+                if project == P:
+                    raise fault
+                return read(project, fn)
+
+            with self.subTest(type(fault).__name__), \
+                    mock.patch.object(self.writer, 'read', side_effect=failing), \
+                    mock.patch.object(strings, 'report_diagnostic') as diagnostic:
+                result = self.listing(binding)
+            self.assertEqual(sorted(self.ids(result)), sorted([local, other_relay]))
+            self.assertEqual((result['foreign_more'], result['more']), ('true', '0'))
+            diagnostic.assert_called_once_with(fault)
+        self.assertEqual(self.ids(self.listing(binding)), [local, relay])
+
+    def test_expected_source_fault_writes_no_diagnostic(self):
+        self.first_relay()
+        binding = self.sign_in()
         read = self.writer.read
 
         def failing(project, fn):
             if project == P:
-                raise ValueError('bad source data')
+                raise errors.error_for('E-SCHEMA-MISMATCH', found='x')
             return read(project, fn)
 
-        with mock.patch.object(self.writer, 'read', side_effect=failing):
+        with mock.patch.object(self.writer, 'read', side_effect=failing), \
+                mock.patch.object(strings, 'report_diagnostic') as diagnostic:
             result = self.listing(binding)
-        self.assertEqual((self.ids(result), result['foreign_more'], result['more']), ([local], 'true', '0'))
-        self.assertEqual(self.ids(self.listing(binding)), [local, relay])
+        self.assertEqual((result['rows'], result['foreign_more']), ([], 'true'))
+        diagnostic.assert_not_called()
 
     def test_catalogue_fault_never_fails_a_local_wait(self):
         self.first_relay()
         binding = self.sign_in()
         local = self.local_relay(binding, 1)
-        for fault in (errors.error_for('E-SCHEMA-MISMATCH', found='x'), RuntimeError('catalogue')):
+        for fault, reported in ((errors.error_for('E-SCHEMA-MISMATCH', found='x'), False),
+                                (RuntimeError('catalogue'), True)):
             with self.subTest(type(fault).__name__), \
-                    mock.patch.object(self.writer, 'read_catalogue', side_effect=fault):
+                    mock.patch.object(self.writer, 'read_catalogue', side_effect=fault), \
+                    mock.patch.object(strings, 'report_diagnostic') as diagnostic:
                 result = self.waiting(binding, instance=type(fault).__name__)
             self.assertEqual((self.ids(result), result['foreign_more']), ([local], 'true'))
+            self.assertEqual(diagnostic.call_args_list, [mock.call(fault)] if reported else [])
 
     def test_foreign_cc_row_is_not_offered(self):
         relay = self.first_relay()
@@ -695,7 +725,7 @@ class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
             report = real_reconcile(*args, **kwargs)
             return api_xproject.replace(report, inbox_receivers=(Q, other))
 
-        for case in ('first notify raises', 'store id raises'):
+        for case in ('first notify raises', 'store id raises', 'store id raises unexpectedly'):
             woken = []
 
             def notify(store_id, project):
@@ -706,18 +736,23 @@ class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
             def store_id():
                 if case == 'store id raises':
                     raise api_writer.UndeclaredFile()
+                if case == 'store id raises unexpectedly':
+                    raise RuntimeError('store id fails')
                 return real_store_id()
 
             with self.subTest(case), \
                     mock.patch.object(api_xproject, '_reconcile_projection', side_effect=two_receivers), \
                     mock.patch.object(delivery_state, 'notify_admitted', side_effect=notify), \
-                    mock.patch.object(self.writer, 'store_id', side_effect=store_id):
+                    mock.patch.object(self.writer, 'store_id', side_effect=store_id), \
+                    mock.patch.object(strings, 'report_diagnostic') as diagnostic:
                 report = api_xproject.xproject_project_pass(
                     self.writer, P, api_xproject.ServicePrincipal('xproject_transfer'))
+            # UndeclaredFile is an expected writer fault; a RuntimeError is not.
+            self.assertEqual(diagnostic.call_count, 0 if case == 'store id raises' else 1)
             self.assertTrue(report.committed, report)
             self.assertIsNone(report.fault)
             self.assertEqual(report.inbox_receivers, (Q, other))
-            self.assertEqual(woken, [] if case == 'store id raises' else [Q, other])
+            self.assertEqual(woken, [Q, other] if case == 'first notify raises' else [])
 
 
 class ReadServiceSettleTests(ForeignDeliveryFixture, unittest.TestCase):

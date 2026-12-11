@@ -79,6 +79,23 @@ def _source_faults():
     return (LayoutFault, UndeclaredFile, sqlite3.Error)
 
 
+def _expected_faults():
+    """The store faults the feed expects; any other exception is reported."""
+    from relay_engine.api_writer import WriterUnavailable
+    from relay_engine.errors import EngineError
+
+    return (WriterUnavailable, EngineError, *_source_faults())
+
+
+def _diagnose(error):
+    from relay_engine import strings
+
+    try:
+        strings.report_diagnostic(error)
+    except Exception:
+        pass
+
+
 @dataclass(frozen=True)
 class DeliveryPort:
     store: StorePort
@@ -132,8 +149,11 @@ class DeliveryPort:
         try:
             scanned = self.store.read_catalogue(lambda conn: foreign_inbox_scan(
                 conn, self.project_id, seat, skip=skip, want=room + 1))
-        except Exception:
-            # Any catalogue fault ends only the foreign part; a local wait never fails on it.
+        except _expected_faults():
+            # A catalogue fault ends only the foreign part; a local wait never fails on it.
+            return [], True, ()
+        except Exception as error:
+            _diagnose(error)
             return [], True, ()
         candidates = scanned[:room]
         foreign_more = len(scanned) > room
@@ -158,12 +178,20 @@ class DeliveryPort:
             except _source_faults():
                 try:
                     self.store.read_catalogue(lambda _conn: None)
-                except Exception:
+                except _expected_faults():
+                    return [], True, ()
+                except Exception as error:
+                    _diagnose(error)
                     return [], True, ()
                 foreign_more = True
                 continue
-            except Exception:
-                # P's data must not fail Q's local page: drop only this source for this read.
+            except _expected_faults():
+                # An EngineError from one source drops only that source for this read.
+                foreign_more = True
+                continue
+            except Exception as error:
+                # P's data must not fail Q's local page: drop only this source, and report it.
+                _diagnose(error)
                 foreign_more = True
                 continue
             if name is None:

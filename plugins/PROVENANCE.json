@@ -884,7 +884,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_delivery.py",
-    "sha256": "ac6d4e05688a00507e15b696bba316604e2ffaecb26fcdc08f9c710cceac3606",
+    "sha256": "e02719e7f2164dc5b1156e78478a707f7c7c4606b1804860040f1b2a23399a35",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -1010,7 +1010,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_xproject.py",
-    "sha256": "0edeecdc9c03a4e128ad1409937c778d343d9c1e9095c1ba511cc6168d47c46d",
+    "sha256": "64609532a4100bea4faab4af58074b8855a43394c88158391790636720c25810",
     "source": "tools/relay_engine/api_xproject.py"
   },
   {
@@ -2384,7 +2384,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_delivery.py",
-    "sha256": "ac6d4e05688a00507e15b696bba316604e2ffaecb26fcdc08f9c710cceac3606",
+    "sha256": "e02719e7f2164dc5b1156e78478a707f7c7c4606b1804860040f1b2a23399a35",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -2510,7 +2510,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_xproject.py",
-    "sha256": "0edeecdc9c03a4e128ad1409937c778d343d9c1e9095c1ba511cc6168d47c46d",
+    "sha256": "64609532a4100bea4faab4af58074b8855a43394c88158391790636720c25810",
     "source": "tools/relay_engine/api_xproject.py"
   },
   {
@@ -3788,7 +3788,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_delivery.py",
-    "sha256": "ac6d4e05688a00507e15b696bba316604e2ffaecb26fcdc08f9c710cceac3606",
+    "sha256": "e02719e7f2164dc5b1156e78478a707f7c7c4606b1804860040f1b2a23399a35",
     "source": "tools/relay_engine/api_delivery.py"
   },
   {
@@ -3914,7 +3914,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_xproject.py",
-    "sha256": "0edeecdc9c03a4e128ad1409937c778d343d9c1e9095c1ba511cc6168d47c46d",
+    "sha256": "64609532a4100bea4faab4af58074b8855a43394c88158391790636720c25810",
     "source": "tools/relay_engine/api_xproject.py"
   },
   {
