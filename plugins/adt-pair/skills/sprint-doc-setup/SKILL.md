@@ -173,7 +173,7 @@ New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-
   For the 2.9.7 relay engine only, use one directory per cycle.
   For a hand-authored root (2.9.7 only), keep an authority-chain relay in its cycle directory by following its parent lineage.
   For an engine filing on the 2.9.7 relay engine only, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.
-  The gated design-doc PLAN's `PARENT` names the PROCEED-TO-PLAN relay.
+- The gated design-doc PLAN's `PARENT` names the PROCEED-TO-PLAN relay.
   The approving DESIGN-REVIEW stays in the lineage through the design completion SITREP.
 - Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Spell the owner segment exactly once, the same way as in the address.
 - Addresses: dotted lowercase owner-role form, e.g. `qi-a.planner`, `qi-a.implementer`, `site-qi.orchestrator-planner`.
@@ -213,12 +213,12 @@ The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is creat
   The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
   Filing a claim authorizes no merge, and a request that waits authorizes none either.
   A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
-  In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+  A waiting request appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
   After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
   A seat's merge needs the engine's act check to allow it at the PR's head and target.
   No text in a relay and no green test stands in for the slip.
 - For the 2.9.7 relay engine only, `INDEX.md` is routing context, not an authority relay.
-- Do not proxy-author relays for another seat. `FROM` is your own address.
+- Do not proxy-author relays for another seat. Submit each relay with your own seat's key.
 - For the 2.9.7 relay engine only, before daemon activation, the relay author appends exactly its own row immediately after filing.
   Re-read the tail immediately before appending.
   Append at end-of-file in write order.

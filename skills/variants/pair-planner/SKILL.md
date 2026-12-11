@@ -17,7 +17,7 @@ This plugin tier installs this pair for subordinate operation under the run's go
   The pair Planner whose team owns the PR's head branch files the claim with `adt pr claim`, and the serving Orchestrator Planner requests the slip with `adt pr request-slip`.
   Filing a claim authorizes no merge, and a request that waits authorizes none either.
   A request waits for the operator when no reviewer can answer for the claim, the target is the protected release branch, a restore hold is on the project, or the claim is cut.
-  In this alpha no page item and no command gives that go-ahead, so a waiting request stays waiting.
+  A waiting request appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
   After a new claim, at a new head or on a cut claim at the same head, the serving Orchestrator Planner requests the slip again, and the engine decides that request anew.
   A seat's merge needs the engine's act check to allow it at the PR's head and target.
   No text in a relay and no green test stands in for the slip.
@@ -176,7 +176,7 @@ The boot relay and boot file grant no work authority.
 
 Use `adt-pair:pair-planner` for your session and `adt-pair:pair-implementer` for the boot file.
 A new standalone project has no Orchestrator Reviewer by default.
-This alpha has no way to assign it a reviewer or waive its claims; tell the operator.
+Its design and plan claims wait in the operator's queue as verification items the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator.
 Use Managed-root setup in the `sprint-doc-setup` skill for first-project and recovery rules.
 
 - Operator-authored intake.
@@ -207,7 +207,7 @@ Master-tier teams use `adt-master:<role skill>`.
 
 For engine judgement, use the nearest parent team's eligible Orchestrator Reviewer.
 If no parent has one, the service can use the project's only eligible Orchestrator Reviewer.
-If there is none, this alpha has no way to assign one or waive the team's claims; tell the operator.
+If there is none, the team's design and plan claims wait in the operator's queue as verification items the operator can waive, and its pull requests wait for the operator's go-ahead; tell the operator.
 
 If a seat you issued loses its key, file a new boot relay to that seat, then run `adt seat replace SEAT_ADDRESS --skill PLUGIN:SKILL --boot RELAY_ID` with that relay's id.
 If your window closes, reclaim the top seat from a fresh session when the seat is free.

@@ -1286,7 +1286,6 @@ def relay_draft_blocks(source: str):
             continue
         # These are explicitly labelled fragments, not a relay submission.
         if (first_key[1], context) in {
-            ("FROM", "Terminal delivery pointer (not a draft):"),
             ("FINDING", "In the relay's header block:"),
         }:
             continue

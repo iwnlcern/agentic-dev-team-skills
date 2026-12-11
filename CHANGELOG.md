@@ -14,7 +14,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - Document the shipped authority hook boundaries and direct reviewers to the engine claim checks.
 - The README, setup skill, and handoff templates distinguish v3 relay instructions from the `tools/relay` 2.9.7 relay tree, and the rulebook drops the obsolete file wording.
 - The README documents the attended alpha engine commands and optional desktop notifications, and the role skills direct agents to report a down or unanswering engine.
-- Document the pair Planner's PR claim and the serving Orchestrator Planner's slip request, including that a request held for the operator stays held because no page item or command gives the go-ahead in this alpha.
+- Document the pair Planner's PR claim and the serving Orchestrator Planner's slip request, including that a request held for the operator appears on the operator's page as the go-ahead item "PR N waits for your go-ahead.", and only the operator answers it there.
 - The first-project guide and top Planner skills now use seat claim, connect, and boot-file issuance for each team's own seats.
   The first sentence of README Limit 3 departs from provisioning r4 line 91 per the Platform and Authority Planners' answers and states the alpha's reviewer limit.
 - README and AGENTS.md state the Git 2.47 minimum, and README lists what each operating system needs for optional desktop notifications.
@@ -38,6 +38,7 @@ Kit 3.0 is a large change, not a patch; its migration steps will be listed here 
 - Superpowers is no longer required: each role skill states the practices it relies on, and Planner skills read a trimmed brainstorming reference vendored at `vendor/obra/superpowers/brainstorming.md` (MIT, modified from Superpowers 7.0.0).
 - Every plugin ships a paper-airplane icon, drawn by the generator.
 - README gains an `## Upgrade` section covering session and daemon restart order, Codex hook re-approval and cache deletion, resumed Codex sessions, and the Python version.
+- The skills and README say that the operator answers a waiting pull request and a held design or plan verification on the page, and they name the actor in orchestrator-planner step 6 and the Template L heading.
 
 ### Fixed
 
