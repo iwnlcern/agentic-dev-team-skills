@@ -1,11 +1,12 @@
 """A delivered foreign relay reaches its addressed seat through delivery (xproject erratum 7)."""
 from contextlib import closing
 from types import SimpleNamespace
+from uuid import UUID
 import unittest
 from unittest import mock
 
 from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_writer
-from relay_engine import delivery_state, queries, store_layout
+from relay_engine import delivery_state, queries, store_layout, xproject
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
@@ -165,6 +166,83 @@ class ForeignAcknowledgementTests(ForeignDeliveryFixture, unittest.TestCase):
     def catalogue_bytes(self):
         return store_layout.catalogue_path(self.root).read_bytes()
 
+
+class ConfirmOffersTests(ForeignDeliveryFixture, unittest.TestCase):
+    def offers(self, keys, release=xproject.release):
+        return self.writer.read(P, lambda conn: queries.confirm_foreign_offers(
+            conn, Q, keys, release=release))
+
+    def inbox(self, binding):
+        return reads_tests.RelayReadsService(self.context).inbox_foreign({'limit': '20'}, binding)
+
+    def clone_with_digest(self, relay, body_sha256):
+        rid = str(UUID(int=2000000))
+
+        def insert(conn):
+            conn.execute(
+                'INSERT INTO relays (id,handle,project_id,team_instance_id,bundle_id,kind,verdict,needs,'
+                ' subject,sender_seat_id,sender_role,created_at,body_sha256,meta_sha256,body_bytes,'
+                ' header_bytes) SELECT ?,90,project_id,team_instance_id,bundle_id,kind,verdict,needs,'
+                ' subject,sender_seat_id,sender_role,99000,body_sha256,meta_sha256,body_bytes,'
+                ' header_bytes FROM relays WHERE id=?', (rid, relay)).close()
+            conn.execute('INSERT INTO bodies SELECT ?,body FROM bodies WHERE relay_id=?', (rid, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_transfers SELECT ?,receiver_project_id,body_sha256,state,reason,'
+                ' created_at,changed_at,90 FROM xproject_transfers WHERE relay_id=?', (rid, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_recipients SELECT ?,receiver_project_id,seat_id,address,role,NULL'
+                ' FROM xproject_recipients WHERE relay_id=?', (rid, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_deliveries SELECT ?,receiver_project_id,?,30000'
+                ' FROM xproject_deliveries WHERE relay_id=?', (rid, body_sha256, relay)).close()
+
+        self.write(insert)
+        self.catalogue_rows(insert=[rid])
+        return rid
+
+    def test_confirm_foreign_offers_outcomes(self):
+        relay = self.first_relay()
+        opened, cc, denied, unclear = self.clones(relay, 4)
+        digest = self.clone_with_digest(relay, 'b' * 64)
+        self.write(lambda conn: conn.execute(
+            'UPDATE xproject_recipients SET opened_at=33000 WHERE relay_id=?', (opened,)).close())
+        self.write(lambda conn: conn.execute(
+            "UPDATE xproject_recipients SET role='cc' WHERE relay_id=?", (cc,)).close())
+        missing = str(UUID(int=7))
+        binding = self.sign_in()
+        listing = self.inbox(binding)
+
+        def release(conn, target):
+            return {denied: False, unclear: None}.get(target.relay_id, xproject.release(conn, target))
+
+        keys = [(P, rid, Q) for rid in (relay, opened, cc, digest, denied, unclear, missing)]
+        keys.append((Q, relay, Q))
+        result = self.offers(keys, release)
+        self.assertEqual(set(result.offers), {(P, relay, Q)})
+        self.assertEqual(result.opened, frozenset({(P, opened, Q)}))
+        self.assertEqual(result.dropped, frozenset(keys) - {(P, relay, Q), (P, opened, Q)})
+        offer = result.offers[(P, relay, Q)]
+        handle, kind, created, subject = self.durable(
+            'SELECT handle, kind, created_at, subject FROM relays WHERE id=?', (relay,))[0]
+        self.assertEqual((offer.relay_id, offer.handle, offer.kind, offer.created_at_ms, offer.subject),
+                         (relay, handle, kind, created, subject))
+        self.assertEqual(offer.sender_address, 'platform.planner')
+        self.assertEqual(self.inbox(binding), listing)
+
+    def test_confirm_foreign_offers_reads_only(self):
+        relay = self.first_relay()
+        before = store_layout.ledger_path(self.root, P).read_bytes()
+
+        def writing(conn, target):
+            conn.execute("UPDATE xproject_recipients SET opened_at=1 WHERE relay_id=?",
+                         (target.relay_id,)).close()
+            return True
+
+        result = self.offers([(P, relay, Q)], writing)
+        self.assertEqual(result.dropped, frozenset({(P, relay, Q)}))
+        self.assertEqual(store_layout.ledger_path(self.root, P).read_bytes(), before)
+        self.assertEqual(self.durable('SELECT opened_at FROM xproject_recipients WHERE relay_id=?',
+                                      (relay,)), [(None,)])
 
 class LocalAcknowledgementTests(unittest.TestCase):
     _assign_reviewer_in_setup = delivery_tests.TestDelivery._assign_reviewer_in_setup

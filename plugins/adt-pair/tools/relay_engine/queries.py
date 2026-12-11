@@ -198,6 +198,23 @@ class ConfirmResult:
 
 
 @dataclass(frozen=True)
+class ForeignOffer:
+    relay_id: str
+    handle: int
+    kind: str
+    created_at_ms: int
+    sender_address: str | None
+    subject: str
+
+
+@dataclass(frozen=True)
+class OfferResult:
+    offers: Mapping[ForeignCandidateKey, ForeignOffer]
+    opened: frozenset[ForeignCandidateKey]
+    dropped: frozenset[ForeignCandidateKey]
+
+
+@dataclass(frozen=True)
 class TokenCounts:
     input: int
     output: int
@@ -583,6 +600,83 @@ def confirm_foreign_candidates(conn_p, receiver_project_id: str,
         if snapshot_owned and conn.in_transaction:
             conn.execute("ROLLBACK").close()
     return ConfirmResult(MappingProxyType(confirmed), frozenset(stale))
+
+
+def confirm_foreign_offers(conn_p, receiver_project_id: str,
+                           candidates: Sequence[ForeignCandidateKey], *, release) -> OfferResult:
+    """Sort source-scoped TO keys into offer, opened or dropped in one read snapshot.
+
+    Each key needs the relay in P, a TO recipient row for the seat in Q with a
+    delivery of the same body digest, and a release answer of True. A key that
+    passes with opened_at set is opened. Any other key is dropped, an unclear
+    release answer included. SQLite errors from the source read propagate.
+    """
+    conn = submit._guarded(conn_p)
+    snapshot_owned = not conn.in_transaction
+    if snapshot_owned:
+        conn.execute("BEGIN").close()
+    denied = False
+
+    def authorize(action, _arg1, _arg2, _database, _trigger):
+        nonlocal denied
+        if action in {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+                      sqlite3.SQLITE_RECURSIVE}:
+            return sqlite3.SQLITE_OK
+        denied = True
+        return sqlite3.SQLITE_DENY
+
+    offers = {}
+    opened = set()
+    dropped = set()
+    try:
+        with conn.guard(authorize):
+            for key in candidates:
+                if key in offers or key in opened or key in dropped:
+                    continue
+                source, relay_id, seat = key
+                if source == receiver_project_id:
+                    dropped.add(key)
+                    continue
+                with closing(conn.execute(
+                    "SELECT r.handle, r.kind, r.created_at, r.subject, r.body_sha256,"
+                    " ti.name, r.sender_role, ti.closed_at, r.sender_special"
+                    " FROM relays r LEFT JOIN team_instances ti ON ti.id = r.team_instance_id"
+                    " WHERE r.id = ? AND r.project_id = ?", (relay_id, source),
+                )) as cursor:
+                    row = cursor.fetchone()
+                if row is None:
+                    dropped.add(key)
+                    continue
+                handle, kind, created, subject, digest, name, role, closed_at, special = row
+                recipient = _foreign_recipient(conn, relay_id, ForeignReader(receiver_project_id, seat),
+                                               digest)
+                if recipient is None or recipient[0] != "to":
+                    dropped.add(key)
+                    continue
+                target = ForeignReadTarget(relay_id, digest, source, receiver_project_id, seat, "to")
+                denied = False
+                try:
+                    released = release(conn, target)
+                except sqlite3.Error:
+                    if not denied:
+                        raise
+                    released = None
+                except Exception:
+                    released = None
+                if denied or not conn.in_transaction or released is not True:
+                    dropped.add(key)
+                    continue
+                if recipient[2] is not None:
+                    opened.add(key)
+                    continue
+                address = special
+                if address is None and name is not None and role is not None and closed_at is None:
+                    address = addresses.render(addresses.Address(team=name, role=role))
+                offers[key] = ForeignOffer(relay_id, handle, kind, created, address, subject)
+    finally:
+        if snapshot_owned and conn.in_transaction:
+            conn.execute("ROLLBACK").close()
+    return OfferResult(MappingProxyType(offers), frozenset(opened), frozenset(dropped))
 
 
 def foreign_reply_targets(conn_q, seat_id: str) -> frozenset[tuple[str, str]]:
