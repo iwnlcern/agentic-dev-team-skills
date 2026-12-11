@@ -279,7 +279,7 @@ The rows were measured on the tree against the v3 test audit's reverse map.
 
 - `skills/**`, `shared/**`, `vendor/**`, `LICENSE*`, `tools/generate-plugins.py` → `test_e2e_chain`, `test_cold_install`, `test_version`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `plugins/**` → `test_version`, `test_e2e_chain`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
-- `tools/relay_engine/*.py` → `test_version`, `test_e2e_chain`, `test_cold_install`, `test_relay_monitor`, `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
+- `tools/relay_engine/*.py` → `test_version`, `test_e2e_chain`, `test_cold_install`, `test_relay_monitor`, `test_strings_gate`, `test-adapter.sh`, `check-generate-plugins.py`, `generate-plugins.py`, `tools/kit_tests`
 - `tools/relay` → `check-generate-plugins.py`, `test-adapter.sh`, `test_relay_monitor`, `tools/kit_tests`
 - `tools/**/*.py` → `test-adapter.sh`
 - `tools/**` → `check-generate-plugins.py`, `test_identity_matrix`, `test_version`

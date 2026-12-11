@@ -836,7 +836,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/adt_cli.py",
-    "sha256": "a93a914ca30393716811a1b2a1e453be00a2fd940a4599a99ad3969863230a12",
+    "sha256": "90548854b285580dfdb128b2d4da3df416f481354c8d771c15075e504299c37d",
     "source": "tools/relay_engine/adt_cli.py"
   },
   {
@@ -1580,7 +1580,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/strings.py",
-    "sha256": "4c43bb81a4d5183f71549e4a0672c87042ff03f42f41f7349e88533f19a59259",
+    "sha256": "62450054d4f53d14d16c0f3b5ca2e331f9dca94a69ea34a6ec14830b96600238",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -2330,7 +2330,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/adt_cli.py",
-    "sha256": "a93a914ca30393716811a1b2a1e453be00a2fd940a4599a99ad3969863230a12",
+    "sha256": "90548854b285580dfdb128b2d4da3df416f481354c8d771c15075e504299c37d",
     "source": "tools/relay_engine/adt_cli.py"
   },
   {
@@ -3074,7 +3074,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/strings.py",
-    "sha256": "4c43bb81a4d5183f71549e4a0672c87042ff03f42f41f7349e88533f19a59259",
+    "sha256": "62450054d4f53d14d16c0f3b5ca2e331f9dca94a69ea34a6ec14830b96600238",
     "source": "tools/relay_engine/strings.py"
   },
   {
@@ -3728,7 +3728,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/adt_cli.py",
-    "sha256": "a93a914ca30393716811a1b2a1e453be00a2fd940a4599a99ad3969863230a12",
+    "sha256": "90548854b285580dfdb128b2d4da3df416f481354c8d771c15075e504299c37d",
     "source": "tools/relay_engine/adt_cli.py"
   },
   {
@@ -4472,7 +4472,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/strings.py",
-    "sha256": "4c43bb81a4d5183f71549e4a0672c87042ff03f42f41f7349e88533f19a59259",
+    "sha256": "62450054d4f53d14d16c0f3b5ca2e331f9dca94a69ea34a6ec14830b96600238",
     "source": "tools/relay_engine/strings.py"
   },
   {

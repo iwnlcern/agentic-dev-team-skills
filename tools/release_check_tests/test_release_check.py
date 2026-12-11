@@ -2598,6 +2598,7 @@ class TestingDoc(unittest.TestCase):
                                                   for e in rc.EXCLUSIONS)]
             self.assertEqual(excluded, [], glob)
         self.assertIn("test-adapter.sh", self.row("`tools/relay_engine/*.py`"))
+        self.assertIn("test_strings_gate", self.row("`tools/relay_engine/*.py`"))
         self.assertEqual(set(self.row("`tools/**`")),
                          {"test_version", "test_identity_matrix", "check-generate-plugins.py"})
         self.assertNotIn("capture_order_baseline", TESTING_MD.read_text())
