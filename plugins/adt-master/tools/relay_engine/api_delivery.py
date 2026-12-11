@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from relay_engine import delivery_state
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
@@ -51,6 +51,34 @@ def delivery_binding(conn, captured: SeatBinding) -> SeatBinding:
     return current
 
 
+class ForeignRow(NamedTuple):
+    relay_id: str
+    sender_address: str | None
+    subject: str
+    reoffer: bool
+    source_project: str
+
+
+class FeedPage(NamedTuple):
+    """The local page fields, the foreign rows after them, and the opened keys to settle."""
+    rows: list
+    more: int
+    newest_handle: int | None
+    held: int | None
+    operator_pending: int
+    foreign_more: bool
+    opened: tuple[tuple[str, str], ...]
+
+
+def _source_faults():
+    import sqlite3
+
+    from relay_engine.api_writer import UndeclaredFile
+    from relay_engine.store_layout import LayoutFault
+
+    return (LayoutFault, UndeclaredFile, sqlite3.Error)
+
+
 @dataclass(frozen=True)
 class DeliveryPort:
     store: StorePort
@@ -65,10 +93,10 @@ class DeliveryPort:
 
     def read_page(self, binding, holder, limit, after=None, *, with_interval=False):
         from relay_engine.api_settings import INTERVAL
-        from relay_engine.queries import deliverable_page, project_settings
+        from relay_engine.queries import deliverable_page, foreign_settlement, project_settings
 
         def page(conn):
-            # Currency and the page share a snapshot, even on unbound readers.
+            # Currency, the page and the settled ids share a snapshot, even on unbound readers.
             own_snapshot = not conn.in_transaction
             if own_snapshot:
                 conn.execute('BEGIN').close()
@@ -78,15 +106,91 @@ class DeliveryPort:
                                               current.session_id, current.generation, holder)
                 result = deliverable_page(conn, current.seat_id, current.generation,
                                           limit, after_handle=after, exclude=exclude)
+                settled, known = foreign_settlement(conn, current.seat_id, current.generation)
+                interval = None
                 if with_interval:
-                    interval = project_settings(conn, self.project_id).values[INTERVAL]
-                    return result, interval * 1000
-                return result
+                    interval = project_settings(conn, self.project_id).values[INTERVAL] * 1000
+                return result, current.seat_id, exclude, settled, known, interval
             finally:
                 if own_snapshot and conn.in_transaction:
                     conn.execute('ROLLBACK').close()
 
-        return self.store.read(self.project_id, page)
+        local, seat, exclude, settled, known, interval = self.store.read(self.project_id, page)
+        rows, foreign_more, opened = self._foreign_part(
+            seat, settled | frozenset(exclude), known, limit - len(local.rows))
+        result = FeedPage(list(local.rows) + rows, local.more, local.newest_handle, local.held,
+                          local.operator_pending, foreign_more, opened)
+        return (result, interval) if with_interval else result
+
+    def _foreign_part(self, seat, skip, known, room):
+        """Offer confirmed foreign rows into the room the local page left (design r2 section 4)."""
+        from relay_engine import xproject
+        from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+        from relay_engine.queries import FOREIGN_FEED_CONFIRMS, confirm_foreign_offers, foreign_inbox_scan
+        from relay_engine.store_layout import LayoutFault
+        import sqlite3
+
+        catalogue_faults = (WriterUnavailable, LayoutFault, UndeclaredFile, sqlite3.Error)
+        room = min(max(room, 0), FOREIGN_FEED_CONFIRMS)
+        try:
+            scanned = self.store.read_catalogue(lambda conn: foreign_inbox_scan(
+                conn, self.project_id, seat, skip=skip, want=room + 1))
+        except catalogue_faults:
+            return [], True, ()
+        candidates = scanned[:room]
+        foreign_more = len(scanned) > room
+        groups = {}
+        for source, relay_id in candidates:
+            groups.setdefault(source, []).append((source, relay_id, seat))
+        offered, opened = {}, []
+        for source, keys in groups.items():
+            def confirm(conn, keys=keys, source=source):
+                with closing(conn.execute('SELECT name FROM projects WHERE id=?', (source,))) as cursor:
+                    named = cursor.fetchone()
+                return (None if named is None else named[0],
+                        confirm_foreign_offers(conn, self.project_id, keys, release=xproject.release))
+
+            try:
+                name, result = self.store.read(source, confirm)
+            except WriterUnavailable as error:
+                if error.reason != 'project_not_served':
+                    return [], True, ()
+                foreign_more = True
+                continue
+            except _source_faults():
+                try:
+                    self.store.read_catalogue(lambda _conn: None)
+                except catalogue_faults:
+                    return [], True, ()
+                foreign_more = True
+                continue
+            if name is None:
+                foreign_more = True
+                continue
+            if result.dropped:
+                foreign_more = True
+            opened.extend((source, relay_id) for source, relay_id, _ in sorted(result.opened))
+            for key, offer in result.offers.items():
+                offered[key[1]] = ForeignRow(offer.relay_id, offer.sender_address, offer.subject,
+                                             offer.relay_id in known, name)
+        rows = [offered[relay_id] for _, relay_id in candidates if relay_id in offered]
+        return rows, foreign_more, tuple(opened)
+
+    def settle_opened(self, binding, opened):
+        """Record source-opened rows in Q; the caller's answer does not depend on the result."""
+        import sqlite3
+
+        from relay_engine.api_sessions import BindingUnavailable
+        from relay_engine.api_writer import NestedWriterJob, UndeclaredFile, WriterUnavailable
+        from relay_engine.store_layout import LayoutFault
+
+        if not opened:
+            return
+        try:
+            self.store.submit(self.project_id, _ForeignOpenedJob(self, binding, tuple(opened)))
+        except (DeliveryBindingRefused, BindingUnavailable, WriterUnavailable, NestedWriterJob,
+                UndeclaredFile, LayoutFault, sqlite3.Error):
+            pass
 
 
 @dataclass(frozen=True)
@@ -126,6 +230,27 @@ class _AcknowledgementJob:
         except ValueError:
             return JobOutcome(False, _NOT_A_RECIPIENT)
         return JobOutcome(True, (word, at_ms))
+
+
+@dataclass(frozen=True)
+class _ForeignOpenedJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    opened: tuple[tuple[str, str], ...]
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import mark_foreign_opened_step
+
+        current = delivery_binding(conn, self.binding)
+        at_ms = self.port.clock()
+        for source, relay_id in self.opened:
+            mark_foreign_opened_step(conn, relay_id, source, current.seat_id, at_ms)
+        return JobOutcome(True, None)
 
 
 def _foreign_source(port, binding, relay_id):
@@ -262,8 +387,15 @@ def _doorbell_report(port, args, binding, _connection):
 
 
 def _row(value):
-    return {'relay_id': value.relay_id, 'sender': value.sender_address,
-            'subject': value.subject, 'reoffer': 'true' if value.reoffer else 'false'}
+    row = {'relay_id': value.relay_id, 'sender': value.sender_address,
+           'subject': value.subject, 'reoffer': 'true' if value.reoffer else 'false'}
+    if isinstance(value, ForeignRow):
+        row['source_project'] = value.source_project
+    return row
+
+
+def _flag(value):
+    return 'true' if value else 'false'
 
 
 def _claim(port, args, binding, connection):
@@ -289,7 +421,9 @@ def _list(port, args, binding, connection):
             except delivery_state.ClaimHeld:
                 continue
         rows.append(_row(value))
-    return {'rows': rows, 'more': str(page.more)}
+    # The settle job runs after the page read and outside the delivery condition.
+    port.settle_opened(binding, page.opened)
+    return {'rows': rows, 'more': str(page.more), 'foreign_more': _flag(page.foreign_more)}
 
 
 def _wait(port, args, binding, _connection):
@@ -301,12 +435,14 @@ def _wait(port, args, binding, _connection):
     condition = port.state.condition(port.project_id)
     first = True
     exempt = False
+    opened = {}
     # Read while holding the condition so an admission cannot slip between an
     # empty read and parking. Producers notify after committing and dropping
     # their store lock.
     with condition:
         while True:
             page, interval = port.read_page(binding, instance, limit, after, with_interval=True)
+            opened.update(dict.fromkeys(page.opened))
             if first:
                 port.state.beat(port.project_id, binding.session_id, instance, received)
                 exempt = port.state.take_first_wait(port.project_id, binding.session_id, instance)
@@ -317,18 +453,25 @@ def _wait(port, args, binding, _connection):
             remaining = deadline - monotonic()
             if hold_ms:
                 if remaining <= 0:
-                    return {'rows': [], 'more': '0', 'newest_handle': args.get('after_handle'),
-                            'held': None if page.held is None else str(page.held)}
+                    result = {'rows': [], 'more': '0', 'newest_handle': args.get('after_handle'),
+                              'held': None if page.held is None else str(page.held),
+                              'foreign_more': _flag(page.foreign_more)}
+                    break
                 condition.wait(min(remaining, hold_ms / 1000))
                 continue
             if page.rows or remaining <= 0:
                 if page.rows:
                     port.state.rang(port.project_id, binding.session_id, more=page.more > 0,
                                     instance_id=instance)
-                return {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
-                        'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
-                        'held': None if page.held is None else str(page.held)}
+                result = {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
+                          'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
+                          'held': None if page.held is None else str(page.held),
+                          'foreign_more': _flag(page.foreign_more)}
+                break
             condition.wait(remaining)
+    # The settle job runs after the condition's block exits, and the answer waits for it.
+    port.settle_opened(binding, tuple(opened))
+    return result
 
 
 def _handle(operation, args, binding, platform, connection):

@@ -1,15 +1,20 @@
 """A delivered foreign relay reaches its addressed seat through delivery (xproject erratum 7)."""
+import contextlib
 from contextlib import closing
+import base64
+import threading
+import time
 from types import SimpleNamespace
 from uuid import UUID
 import unittest
 from unittest import mock
 
-from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_writer
-from relay_engine import delivery_state, queries, store_layout, xproject
+from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_submit, api_writer
+from relay_engine import api_platform, api_registry, delivery_state, queries, store_layout, xproject
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
+from relay_engine.tests.test_submit import draft
 from relay_engine.tests import test_api_delivery as delivery_tests
 from relay_engine.tests import test_xproject_reads as reads_tests
 
@@ -76,6 +81,64 @@ class ForeignDeliveryFixture(admission._SubmitServiceFixture):
         with closing(store_layout.open_ledger(self.root, Q)) as conn:
             return conn.execute(sql, args).fetchall()
 
+    def clone(self, relay, number, *, body_sha256=None, seat=None):
+        """Copy relay in P under a new id, delivered to Q, and project it into the catalogue."""
+        rid = str(UUID(int=3000000 + number))
+
+        def insert(conn):
+            conn.execute(
+                'INSERT INTO relays (id,handle,project_id,team_instance_id,bundle_id,kind,verdict,needs,'
+                ' subject,sender_seat_id,sender_role,created_at,body_sha256,meta_sha256,body_bytes,'
+                ' header_bytes) SELECT ?,?,project_id,team_instance_id,bundle_id,kind,verdict,needs,'
+                ' subject,sender_seat_id,sender_role,?,body_sha256,meta_sha256,body_bytes,'
+                ' header_bytes FROM relays WHERE id=?', (rid, 300 + number, 99000 + number, relay)).close()
+            conn.execute('INSERT INTO bodies SELECT ?,body FROM bodies WHERE relay_id=?', (rid, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_transfers SELECT ?,receiver_project_id,body_sha256,state,reason,'
+                ' created_at,changed_at,? FROM xproject_transfers WHERE relay_id=?',
+                (rid, 300 + number, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_recipients SELECT ?,receiver_project_id,coalesce(?,seat_id),address,'
+                'role,NULL FROM xproject_recipients WHERE relay_id=?', (rid, seat, relay)).close()
+            conn.execute(
+                'INSERT INTO xproject_deliveries SELECT ?,receiver_project_id,coalesce(?,body_sha256),30000'
+                ' FROM xproject_deliveries WHERE relay_id=?', (rid, body_sha256, relay)).close()
+
+        self.write(insert)
+        self.catalogue_rows(insert=[rid])
+        return rid
+
+    def open_in_p(self, relay, at=33000):
+        self.write(lambda conn: conn.execute(
+            'UPDATE xproject_recipients SET opened_at=? WHERE relay_id=?', (at, relay)).close())
+
+    def local_relay(self, binding, number):
+        payload = draft(to='remote.implementer', subject=f'local {number}')
+        outcome = api_submit.SubmitService(self.context).run({
+            'draft_base64': base64.b64encode(payload).decode(), 'submission_key': f'local-{number}',
+        }, binding)
+        self.assertIsInstance(outcome, dict, outcome)
+        return outcome['relay_id']
+
+    def listing(self, binding, limit=20):
+        result = api_delivery._handle_list({'claim': 'false', 'limit': str(limit)}, binding,
+                                           self.platform, connection_id='list')
+        self.assertIsInstance(result, dict, result)
+        return result
+
+    def waiting(self, binding, limit=20, instance='doorbell'):
+        result = api_delivery._handle_wait({'instance_id': instance, 'timeout_ms': '0',
+                                            'limit': str(limit)}, binding, self.platform,
+                                           connection_id=instance)
+        self.assertIsInstance(result, dict, result)
+        return result
+
+    def ids(self, result):
+        return [row['relay_id'] for row in result['rows']]
+
+    def subject(self, relay):
+        return self.durable('SELECT subject FROM relays WHERE id=?', (relay,))[0][0]
+
     def mark_step(self, relay, generation, at_ms):
         def run(conn):
             conn.execute('BEGIN IMMEDIATE').close() if not conn.in_transaction else None
@@ -110,6 +173,7 @@ class ForeignAcknowledgementTests(ForeignDeliveryFixture, unittest.TestCase):
         self.claim(second, relay, 'later')
         self.assertEqual(self.acknowledge(second, relay, 'later'), {'outcome': 'reoffer'})
         self.assertEqual(self.marks()[0][4], second.generation)
+        self.assertEqual(self.ids(self.waiting(second)), [])
         self.assertEqual(self.mark_step(relay, first.generation, self.clock()), 'stale')
 
     def test_foreign_acknowledgement_refuses_non_recipient(self):
@@ -166,6 +230,273 @@ class ForeignAcknowledgementTests(ForeignDeliveryFixture, unittest.TestCase):
     def catalogue_bytes(self):
         return store_layout.catalogue_path(self.root).read_bytes()
 
+
+class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
+    def test_foreign_arrival_is_offered_to_its_to_seat(self):
+        relay = self.first_relay()
+        result = self.waiting(self.sign_in())
+        self.assertEqual(result['rows'], [{
+            'relay_id': relay, 'sender': 'platform.planner', 'subject': self.subject(relay),
+            'reoffer': 'false', 'source_project': 'project'}])
+        self.assertEqual(result['foreign_more'], 'false')
+        self.assertEqual((result['more'], result['newest_handle']), ('0', None))
+
+    def test_acknowledged_foreign_arrival_is_not_offered_again(self):
+        relay = self.first_relay()
+        first = self.sign_in('first')
+        self.claim(first, relay)
+        self.assertEqual(self.acknowledge(first, relay), {'outcome': 'first'})
+        self.assertEqual(self.ids(self.listing(first)), [])
+        second = self.sign_in('second')
+        [row] = self.listing(second)['rows']
+        self.assertEqual((row['relay_id'], row['reoffer']), (relay, 'true'))
+
+    def test_new_arrival_reaches_past_settled_history(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        acknowledged = [relay] + [self.clone(relay, n) for n in range(1, 4)]
+        opened = [self.clone(relay, n) for n in range(4, 8)]
+        for number, rid in enumerate(acknowledged):
+            self.claim(binding, rid, f'h{number}')
+            self.assertEqual(self.acknowledge(binding, rid, f'h{number}'), {'outcome': 'first'})
+        for rid in opened:
+            self.open_in_p(rid)
+        self.assertEqual(self.ids(self.listing(binding, limit=100)), [])
+        self.assertEqual({row[0] for row in self.marks() if row[5] is not None}, set(opened))
+        arrival = self.clone(relay, 9)
+        self.assertEqual(self.ids(self.listing(binding, limit=2)), [arrival])
+
+    def test_opened_foreign_arrival_is_settled_and_not_offered(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.writer.submit_transfer(api_writer.TransferJob(
+            P, lambda turn: api_writer.JobOutcome(True, queries.foreign_read(
+                turn, relay, queries.ForeignReader(Q, Q), 34000, release=xproject.release))))
+        self.assertEqual(self.ids(self.listing(binding)), [])
+        [(_, source, seat, delivered_at, _, opened_seen)] = self.marks()
+        self.assertEqual((source, seat, delivered_at), (P, Q, None))
+        self.assertIsNotNone(opened_seen)
+        with mock.patch.object(queries, 'confirm_foreign_offers',
+                               wraps=queries.confirm_foreign_offers) as confirm:
+            self.assertEqual(self.ids(self.listing(binding)), [])
+            confirm.assert_not_called()
+
+    def test_unconfirmed_foreign_candidate_is_not_offered(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.claim(binding, relay)
+        self.acknowledge(binding, relay)
+        cases = {
+            'digest': self.clone(relay, 1, body_sha256='b' * 64),
+            'seat': self.clone(relay, 2, seat=P),
+            'denied': self.clone(relay, 3),
+            'missing': str(UUID(int=8)),
+        }
+        self.catalogue_rows(insert=[cases['missing']])
+        real = xproject.release
+
+        def release(conn, target):
+            return False if target.relay_id == cases['denied'] else real(conn, target)
+
+        with mock.patch.object(xproject, 'release', release):
+            result = self.listing(binding)
+        self.assertEqual(result['rows'], [])
+        self.assertEqual(result['foreign_more'], 'true')
+
+    def test_unserved_source_drops_only_its_rows(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        absent = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
+                " seat_id, role, delivered_at) VALUES (?,?,?,?,'to',30000)",
+                (absent, str(UUID(int=9)), Q, Q)).close()
+            conn.commit()
+        result = self.listing(binding)
+        self.assertEqual((self.ids(result), result['foreign_more']), ([relay], 'true'))
+        read = self.writer.read
+
+        def unserved(project, fn):
+            if project == P:
+                raise api_writer.WriterUnavailable('project_not_served')
+            return read(project, fn)
+
+        with mock.patch.object(self.writer, 'read', side_effect=unserved):
+            result = self.listing(binding)
+        self.assertEqual((self.ids(result), result['foreign_more']), ([], 'true'))
+        self.assertEqual(self.ids(self.listing(binding)), [relay])
+
+    def test_store_wide_refusal_ends_the_foreign_part(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        local = self.local_relay(binding, 1)
+        read, read_catalogue = self.writer.read, self.writer.read_catalogue
+
+        def source_refuses(fault):
+            def run(project, fn):
+                if project == P:
+                    raise fault
+                return read(project, fn)
+            return run
+
+        def probe_refuses(fault):
+            # The scan is the first catalogue read; the probe after a source fault is the second.
+            calls = []
+
+            def run(fn):
+                calls.append(fn)
+                if len(calls) > 1 and fault is not None:
+                    raise fault
+                return read_catalogue(fn)
+            return run
+
+        for name, source_fault, probe_fault in (
+                ('stopped', api_writer.WriterUnavailable('stopped'), None),
+                ('store held', api_writer.WriterUnavailable('store_held'), None),
+                ('layout, catalogue refuses', store_layout.LayoutFault('missing'),
+                 api_writer.WriterUnavailable('stopped')),
+                ('layout, one source', store_layout.LayoutFault('missing'), None),
+                ('undeclared, one source', api_writer.UndeclaredFile(), None)):
+            with self.subTest(name), \
+                    mock.patch.object(self.writer, 'read', side_effect=source_refuses(source_fault)), \
+                    mock.patch.object(self.writer, 'read_catalogue',
+                                      side_effect=probe_refuses(probe_fault)):
+                result = self.listing(binding)
+            self.assertEqual((self.ids(result), result['foreign_more']), ([local], 'true'))
+            self.assertEqual(result['more'], '0')
+        self.assertEqual(self.ids(self.listing(binding)), [local, relay])
+
+    def test_foreign_cc_row_is_not_offered(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        with closing(store_layout.open_catalogue(self.root)) as conn:
+            conn.execute('DELETE FROM xproject_inbox WHERE relay_id=?', (relay,)).close()
+            conn.execute(
+                'INSERT INTO xproject_inbox (source_project_id, relay_id, receiver_project_id,'
+                " seat_id, role, delivered_at) VALUES (?,?,?,?,'cc',30000)", (P, relay, Q, Q)).close()
+            conn.commit()
+        result = self.listing(binding)
+        self.assertEqual((result['rows'], result['foreign_more']), ([], 'false'))
+
+    def test_foreign_feed_writes_nothing_outside_q(self):
+        relay = self.first_relay()
+        opened = self.clone(relay, 1)
+        self.open_in_p(opened)
+        binding = self.sign_in()
+        p_before = store_layout.ledger_path(self.root, P).read_bytes()
+        catalogue_before = store_layout.catalogue_path(self.root).read_bytes()
+        self.assertEqual(self.ids(self.waiting(binding)), [relay])
+        self.assertEqual(self.ids(self.listing(binding)), [relay])
+        self.claim(binding, relay)
+        self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
+        self.assertEqual([row[0] for row in self.marks()], sorted([relay, opened]))
+        self.assertEqual(store_layout.ledger_path(self.root, P).read_bytes(), p_before)
+        self.assertEqual(store_layout.catalogue_path(self.root).read_bytes(), catalogue_before)
+
+    def test_local_page_fields_unchanged_with_foreign_rows_present(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        local = [self.local_relay(binding, n) for n in (1, 2)]
+        local_fields = ('more', 'newest_handle', 'held')
+        with_foreign = self.waiting(binding, limit=1, instance='a')
+        self.catalogue_rows(delete=[relay])
+        without = self.waiting(binding, limit=1, instance='b')
+        self.assertEqual(self.ids(with_foreign), [local[0]])
+        self.assertEqual({k: with_foreign[k] for k in local_fields},
+                         {k: without[k] for k in local_fields})
+        self.assertEqual(with_foreign['rows'], without['rows'])
+        self.assertEqual((with_foreign['foreign_more'], without['foreign_more']), ('true', 'false'))
+
+    def test_foreign_more_cases(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        second = self.clone(relay, 1)
+        exact = self.listing(binding, limit=2)
+        self.assertEqual((self.ids(exact), exact['foreign_more']), ([relay, second], 'false'))
+        self.clone(relay, 2)
+        over = self.listing(binding, limit=2)
+        self.assertEqual((self.ids(over), over['foreign_more']), ([relay, second], 'true'))
+        local = self.local_relay(binding, 1)
+        full = self.listing(binding, limit=1)
+        self.assertEqual((self.ids(full), full['foreign_more']), ([local], 'true'))
+        with mock.patch.object(self.writer, 'read_catalogue',
+                               side_effect=api_writer.WriterUnavailable('stopped')):
+            refused = self.listing(binding, limit=5)
+        self.assertEqual((self.ids(refused), refused['foreign_more']), ([local], 'true'))
+
+    def test_acknowledgement_after_opened_settle_keeps_both(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.open_in_p(relay)
+        self.assertEqual(self.ids(self.listing(binding)), [])
+        self.claim(binding, relay)
+        self.assertEqual(self.acknowledge(binding, relay), {'outcome': 'first'})
+        [(_, _, _, delivered_at, generation, opened_seen)] = self.marks()
+        self.assertIsNotNone(opened_seen)
+        self.assertEqual(generation, binding.generation)
+        self.assertIsNotNone(delivered_at)
+
+    def test_opened_settle_after_acknowledgement_keeps_both(self):
+        relay = self.first_relay()
+        first = self.sign_in('first')
+        self.claim(first, relay)
+        self.assertEqual(self.acknowledge(first, relay), {'outcome': 'first'})
+        [(_, _, _, delivered_at, _, _)] = self.marks()
+        self.open_in_p(relay)
+        second = self.sign_in('second')
+        self.assertEqual(self.ids(self.listing(second)), [])
+        [(_, _, _, kept, generation, opened_seen)] = self.marks()
+        self.assertEqual((kept, generation), (delivered_at, first.generation))
+        self.assertIsNotNone(opened_seen)
+
+    def test_feed_settle_runs_outside_the_condition(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        self.open_in_p(relay)
+        entered, release = threading.Event(), threading.Event()
+        submit = self.writer.submit
+
+        def held(project, job):
+            if type(job).__name__ == '_ForeignOpenedJob':
+                entered.set()
+                release.wait(10)
+            return submit(project, job)
+
+        notified = threading.Event()
+        with mock.patch.object(self.writer, 'submit', side_effect=held):
+            for number, (name, call) in enumerate((('list', lambda: self.listing(binding)),
+                                                   ('wait', lambda: self.waiting(binding))), 11):
+                with self.subTest(name):
+                    entered.clear(); release.clear(); notified.clear()
+                    reader = threading.Thread(target=call)
+                    reader.start()
+                    self.assertTrue(entered.wait(10), 'the settle job never started')
+                    producer = threading.Thread(target=lambda: (
+                        delivery_state.notify_admitted(STORE, Q), notified.set()))
+                    producer.start()
+                    self.assertTrue(notified.wait(2), 'notify waited for the settle job')
+                    release.set()
+                    reader.join(10)
+                    producer.join(10)
+                    self.open_in_p(self.clone(relay, number))
+
+
+class DeliveryWireTests(unittest.TestCase):
+    def test_delivery_row_source_project_refuses_empty(self):
+        registry = api_platform.build_platform().registry
+        row = {'relay_id': str(UUID(int=1)), 'sender': 'platform.planner', 'subject': 's',
+               'reoffer': 'false'}
+
+        def checked(source):
+            value = dict(row) if source is None else dict(row, source_project=source)
+            return api_registry.validate_operation_result(registry, 'delivery.wait', {
+                'rows': [value], 'more': '0', 'newest_handle': None, 'held': None,
+                'foreign_more': 'false'}, None)
+
+        self.assertIsInstance(checked(''), api_registry.ValidationFailure)
+        self.assertIsInstance(checked('project'), api_registry.ValidatedResult)
+        self.assertIsInstance(checked(None), api_registry.ValidatedResult)
 
 class ConfirmOffersTests(ForeignDeliveryFixture, unittest.TestCase):
     def offers(self, keys, release=xproject.release):

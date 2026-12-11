@@ -506,7 +506,7 @@ class TestDelivery(unittest.TestCase):
         if after is not None:
             args["after_handle"] = after
         self.assertEqual(self.success(self.wait(**args)),
-                         {"rows": [], "more": "0", "newest_handle": after, "held": held})
+                         {"rows": [], "more": "0", "newest_handle": after, "held": held, "foreign_more": "false"})
 
     def hold_ack(self, receipts, holder="doorbell"):
         for receipt in receipts:
@@ -640,7 +640,7 @@ class TestDelivery(unittest.TestCase):
         answer = self.hold_rows(self.wait(after_handle=first["handle"]), [later])
         self.assertEqual((answer["newest_handle"], answer["held"]), (later["handle"], "1"))
         self.assertEqual(self.success(self.wait(after_handle=later["handle"])),
-                         {"rows": [], "more": "0", "newest_handle": None, "held": "2"})
+                         {"rows": [], "more": "0", "newest_handle": None, "held": "2", "foreign_more": "false"})
 
     def test_interval_writes_nothing(self):
         self.hold_time(0)
@@ -759,7 +759,7 @@ class TestDelivery(unittest.TestCase):
         self.hold_rows(self.hold_list("list"), [later])
         self.hold_time(39_999)
         self.assertEqual(self.success(self.wait(after_handle="0")),
-                         {"rows": [], "more": "0", "newest_handle": None, "held": "0"})
+                         {"rows": [], "more": "0", "newest_handle": None, "held": "0", "foreign_more": "false"})
         self.hold_time(40_000)
         self.hold_empty(after="0", held="0")
         self.hold_time(299_999)

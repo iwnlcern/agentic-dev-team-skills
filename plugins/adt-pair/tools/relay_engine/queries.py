@@ -181,6 +181,11 @@ class LivenessFlags:
 
 ForeignCandidateKey = tuple[str, str, str]  # source project, relay id, receiving seat
 
+# One feed read confirms at most a full page: DeliveryLimit allows at most 100.
+FOREIGN_FEED_CONFIRMS = 100
+# The doorbell walk confirms at most this many candidates per seat per tick.
+FOREIGN_DOORBELL_CONFIRMS = 16
+
 
 @dataclass(frozen=True)
 class ConfirmedForeignWork:
@@ -817,6 +822,74 @@ def mark_foreign_delivered_step(conn_q, relay_id: str, source_project_id: str, s
         " delivered_generation = :gen WHERE relay_id = :relay AND seat_id = :seat"
         " AND (delivered_generation IS NULL OR delivered_generation < :gen)", params).close()
     return "first" if delivered_at is None else "reoffer"
+
+
+def mark_foreign_opened_step(conn_q, relay_id: str, source_project_id: str, seat_id: str,
+                             at_ms: int) -> bool:
+    """Record once, in Q's open write transaction, that the seat opened a foreign relay.
+
+    The delivered fields are left as they are. Return True when this call set it.
+    """
+    if not conn_q.in_transaction:
+        raise ValueError("delivery step needs an open write transaction")
+    params = {"relay": relay_id, "source": source_project_id, "seat": seat_id, "at": at_ms}
+    with closing(conn_q.execute(
+        "SELECT opened_seen_at FROM foreign_deliveries WHERE relay_id = :relay AND seat_id = :seat",
+        params,
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        conn_q.execute(
+            "INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, delivered_at,"
+            " delivered_generation, opened_seen_at) VALUES (:relay, :source, :seat, NULL, NULL, :at)",
+            params).close()
+        return True
+    if row[0] is not None:
+        return False
+    conn_q.execute(
+        "UPDATE foreign_deliveries SET opened_seen_at = :at"
+        " WHERE relay_id = :relay AND seat_id = :seat AND opened_seen_at IS NULL", params).close()
+    return True
+
+
+def foreign_settlement(conn_q, seat_id: str, generation: int
+                       ) -> tuple[frozenset[str], frozenset[str]]:
+    """Return the seat's settled foreign relay ids and its known unsettled ids (reoffers)."""
+    settled, known = set(), set()
+    with closing(conn_q.execute(
+        "SELECT relay_id, opened_seen_at IS NOT NULL OR delivered_generation >= ?"
+        " FROM foreign_deliveries WHERE seat_id = ?", (generation, seat_id),
+    )) as cursor:
+        for relay_id, is_settled in cursor:
+            (settled if is_settled else known).add(relay_id)
+    return frozenset(settled), frozenset(known)
+
+
+def foreign_inbox_scan(conn_catalogue, receiver_project_id: str, seat_id: str, *,
+                       skip: frozenset[str], want: int) -> tuple[tuple[str, str], ...]:
+    """Read the seat's TO rows oldest first, skipping ids in skip, until want are found.
+
+    The rows are candidates only. Each settled row costs one catalogue row.
+    """
+    found = []
+    after = 0
+    while len(found) < want:
+        with closing(conn_catalogue.execute(
+            "SELECT inbox_seq, source_project_id, relay_id FROM xproject_inbox"
+            " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to' AND inbox_seq > ?"
+            " ORDER BY inbox_seq LIMIT ?",
+            (receiver_project_id, seat_id, after, FOREIGN_FEED_CONFIRMS),
+        )) as cursor:
+            rows = cursor.fetchall()
+        for seq, source, relay_id in rows:
+            after = seq
+            if relay_id not in skip:
+                found.append((source, relay_id))
+                if len(found) == want:
+                    break
+        if len(rows) < FOREIGN_FEED_CONFIRMS:
+            break
+    return tuple(found)
 
 
 def mark_delivered(conn, relay_id, seat_id, generation, at_ms):
