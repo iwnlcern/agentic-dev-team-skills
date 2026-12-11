@@ -37,6 +37,7 @@ PRIVATE_DESCRIPTOR_SITES = frozenset({
     ('store_layout', '_read_frame', 'fdopen', 'fd'),
     ('store_layout', '_replace', 'fdopen', 'fd'),
     ('store_migrate', '_prepared_receipt', 'fdopen', 'file_fd'),
+    ('serve_diagnostics', '_append', 'write', 'fd'),
     ('store_steps', '_marker_inventory', 'fdopen', 'fd'),
     ('store_steps', '_marker_preimage', 'fdopen', 'manifest_fd'),
 })
@@ -451,6 +452,7 @@ class TestGate(unittest.TestCase):
             ('store_layout', '_read_frame', 'fdopen', 'fd'),
             ('store_layout', '_replace', 'fdopen', 'fd'),
             ('store_migrate', '_prepared_receipt', 'fdopen', 'file_fd'),
+            ('serve_diagnostics', '_append', 'write', 'fd'),
             ('store_steps', '_marker_inventory', 'fdopen', 'fd'),
             ('store_steps', '_marker_preimage', 'fdopen', 'manifest_fd'),
         })
@@ -692,33 +694,127 @@ class TestGate(unittest.TestCase):
         self.assertEqual(sorted(refs), sorted(os.path.join(root, name)
                                              for name in ("cli.py", "adt_cli.py")))
 
-    def test_diagnostic_sink_binding_site_is_unique(self):
-        bindings = []
-        for path in self.production_paths():
-            module = os.path.splitext(os.path.basename(path))[0]
-            with open(path, encoding="utf-8") as source:
-                tree = ast.parse(source.read(), filename=path)
-            parents = {}
-            for node in ast.walk(tree):
-                for child in ast.iter_child_nodes(node):
-                    parents[child] = node
+    @staticmethod
+    def diagnostic_sink_bindings(source, module, filename="<source>"):
+        """Every binding of a diagnostic sink in one module's source, by module and function.
 
-            for node in ast.walk(tree):
-                if not (isinstance(node, ast.Call) and
-                        isinstance(node.func, ast.Attribute) and
-                        node.func.attr == "set_diagnostic_sink" and
-                        node.args and isinstance(node.args[0], ast.Name) and
-                        node.args[0].id == "_log_diagnostic"):
-                    continue
-                owner = node
-                while owner in parents:
-                    owner = parents[owner]
-                    if isinstance(owner, (ast.FunctionDef,
-                                          ast.AsyncFunctionDef)):
-                        break
-                bindings.append((module, owner.name, node.lineno))
-        self.assertEqual([(module, owner) for module, owner, _ in bindings],
-                         [("daemon", "start")])
+        A call to set_diagnostic_sink, by attribute or bare name, counts unless its one
+        argument is the constant None; an import of set_diagnostic_sink under another name
+        counts as a binding of its own, since the scan could not follow it.
+        """
+        tree = ast.parse(source, filename=filename)
+        parents = {}
+        for node in ast.walk(tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        def owner_of(node):
+            owner = node
+            while owner in parents:
+                owner = parents[owner]
+                if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return owner.name
+            return "<module>"
+
+        bindings = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "set_diagnostic_sink" and alias.asname not in (None, alias.name):
+                        bindings.append((module, "import as " + alias.asname))
+                continue
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (func.attr if isinstance(func, ast.Attribute) else
+                    func.id if isinstance(func, ast.Name) else None)
+            if name != "set_diagnostic_sink":
+                continue
+            unbinds = (len(node.args) == 1 and not node.keywords and
+                       isinstance(node.args[0], ast.Constant) and node.args[0].value is None)
+            if not unbinds:
+                bindings.append((module, owner_of(node)))
+        return bindings
+
+    ADMITTED_SINK_BINDINGS = (("adt_cli", "main"), ("daemon", "start"))
+
+    @classmethod
+    def sink_scan_paths(cls):
+        """The production files plus tools/adt, which runs the owner start.
+
+        tools/adt is not in production_paths, since it may launch processes.
+        """
+        package = os.path.dirname(os.path.dirname(__file__))
+        return cls.production_paths() + [os.path.join(os.path.dirname(package), "adt")]
+
+    @classmethod
+    def sink_bindings_in(cls, paths, read):
+        bindings = []
+        for path in paths:
+            module = os.path.splitext(os.path.basename(path))[0]
+            bindings.extend(cls.diagnostic_sink_bindings(read(path), module, path))
+        return bindings
+
+    @classmethod
+    def sink_binding_violations(cls, bindings):
+        """Each binding outside the two admitted sites, then each admitted site that is missing."""
+        found = sorted(bindings)
+        extra = [site for site in found if site not in cls.ADMITTED_SINK_BINDINGS]
+        missing = [("missing",) + site for site in cls.ADMITTED_SINK_BINDINGS if site not in found]
+        return extra + missing
+
+    @staticmethod
+    def read_source(path):
+        with open(path, encoding="utf-8") as source:
+            return source.read()
+
+    def test_diagnostic_sink_binding_site_is_unique(self):
+        bindings = self.sink_bindings_in(self.sink_scan_paths(), self.read_source)
+        self.assertEqual(self.sink_binding_violations(bindings), [])
+        self.assertEqual(sorted(bindings), sorted(self.ADMITTED_SINK_BINDINGS))
+
+    def test_diagnostic_sink_scan_refuses_a_planted_third_binding(self):
+        real = self.sink_bindings_in(self.sink_scan_paths(), self.read_source)
+        planted = {
+            "attribute, another sink name": (
+                "from relay_engine import strings\n"
+                "def start():\n    strings.set_diagnostic_sink(record_everything)\n",
+                [("planted", "start")]),
+            "bare name": (
+                "from relay_engine.strings import set_diagnostic_sink\n"
+                "def run():\n    set_diagnostic_sink(lambda error: None)\n",
+                [("planted", "run")]),
+            "alias import": (
+                "from relay_engine.strings import set_diagnostic_sink as bind\n",
+                [("planted", "import as bind")]),
+            "unbind only": (
+                "from relay_engine import strings\n"
+                "def stop():\n    strings.set_diagnostic_sink(None)\n",
+                []),
+        }
+        for case, (source, expected) in planted.items():
+            with self.subTest(case=case):
+                found = self.diagnostic_sink_bindings(source, "planted")
+                self.assertEqual(found, expected)
+                self.assertEqual(self.sink_binding_violations(real + found), expected)
+        with self.subTest(case="a lost admitted site"):
+            self.assertEqual(self.sink_binding_violations([("daemon", "start")]),
+                             [("missing", "adt_cli", "main")])
+
+    def test_diagnostic_sink_scan_reads_the_owner_start_tool(self):
+        paths = self.sink_scan_paths()
+        adt = [path for path in paths if os.path.basename(path) == "adt"]
+        self.assertEqual(len(adt), 1)
+        self.assertTrue(os.path.isfile(adt[0]))
+        planted = ("from relay_engine import serve_diagnostics, strings\n"
+                   "def _run_selected_owner(root):\n"
+                   "    strings.set_diagnostic_sink(serve_diagnostics.ServeSink(root))\n")
+
+        def read(path):
+            return planted if path == adt[0] else self.read_source(path)
+
+        self.assertEqual(self.sink_binding_violations(self.sink_bindings_in(paths, read)),
+                         [("adt", "_run_selected_owner")])
 
 
 class TestEngineRootOutputInventory(unittest.TestCase):

@@ -534,6 +534,12 @@ class Supervisor:
                     break
                 failed = spec.failed_deliveries(answer) if spec.failed_deliveries is not None else None
             except Exception as error:
+                # Report before the stop check and outside the lock: a pass that raises while
+                # the serve stops is kept, and a slow sink never blocks a heartbeat read.
+                try:
+                    strings.report_diagnostic(error)
+                except Exception:
+                    pass
                 if worker.stop.is_set():
                     break
                 with self._lock:
