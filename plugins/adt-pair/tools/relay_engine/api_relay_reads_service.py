@@ -193,6 +193,22 @@ class _ForeignActivityJob:
         return JobOutcome(True, None)
 
 
+@dataclass(frozen=True)
+class _ForeignOpenedSettleJob:
+    """Record in Q that this seat opened a foreign relay (design erratum 7 r3 section 2)."""
+    files: frozenset[str]
+    binding: SeatBinding
+    relay_id: str
+    source_project_id: str
+    clock: Callable[[], int]
+
+    def run(self, conn):
+        require_current_binding(conn, self.binding)
+        queries.mark_foreign_opened_step(conn, self.relay_id, self.source_project_id,
+                                         self.binding.seat_id, self.clock())
+        return JobOutcome(True, None)
+
+
 def resolve_seat(conn, project_id: str, team: str, role: str) -> str | None:
     with closing(conn.execute(
         'SELECT s.id FROM team_instances t JOIN seats s ON s.team_instance_id=t.id'
@@ -375,7 +391,23 @@ class RelayReadsService:
             return _NOT_READY
         if outcome.commit and isinstance(outcome.value, Mapping):
             self._queue_note(binding)
+            # The transfer turn has returned, so this waiting submit is not nested in it.
+            self._settle_opened(binding, relay_id, project)
         return outcome.value
+
+    def _settle_opened(self, binding, relay_id, source_project_id):
+        """Its result does not change the answer; the feed settles the row later if it fails."""
+        from relay_engine.api_writer import NestedWriterJob, UndeclaredFile
+
+        port = self.context.port
+        receiver = binding.project_id
+        try:
+            port.submit(receiver, _ForeignOpenedSettleJob(
+                frozenset({port.ledger_file(receiver)}), binding, relay_id, source_project_id,
+                self.context.clock))
+        except (WriterUnavailable, BindingUnavailable, NestedWriterJob, UndeclaredFile,
+                store_layout.LayoutFault, OSError, sqlite3.Error, errors.EngineError):
+            pass
 
     def inbox(self, args: Mapping) -> Mapping | ComponentRefusal:
         try:

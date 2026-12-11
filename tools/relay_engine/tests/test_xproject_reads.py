@@ -297,6 +297,9 @@ class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
         observations = []
 
         def submit(project, job):
+            if not isinstance(job, reads._ForeignActivityJob):
+                # The foreign read's own settle job (erratum 7 r3) is not a note.
+                return original_submit(project, job)
             observations.append((project, self.opened(relay)))
             if len(observations) == 1:
                 entered.set()
@@ -334,8 +337,12 @@ class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
         entered, release, drained = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(release.set)
         calls = []
+        original_submit = self.writer.submit
 
         def submit(project, job):
+            if not isinstance(job, reads._ForeignActivityJob):
+                # The foreign read's own settle job (erratum 7 r3) is not a note.
+                return original_submit(project, job)
             calls.append(project)
             if len(calls) == 1:
                 entered.set()
@@ -371,6 +378,9 @@ class ForeignReadTests(admission._SubmitServiceFixture, unittest.TestCase):
         failures, ordering = [], []
 
         def submit(project, job):
+            if not isinstance(job, reads._ForeignActivityJob):
+                # The foreign read's own settle job (erratum 7 r3) is not a note.
+                return original_submit(project, job)
             ordering.append(('submit', project))
             entered.set()
             if not release.wait(5):

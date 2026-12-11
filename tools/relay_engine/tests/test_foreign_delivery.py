@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from relay_engine import api_delivery, api_keys, api_protocol, api_sessions, api_submit, api_writer
-from relay_engine import api_platform, api_registry, delivery_state, queries, store_layout, xproject
+from relay_engine import api_platform, api_registry, api_xproject, delivery_state, queries, store_layout, xproject
 from relay_engine.api_protocol import ComponentRefusal
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests.test_api_writer import Job
@@ -481,6 +481,103 @@ class FeedTests(ForeignDeliveryFixture, unittest.TestCase):
                     producer.join(10)
                     self.open_in_p(self.clone(relay, number))
 
+
+class WakeTests(ForeignDeliveryFixture, unittest.TestCase):
+    """The delivery state sits under writer.store_id(), as api_service installs it."""
+
+    def setUp(self):
+        super().setUp()
+        store = self.writer.store_id()
+        self.served_state = delivery_state.DeliveryState(self.clock, lambda _id: True)
+        delivery_state.install_state(store, self.served_state)
+        self.addCleanup(delivery_state.remove_state, store)
+        self.platform = SimpleNamespace(
+            delivery=api_delivery.DeliveryService(self.writer, self.clock, store))
+
+    def sweep_worker(self):
+        from relay_engine import supervision
+
+        output = supervision.ROW_BUILDERS['xproject_sweep'](supervision.RowContext(
+            operation_ports={}, deliver=None, notifier='', store=self.writer, queue=None))
+        [spec] = output.specs
+        return spec
+
+    def test_foreign_arrival_wakes_a_parked_wait(self):
+        relay = reads_tests.ForeignReadTests.make_relay(self)
+        binding = self.sign_in()
+        self.assertEqual(self.durable('SELECT count(*) FROM xproject_deliveries'), [(1,)])
+        condition = self.served_state.condition(Q)
+        answers = []
+        waiter = threading.Thread(target=lambda: answers.append(api_delivery._handle_wait(
+            {'instance_id': 'doorbell', 'timeout_ms': '5000'}, binding, self.platform,
+            connection_id='doorbell')))
+        started = time.monotonic()
+        waiter.start()
+        deadline = time.monotonic() + 5
+        while not condition._waiters:
+            self.assertLess(time.monotonic(), deadline, 'the wait never parked')
+            time.sleep(0.01)
+        reports = []
+        real_pass = api_xproject.xproject_project_pass
+
+        def recorded(*args, **kwargs):
+            reports.append(real_pass(*args, **kwargs))
+            return reports[-1]
+
+        with mock.patch.object(api_xproject, 'xproject_project_pass', side_effect=recorded):
+            self.sweep_worker().run_pass(50000, stop=threading.Event(), cause='tick')
+        waiter.join(6)
+        elapsed = time.monotonic() - started
+        self.assertFalse(waiter.is_alive())
+        [answer] = answers
+        self.assertEqual([row['relay_id'] for row in answer['rows']], [relay], answer)
+        self.assertLess(elapsed, 4, 'the wait returned on its timeout, not on the wake')
+        committed = [report for report in reports if report.committed]
+        self.assertIn((Q,), [report.inbox_receivers for report in committed])
+
+    def test_pass_reports_no_receiver_without_a_new_row(self):
+        reads_tests.ForeignReadTests.make_relay(self)
+        self.sweep_worker().run_pass(50000, stop=threading.Event(), cause='tick')
+        with mock.patch.object(delivery_state, 'notify_admitted') as notify:
+            report = api_xproject.xproject_project_pass(
+                self.writer, P, api_xproject.ServicePrincipal('xproject_transfer'))
+        self.assertTrue(report.committed, report)
+        self.assertEqual(report.inbox_receivers, ())
+        notify.assert_not_called()
+
+
+class ReadServiceSettleTests(ForeignDeliveryFixture, unittest.TestCase):
+    def service_read(self, relay, binding):
+        service = reads_tests.RelayReadsService(self.context)
+        self.addCleanup(lambda: service.close(time.monotonic() + 3))
+        return service.read({'relay_id': relay, 'source_project': 'project'}, binding)
+
+    def test_foreign_read_settles_opened_in_q(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        result = self.service_read(relay, binding)
+        self.assertIsInstance(result, dict, result)
+        [(rid, source, seat, delivered_at, generation, opened_seen)] = self.marks()
+        self.assertEqual((rid, source, seat, delivered_at, generation), (relay, P, Q, None, None))
+        self.assertIsNotNone(opened_seen)
+        self.assertEqual(self.ids(self.listing(binding)), [])
+
+    def test_foreign_read_answer_survives_a_failed_settle(self):
+        relay = self.first_relay()
+        binding = self.sign_in()
+        submit = self.writer.submit
+
+        def refusing(project, job):
+            if type(job).__name__ == '_ForeignOpenedSettleJob':
+                raise api_writer.WriterUnavailable('stopped')
+            return submit(project, job)
+
+        with mock.patch.object(self.writer, 'submit', side_effect=refusing):
+            refused = self.service_read(relay, binding)
+        self.assertEqual(self.marks(), [])
+        committed = self.service_read(relay, binding)
+        self.assertEqual(refused, committed)
+        self.assertIsNotNone(self.marks()[0][5])
 
 class DeliveryWireTests(unittest.TestCase):
     def test_delivery_row_source_project_refuses_empty(self):
