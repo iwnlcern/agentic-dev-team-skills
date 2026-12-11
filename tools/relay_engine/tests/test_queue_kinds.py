@@ -75,7 +75,7 @@ class TestQueueKinds(unittest.TestCase):
             'EITHER_PROJECT_SUBKINDS': {'restore_command_started','report_awaiting_confirmation'},
             'STATES': {'pending','applying','resolved','superseded','refused','faulted','dismissed','withdrawn','cleared','retired'},
             'EVENT_KINDS': {'raised','answered','applied','superseded','refused','faulted','withdrawn','opened','dismissed','dismissed_all','cleared','clear_requested','condition_closed','retired'},
-            'NOTIFICATION_STATES': {'pending','delivered','retired'},
+            'NOTIFICATION_STATES': {'held','pending','delivered','retired'},
             'RETIRE_REASONS': {'project_undone'},
             'NO_PROJECT_SUBKINDS': {'notifier_unhealthy','worker_stalled','bridge_refused','panel_key_enrolled','engine_updated','engine_update_failed','instruction_carried','seat_record_missing','seat_ambiguous','backup_missed','engine_stopped','engine_started','engine_was_down','approval_seal_backup_included','host_unavailable'},
             'NO_CLEAR_SUBKINDS': {'bridge_refused','panel_key_enrolled','instruction_carried','seat_record_missing','seat_ambiguous','merge_target_changed'},
@@ -87,7 +87,9 @@ class TestQueueKinds(unittest.TestCase):
         self.assertEqual(kinds.STALL_WORKERS,WORKERS)
 
     def test_rows_enabled_by_pr(self):
-        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr2','pr2x','pr3','pr3e','host_notice','pr8'}))
+        self.assertEqual(kinds.ENABLED_TAGS, frozenset({'pr1','pr2','pr2x','pr3','pr3e','pr5','host_notice','pr8'}))
+        row = kinds.raiser_row('notice', 'doorbell_off', 'engine_liveness', enabled=kinds.ENABLED_TAGS)
+        self.assertEqual(astuple(row), EXPECTED_MATRIX[4])
         for expected in EXPECTED_MATRIX:
             row = kinds.raiser_row(expected[0],expected[1],expected[3],enabled=frozenset({'pr1'}))
             self.assertEqual(row is not None,expected[4]=='pr1')

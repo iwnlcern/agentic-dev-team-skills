@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import random
 import shutil
@@ -8,7 +9,15 @@ from tempfile import TemporaryDirectory
 
 from relay_engine import rules
 from relay_engine.rules import relay_order_key
-from relay_engine.tests.test_parity import _standalone
+
+
+def _standalone():
+    spec = importlib.util.spec_from_file_location(
+        "v29_frozen_relay_lint", (Path(__file__).parents[2] / "relay-lint.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 
 ROLES = Path(__file__).parents[2] / 'relay-lint-fixtures' / 'rolevocab'

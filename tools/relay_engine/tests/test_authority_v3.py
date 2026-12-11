@@ -7,7 +7,6 @@ import threading
 from unittest import mock
 
 from relay_engine import approvals, authority, slips
-from relay_engine.tests import test_authority as legacy_tests
 from relay_engine.tests.test_slips import SlipStore
 from relay_engine.tests.test_claims import SECOND
 from relay_engine.tests.test_submit import IMPL
@@ -262,18 +261,3 @@ class TestAuthorityV3(SlipStore):
         approvals.commit(self.conn)
         # The caller's access is restored when the entry's read guard exits.
         self.assertTrue(self.conn.execute('SELECT body FROM bodies LIMIT 1').fetchone())
-
-    def test_legacy_reader_unchanged(self):
-        fixture = legacy_tests.TestAuthority('test_valid_grant_unchanged_artifact_allows')
-        fixture.setUp()
-        self.addCleanup(fixture.tearDown)
-        fixture.base()
-        self.assertTrue(fixture.check()['allowed'])
-        root = Path(fixture.root.path)
-        self.assertEqual(authority.read_artifact(root, 'plans/PL-base.md'), b'original')
-        fixture.files['PL-base'].write_bytes(b'edited')
-        self.assertIn('authority.artifact-changed', fixture.check()['reasons'])
-        self.assertEqual(authority.read_artifact(root, 'plans/PL-base.md'), b'edited')
-        fixture.files['PL-base'].unlink()
-        with self.assertRaises(FileNotFoundError):
-            authority.read_artifact(root, 'plans/PL-base.md')

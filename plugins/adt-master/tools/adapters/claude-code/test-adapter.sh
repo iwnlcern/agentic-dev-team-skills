@@ -21,9 +21,9 @@ stamp="$(date +%Y%m%d-%H%M%S)"
 clean_relay="$tmp/work/.relays/run1/clean-$stamp.md"
 fd1_relay="$tmp/work/.relays/run1/dirty-fd1-$stamp.md"
 e1_relay="$tmp/work/.relays/run1/dirty-e1-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$clean_relay"
-cp "$TOOLS_DIR/relay-lint-fixtures/fold/FD1-fold-edit-no-foldscope.md" "$fd1_relay"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E1-empty-final-git-status.md" "$e1_relay"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$clean_relay"
+cp "$SCRIPT_DIR/fixtures/no-fold-scope.md" "$fd1_relay"
+cp "$SCRIPT_DIR/fixtures/empty-final-status.md" "$e1_relay"
 index_relay="$tmp/work/.relays/run1/INDEX.md"
 raw_split_index="$tmp/work/.relays/run2/INDEX.md"
 touch "$tmp/work/.relays/run1/.keep" "$index_relay" "$tmp/work/src/note.md"
@@ -162,9 +162,11 @@ assert_case_engine_json_origin() {
 stage_unsearched_prefix_decoys() {
   local home_dir="$1"
   mkdir -p "$home_dir/.agents/skills/tools" "$home_dir/.codex/skills/tools"
-  printf '%s\n' '#!/bin/sh' 'echo DECOY-UNSEARCHED-PREFIX >&2' 'exit 1' \
-    > "$home_dir/.agents/skills/tools/relay-lint.py"
-  cp "$home_dir/.agents/skills/tools/relay-lint.py" "$home_dir/.codex/skills/tools/relay-lint.py"
+  local prefix
+  for prefix in "$home_dir/.agents/skills/tools" "$home_dir/.codex/skills/tools"; do
+    printf '%s\n' '#!/bin/sh' 'echo DECOY-UNSEARCHED-PREFIX >&2' 'exit 1' \
+      > "$prefix/relay-lint.py"
+  done
 }
 run_bash_guard() {
   local command="$1" background="$2" event="$3" skills="$4" home_dir="$5" path_value="$6"
@@ -334,14 +336,14 @@ cp "$TOOLS_DIR/relay" "$engine_skills/tools/relay"
 cp -R "$TOOLS_DIR/relay_engine" "$engine_skills/tools/relay_engine"
 engine_clean="$tmp/work/.relays/run1/engine-clean-$stamp.md"
 engine_dirty="$tmp/work/.relays/run1/engine-dirty-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$engine_clean"
-cp "$TOOLS_DIR/relay-lint-fixtures/fold/FD1-fold-edit-no-foldscope.md" "$engine_dirty"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$engine_clean"
+cp "$SCRIPT_DIR/fixtures/no-fold-scope.md" "$engine_dirty"
 assert_case_engine_json "engine-preferred-dirty" "$engine_dirty" "$engine_skills" "$tmp/home" "$PATH_NORMAL" 2 || fail=1
 assert_case "engine-preferred-clean" "$engine_clean" "$engine_skills" "$tmp/home" "$PATH_NORMAL" 0 "" || fail=1
 # engine-absent-fallback retired (v3 stage A): with no engine CLI the hooks report UNLINTED (no-legacy-linter-fallback).
 engine_draft="$tmp/work/.relays/x/.engine/drafts/seat/DIRTY.md"
 mkdir -p "$(dirname "$engine_draft")"
-cp "$TOOLS_DIR/relay-lint-fixtures/fold/FD1-fold-edit-no-foldscope.md" "$engine_draft"
+cp "$SCRIPT_DIR/fixtures/no-fold-scope.md" "$engine_draft"
 assert_case "engine-drafts-exempt" "$engine_draft" "$engine_skills" "$tmp/home" "$PATH_NORMAL" 0 "" || fail=1
 
 # c3, i1-i3 (v3 stage A, v3-design-amend-9): the engine renders INDEX.md and the hooks never lint it, so an
@@ -416,7 +418,7 @@ printf 'x\n' > "$tmp/work/b.md"
 assert_guard_case "g8-multiple-relay-targets-are-generic" "cp $tmp/work/a.md $g8_one; cp $tmp/work/b.md $g8_two" false PostToolUse 2 "could not be linted" "$(basename "$g8_one")" "$(basename "$g8_two")" "FAILS lint" || fail=1
 
 g9_relay="$tmp/work/.relays/run1/NOTINDEX-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$g9_relay"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$g9_relay"
 assert_guard_case "g9-notindex-routes-explicit-file-mode" "printf x > $g9_relay" false PostToolUse 0 "" || fail=1
 
 # g10-g18: destination-based narrowing (DD-v295-b2 component 14; RECONCILE R3.13; plan-2 P6).
@@ -530,8 +532,8 @@ assert_guard_case "g45-mv-relay-target-with-input-descriptor-still-lints" "mv $t
 p_clean="$tmp/work/.relays/run1/p-clean-$stamp.md"
 p_dirty="$tmp/work/.relays/run1/p-dirty-$stamp.md"
 p_index="$tmp/work/.relays/run1/INDEX.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$p_clean"
-cp "$TOOLS_DIR/relay-lint-fixtures/fold/FD1-fold-edit-no-foldscope.md" "$p_dirty"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$p_clean"
+cp "$SCRIPT_DIR/fixtures/no-fold-scope.md" "$p_dirty"
 
 payload="$(payload_for_file "$p_clean")"
 assert_payload_handler "p1-write-file-regression" normalizer "$HOOK" "$payload" 0 "" 0 1 "normalizer|$p_clean" || fail=1
@@ -576,15 +578,18 @@ if [ "$rc" -ne 0 ] || [ -s "$spy_log" ] || [ -s "$tmp/stderr" ]; then
 else
   echo "PASS p6-index-bash-write-is-not-linted"
 fi
-# no-legacy-linter-fallback (v3-design-amend-9): relay-lint.py in any old location is not a linter any more.
+# No legacy linter location is a valid fallback (v3-design-amend-9).
 legacy_skills="$tmp/legacy-skills"
 legacy_home="$tmp/legacy-home"
 mkdir -p "$legacy_skills/tools" "$legacy_home/.agents/skills/tools" "$legacy_home/.codex/skills/tools"
 for legacy in "$legacy_skills/tools" "$legacy_home/.agents/skills/tools" "$legacy_home/.codex/skills/tools"; do
-  cp "$TOOLS_DIR/relay-lint.py" "$legacy/relay-lint.py"
+  printf '%s\n' '#!/usr/bin/env python3' 'from pathlib import Path' \
+    'Path(__file__).with_name("legacy-linter.called").touch()' 'raise SystemExit(93)' \
+    > "$legacy/relay-lint.py"
+  chmod +x "$legacy/relay-lint.py"
 done
 legacy_relay="$tmp/work/.relays/run1/legacy-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$legacy_relay"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$legacy_relay"
 assert_case "no-legacy-linter-fallback-write" "$legacy_relay" "$legacy_skills" "$legacy_home" "$PATH_NORMAL" 2 "UNLINTED" || fail=1
 run_bash_guard "printf x >> $legacy_relay" false PostToolUse "$legacy_skills" "$legacy_home" "$PATH_NORMAL"
 rc=$?
@@ -593,6 +598,12 @@ if [ "$rc" -ne 2 ] || ! grep -Fq "UNLINTED" "$tmp/stderr"; then
 else
   echo "PASS no-legacy-linter-fallback-bash"
 fi
+for legacy in "$legacy_skills/tools" "$legacy_home/.agents/skills/tools" "$legacy_home/.codex/skills/tools"; do
+  if [ -e "$legacy/legacy-linter.called" ]; then
+    echo "FAIL no-legacy-linter-fallback: ran decoy in $legacy" >&2
+    fail=1
+  fi
+done
 
 command="*** Begin Patch
 *** Update File: .relays/run1/$(basename "$p_clean")
@@ -686,8 +697,8 @@ assert_payload_handler "r8-body-redirect-marker-guard-stays-silent" guard "$BASH
 
 relay_a="$tmp/work/.relays/run1/relay-a-$stamp.md"
 relay_b="$tmp/work/.relays/run1/relay-b-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$relay_a"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$relay_b"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$relay_a"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$relay_b"
 command="cat > $relay_a <<'EOF'
 *** Begin Patch
 *** Update File: src/note.md
@@ -723,13 +734,13 @@ else
 fi
 
 # f0 and f4 pin the resolution: the engine CLI in the configured root is the only linter (v3 stage A,
-# v3-design-amend-9; the relay-lint.py ladder that f1-f3 pinned is gone, see no-legacy-linter-fallback).
+# v3-design-amend-9; the legacy linter ladder that f1-f3 pinned is gone, see no-legacy-linter-fallback).
 # PATH is deliberately never a resolver.
 # f0: a live configured root beats a conflicting .agents linter.
 # f4: no filesystem resolver emits UNLINTED even when PATH carries a decoy.
 absent_root="$tmp/no-such-skills-root"
 fallback_relay="$tmp/work/.relays/run1/fallback-$stamp.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$fallback_relay"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$fallback_relay"
 
 confroot_home="$tmp/home-confroot"
 mkdir -p "$confroot_home/.agents/skills/tools"
@@ -790,7 +801,7 @@ fi
 # strict default still rejects an old authoring stamp, and each supported knob
 # lets an edit of an older relay pass without weakening anything else.
 knob_relay="$tmp/work/.relays/run1/clean-20200101-000000.md"
-cp "$TOOLS_DIR/relay-lint-fixtures/content/E5-clean-tree.md" "$knob_relay"
+cp "$SCRIPT_DIR/fixtures/clean.md" "$knob_relay"
 run_hook_env() {
   local file="$1" skills="$2"; shift 2
   printf '{"tool_input":{"file_path":"%s"}}' "$file" | env "$@" RELAY_LINT_SKILLS_ROOT="$skills" HOME="$tmp/home" PATH="$PATH_NORMAL" "$BASH_BIN" "$HOOK" 2>"$tmp/stderr"

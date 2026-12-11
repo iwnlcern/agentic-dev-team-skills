@@ -67,7 +67,7 @@ A closed sprint loses nothing by this, since only the engine's own commands read
 The relay root is literal `.relays` (a rule, not a default) anchored beside the sprint or lane documents it serves, with exactly one run level `.relays/<RUN_ID>/`. The effective root of a run is recorded once by the INDEX `root:` marker; a `RELAY_ROOT` override or operator-directed divergence is valid only when so recorded. A divergent directory without a recorded override is nonconformance, not a second compliant reading.
 
 File boot relays in the regular relay tree.
-Use `PHASE: SITREP` and `AUTHORITY: report-only`.
+Use `KIND: SITREP` and `NEEDS: none`.
 A boot relay grants no work authority.
 
 Index topology follows team structure: a master team keeps one lifetime INDEX at its own relay root; an independent orchestrator team opens one INDEX per sprint run; a subservient orchestrator team keeps one local INDEX per run rooted at its own run directory.
@@ -86,7 +86,7 @@ Create the INDEX and append the first boot row in one step; do not leave a newly
 The canonical marker value is a POSIX-separator path relative to the directory containing the INDEX (`.` and `..` permitted). A tracked absolute marker is a reviewer-detected conformance violation; untracked machine-local indexes may use absolute values. An existing index opts in by appending its first and only marker at end-of-file. A second recognized marker is a duplicate refusal, never an update mechanism. An index without a marker receives no resolution semantics or resolution check — there is no repo-root default or implied base.
 
 `INDEX.md` is append-oriented.
-Lint drafts with `relay lint <absolute-draft-path>` before submission; `_cmd_lint` in `tools/relay_engine/cli.py` selects the check.
+For the 2.9.7 relay engine only, lint drafts with `relay lint <absolute-draft-path>` before submission; `_cmd_lint` in `tools/relay_engine/cli.py` selects the check.
 For legacy INDEX rules, consult `lint_relay_index` in `tools/relay_engine/rules.py`; never hand-edit a daemon projection.
 It uses exactly this schema:
 
@@ -145,34 +145,23 @@ If a downstream key is lost, the team's top Planner uses `adt seat replace SEAT_
 For a lost top-seat key or blocked top-seat recovery, the operator uses `adt seat replace-top SEAT_ADDRESS`.
 Do not replace an occupied seat just because its window is silent.
 
-## Header convention — 2.9.7 only
+## Draft headers
 
-Use the canonical header fields from the role skills' adjacent `protocol.md`:
+Follow `parse` in `tools/relay_engine/header.py` for the v3 grammar.
 
 ```text
-ROLE:
-PHASE:
-AUTHORITY:
-DISPATCH_ID:
-PARENT_DISPATCH_ID:
-RUN_ID:
-CEREMONY_TIER:
-EVIDENCE_TARGET:
-HUMAN_GATE_REQUIRED:
-FROM:
-TO:
-CC:
-SUBJECT:
+KIND: SITREP
+TO: <run>.orchestrator-planner
+NEEDS: none
+SUBJECT: <summary>
+BUNDLE: <bundle>
+
+State the handoff's scope and next action here.
 ```
 
-`PARENT_DISPATCH_ID` is the work-lineage edge used by lineage gates. `IN_REPLY_TO` is local/display threading only and is not a gate input. Do not invent another threading scheme.
-
-Place `SUBJECT` after `CC`.
-For its required managed-admission checks, follow `parse_draft` in `tools/relay_engine/envelope.py`; it is not an authority-check grant condition.
-
-For the pair's design lineage, `_lineage` in `tools/relay_engine/authority.py` compares the declared design identities directly; keep them identical across the lineage.
-Use the separate artifact and digest declarations checked by `lock_digest_shape_errors` in `tools/relay_engine/rules.py` to name and pin artifact bytes.
-For lock annotations, follow `_declarations` in `tools/relay_engine/authority.py` and `xroot_plan_gate` in `tools/relay_engine/rules.py` for the applicable local or foreign path.
+Use `PARENT` for the preceding relay or `BUNDLE` to open a lineage.
+Cite artifacts in `REF`. An approving review cites the same artifact bytes as the request's snapshot.
+File with `adt submit DRAFT`.
 New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-<YYYYMMDD>.md`, with `-erratum-N`, `-supplement-N`, or `-amendment-N` suffixes for amendments and errata.
 
 ## Naming conventions
@@ -184,7 +173,8 @@ New artifact stems use `designs/DD-<cycle>-<YYYYMMDD>.md` and `plans/PL-<cycle>-
   For the 2.9.7 relay engine only, use one directory per cycle.
   For a hand-authored root (2.9.7 only), keep an authority-chain relay in its cycle directory by following its parent lineage.
   For an engine filing on the 2.9.7 relay engine only, use the receipt's path; `_dispatch_lane` and `_rendered_path` in `tools/relay_engine/ledger.py` determine that path.
-  The gated design-doc PLAN's parent edge names the approving DESIGN-REVIEW.
+  The gated design-doc PLAN's `PARENT` names the PROCEED-TO-PLAN relay.
+  The approving DESIGN-REVIEW stays in the lineage through the design completion SITREP.
 - Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Spell the owner segment exactly once, the same way as in the address.
 - Addresses: dotted lowercase owner-role form, e.g. `qi-a.planner`, `qi-a.implementer`, `site-qi.orchestrator-planner`.
 - Timestamps: `YYYYMMDD-HHMMSS` in local sprint time unless the operator specifies UTC.
@@ -200,18 +190,18 @@ BOOT/init (2.9.7 only) -> regular relay tree, before seat issue (report-only onb
 AUDIT (2.9.7 only) -> .relays/<RUN_ID>/<cycle-id>/... (sole report of record); audits/<dispatch-id>.md only when explicitly commissioned, as a non-duplicating pointer to the immutable relay
 DESIGN       -> designs/DD-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; DESIGN_LOCK_ID remains the separate logical identity
 PLAN         -> plans/PL-<cycle>-<YYYYMMDD>[-<erratum|supplement|amendment>-N].md; PLAN_LOCK_ID remains the separate logical identity
-PROCEED-TO-PLAN -> PHASE: PLAN, AUTHORITY: plan-only sequencing relay; proceeds are subject/body designations, not phases
+PROCEED-TO-PLAN -> KIND: PLAN, NEEDS: act when delegating, none otherwise
 PLAN-REVIEW  -> reviews/<dispatch-id>-plan-review.md
 IMPL         -> relay dispatch + PR branch, not a tracked sprint doc by default
 REVIEW-FOLD  -> reviews/<dispatch-id>-fold.md
 MERGE-GATE   -> results/<dispatch-id>-merge-gate.md
 LIVE-VERIFY  -> results/<dispatch-id>-live-verify.md
-RECONCILE    -> RECONCILE.md, the sole tracked durable reconciliation projection per sprint root; PHASE: RECONCILE relays cite the exact section they append or state projection-pending
+RECONCILE    -> RECONCILE.md, the sole tracked durable reconciliation projection per sprint root; KIND: RECONCILE relays cite the exact section they append or state projection-pending
 ```
 
 The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is created only when the dispatch explicitly commissions a tracked publication, and is then a non-duplicating pointer carrying the immutable relay reference, never a second copy of findings.
 
-`RECONCILE.md` is the only tracked durable reconciliation projection per sprint root. `PHASE: RECONCILE` relays are transport records and must cite the exact `RECONCILE.md` section they append, or state `projection-pending`.
+`RECONCILE.md` is the only tracked durable reconciliation projection per sprint root. `KIND: RECONCILE` relays are transport records and must cite the exact `RECONCILE.md` section they append, or state `projection-pending`.
 
 ## Gotchas
 
@@ -233,7 +223,7 @@ The AUDIT relay is the sole report of record. `audits/<dispatch-id>.md` is creat
   Re-read the tail immediately before appending.
   Append at end-of-file in write order.
   Never re-sort.
-  Record a concurrency inversion in a row or relay without rewriting rows.
+  For the 2.9.7 relay engine only, record a concurrency inversion in a row or relay without rewriting rows.
   This gated append narrows the race.
   Only the serialized daemon writer owned by v29-engine closes it.
 - For the 2.9.7 relay engine only, after daemon activation, only the daemon appends.

@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Callable
 from unittest.mock import patch
 
+from relay_engine import header as relay_header
+from relay_engine import rules as relay_rules
 from relay_engine import version
 
 
@@ -1189,191 +1191,165 @@ def single_example_block(region: str, label: str) -> str:
     return blocks[0]
 
 
+def draft_header_results(scratch: Path, cwd: Path, drafts: list[str]) -> list[dict]:
+    """Use the installed tier's parser, not a second copy of its grammar."""
+    check = """import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from relay_engine import errors, header, refs
+assert Path(header.__file__).resolve().parent == (Path(sys.argv[1]) / "relay_engine").resolve()
+for draft in json.load(sys.stdin):
+    try:
+        result = header.parse(draft.encode("utf-8"))
+        for ref in result.refs:
+            refs.parse_ref(ref)
+    except errors.EngineError as error:
+        print(json.dumps({"error": error.code}))
+    else:
+        print(json.dumps({"kind": result.kind, "parent": result.parent, "needs": result.needs}))
+"""
+    result = subprocess.run([PYTHON, "-I", "-B", "-c", check, str(scratch / "tools")],
+                            input=json.dumps(drafts), cwd=cwd, text=True, capture_output=True)
+    expect_success(result, "installed v3 draft parser")
+    results = [json.loads(line) for line in result.stdout.splitlines()]
+    expect(len(results) == len(drafts), "installed v3 draft parser result count")
+    return results
+
+
+_DRAFT_FIELDS = {
+    "team": "example-team",
+    "run": "example",
+    "owner": "example-team",
+    "role": "planner",
+    "recipient": "example.orchestrator-planner",
+    "relay_id": "#17",
+    "boot_relay_id": "#17",
+    "bundle": "example-bundle",
+    "repository_id": "example",
+    "summary": "Example handoff",
+    "review summary": "Example review",
+    "artifact_path": "/tmp/example/designs/DD-example.md",
+    "reconciled_audit_path; omit line when absent": "/tmp/example/audits/AUDIT-example.md",
+    "commit_ref": "example@0123456789abcdef0123456789abcdef01234567:shared/protocol.md",
+}
+
+
+def fill_relay_example(draft: str, verdict: str | None = None) -> str:
+    """Fill the documented placeholders. Leave fields and separators intact."""
+    head, separator, body = draft.partition("\n\n")
+
+    def value(match: re.Match) -> str:
+        key = match[1]
+        if " | " in key:
+            return verdict if verdict is not None else key.split(" | ")[0]
+        return _DRAFT_FIELDS[key]
+
+    return re.sub(r"<([^<>\n]+)>", value, head) + separator + body
+
+
 def check_implementation_report_example(plugin: str, scratch: Path, scratch_base: Path) -> None:
-    """Catch copied report parents and citations in the actual installed example."""
+    """A report names the exact authorizing IMPL as its parent."""
     skill = (scratch / "skills/pair-implementer/SKILL.md").read_text(encoding="utf-8")
     headings = list(re.finditer(r"^## Implementation report$", skill, re.MULTILINE))
-    expect(len(headings) == 1, f"{plugin} example_extracted_per_tier: expected one report section")
+    expect(len(headings) == 1, f"{plugin}: expected one implementation report section")
     blocks, markers = section_example_blocks(skill[headings[0].end():], f"{plugin} IMPL report section")
     expect(len(blocks) == 2 and markers == [1],
-           f"{plugin} example_extracted_per_tier: expected skeleton, one marker, then example")
-    example = blocks[1]
-    def field(name: str) -> str:
-        matches = re.findall(rf"^{name}: (.+)$", example, re.MULTILINE)
-        expect(len(matches) == 1, f"{plugin} example needs one {name}")
-        return matches[0]
-    dispatch_path = field("IN_REPLY_TO")
-    parent = field("PARENT_DISPATCH_ID")
-    actor = field("FROM")
-    corpus = scratch_base / f"impl-example-{plugin}"
-    corpus.mkdir()
-    dispatch = corpus / dispatch_path
-    dispatch.parent.mkdir(parents=True)
-    dispatch.write_text(f"""ROLE: Orchestrator Planner
-PHASE: IMPL
-AUTHORITY: implementation
-DISPATCH_ID: {parent}
-RUN_ID: example
-CEREMONY_TIER: small
-EVIDENCE_TARGET: E2
-HUMAN_GATE_REQUIRED: no — fictional test dispatch
-FROM: example.orchestrator-planner
-TO: {actor}
-CC: example.orchestrator-reviewer
-SUBJECT: Fictional authorizing dispatch
+           f"{plugin}: expected skeleton, one marker, then example")
+    filled = [fill_relay_example(block) for block in blocks]
+    logic = {"kind": "IMPL", "parent": "#17", "needs": "review"}
+    report = filled[-1]
+    legacy = "ROLE: Planner\n" + report
+    verdicts = draft_header_results(scratch, scratch_base, [*filled, legacy])
+    expect(verdicts[:2] == [logic, logic],
+           f"{plugin}: both reports must parse under the authorizing IMPL: {verdicts[:2]}")
+    expect(verdicts[2] == {"error": "E-HEADER-UNKNOWN-KEY"},
+           f"{plugin}: expected refusal for a legacy header key: {verdicts[2]}")
 
-DISPATCH IMPL
 
-Implement the fictional report example only.
-""", encoding="utf-8")
-    wrong_id = "example-not-a-dispatch"
-    wrong = dispatch.parent / "SITREP-orchestrator-planner-20261013-055900.md"
-    wrong.write_text(f"""ROLE: Orchestrator Planner
-PHASE: SITREP
-AUTHORITY: report-only
-DISPATCH_ID: {wrong_id}
-RUN_ID: example
-CEREMONY_TIER: small
-EVIDENCE_TARGET: E2
-HUMAN_GATE_REQUIRED: no — fictional context
-FROM: example.orchestrator-planner
-TO: {actor}
-SUBJECT: Context, not a grant
+def relay_draft_blocks(source: str):
+    """Find fenced relay headers, including those with an unknown first key."""
+    native_keys = {field.name for field in relay_header.FIELDS}
+    relay_keys = native_keys | set(relay_rules.MIN_HEADER_FIELDS)
+    key_pattern = re.compile(r"(?m)^([A-Z][A-Z0-9_]*):")
+    previous = 0
+    for match in re.finditer(r"(?ms)^(?P<fence>```+|~~~+)[^\n]*\n(.*?)\n(?P=fence)[ \t]*$", source):
+        context = source[previous:match.start()].rstrip().split("\n\n")[-1]
+        previous = match.end()
+        draft = match[2]
+        first_key = key_pattern.match(draft)
+        if first_key is None:
+            continue
+        head = draft.partition("\n\n")[0]
+        if relay_keys.isdisjoint(key_pattern.findall(head)):
+            continue
+        if context.startswith("For the 2.9.7 relay engine only,") and first_key[1] not in native_keys:
+            continue
+        # These are explicitly labelled fragments, not a relay submission.
+        if (first_key[1], context) in {
+            ("FROM", "Terminal delivery pointer (not a draft):"),
+            ("FINDING", "In the relay's header block:"),
+        }:
+            continue
+        yield source.count("\n", 0, match.start()) + 2, draft
 
-ACTIONS_GIT_REF: none — fictional report-only context
-FINAL_GIT_STATUS_SHORT: unavailable — fictional corpus
-""", encoding="utf-8")
-    report = dispatch.parent / "IMPL-pair-implementer-20261013-060100.md"
-    commands = (
-        [PYTHON, str(scratch / "tools/relay-lint.py"), "--relay-root", str(corpus)],
-        [PYTHON, str(scratch / "tools/relay"), "lint", "--relay-root", str(corpus)],
-    )
-    for command in commands:
-        report.write_text(example, encoding="utf-8")
-        expect_success(run_linter(scratch / "tools/relay-lint.py", report, scratch_base, no_freshness=True),
-                       f"{plugin} example file lint")
-        positive = subprocess.run(command, cwd=scratch_base, text=True, capture_output=True)
-        expect_success(positive, f"{plugin} example_lints_against_generated_dispatch {command[1]}")
-        report.write_text(example.replace(f"PARENT_DISPATCH_ID: {parent}",
-                                          f"PARENT_DISPATCH_ID: {wrong_id}", 1), encoding="utf-8")
-        negative = subprocess.run(command, cwd=scratch_base, text=True, capture_output=True)
-        expect(negative.returncode != 0 and any(reason in output(negative) for reason in (
-                   "none is an earlier DISPATCH IMPL relay", "IMPL report parent must be a DISPATCH IMPL relay"))
-               and "does not resolve to a relay" not in output(negative),
-               f"{plugin} copied_parent_fails_by_reason: {output(negative)}")
-    report.write_text(example, encoding="utf-8")
-    def citation_matches(body: str) -> bool:
-        citations = re.findall(r"^AUTHORITY_CHECK: (.+)$", body, re.MULTILINE)
-        return (len(citations) == 1 and re.fullmatch(
-            r"allowed implement " + re.escape(dispatch_path) + r" [0-9]{8}-[0-9]{6}", citations[0]) is not None)
-    expect(citation_matches(example), f"{plugin} example_citation_names_its_own_dispatch")
-    # These mutations check our citation pattern; neither installed linter enforces it.
-    missing = re.sub(r"^AUTHORITY_CHECK: .*\n", "", example, flags=re.MULTILINE)
-    different = re.sub(r"^AUTHORITY_CHECK: .*", "AUTHORITY_CHECK: allowed implement wrong/IMPL.md 20261013-060000",
-                       example, flags=re.MULTILINE)
-    expect(not citation_matches(missing), f"{plugin} citation_mutations_fail: missing")
-    expect(not citation_matches(different), f"{plugin} citation_mutations_fail: wrong dispatch")
+
+def check_shipped_draft_detector(scratch: Path, scratch_base: Path) -> None:
+    """An unfamiliar first key must reach the installed parser."""
+    legacy_keys = ("CEREMONY_TIER", "EVIDENCE_TARGET", "HUMAN_GATE_REQUIRED")
+    legacy_tail = ("ROLE: Pair Planner\nPHASE: SITREP\nAUTHORITY: report-only\n"
+                   "DISPATCH_ID: detector-legacy\n\nBody.")
+    native_head = "KIND: SITREP\nTO: operator\nNEEDS: none\nSUBJECT: Detector control"
+    drafts = [f"{key}: stub\n{legacy_tail}" for key in legacy_keys]
+    drafts.append(f"UNKNOWN_KEY: stub\n{native_head}\n\nBody.")
+    non_draft = f"UNKNOWN_KEY: body example\n\n{native_head}"
+    source = "\n\n".join(f"Verifier control.\n\n```text\n{block}\n```"
+                           for block in (*drafts, non_draft))
+    source += (f"\n\nFor the 2.9.7 relay engine only, this is a legacy example."
+               f"\n\n```text\n{drafts[0]}\n```\n")
+    found = [body for _, body in relay_draft_blocks(source)]
+    expect(found == drafts, "draft census must find every planted key outside the version exemption")
+    expect(draft_header_results(scratch, scratch_base, found) ==
+           [{"error": "E-HEADER-UNKNOWN-KEY"}] * len(drafts),
+           "installed parser must refuse the planted unknown keys")
 
 
 def check_shipped_grant_examples(plugin: str, scratch: Path, scratch_base: Path) -> None:
-    """Judge the grants users actually copy, including extraction and fill failures."""
-    skill = scratch / "skills/orchestrator-planner"
-    if plugin == "adt-pair":
-        expect(not skill.exists(), "adt-pair unexpectedly installs orchestrator-planner")
-        return
-    source = (skill / "handoff-templates.md").read_text(encoding="utf-8")
-    templates = []
-    for label, token in (("E", "DISPATCH IMPL"), ("K", "DISPATCH MERGE")):
-        headings = list(re.finditer(rf"^## Template {label} —[^\n]*$", source, re.MULTILINE))
-        expect(len(headings) == 1, f"{plugin} Template {label}: expected one installed section")
-        start = headings[0].end()
-        region = source[start:]
-        body = single_example_block(region, f"{plugin} Template {label}")
-        if label == "E":
-            implementation_region = region
-        templates.append((label, token, body))
-    # Read the actual installed judge's patterns, including flags, in isolation.
-    pattern_reader = """import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from relay_engine import authority
-assert Path(authority.__file__).resolve().parent == (Path(sys.argv[1]) / "relay_engine").resolve()
-print(json.dumps({name: [getattr(authority, name).pattern, getattr(authority, name).flags]
-                  for name in ('HTML_OPEN', 'HTML_START', 'CONTROL_CHARACTERS')}))
-"""
-    result = subprocess.run([PYTHON, "-I", "-B", "-c", pattern_reader, str(scratch / "tools")],
-                            cwd=scratch_base, text=True, capture_output=True)
-    expect_success(result, f"{plugin} installed authority patterns")
-    patterns = {name: re.compile(pattern, flags)
-                for name, (pattern, flags) in json.loads(result.stdout).items()}
-    fictional = {"RUN_ID": "v0", "TO": "v0-x.implementer", "default": "example"}
-    def fill(body: str) -> str:
-        # Preserve markup before ANY substitution or header alternative handling.
-        # Keeping an entire markup-bearing line also protects partial/unclosed forms.
-        lines = []
-        for line in body.split("\n"):
-            if re.match(r"^[A-Z][A-Z0-9_]*:", line):
-                expect(not patterns["CONTROL_CHARACTERS"].search(line),
-                       f"{plugin} raw template header contains a refused character: {line!r}")
-            if patterns["HTML_START"].match(line) or patterns["HTML_OPEN"].search(line):
-                lines.append(line)
-                continue
-            line = re.sub(r"<([^<>\n]*)>",
-                          lambda m: m[1].split(" | ")[0] if " | " in m[1] else m[0], line)
-            header = re.fullmatch(r"([A-Z][A-Z0-9_]*):[ \t]*(.*)", line)
-            if header:
-                key, value = header.groups()
-                value = value.split(" | ")[0]
-                if key == "TO":
-                    value = fictional[key]
-                else:
-                    value = re.sub(r"<[^<>\n]*>", fictional.get(key, fictional["default"]), value)
-                line = f"{key}: {value}"
-            lines.append(re.sub(r"<[^<>\n]*>", fictional["default"], line))
-        return "\n".join(lines)
-    # A fresh isolated interpreter binds every judgment to this installed tier.
-    judge = """import json, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from relay_engine import authority, envelope, rules
-expected = (Path(sys.argv[1]) / "relay_engine").resolve()
-for module in (authority, envelope, rules):
-    assert Path(module.__file__).resolve().parent == expected, module.__file__
-for row in json.load(sys.stdin):
-    text, token = row
-    print(json.dumps([authority._token(text, token), authority._html_refusal(text), authority._header_refusal(text)]))
-"""
-    filled = [(label, token, fill(body)) for label, token, body in templates]
-    e = filled[0][2]
-    subject_mutation = re.sub(r"^SUBJECT:.*$", "SUBJECT: <unfilled>", e, flags=re.MULTILINE)
-    cases = [[body, token] for _, token, body in filled]
-    cases += [[e + "\n```\n", "DISPATCH IMPL"], [subject_mutation, "DISPATCH IMPL"]]
-    # Mutate installed source before extraction and filling: neither may erase
-    # separators that the engine refuses in the bytes a user would copy.
-    for character in ("\x0b", "\x0c", "\x85", "\u2028", "\u2029"):
-        mutated = implementation_region.replace(
-            "\nDISPATCH IMPL\n", "\nDISPATCH IMPL\n\ncontrol" + character + "marker\n", 1)
-        expect(mutated != implementation_region, f"{plugin} missing token for control mutation")
-        cases.append([fill(single_example_block(mutated, f"{plugin} control mutation")), "DISPATCH IMPL"])
-    result = subprocess.run([PYTHON, "-I", "-B", "-c", judge, str(scratch / "tools")],
-                            input=json.dumps(cases), cwd=scratch_base, text=True, capture_output=True)
-    expect_success(result, f"{plugin} installed authority predicates")
-    judgments = [json.loads(line) for line in result.stdout.splitlines()]
-    expect(len(judgments) == 9, f"{plugin} predicate population")
-    for (label, _, _), verdict in zip(filled, judgments[:2]):
-        expect(verdict == [True, False, False],
-               f"{plugin} Template {label}: expected token/no HTML/no header refusal, got {verdict}")
-    expect("SUBJECT:" in e, f"{plugin} Template E needs SUBJECT for its header mutation")
-    expect(judgments[2] == [False, False, False], f"{plugin} template_mutations_fail: fence")
-    expect(judgments[3][2] is True, f"{plugin} template_mutations_fail: SUBJECT placeholder")
-    for verdict in judgments[4:]:
-        expect(verdict[2] is True, f"{plugin} template_mutations_fail: raw control character")
+    """Parse all draft blocks in the installed tier, including verdict choices."""
+    examples = []
+    for path in sorted((scratch / "skills").rglob("*.md")):
+        source = path.read_text(encoding="utf-8")
+        for line, draft in relay_draft_blocks(source):
+            head = draft.partition("\n\n")[0]
+            choices = re.search(r"(?m)^VERDICT: <([^<>]+)>$", head)
+            values = choices[1].split(" | ") if choices else [None]
+            for verdict in values:
+                examples.append((f"{path.relative_to(scratch)}:{line}", fill_relay_example(draft, verdict)))
+
+    expected = {
+        "skills/pair-implementer/SKILL.md",
+        "skills/pair-planner/design-request-template.md",
+        "skills/sprint-doc-setup/SKILL.md",
+    }
+    if plugin != "adt-pair":
+        expected.update({"skills/orchestrator-planner/handoff-templates.md",
+                         "skills/orchestrator-planner/sitrep-reconciliation.md",
+                         "skills/orchestrator-reviewer/SKILL.md"})
+    paths = {name.rsplit(":", 1)[0] for name, _ in examples}
+    expect(expected <= paths, f"{plugin}: missing draft examples in {sorted(expected - paths)}")
+    verdicts = draft_header_results(scratch, scratch_base, [body for _, body in examples])
+    for (name, _), verdict in zip(examples, verdicts, strict=True):
+        expect("error" not in verdict, f"{plugin}/{name}: invalid v3 draft {verdict}")
+    if plugin != "adt-pair":
+        creates_slip = [v for v in verdicts if v["kind"] == "IMPL" and v["needs"] == "act"]
+        expect(len(creates_slip) == 1 and creates_slip[0]["parent"] == "#17",
+               f"{plugin}: expected one implementation dispatch example with a parent")
 
 
 def check_protocol_linter_coherence(installations: dict[str, Path], scratch_base: Path) -> None:
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     for plugin, scratch in installations.items():
         check_implementation_report_example(plugin, scratch, scratch_base)
+        check_shipped_draft_detector(scratch, scratch_base)
         check_shipped_grant_examples(plugin, scratch, scratch_base)
         for skill in PLUGINS[plugin] & ROLE_SKILLS:
             protocol = (scratch / "skills" / skill / "protocol.md").read_text(encoding="utf-8")

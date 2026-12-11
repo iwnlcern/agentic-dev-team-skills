@@ -6,7 +6,7 @@ import random
 import re
 import unittest
 
-from relay_engine import authority, envelope as E, rules
+from relay_engine import envelope as E, rules
 
 CHARS = '\v\f\x1c\x1d\x1e\x85\u2028\u2029'
 KEYS = ('SUPERSEDES', 'CYCLE_TERMINUS', 'CYCLE_REOPEN')
@@ -450,19 +450,39 @@ class TestDraftShape(unittest.TestCase):
         shape = E.draft_shape(draft('MERGE-GATE', body='DISPATCH MERGE\n\nVERDICT: merge-blocked\u2029'))
         self.assertEqual((shape.kind, shape.line, shape.column), ('late-verdict', 15, 1))
 
-    def test_verdict_key_copy_matches_authority(self):
-        for key in ('VERDICT', 'X_VERDICT', 'VERDICTS', 'MERGE_APPROVED',
-                    'HUMAN_MERGE_AUTHORIZATION', 'MERGE_AUTHORIZATIONX',
-                    'REVIEW_VERDICT_NOTE', 'RECOMMENDED_VERDICT'):
-            self.assertEqual(E._shape_verdict_key(key), authority._verdict_key(key))
+    def test_verdict_key_copy_matches_expected(self):
+        cases = (
+            ('VERDICT', True), ('X_VERDICT', True), ('VERDICTS', False),
+            ('MERGE_APPROVED', True), ('HUMAN_MERGE_AUTHORIZATION', True),
+            ('MERGE_AUTHORIZATIONX', False), ('REVIEW_VERDICT_NOTE', False),
+            ('RECOMMENDED_VERDICT', True),
+        )
+        for key, expected in cases:
+            with self.subTest(key=key):
+                self.assertEqual(E._shape_verdict_key(key), expected)
 
-    def test_header_positive_copy_matches_authority(self):
-        for key, value in itertools.product(
-                ('MERGE_AUTHORIZATION', 'HUMAN_MERGE_AUTHORIZATION', 'MERGE_APPROVED', 'VERDICT', 'OTHER'),
-                ('approved', 'Approved', 'granted', 'yes', ' yes ', 'true', 'complete',
-                 'merge-ready', 'merge ready', 'approved — note', 'no', 'n/a')):
-            self.assertEqual(E._shape_header_positive(key, value),
-                             rules.merge_authorization_positive(key, value) and authority._positive_value(value))
+    def test_header_positive_copy_matches_expected(self):
+        allowed = {
+            'MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes'),
+            'HUMAN_MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes'),
+            'MERGE_APPROVED': ('approved', 'Approved', 'yes', 'true'),
+            'VERDICT': ('approved', 'Approved', 'complete', 'merge-ready'),
+            'OTHER': (),
+        }
+        values = ('approved', 'Approved', 'granted', 'yes', ' yes ', 'true', 'complete',
+                  'merge-ready', 'merge ready', 'approved — note', 'no', 'n/a')
+        rules_allowed = {
+            'MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes', 'approved — note'),
+            'HUMAN_MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes', 'approved — note'),
+            'MERGE_APPROVED': ('approved', 'Approved', 'yes', 'true', 'approved — note'),
+            'VERDICT': ('approved', 'Approved', 'complete', 'merge-ready', 'merge ready', 'approved — note'),
+            'OTHER': (),
+        }
+        for key, value in itertools.product(allowed, values):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(E._shape_header_positive(key, value), value in allowed[key])
+                self.assertEqual(rules.merge_authorization_positive(key, value),
+                                 value in rules_allowed[key])
 
     def test_shape_errors_render_the_table(self):
         cases = (

@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from relay_engine import authority, client, daemon, envelope, errors, jcs, ledger, migrate, reconcile, supersede
+from relay_engine import client, cycles, daemon, envelope, errors, jcs, ledger, migrate, reconcile, supersede
 from relay_engine.tests import test_admission_judging as admission
 from relay_engine.tests import test_ledger as fixtures
 from relay_engine.tests import test_migrate as migration
@@ -72,17 +72,21 @@ class TestDraftShapeAdmission(unittest.TestCase):
     def test_fence_pair_at_admission(self):
         grant = self.f.handler(admission.body('MERGE-GATE', 'operator', ident='fence-cycle',
                                               content='DISPATCH MERGE'), sid='grant')
-        self.assertTrue(authority.check(self.f.ledger, self.f.root, grant['path'],
-                                        'p.implementer', 'merge')['allowed'])
+        self.assertEqual(cycles.state(self.f.ledger, 'fence-cycle'), 'open')
         raw = admission.body('SITREP', 'operator', ident='fence-cycle', content='')
         raw = raw.replace(b'SUBJECT: test candidate\n',
                           b'SUBJECT: test candidate\n```\nCYCLE_TERMINUS: withdrawn\n')
         self.assert_refused(raw, lambda: self.f.handler(raw, sid='open', edge=grant['path']))
         closed = admission.body('SITREP', 'operator', ident='fence-cycle',
                                 content='```\nCYCLE_TERMINUS: withdrawn\n```').replace(b'FINAL_GIT_STATUS_SHORT: clean\n\n', b'FINAL_GIT_STATUS_SHORT: clean\n')
-        self.f.handler(closed, sid='closed', edge=grant['path'])
-        self.assertTrue(authority.check(self.f.ledger, self.f.root, grant['path'],
-                                        'p.implementer', 'merge')['allowed'])
+        result = self.f.handler(closed, sid='closed', edge=grant['path'])
+        self.assertEqual(self.f.ledger.execute('SELECT body FROM relays WHERE rendered_path=?',
+                                              (result['path'],)).fetchone()[0], closed)
+        self.assertEqual(cycles.state(self.f.ledger, 'fence-cycle'), 'open')
+        terminus = admission.body('SITREP', 'operator', ident='fence-cycle',
+                                 extra='CYCLE_TERMINUS: withdrawn')
+        self.f.handler(terminus, sid='terminus', edge=grant['path'])
+        self.assertEqual(cycles.state(self.f.ledger, 'fence-cycle'), 'closed')
 
     def test_same_line_shapes_are_refused_as_the_late_shape(self):
         for raw in (admission.body('SITREP', content='SUPERSEDES: x\u2028'),

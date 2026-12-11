@@ -30,7 +30,7 @@ COMMANDS = (
     ('seat', 'stand-down', 'p.planner'), ('seat', 'show', 'p.planner'),
     ('roster',), ('commission', 'dispatch', '--child-run', 'child'),
     ('adopt-commission', 'record'), ('export-ruling', 'ruling', '--for-child', 'child'),
-    ('adopt-ruling', 'bundle'), ('authority', 'check', 'relay', '--seat', 'p.implementer', '--action', 'implement'),
+    ('adopt-ruling', 'bundle'),
     ('show', 'missing'), ('render',), ('verify',), ('reconcile',),
     ('migrate', 'check'), ('migrate', 'cutover', 'receipt'), ('migrate', 'rollback', 'archive'),
 )
@@ -104,7 +104,7 @@ class TestShowDiagnostics(unittest.TestCase):
         self.assertIn(self.hint(self.root / self.rel), err)
 
     def test_every_discovering_command_without_root(self):
-        self.assertEqual(len(COMMANDS), 21)
+        self.assertEqual(len(COMMANDS), 20)
         for directory in (self.empty, self.repo):
             for command in COMMANDS:
                 with self.subTest(directory=directory, command=command):

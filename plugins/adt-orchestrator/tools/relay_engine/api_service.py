@@ -20,7 +20,7 @@ import time
 import uuid
 
 from relay_engine import api_compose, api_platform, api_protocol, api_registry, api_schema
-from relay_engine import api_wire, api_writer, catalogue, delivery_state, errors, lifecycle_paths, owner_start
+from relay_engine import api_wire, api_writer, api_xproject, catalogue, delivery_state, errors, lifecycle_paths, owner_start
 from relay_engine import approval_seal, approvals, seal_renderer, seal_wiring
 from relay_engine import authority_row, engine_liveness_row, store_layout, store_steps, strings, supervision, version
 from relay_engine.seal_files import ExclusionKilled, ExclusionStopped
@@ -38,7 +38,8 @@ REQUEST_BUDGET_BOUND = 262144
 MAX_CONNECTIONS = 128
 QUEUE_INTERVAL = 1.0
 NOTIFIER_ACK_WINDOW_S = 30
-_ALPHA_SUPERVISION_ROWS = (('engine_liveness', 'platform'), ('authority', 'authority'))
+_ALPHA_SUPERVISION_ROWS = (('engine_liveness', 'platform'), ('authority', 'authority'),
+                           ('xproject_sweep', 'platform'))
 BRIDGE_STOP_DRAIN = 0.25
 QueueNotifier = tuple[str, Callable[[list[str]], None]]
 
@@ -1090,6 +1091,8 @@ class ApiService:
                 raise ServiceStartRefused('start_fault') from None
             self._queue = (owner_ports.get('console')
                            if serving and self.bridge_port is not None else None)
+            if self._queue is not None:
+                self._queue.runtime.read_sessions = self._read_queue_sessions
             operations = set(self.registry.operations) - {'protocol.connect', 'protocol.schema'}
             self.operation_ports = {}
             for operation in operations:
@@ -1303,15 +1306,20 @@ class ApiService:
             after_page_reply=self._finish_lifecycle_reply, page_files=page_files)
         return self._bridge.start()
 
-    def _queue_pass(self, projects):
+    def _read_queue_sessions(self, projects):
         from relay_engine import api_delivery
+
+        return api_delivery.open_session_states(self.writer, projects)
+
+    def _queue_pass(self, projects):
         from relay_engine.operator_queue import host_notice
 
         queue = self._queue
         try:
             ingest.question_ingest_pass(queue.port, sorted(projects), self.clock())
             host_notice.host_notice_pass(queue.port, sorted(projects), self.clock(),
-                                         lambda selected: api_delivery.open_session_states(self.writer, selected))
+                                         queue.runtime.read_sessions,
+                                         gone_since=queue.runtime.doorbell_gone_since)
             saga.reconcile_pass(queue.port, queue.runtime, self.clock, stopping=self.is_stopping)
         except records.JobUnavailable:
             queue.runtime.ready = False

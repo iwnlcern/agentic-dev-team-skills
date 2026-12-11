@@ -9,7 +9,8 @@ from test_kit_stage_a import KitTreeCase, PLUGINS, TIERS, _section
 
 BOOK = "shared/protocol.md"
 GUIDE = "tools/adapters/README.md"
-BOOK_HEADING = "## Authority check before acting"
+BOOK_HEADING = "## Authority for v3 acts"
+LEGACY_COMMAND = " ".join(("tools/relay", "authority", "check"))
 GUIDE_HEADING = "## Authority hooks and their limits"
 CLAIM_POINTER = ("\x60CLAIM_KINDS\x60 and \x60CLAIM_CHECKS\x60 in "
                  "\x60tools/relay_engine/claims.py\x60")
@@ -117,7 +118,7 @@ class TestAuthorityDocs(KitTreeCase):
     def test_authority_guidance_uses_hook_binding_points(self):
         for path, authority in self.book_sections():
             with self.subTest(path=path):
-                self.assertNotIn("Run `tools/relay authority check", authority)
+                self.assertNotIn("Run `" + LEGACY_COMMAND, authority)
                 for term in ("reference-transaction", "pre-push", "PreToolUse",
                              "refusal", "hold", "unanswerable", "fails to start",
                              "grant", "resume", "scope", "self-authorize", "partial"):
@@ -133,7 +134,7 @@ class TestAuthorityDocs(KitTreeCase):
         self.assertTrue(self.installed_texts(rel))
         for path, body in templates.items():
             with self.subTest(path=path):
-                self.assertEqual(body.count("Authors: see `protocol.md` § Authority check before acting."), 3)
+                self.assertEqual(body.count("Authors: see `protocol.md` § Authority for v3 acts."), 3)
                 self.assertNotIn("What the check reads", body)
         for role in ("pair-implementer", "pair-planner"):
             rel = f"skills/{role}/SKILL.md"
@@ -141,11 +142,10 @@ class TestAuthorityDocs(KitTreeCase):
             for path, skill in copies.items():
                 with self.subTest(role=role, path=path):
                     if role == "pair-implementer":
-                        command = "tools/relay authority check <relay> --seat <own address>"
-                        for action in ("implement", "merge"):
-                            self.assertIn(f"`{command} --action {action} --root <root>`", skill)
-                        self.assertIn("exit 0 and `allowed` true for that relay, seat and action", skill)
-                        self.assertIn("On a managed root, require a filed relay for a dispatch or merge go-ahead", skill)
+                        self.assertNotIn(LEGACY_COMMAND, skill)
+                        self.assertIn("On a managed root, require a filed IMPL for the work.", skill)
+                        self.assertIn("Stop on refusal, hold or an unanswerable check.", skill)
+                        self.assertIn("Begin only under a live implement slip", skill)
                     else:
                         self.assertIn("§ IMPL for the managed-root direct-message rule.", skill)
                         self.assertIn("For continuations, see `skills/pair-implementer/SKILL.md` § Resume checks.", skill)

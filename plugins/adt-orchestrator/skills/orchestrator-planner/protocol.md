@@ -58,15 +58,15 @@ Use the filed header addressees verbatim; omit absent CC; if the receiver cannot
 Use the real authoring clock; never invent a timestamp.
 Panels report to owners; they do not replace addressed reviewers.
 
-## Authority check before acting
+## Authority for v3 acts
 
-Check the filed grant, its seat and scope before implementation or merge.
-Recheck stale evidence or a changed resume under `skills/pair-implementer/SKILL.md` § Resume checks.
-See `skills/pair-implementer/SKILL.md` § IMPL for the managed check. Report failed or partial evidence.
+Check the grant, seat and scope. Require a live slip for the act. For merge, check the PR head and target.
+On resume, recheck changes. See `skills/pair-implementer/SKILL.md` § Resume checks.
+The hooks check acts. Admission is not approval. Report failed or partial evidence.
 
 - The installed `reference-transaction` hook checks marked callers in `prepared` transactions for new branch tips or `HEAD` without a branch row for the same target.
-  The reachability filter skips a target only if the query shows an existing ref reaches it.
-  The hook refuses unresolved identity and probes a marked caller with no local seat record, who can still be refused.
+  The reachability filter skips only a target already reachable from a ref.
+  The hook refuses unresolved identity. A marked caller with no local seat record can still be refused.
 - The installed `pre-push` hook checks marked Git pushes to `refs/heads/main`, the shipped protected ref.
 - `PreToolUse` checks visible input for `gh pr merge`, named REST and GraphQL merge or ref writes, repo sync, stack merge, MCP merges and protected-branch writes, skip flags, refused-key paths, operator endpoints, `engine off` and `team open`.
 
@@ -94,7 +94,7 @@ Evidence itself can establish a stop condition of the current dispatch; confirm 
 Only an addressed grant authorizes action; visibility and notifications do not.
 For apparently misrouted work, ask its sender rather than acting.
 Copy only seats whose next decision depends on the relay.
-Set `HUMAN_GATE_REQUIRED` anew for the requested transition: yes only for a fresh operator decision, with its ask; otherwise no with a reason.
+In the body, state whether the next transition needs a fresh operator decision. Include the question or the reason no decision is needed.
 Use `adt connect --key <key-path> [--switch]` (DD-v3-adapter § 4.1–4.2); every ring prints at most 20 TO relays, `adt connect --list` lists more, and CC never rings.
 If a relay cannot be read, report unavailable-file and do not act on it.
 An arrival is E0; read it with `adt read` before interpreting authority (`read_command` in `tools/relay_engine/adt_cli.py`).
@@ -208,6 +208,7 @@ Merge is a separate human/operator gate.
 Use merge-blocked, merged-not-deployed, deployed-not-live-verified, failed-live-verification, complete or human-decision-required to state the actual disposition.
 A review approval that leaves a merge condition open must say human-decision-required.
 Do not grant on reviewer silence; re-address the request or route the missing response to the operator.
+Recheck the operator-decision line at each transition. Name the fresh decision, or give the reason for no.
 An operator answer covers current conditions, head, base and plan; changes need another answer.
 Record chat authorization in the operator's own words; do not infer approval.
 The quote records the decision; the acting seat still needs its filed grant.
@@ -216,7 +217,7 @@ Preserve failed or partial evidence and named exceptions; an accepted break does
 
 ## Tool pointers
 
-Run `relay lint` on a draft before filing; `_cmd_lint` in `tools/relay_engine/cli.py` chooses the check, whose structural success does not establish claim truth.
+File via `adt submit DRAFT` (`_dispatch` in `tools/relay_engine/adt_cli.py`).
 Read `tools/TESTING.md` for everyday checks; do not copy its commands into role instructions.
 For relay field grammar use `parse` in `tools/relay_engine/header.py`; do not reproduce the field table in working instructions.
 For filing paths use `_rendered_path` in `tools/relay_engine/ledger.py`; do not invent a receipt or rewrite a filed path.

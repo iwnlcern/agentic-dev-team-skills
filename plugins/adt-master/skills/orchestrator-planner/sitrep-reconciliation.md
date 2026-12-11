@@ -11,29 +11,23 @@ Teams have local context plus their last handoff. They often do not know what si
 Ask teams to emit sitreps in this format:
 
 ```text
-ROLE: <Planner | Implementer | Orchestrator Planner | Orchestrator Reviewer>
-PHASE: SITREP
-AUTHORITY: <report-only | read-only>
-TASK_ID: <id or none>
-DISPATCH_ID: <current dispatch id>
-PARENT_DISPATCH_ID: <parent id or none>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-FROM: <sender owner.role | orchestrator | operator>
-TO: <recipient owner.role | orchestrator | operator>
-CC: <boundary-adjacent owner.role; omit the line when none>
-RUN_ID: <run id>
+KIND: SITREP
+TO: <recipient>
+NEEDS: none
 SUBJECT: <summary>
-BUNDLE_ID: <bundle/lane id>
+PARENT: <relay_id>
+
+TASK_ID: <id or none>
+Evidence target: <E1 | E2 | E3 | E4>
 OWNER: <team/pair/agent>
 BASE: <repo>@<branch>@<sha or unknown>
 TARGET_BRANCH: <branch or none>
 DISPATCH_REQUIRED_FOR_IMPL: <yes/no>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: standing gate>
+Operator decision required: <yes — decision | no | no — downstream: standing gate>
 LIVE_VERIFY_REQUIRED: <yes/no + reason>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
+Ceremony tier: <tiny | small | medium | large | production-risk>
 CEREMONY_DOWNGRADE: <none | skipped steps + why safe>
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 Current artifact:
 <plan / PR / branch / commit / none>
 
@@ -68,7 +62,10 @@ Next requested action:
 
 If a team sends a free-form sitrep, extract these fields and ask them to use the standard format next time.
 
-`HUMAN_GATE_REQUIRED: yes` if and only if this relay's requested next transition cannot occur without a fresh operator decision; the operator may answer directly or route the ask onward — the field marks who is being asked, not who must answer. A `yes` names its ask in the annotation (`yes — <the decision>`); a bare `yes` is malformed and relay-lint warns on it; always annotate. Standing downstream gates are named only after `downstream:` or in prose; the field is free-form (`yes|no — <reason>`), not an enum. The field is a predicate re-evaluated at each relay, not a latch.
+Set the operator-decision line to yes only when the requested transition needs a fresh operator decision.
+Name the decision in the line.
+Record standing downstream gates in the body.
+Recheck this decision for each relay.
 
 ## Claim-evidence ladder
 
@@ -121,8 +118,8 @@ For runtime claims, use environment-specific source-of-truth checks: deploy meta
    - Extract dispatch IDs, task IDs, PR numbers, branches, commits, owner claims, evidence levels, blockers, and next actions.
 
 2. Verify lineage.
-   - Does the PR/branch/claim map to the expected DISPATCH_ID, bundle, owner, and plan lock?
-   - Is PARENT_DISPATCH_ID consistent with the previous relay?
+   - Does the PR/branch/claim map to the expected relay ID, bundle, owner, and plan lock?
+   - Does PARENT name the correct prior relay?
 
 3. Verify each PR/branch claim.
    - Confirm state: open, merged, closed, draft.
@@ -268,29 +265,24 @@ Correction: your standing directive is stale because <dependency> shipped as <PR
 When replying to a team sitrep, use this structure:
 
 ```text
-ROLE: Orchestrator Planner
-PHASE: RECONCILE
-AUTHORITY: read-only
-TASK_ID: <id>
-DISPATCH_ID: <reconcile-dispatch-id>
-PARENT_DISPATCH_ID: <incoming sitrep dispatch id>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-FROM: <run>.orchestrator-planner
-TO: <team>.planner | <team>.implementer | operator
-CC: <run>.orchestrator-reviewer, <boundary-adjacent owner.role | none>
-RUN_ID: <run id>
+KIND: RECONCILE
+TO: <team>.planner
+CC: <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
-BUNDLE_ID: <bundle>
+PARENT: <relay_id>
+
+TASK_ID: <id>
+Evidence target: <E1 | E2 | E3 | E4>
 OWNER: <team/pair>
 BASE: <repo>@<branch>@<sha or unknown>
 TARGET_BRANCH: <branch or none>
 DISPATCH_REQUIRED_FOR_IMPL: <yes/no>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: merge requires human/operator gate>
+Operator decision required: <yes — decision | no | no — downstream: merge requires human/operator gate>
 LIVE_VERIFY_REQUIRED: <yes/no + reason>
-CEREMONY_TIER: <tier>
+Ceremony tier: <tier>
 CEREMONY_DOWNGRADE: <none or rationale>
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 ## Reconciled state
 - <fact> — evidence level <E0-E4> — source: <source>
 
@@ -324,46 +316,34 @@ The reply is obliged and blocks nothing; answer disputes in a later reconcile ro
 No lint rule watches this checkpoint in 2.9.7.
 
 ```text
-## Audit round — REVIEW REQUEST
-
-ROLE: Orchestrator Planner
-PHASE: RECONCILE
-AUTHORITY: report-only
-DISPATCH_ID: <new reconcile-review-request id>
-PARENT_DISPATCH_ID: <last disposed audit return dispatch id>
-RUN_ID: <run>
-FROM: <run>.orchestrator-planner
+KIND: RECONCILE
 TO: <run>.orchestrator-reviewer
-CC: operator
+NEEDS: review
 SUBJECT: <summary>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: no — round review
+PARENT: <relay_id>
+
+## Audit round — REVIEW REQUEST
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: no — round review
 RECONCILE_RANGE: <section range>
 ACTIONS_GIT_REF: none — read-only round-review request
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 Record: <path to RECONCILE.md and supporting audit relays>
 ```
 
 ```text
-## Audit round — REVIEW REPLY
-
-ROLE: Orchestrator Reviewer
-PHASE: RECONCILE
-AUTHORITY: review-only
-DISPATCH_ID: <new reconcile-review-reply id>
-PARENT_DISPATCH_ID: <reconcile-review-request dispatch id>
-RUN_ID: <run>
-FROM: <run>.orchestrator-reviewer
+KIND: RECONCILE
 TO: <run>.orchestrator-planner
-CC: operator
+NEEDS: none
 SUBJECT: <summary>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision needed | no — review only>
-DISPUTED: <none | disputed item ids>
+PARENT: <relay_id>
 
+## Audit round — REVIEW REPLY
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — decision needed | no — review only>
+DISPUTED: <none | disputed item ids>
 Reasons: <one reason and evidence per disputed item, or none>
 ACTIONS_GIT_REF: none — read-only review
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>

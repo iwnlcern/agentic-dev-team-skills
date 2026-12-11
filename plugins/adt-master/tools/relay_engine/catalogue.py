@@ -222,7 +222,7 @@ WHERE closed_at_ms IS NULL""",
     """CREATE TABLE queue_notifications (
     item_id TEXT REFERENCES queue_items (item_id),
     revision INTEGER,
-    state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'retired')),
+    state TEXT NOT NULL CHECK (state IN ('held', 'pending', 'delivered', 'retired')),
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error_class TEXT,
     next_attempt_at_ms INTEGER,

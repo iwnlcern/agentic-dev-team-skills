@@ -3,12 +3,12 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 import sqlite3
-from threading import Event
+from threading import Event, Lock
 from time import time_ns
 from typing import Literal
 
 from relay_engine import (addresses, api_writer, approvals, errors, held_relays,
-                          store_layout, store_steps, strings, submit, xproject)
+                          store_layout, store_steps, strings, submit, supervision, xproject)
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.operator_queue import component, records, saga
 
@@ -228,6 +228,47 @@ def xproject_sweep_pass(writer: api_writer.StorePort, scope: frozenset[str] | No
             report.stopped |= notices.stopped
     report.stopped |= stop.is_set()
     return report
+
+
+class XprojectSweepWorker:
+    """Coalesce project wakes and run sweeps on the supervisor's thread."""
+
+    def __init__(self, writer: api_writer.StorePort):
+        self._writer = writer
+        self._principal = ServicePrincipal('xproject_transfer')
+        self.signal = Event()
+        self._lock = Lock()
+        self._pending: frozenset[str] = frozenset()
+
+    def wake(self, scope: frozenset[str]) -> None:
+        with self._lock:
+            self._pending |= scope
+            self.signal.set()
+
+    def _take_scope(self, *, global_pass: bool = False) -> frozenset[str] | None:
+        with self._lock:
+            # The global scope absorbs any sets queued before this take.
+            scope = None if global_pass else self._pending
+            self._pending = frozenset()
+            return scope
+
+    def run_pass(self, now_ms: int, *, stop: Event,
+                 cause: Literal['start', 'tick', 'retry', 'wake']) -> None:
+        scope = self._take_scope(global_pass=cause != 'wake')
+        while (scope is None or scope) and not stop.is_set():
+            xproject_sweep_pass(self._writer, scope, now_ms, principal=self._principal, stop=stop)
+            scope = self._take_scope()
+
+
+def _build_sweep_row(context: supervision.RowContext) -> supervision.RowOutput:
+    worker = XprojectSweepWorker(context.store)
+    return supervision.RowOutput((supervision.WorkerSpec(
+        'xproject_sweep', 'platform', 60, True, worker.run_pass,
+        signal=worker.signal, pass_stop=True,
+    ),))
+
+
+supervision.ROW_BUILDERS['xproject_sweep'] = _build_sweep_row
 
 
 @dataclass(frozen=True)

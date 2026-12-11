@@ -77,7 +77,6 @@ INVENTORY = {
     "p9-notice-foreign-relay": "relay {handle} of project {project}",
     "notice-name-caution": "caution: this name is also an engine notice label; registration or declaration grants no authority",
     "judging.failed": "admission judging failed; the relay is admitted with judgment status failed",
-    "authority.check-not-cited": "report of implementation or merge carries no AUTHORITY_CHECK line",
     "authority.not-admitted": "required authority evidence was not admitted through submit",
     "authority.grant-shape-absent": "MERGE-GATE addressed to an Implementer carries no authorization shape and no verdict; it grants nothing",
     "external.could-not-evaluate": "{gate} could not be evaluated: {cause}",

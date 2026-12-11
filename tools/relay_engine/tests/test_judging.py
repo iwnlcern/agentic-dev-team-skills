@@ -3,7 +3,6 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 from relay_engine import judging, rules
 from relay_engine.envelope import Envelope
@@ -79,11 +78,6 @@ class TestJudging(unittest.TestCase):
         review = body('DESIGN-REVIEW', 'p.implementer', 'p.planner', 'review', 'PARENT_DISPATCH_ID: design\nDESIGN_DOC_ID: DD\nDESIGN_REVIEW_VERDICT: approve')
         valid = body(extra='DESIGN_LOCK_ID: DD\nDESIGN_RECORD_KIND: design-doc\nPARENT_DISPATCH_ID: review')
         self.assertEqual(self.family(valid, 'lineage.design-review', [('design.md', design), ('review.md', review)]), [])
-
-    def test_cross_root_design(self):
-        invalid = body(extra='DESIGN_SOURCE_REPO: nowhere')
-        self.assertIn('declaration', self.family(invalid, 'lineage.cross-root-design')[0].message)
-        self.assertEqual(self.family(body(), 'lineage.cross-root-design'), [])
 
     def test_merge_claim_without_gate(self):
         claim = body('SITREP', 'p.implementer', 'p.planner', 'merge', 'ACTIONS_GIT_REF: merged PR #1 at abcdef1\nFINAL_GIT_STATUS_SHORT: clean')
@@ -192,45 +186,3 @@ class TestJudging(unittest.TestCase):
     def test_unreadable_artifact_is_could_not_evaluate(self):
         raw = body(extra='PLAN_ARTIFACT: absent\nPLAN_SHA256: ' + 'a' * 64)
         self.assertTrue(self.family(raw, 'external.could-not-evaluate'))
-
-    def test_shared_git_deadline_bounds_the_whole_admission(self):
-        import os
-        import xrootfixgen
-        xrootfixgen._init_repo(Path(self.temp.name))
-        foreign, commit, digest = xrootfixgen._foreign_repo(self.root)
-        fields = xrootfixgen._plan_fields(foreign, commit, digest)
-        clean = xrootfixgen._render(fields).encode()
-        from relay_engine.tests import xroot_narrow_corpus as corpus
-        with corpus.budget(rules):
-            self.assertFalse([f for f in self.judge(clean, deadline=float('inf'))
-                              if f.id == 'external.could-not-evaluate'])
-        xrootfixgen._fifo_object(self.root, foreign, fields)
-        xrootfixgen._replace(fields, 'DESIGN_LOCK_ID', 'designs/d1.md')
-        fields += [('PLAN_LOCK_ID', 'plans/p1.md'), ('PLAN_SOURCE_REPO', str(foreign)),
-                   ('PLAN_SOURCE_COMMIT', 'a' * 40)]
-        raw = xrootfixgen._render(fields).encode()
-        spawned = []
-        now = [0]
-        real_spawn = rules._xroot_start_git
-        def record(*args, **kwargs):
-            process = real_spawn(*args, **kwargs)
-            spawned.append(process.pid)
-            if any('a'*40 in str(arg) for arg in args[0]):
-                now[0] = 6
-            return process
-        with mock.patch.object(rules.time, 'monotonic', side_effect=lambda: now[0]), \
-             mock.patch.object(rules, '_xroot_start_git', side_effect=record):
-            findings = self.judge(raw, deadline=5)
-        external = [f for f in findings if f.id == 'external.could-not-evaluate']
-        self.assertEqual({f.params['gate'] for f in external},
-                         {'cross-root-design', 'cross-root-DESIGN_LOCK_ID', 'cross-root-PLAN_LOCK_ID'})
-        self.assertTrue(spawned)
-        for pid in spawned:
-            with self.assertRaises(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
-        # Expired budgets must prevent any Git process from being spawned.
-        with mock.patch.object(rules, '_xroot_start_git', side_effect=AssertionError('expired budget spawned Git')):
-            for gate in ('design', 'plan', 'artifact'):
-                with self.assertRaises(rules.XrootAxisError) as raised:
-                    rules.xroot_git(self.root, 'rev-parse', 'HEAD', axis=gate, deadline=time.monotonic()-1)
-                self.assertIn('timed out', raised.exception.detail)

@@ -43,7 +43,7 @@ REPLY_ANCHORS: dict[str, tuple[str, str | None]] = {
         '## Silent counterpart',
     ),
     'pair-implementer': (
-        'Copy the actual command output for your act, not these example values.',
+        "The engine's act check never allows a merge for an Implementer seat because only the serving Orchestrator Planner holds a merge slip.",
         '## Silent counterpart',
     ),
     'orchestrator-planner': (

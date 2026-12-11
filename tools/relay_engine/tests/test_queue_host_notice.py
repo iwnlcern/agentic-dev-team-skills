@@ -10,13 +10,15 @@ import unittest
 from unittest.mock import patch
 
 from relay_engine import api_definitions, api_delivery, api_service, store_layout
-from relay_engine.api_principals import OperatorPrincipal
-from relay_engine.operator_queue import kinds, notice_text, operations, records
+from relay_engine.api_principals import OperatorPrincipal, ServicePrincipal
+from relay_engine.operator_queue import component, kinds, notice_text, notifier, operations, records
+from relay_engine.tests import test_engine_liveness_row as liveness_fixtures
 from relay_engine.tests import test_queue_records as fixtures
 from relay_engine.tests.test_catalogue import P, Q, QUEUE_TABLES
 
 
 KEY = {'host': 'codex', 'reason': 'monitor-tool'}
+LIVENESS = ServicePrincipal('engine_liveness')
 
 
 def session(index, project_id=P, address='some.planner'):
@@ -187,9 +189,10 @@ class TestHostNoticePass(unittest.TestCase):
     def test_queue_pass_runs_host_pass(self):
         trace = []
         writer = object()
-        runtime = SimpleNamespace(ready=True)
+        runtime = SimpleNamespace(ready=True, doorbell_gone_since={})
         service = SimpleNamespace(_queue=SimpleNamespace(port=self.port, runtime=runtime),
                                   writer=writer, clock=lambda: 100, is_stopping=lambda: False)
+        runtime.read_sessions = lambda selected: api_service.ApiService._read_queue_sessions(service, selected)
 
         def read(port, projects):
             trace.append(('host', port, list(projects)))
@@ -216,6 +219,228 @@ class TestHostNoticePass(unittest.TestCase):
                 api_service.ApiService._queue_pass(service, {P, Q})
             self.assertFalse(runtime.ready)
             reconcile.assert_not_called()
+
+
+class TestHeldDoorbells(unittest.TestCase):
+    rows = TestHostNoticePass.rows
+    run_pass = TestHostNoticePass.run_pass
+    notices = TestHostNoticePass.notices
+    single = TestHostNoticePass.single
+
+    def setUp(self):
+        TestHostNoticePass.setUp(self)
+        self.target = session(3, P, 'billing.implementer')
+        self.current = self.target
+        self.read = lambda projects: (self.current,) if P in projects else ()
+        self.runtime = SimpleNamespace(ready=True, read_sessions=lambda projects: self.read(projects),
+                                       doorbell_gone_since={})
+        self.now = 100
+        self.queue = component.QueueService(self.port, self.runtime, lambda: self.now,
+                                            enabled=kinds.ENABLED_TAGS | {'pr5'})
+
+    def doorbell(self, target=None, operation='doorbell'):
+        row = self.target if target is None else target
+        result = self.queue.run('queue.raise', dict(
+            kind='notice', subkind='doorbell_off', project_id=row.project_id,
+            texts={'sentence': 'Producer text.'}, pins={},
+            condition_key=self.condition(row), operation_key=operation,
+            actor_address=row.seat_address), LIVENESS)
+        self.assertIsInstance(result, dict)
+        return result['item_id']
+
+    def condition(self, row):
+        return {'seat_id': row.seat_id, 'generation': row.generation}
+
+    def outbox(self, item, state, due=None):
+        rows = self.conn.execute(
+            'SELECT revision,state,attempts,last_error_class,next_attempt_at_ms '
+            'FROM queue_notifications WHERE item_id=?', (item,)).fetchall()
+        self.assertEqual(rows, [(1, state, 0, None, due)])
+
+    def step(self, seconds, rows=None, *, projects=(P, Q), read=None):
+        from relay_engine.operator_queue import host_notice
+
+        if read is None:
+            values = (*self.two, self.current) if rows is None else rows
+            read = lambda selected: tuple(row for row in values if row.project_id in selected)
+        self.now = 100 + 1000 * seconds
+        host_notice.host_notice_pass(self.port, projects, self.now, read,
+                                     gone_since=self.runtime.doorbell_gone_since)
+
+    def arm_target(self):
+        self.current = replace(self.target, state='armed', reason=None)
+
+    def failed_read(self, projects):
+        raise OSError('injected unavailable read')
+
+    def start_hold(self):
+        self.run_pass(self.two)
+        item = self.doorbell(operation=f'hold-{self.target.generation}')
+        self.outbox(item, 'held')
+        return item
+
+    def close_doorbell(self, item):
+        result = self.queue.clear_condition(
+            LIVENESS, item, 'notice', 'doorbell_off', P, self.condition(self.target))
+        self.assertNotIsInstance(result, records.QueueRefusal)
+
+    def test_doorbell_quiet_writes_one_held_row(self):
+        other = replace(self.target, generation=2)
+        self.current = other
+        pending = self.doorbell(other, 'no-host')
+        self.outbox(pending, 'pending', self.now)
+        self.current = self.target
+        held = self.start_hold()
+        self.assertEqual(self.doorbell(operation='repeat-raise'), held)
+        self.outbox(held, 'held')
+        self.outbox(self.doorbell(replace(self.target, generation=3), 'other-generation'),
+                    'pending', self.now)
+
+    def test_doorbell_pending_without_read(self):
+        self.run_pass(self.two)
+        for idx, read in enumerate((None, self.failed_read)):
+            with self.subTest(read=read):
+                self.runtime.read_sessions = read
+                self.outbox(self.doorbell(replace(self.target, generation=idx + 1), f'raise-{idx}'),
+                            'pending', self.now)
+
+    def test_held_released_after_armed_race(self):
+        def read(projects):
+            captured = self.current
+            self.arm_target()
+            return (captured,)
+
+        self.read = read
+        item = self.start_hold()
+        self.step(0)
+        self.step(59)
+        self.outbox(item, 'held')
+        self.step(60)
+        self.outbox(item, 'pending', self.now)
+
+    def test_held_retired_after_replacement_race(self):
+        fixture = liveness_fixtures.LivenessTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.port, self.conn = fixture.job_port, fixture.fixture.conn
+        self.queue = fixture.queue
+        fixture.queue.runtime = self.runtime
+        self.target = replace(self.target, seat_id=liveness_fixtures.SEAT.seat_id,
+                              seat_address=liveness_fixtures.SEAT.address)
+        self.current = self.target
+        fixture.arrival()
+
+        def read(projects):
+            return (self.current,)
+
+        self.read = read
+        self.run_pass(self.two)
+        catalogue = self.port.catalogue
+
+        def replace_before_write(write):
+            fixture.session(2)
+            self.current = replace(self.target, generation=2, session_id='replacement')
+            return catalogue(write)
+
+        with patch.object(self.port, 'catalogue', side_effect=replace_before_write):
+            fixture.run_pass()
+        old, = fixture.items()
+        self.assertEqual(old.condition_key, self.condition(self.target))
+        self.outbox(old.item_id, 'held')
+        self.step(0)
+        self.step(70)
+        self.outbox(old.item_id, 'held')
+        fixture.run_pass()
+        new, = fixture.items()
+        self.assertEqual(new.condition_key, self.condition(self.current))
+        self.assertNotEqual(old.item_id, new.item_id)
+        self.step(71)
+        self.outbox(old.item_id, 'retired')
+        self.assertNotIn(old.item_id, {n.item_id for n in notifier.due_notifications(
+            self.conn, 999_000, 100)})
+
+    def test_held_timer_policy(self):
+        item = self.start_hold()
+        self.arm_target()
+        self.step(0)
+        for second in range(1, 60):
+            self.step(second, read=self.failed_read)
+        self.outbox(item, 'held')
+        self.step(60)
+        self.outbox(item, 'pending', self.now)
+
+        self.target = replace(self.target, generation=2)
+        self.current = self.target
+        reset = self.start_hold()
+        self.arm_target()
+        self.step(0)
+        self.current = self.target
+        self.step(30)
+        self.arm_target()
+        self.step(40)
+        self.step(99)
+        self.outbox(reset, 'held')
+        self.step(100)
+        self.outbox(reset, 'pending', self.now)
+
+        self.target = replace(self.target, generation=3)
+        self.current = self.target
+        omitted = self.start_hold()
+        self.arm_target()
+        self.step(0)
+        self.step(200, projects=(Q,))
+        self.outbox(omitted, 'held')
+        self.step(201)
+        self.outbox(omitted, 'pending', self.now)
+
+    def test_held_retire_wins(self):
+        item = self.start_hold()
+        self.arm_target()
+        self.step(0)
+        self.close_doorbell(item)
+        self.step(60)
+        self.outbox(item, 'retired')
+
+    def test_host_close_is_not_retire(self):
+        item = self.start_hold()
+        self.step(0, rows=(self.target,))
+        self.assertEqual(self.notices()[0][1], 'cleared')
+        self.outbox(item, 'held')
+        self.close_doorbell(item)
+        self.step(60, rows=(self.target,))
+        self.outbox(item, 'retired')
+
+    def test_held_rows_not_selected_and_undone(self):
+        held = self.start_hold()
+        pending = self.doorbell(replace(self.target, generation=2), 'pending')
+        host, _ = self.single()
+        # A held row of another subkind whose condition is closed: the held-row step must not
+        # read it, or it would retire it.
+        supervision = ServicePrincipal('supervision')
+        stalled_key = {'kind': 'worker_stalled', 'value': 'queue_reconcile'}
+        stalled = self.queue.run('queue.raise', dict(
+            kind='notice', subkind='worker_stalled', project_id=None,
+            texts={'sentence': 'Producer text.'}, pins={'kind': 'worker_stalled'},
+            condition_key=stalled_key, operation_key='stalled', actor_address=None),
+            supervision)['item_id']
+        cleared = self.queue.clear_condition(
+            supervision, stalled, 'notice', 'worker_stalled', None, stalled_key)
+        self.assertNotIsInstance(cleared, records.QueueRefusal)
+        with self.conn:
+            self.conn.execute("UPDATE queue_notifications SET state='held',next_attempt_at_ms=NULL "
+                              "WHERE item_id IN (?,?)", (host, stalled)).close()
+        self.assertIsNotNone(self.conn.execute(
+            'SELECT closed_at_ms FROM queue_conditions WHERE item_id=?', (stalled,)).fetchone()[0])
+        self.outbox(stalled, 'held')
+        self.assertEqual([note.item_id for note in notifier.due_notifications(self.conn, 1_000, 10)],
+                         [pending])
+        self.step(1)
+        self.outbox(host, 'held')
+        self.outbox(stalled, 'held')
+        self.port.catalogue(lambda conn: records.undo_step(conn, P, 'undo', now_ms=self.now))
+        self.outbox(held, 'retired')
+        self.outbox(pending, 'retired', 100)
+        self.outbox(host, 'held')
 
 
 if __name__ == '__main__':

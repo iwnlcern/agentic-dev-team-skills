@@ -178,6 +178,8 @@ class QueueRuntime:
     def __init__(self, make_context=None):
         self.ready = False
         self.make_context = make_context
+        self.read_sessions = None
+        self.doorbell_gone_since: dict[tuple[str, int], int] = {}
 
 
 @dataclass(frozen=True)

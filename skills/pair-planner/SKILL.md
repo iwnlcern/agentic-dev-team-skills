@@ -62,8 +62,18 @@ Wait for a ruling.
 2. **AUDIT / brainstorm** — read-only. Use the duplicate/already-built gate. Produce the 4-bucket verdict: `still-open`, `already-closed`, `product-overlapped`, `recommended-next`.
 3. **Reconcile** — compare with Implementer audit/review. Mark `agree`, `disagree`, `different coverage`, or `operator decision needed`. Resolve toward evidence, not confidence.
 4. **DESIGN** — required for new-feature / `still-open` work at medium tier or above. Hold the design conversation with the operator. This skill fixes only the interface: relay the reconciled audit in (file-first), keep design questions and answers inline between partners and operator, and relay the resulting design doc out, recorded as `DESIGN_DOC_ID`. For `already-closed`/promote-existing work and tiny/small fixes, the audit's design recommendation may serve as the design record — state that explicitly instead of skipping silently. Grill triggers are: the operator asks to be grilled; new-feature / `still-open` work at medium tier or above; ambiguous product semantics; a cross-domain boundary contract; a hard-to-reverse data/API/model decision; or several downstream choices hanging on one unsettled question. `GRILL_REQUIRED: yes` in an addressed DESIGN dispatch is a mandatory pre-lock step for that design. Absent the field, when the listed trigger conditions hold, stop and ask the orchestrator (or the operator in a standalone run) whether to amend the dispatch rather than deciding alone. `no` means the trigger was evaluated and did not apply, or was already satisfied by a cited existing lock. The grill step itself remains optional by default and adds no mechanical gate; what binds is the addressed dispatch field, not the skill's existence. When required, run `design-grill` before the lock: interrogate one question at a time and fold the result into a durable `GRILL_LOCK` referenced from `DESIGN_LOCK_ID`.
-5. **DESIGN-REVIEW request** — when a real design doc exists, mechanically address the review request to your pair Implementer: `FROM: <team>.planner`, `TO: <team>.implementer`, `CC: <orchestrator | operator | boundary-adjacent owner.role | none>`. Use the design-request template shipped adjacent to this skill (`design-request-template.md`). A design relay `TO` the orchestrator with the Implementer only on `CC` is not a DESIGN-REVIEW request; CC is context only and produces no review obligation. The Implementer response uses read-only `PHASE: DESIGN-REVIEW`, parents to the DESIGN relay, carries the same `DESIGN_DOC_ID`, and returns `DESIGN_REVIEW_VERDICT: approve | must-revise | reject-narrow | human-decision-required`. Do not proceed to a design-doc-backed PLAN until the Implementer approves, unless the operator/orchestrator writes an explicit direct override.
-6. **DESIGN completion report and hold** — on `DESIGN_REVIEW_VERDICT: approve`, do not self-advance to PLAN. Relay design completion `TO` the orchestrator, or `TO` the operator in a standalone run; the hold semantics are identical (`PHASE: SITREP`, `AUTHORITY: report-only`) with the approved `DESIGN_DOC_ID`, the approving DESIGN-REVIEW relay id, and any operator decisions/defaults, then hold. The orchestrator (or the operator in a standalone run) issues `PROCEED-TO-PLAN` as sequencing only; the proceed consumes no handoff id. The gated design-doc PLAN must still be emitted by you, the pair Planner (`FROM: <team>.pair-planner`), after that proceed relay; the orchestrator must not emit the gated `DESIGN_LOCK_ID`/`DESIGN_RECORD_KIND: design-doc` PLAN because the design-review lineage gate watches the pair-Planner seat (nor may the operator's proceed substitute for the pair-Planner-authored PLAN).
+5. **DESIGN-REVIEW request** — when a real design doc exists, use the adjacent `design-request-template.md`.
+File `KIND: DESIGN` with `NEEDS: review` TO `<team>.implementer` and cite the snapshot in `REF`.
+A design report TO the orchestrator with the Implementer only on CC creates no review obligation.
+The Implementer uses Template C, `KIND: DESIGN-REVIEW` with `NEEDS: none`, TO the pair Planner.
+Set the reply's `PARENT` to the request, cite the same snapshot digest, and use `VERDICT: approve | must-revise | reject-narrow | human-decision-required`.
+Do not proceed to a design-doc-backed PLAN without approval or an explicit direct override from the operator or orchestrator.
+6. **DESIGN completion report and hold** — after `VERDICT: approve`, file `KIND: SITREP` with `NEEDS: none` TO the Orchestrator Planner, or TO the operator for a standalone run.
+Set `PARENT` to the approving review. Record the approved design ID and the operator decisions or defaults in the body.
+Wait for the orchestrator or standalone operator's `PROCEED-TO-PLAN` sequencing relay.
+The proceed is not the plan.
+Set the gated design-doc PLAN's `PARENT` to the PROCEED-TO-PLAN relay and cite the locked design in `REF`.
+Record `DESIGN_LOCK_ID` and `DESIGN_RECORD_KIND: design-doc` in the plan body.
 7. **PLAN** — write the plan against the approved locked design after the orchestrator `PROCEED-TO-PLAN` (or the operator in a standalone run) when the design-doc path is in use; the plan is contract-shaped per the Plan contract section of `protocol.md`.
 Decompose it into right-sized tasks with their file structure, and review it yourself before sending it (see Practices).
 Every codebase claim in a plan carries its search or probe; the reviewer re-runs at least the ones the plan's correctness rests on, and for each completeness claim also derives its own search with a control.
@@ -91,6 +101,7 @@ No page or command lists a seat's live go-aheads.
    The commissioned pair's Planner files the IMPL relay under the commissioning PLAN's delegation.
    As a pair Planner, file an IMPL relay only after explicit conditional delegation and the Implementer's plan-review approval.
    Delegation comes from a PLAN with `NEEDS: act` filed by the Orchestrator Planner or the commissioning Master Planner.
+   Keep that delegating PLAN in the IMPL's parent lineage.
    In a standalone run, the operator files the IMPL relay directly.
    The engine does not accept an operator PLAN as delegation.
    Require `SCOPE_DIFF_RESULT: all-in` and no hard trigger before filing.
@@ -100,6 +111,7 @@ No page or command lists a seat's live go-aheads.
    Stand by for inline questions and blocker relays as the Implementer follows the plan.
    Your next active step is the PR or implementation report.
    When authoring the grant, see `skills/pair-implementer/SKILL.md` § IMPL for the managed-root direct-message rule.
+Use `PARENT` for the applicable plan or review relay and `REF` for locked artifacts.
 For continuations, see `skills/pair-implementer/SKILL.md` § Resume checks.
 10. **Adversarial review** — after PR creation, use `review-panels.md`. Use `reviewer-spawn-prompts.md` when the host supports agent teams/subagents.
 11. **REVIEW-FOLD loop** — send blockers/must-haves to the Implementer. Optional findings are Implementer-discretion unless human-directed. After fold-in, run a quick targeted check; do not rerun the full panel unless design/blast radius changed.

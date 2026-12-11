@@ -150,6 +150,63 @@ class SweepTests(test_api_writer.ProjectWriterFixture):
         self.run_sweep(writer)
         self.assertEqual(self.states(writer), [(Q, 'delivered', None)] * 300)
 
+    def sweep_worker(self, writer):
+        module = import_module('relay_engine.api_xproject')
+        constructor = getattr(module, 'XprojectSweepWorker', None)
+        self.assertIsNotNone(constructor, 'the sweep worker is not wired on the base')
+        return constructor(writer)
+
+    def test_worker_coalesces_wakes_and_tick_absorbs_scope(self):
+        worker = self.sweep_worker(object())
+        seen = []
+
+        def sweep(_writer, scope, _now, **_kwargs):
+            seen.append(scope)
+            if len(seen) == 1:
+                worker.wake(frozenset({R}))
+
+        worker.wake(frozenset({P}))
+        worker.wake(frozenset({Q}))
+        with patch('relay_engine.api_xproject.xproject_sweep_pass', side_effect=sweep):
+            worker.run_pass(2, stop=Event(), cause='wake')
+            self.assertEqual(seen, [frozenset({P, Q}), frozenset({R})])
+            worker.wake(frozenset({P}))
+            worker.run_pass(3, stop=Event(), cause='tick')
+            self.assertEqual(seen, [frozenset({P, Q}), frozenset({R}), None])
+            worker.run_pass(4, stop=Event(), cause='wake')
+            self.assertEqual(seen, [frozenset({P, Q}), frozenset({R}), None])
+
+    def test_worker_retry_without_pending_wake_runs_global_pass(self):
+        writer = object()
+        worker = self.sweep_worker(writer)
+        stop = Event()
+        with patch('relay_engine.api_xproject.xproject_sweep_pass') as sweep:
+            worker.run_pass(2, stop=stop, cause='retry')
+        sweep.assert_called_once_with(writer, None, 2,
+                                      principal=ServicePrincipal('xproject_transfer'), stop=stop)
+
+    def test_worker_stop_between_turns_resumes_on_next_pass(self):
+        writer = self.writer_pair()
+        self.add_pending(writer, [Q] * 300)
+        self.allow(writer)
+        self.seat(writer)
+        worker = self.sweep_worker(writer)
+        stop = Event()
+        submit = writer.submit_transfer
+
+        def stop_after_first(job):
+            outcome = submit(job)
+            stop.set()
+            return outcome
+
+        with patch.object(writer, 'submit_transfer', side_effect=stop_after_first) as turns:
+            worker.run_pass(2, stop=stop, cause='start')
+            self.assertEqual(turns.call_count, 1)
+        self.assertEqual(self.states(writer), [(Q, 'delivered', None)] * 256 +
+                         [(Q, 'held', None)] * 44)
+        worker.run_pass(3, stop=Event(), cause='tick')
+        self.assertEqual(self.states(writer), [(Q, 'delivered', None)] * 300)
+
     def test_held_is_unchanged_after_repeated_passes(self):
         writer = self.writer_pair()
         self.add_pending(writer, [Q])

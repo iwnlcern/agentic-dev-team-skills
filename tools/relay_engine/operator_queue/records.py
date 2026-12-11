@@ -286,7 +286,7 @@ def _actor_valid(value):
 
 
 def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: frozenset[str],
-               fields: Mapping | None = None):
+               fields: Mapping | None = None, quiet_host: tuple[str, str] | None = None):
     service = ('console_queue' if isinstance(principal, InternalWriter) else
                principal.service if isinstance(principal, ServicePrincipal) else None)
     row = kinds.raiser_row(request.kind, request.subkind, service, enabled=enabled)
@@ -383,11 +383,22 @@ def raise_item(conn, principal, request: RaiseRequest, now_ms, *, enabled: froze
            (item_id, request.kind, request.subkind, request.project_id, key, service, now_ms))
     append_event(conn, item_id, 1, 'pending', 'raised', principal, now_ms)
     if kinds.rings(request.kind, request.subkind):
+        held = (request.kind == 'notice' and request.subkind == 'doorbell_off'
+                and quiet_host is not None and host_condition_open(conn, quiet_host))
+        state, due = ('held', None) if held else ('pending', now_ms)
         _write(conn, 'INSERT INTO queue_notifications '
-               '(item_id,revision,state,next_attempt_at_ms) VALUES (?,1,?,?)', (item_id, 'pending', now_ms))
+               '(item_id,revision,state,next_attempt_at_ms) VALUES (?,1,?,?)', (item_id, state, due))
     result = dict(item_id=item_id, revision=1, state='pending')
     receipt = record_receipt(conn, principal, 'queue.raise', request.operation_key, args, result, now_ms)
     return RaiseResult(item_id, 1, 'pending', receipt, False)
+
+
+def host_condition_open(conn, pair: tuple[str, str]) -> bool:
+    host, reason = pair
+    key = kinds.condition_key('notice', 'host_unavailable', {'host': host, 'reason': reason})
+    return _one(conn, "SELECT 1 FROM queue_conditions WHERE kind='notice' "
+                "AND subkind='host_unavailable' AND project_id IS NULL "
+                "AND condition_key=? AND closed_at_ms IS NULL", (key,)) is not None
 
 
 def read_cursor(conn, project_id: str | None, source) -> Cursor:
@@ -492,7 +503,8 @@ def undo_step(catalogue_conn, project_id: str, undo_job_id: str, *, now_ms: int)
                        (project_id,))
     for item_id, revision, state in conditions:
         _close_condition(conn, item_id, revision, state, principal, now_ms)
-    retired_outbox = _write(conn, "UPDATE queue_notifications SET state='retired' WHERE state='pending' "
+    retired_outbox = _write(conn, "UPDATE queue_notifications SET state='retired' "
+                            "WHERE state IN ('pending','held') "
                             'AND item_id IN (SELECT item_id FROM queue_items WHERE project_id=?)', (project_id,))
     epoch = 1 + max(read_cursor(conn, project_id, source).epoch for source in ('question', 'lifecycle'))
     for source in ('question', 'lifecycle'):

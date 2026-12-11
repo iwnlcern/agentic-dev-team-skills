@@ -113,7 +113,8 @@ If the approval folder breaks at the same moment a failed change is being undone
 Use `relay lint --relay-root <root>` for the managed root integrity report.
 Record-known relays are not re-judged by the report.
 Use `--history-audit` to see current sweep findings about that history as warnings.
-Stored admission judgments and current authority checks are separate.
+The engine checks a v3 act separately from admission.
+A stored admission finding does not authorize an act.
 The report checks recorded bytes, foreign entries and indexes, while keeping recorded relays available as lineage operands.
 Migration commands inventory legacy material before any explicit cutover, and
 reconcile marks bypassed material without presenting it as a supported creation
@@ -122,7 +123,7 @@ path.
 Active reconciliation reports readable unsubmitted relay files as `unadmitted` with their path and body SHA-256, or as `malformed` if they fail validation.
 It does not add rows, and `status` reports the unadmitted file count.
 Dot directories are skipped; only legacy migration imports hand-authored records.
-Hand rows remain readable as history but are refused as authority evidence with `authority.not-admitted`.
+Hand rows remain readable as legacy history.
 
 ## Pull request claims and slips
 

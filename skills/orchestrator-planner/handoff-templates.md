@@ -11,10 +11,9 @@ Use the relay ID in the receipt and tell the receiver to read it with `adt read 
 If the receiver cannot read the relay, relay or attach its contents.
 For the 2.9.7 relay engine only, write full relays to the file-first transport described in `protocol.md`, preferably `.relays/<RUN_ID>/<cycle-id>/<PHASE>-<ROLE>-<timestamp>.md`; use the real authoring clock and carry the filed path in the pointer.
 For the 2.9.7 relay engine only, if the receiver cannot access that path, relay or attach the file contents.
-Template G and its acknowledgment provide native v3 drafts.
-The other templates are for 2.9.7 only, including their bodies, until design r7 C3f's template migration.
+Use the native v3 drafts below. Fill the placeholders and keep the header separate from the body.
 
-Canonical inline pointer shape:
+Terminal delivery pointer (not a draft):
 
 ```text
 FROM: pair-1.planner
@@ -27,37 +26,27 @@ CC: orchestrator, <run>.orchestrator-reviewer
 
 Orchestrator never implements. Downstream pairs follow role contracts:
 
-- Planner audits, designs, plans, reviews, and may issue delegated `DISPATCH IMPL` only when the PLAN dispatch explicitly delegates it and the protocol conditions are met.
-- The Implementer independently audits, answers design questions, reviews plans, implements only after its addressed implementation token, then folds review findings.
-  For the 2.9.7 relay engine only, `DISPATCH IMPL` must be bare, unfenced, un-backticked, and alone on its own line.
-  For the 2.9.7 relay engine only, address the token to that Implementer in `TO` in relay files under the active run's RELAY_ROOT, or directly to that single Implementer in a direct message.
-Merge remains separate: only a valid MERGE-GATE field-form authorization with exactly one operational authorization-verdict line, or a bare, own-line `DISPATCH MERGE` addressed to exactly one Implementer, authorizes merge.
+- A Planner audits, designs, plans and reviews. A delegated Planner files an IMPL with `NEEDS: act` only under a live PLAN delegation.
+- The Implementer independently audits, reviews plans and implements under a live implement slip.
+- The serving Orchestrator Planner needs a live merge slip and the engine's allow at the current PR head and target.
 For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
-Use minimal headers by default, including `FROM` / `TO` / `CC` for orchestrator-tier or multi-pair relays. Add `PARENT_DISPATCH_ID` for pair-Planner implementation dispatches, substantive IMPL action reports, and every relay that participates in a lineage gate; `IN_REPLY_TO` is local/display-only and never a gate input. Add tier/risk-dependent fields when they affect lineage, routing, merge, or verification.
-For the 2.9.7 relay engine only, lint substantive relay files with `relay-lint` before delegated dispatch, merge, or adapter/CI consumption when the linter is available.
-For a v3 draft, use `adt lint DRAFT`.
-
-`HUMAN_GATE_REQUIRED: yes` if and only if this relay's requested next transition cannot occur without a fresh operator decision; the operator may answer directly or route the ask onward — the field marks who is being asked, not who must answer. A `yes` names its ask in the annotation (`yes — <the decision>`); a bare `yes` is malformed and relay-lint warns on it; always annotate. Standing downstream gates are named only after `downstream:` or in prose; the field is free-form (`yes|no — <reason>`), not an enum. The field is a predicate re-evaluated at each relay, not a latch.
-
-For the pair's design lineage, `_lineage` in `tools/relay_engine/authority.py` compares the declared design identities directly; keep them identical across the lineage.
-Use the separate artifact and digest declarations checked by `lock_digest_shape_errors` in `tools/relay_engine/rules.py` to name and pin artifact bytes.
+Use `PARENT` for the preceding relay and `REF` for evidence and artifacts.
+Open a new lineage with `BUNDLE`.
+Use `adt lint DRAFT` for an optional v3 draft check.
 
 Operator no-reviewer waiver, only when the run genuinely has no Orchestrator Reviewer:
 
 ```text
-ROLE: Operator
-PHASE: SITREP
-AUTHORITY: report-only
-DISPATCH_ID: <run>-orch-review-waiver
-CEREMONY_TIER: <tier>
-EVIDENCE_TARGET: E1
-HUMAN_GATE_REQUIRED: yes — operator accepts missing Orchestrator Reviewer visibility
-FROM: operator
+KIND: SITREP
 TO: <run>.orchestrator-planner
-CC: operator
-RUN_ID: <run id>
+NEEDS: none
 SUBJECT: <summary>
+BUNDLE: <bundle>
+
+Ceremony tier: <tier>
+Evidence target: E1
+Operator decision required: yes — operator accepts missing Orchestrator Reviewer visibility
 ORCH_REVIEW_WAIVER: <why this run has no orchestrator-reviewer seat>
 FINAL_GIT_STATUS_SHORT: unavailable — operator waiver, no git workspace
 ```
@@ -67,28 +56,22 @@ An orchestrator-authored `ORCH_REVIEW_WAIVER` is invalid.
 ## Template A — AUDIT handoff
 
 ```text
-## Team <id> — <bundle> (AUDIT)
-
-ROLE: Orchestrator Planner
-PHASE: AUDIT
-AUTHORITY: read-only
-DISPATCH_ID: <id>
-CEREMONY_TIER: <small | medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: standing gate>
-FROM: orchestrator
+KIND: AUDIT
 TO: <team>.planner, <team>.implementer
-CC: <run>.orchestrator-reviewer, <boundary-adjacent owner.role | operator | none>
+CC: <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
-RUN_ID: <run id>
-PARENT_DISPATCH_ID: <parent | none>
-BUNDLE_ID: <bundle>
+BUNDLE: <bundle>
+
+## Team <id> — <bundle> (AUDIT)
+Ceremony tier: <small | medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — decision | no | no — downstream: standing gate>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 BASE: <branch@sha | unknown>
 TARGET_BRANCH: <branch | unknown>
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 Implementer phase scope — AUDIT.
 Current scope: read-only code inspection, safe read-only commands, independent audit, questions, and findings.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
@@ -152,35 +135,30 @@ Deliverable:
 Use for new-feature / `still-open` work at medium tier or above after audit reconciliation. For tiny/small fixes and `already-closed`/promote-existing work, the audit's design recommendation may serve as the design record if stated explicitly.
 
 ```text
-## Team <id> — <bundle>: PROCEED TO DESIGN
-
-ROLE: Orchestrator Planner
-PHASE: DESIGN
-AUTHORITY: design-only for Planner; read-only challenge/answers for Implementer
-DISPATCH_ID: <id>
-CEREMONY_TIER: <medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — product/design decision | no | no — downstream: standing gate>
-GRILL_REQUIRED: <yes|no>
-FROM: orchestrator
+KIND: DESIGN
 TO: <team>.planner
-CC: <team>.implementer, <run>.orchestrator-reviewer, <boundary-adjacent owner.role | operator | none>
+CC: <team>.implementer, <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
-RUN_ID: <run id>
-PARENT_DISPATCH_ID: <audit/reconcile dispatch id>
+PARENT: <relay_id>
+REF: file:<reconciled_audit_path; omit line when absent>
+
+## Team <id> — <bundle>: PROCEED TO DESIGN
+Ceremony tier: <medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — product/design decision | no | no — downstream: standing gate>
+GRILL_REQUIRED: <yes|no>
 DESIGN_DOC_ID: <logical design id to create>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 BASE: <branch@sha | unknown>
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 Phase scope — DESIGN.
 Current scope: Planner holds the design conversation with the operator; Implementer answers design questions, challenges alternatives with evidence, and flags product-semantics decisions.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
-Implementation begins only after a bare, unfenced, un-backticked own-line `DISPATCH IMPL` token in a later relay whose `TO` addresses the Implementer, or in a direct message to that single Implementer.
+Implementation requires a live implement slip from a later IMPL addressed to the Implementer.
 For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md` § IMPL.
 
 Reconciled audit summary:
@@ -217,31 +195,27 @@ Design lock, recorded as DESIGN_DOC_ID, with selected option, rejected alternati
 
 Use this when a pair Planner has produced a real design doc. The Implementer reviews the design before any design-doc-backed PLAN consumes it.
 
-Authors: see `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority for v3 acts.
 
 ```text
-## Team <id> — <bundle>: DESIGN-REVIEW
-
-ROLE: Downstream Implementer
-PHASE: DESIGN-REVIEW
-AUTHORITY: review-only
-DISPATCH_ID: <id>
-CEREMONY_TIER: <medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: standing gate>
-FROM: <team>.implementer
+KIND: DESIGN-REVIEW
 TO: <team>.planner
-CC: <operator | orchestrator | boundary-adjacent owner.role | none>
+NEEDS: none
+VERDICT: <approve | must-revise | reject-narrow | human-decision-required>
 SUBJECT: <summary>
-RUN_ID: <run id>
-PARENT_DISPATCH_ID: <DESIGN relay dispatch id>
+PARENT: <relay_id>
+REF: file:<artifact_path>
+
+## Team <id> — <bundle>: DESIGN-REVIEW
+Ceremony tier: <medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — decision | no | no — downstream: standing gate>
 DESIGN_DOC_ID: <logical design id>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
-DESIGN_REVIEW_VERDICT: <approve | must-revise | reject-narrow | human-decision-required>
-BUNDLE_ID: <bundle>
+Set PARENT to the design review request.
+On approval, REF cites the same artifact bytes as the request's snapshot.
 OWNER: <team/agent pair>
-
 Current scope: read-only design review only.
 Check: target entity, boundary contract, acceptance criteria draft, rejected alternatives, operator decisions/defaults, and unresolved questions.
 Return one verdict: approve / must-revise / reject-narrow / human-decision-required.
@@ -254,33 +228,27 @@ This template is the shared asset `design-request-template.md`, shipped adjacent
 
 ## DESIGN-completion SITREP — pair Planner reports approved design to orchestrator
 
-Use this after Template C returns `DESIGN_REVIEW_VERDICT: approve`. It keeps the orchestrator engaged through the DESIGN->PLAN boundary without moving the gated design-doc PLAN out of the pair-Planner seat.
+Use this after the reply to Template C carries `VERDICT: approve`. It keeps the orchestrator engaged through the DESIGN->PLAN boundary without moving the gated design-doc PLAN out of the pair-Planner seat.
 
 ```text
-## Team <id> — <bundle>: DESIGN COMPLETE / READY FOR PROCEED-TO-PLAN
-
-ROLE: Planner
-PHASE: SITREP
-AUTHORITY: report-only
-DISPATCH_ID: <design-complete id>
-CEREMONY_TIER: <medium | large | production-risk>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — remaining operator decision | no | no — downstream: standing gate>
-FROM: <team>.planner
-TO: orchestrator
-CC: <team>.implementer, <operator | boundary-adjacent owner.role | none>
+KIND: SITREP
+TO: <run>.orchestrator-planner
+CC: <team>.implementer
+NEEDS: none
 SUBJECT: <summary>
-RUN_ID: <run id>
-PARENT_DISPATCH_ID: <approving DESIGN-REVIEW dispatch id>
+PARENT: <relay_id>
+
+## Team <id> — <bundle>: DESIGN COMPLETE / READY FOR PROCEED-TO-PLAN
+Ceremony tier: <medium | large | production-risk>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — remaining operator decision | no | no — downstream: standing gate>
 DESIGN_DOC_ID: <approved logical design id>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
 DESIGN_REVIEW_VERDICT: approve
-APPROVING_DESIGN_REVIEW_DISPATCH_ID: <approving DESIGN-REVIEW dispatch id>
-BUNDLE_ID: <bundle>
+Approving design review relay: <relay ID, same as PARENT>
 OWNER: <team/agent pair>
-REPO: <repo/path>
-
+Repository scope: <repo/path>
 Design status: approved by pair Implementer; ready for orchestrator sequencing.
 Operator decisions/defaults:
 - <decision/default or none>
@@ -295,37 +263,31 @@ FINAL_GIT_STATUS_SHORT: <paste output or unavailable — reason>
 ## Template D — PROCEED-TO-PLAN handoff
 
 ```text
-## Team <id> — <bundle>: PROCEED TO PLAN
-
-ROLE: Orchestrator Planner
-PHASE: PLAN
-AUTHORITY: plan-only
-DISPATCH_ID: <id>
-CEREMONY_TIER: <small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: standing gate>
-FROM: orchestrator
+KIND: PLAN
 TO: <team>.planner
-CC: <team>.implementer, <run>.orchestrator-reviewer, <boundary-adjacent owner.role | operator | none>
+CC: <team>.implementer, <run>.orchestrator-reviewer
+NEEDS: <act | none>
 SUBJECT: <summary>
-RUN_ID: <run id>
-PARENT_DISPATCH_ID: <design-completion SITREP/report id for design-doc path; otherwise audit/design dispatch id>
+PARENT: <relay_id>
+
+## Team <id> — <bundle>: PROCEED TO PLAN
+Ceremony tier: <small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: <yes — decision | no | no — downstream: standing gate>
 APPROVED_DESIGN_DOC_ID: <approved logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
-APPROVING_DESIGN_REVIEW_DISPATCH_ID: <approving DESIGN-REVIEW dispatch id | none>
+Approving design review relay: <relay ID or none>
 PLAN_LOCK_ID: <logical plan id to create>
 PLAN_ARTIFACT: <plan artifact filename stem; omit line when absent>
 PLAN_SHA256: <lowercase-hex sha256; omit line when absent>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 BASE: <branch@sha | unknown>
 TARGET_BRANCH: <branch>
 DELEGATED_DISPATCH_AUTHORITY: <yes/no>
-DELEGATED_DISPATCH_CONDITIONS: Implementer plan review = approve; pair-Planner dispatch PARENT_DISPATCH_ID points to that approve relay; that review parents to this pair-Planner PLAN; SCOPE_DIFF_RESULT = all-in; no hard trigger; no boundary-contract deviation; no cross-bundle collision.
+DELEGATED_DISPATCH_CONDITIONS: Implementer plan review = approve; the IMPL's PARENT points to that approval relay; that review parents to the gated pair-Planner PLAN; SCOPE_DIFF_RESULT = all-in; no hard trigger; no boundary-contract deviation; no cross-bundle collision.
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
-
 Implementer phase scope — PLAN-REVIEW after plan is drafted.
 Current scope: answer design questions, review Planner's plan, findings inline.
 Not in current scope: source/test edits, implementation branches, commits, PRs, scaffolding, or prototype implementation.
@@ -336,7 +298,13 @@ For the managed-root direct-message rule, see `skills/pair-implementer/SKILL.md`
 Approved design context:
 <the decided fork, with APPROVED_DESIGN_DOC_ID and approving DESIGN-REVIEW reference when available>.
 
-This `PROCEED-TO-PLAN` relay is sequencing only. It does not carry the gated design-doc lock. The pair Planner emits the gated PLAN from `FROM: <team>.planner` with `DESIGN_LOCK_ID`, `DESIGN_RECORD_KIND: design-doc`, and `PARENT_DISPATCH_ID` pointing to the approving DESIGN-REVIEW relay.
+This relay sequences planning. It does not lock a design.
+Set `NEEDS: act` when `DELEGATED_DISPATCH_AUTHORITY` is yes.
+Set `NEEDS: none` when `DELEGATED_DISPATCH_AUTHORITY` is no.
+Set this relay's `PARENT` to the design completion SITREP.
+The pair Planner uses this PROCEED-TO-PLAN relay as `PARENT` on the gated PLAN and cites the locked design in `REF`.
+The approving DESIGN-REVIEW stays in the lineage through the completion SITREP.
+The delegated IMPL uses the approving PLAN-REVIEW as `PARENT`.
 PROCEED-TO-PLAN is a subject-line and body designation, not a phase, an authority, or a filename token; the filename follows the normal grammar. There is no PROCEED-TO-DESIGN or PROCEED-TO-IMPL phase either — proceeds are sequencing messages, not phases.
 
 LOCKED scope:
@@ -380,15 +348,15 @@ Ceremony downgrade record, if applicable:
 
 Before writing the gated PLAN, pair Planner must keep the design-doc lock in the pair-Planner seat; do not ask the orchestrator to emit `DESIGN_LOCK_ID`/`DESIGN_RECORD_KIND: design-doc` on the pair's behalf.
 
-Before delegated dispatch, pair Planner must run and lint:
+Before delegated dispatch, the pair Planner records:
 SCOPE_DIFF:
 - <each file/dir in locked plan> -> <in | OUT vs Scope list>
 SCOPE_DIFF_RESULT: <all-in | deviation-present>
 SCOPE_ROW_EVIDENCE: <required when ROW_TRUTH_CHECK is enabled>
 - <path> -> <locked-scope evidence>
-PARENT_DISPATCH_ID: <the approving PLAN-REVIEW dispatch id on the later dispatch relay>
+PARENT on the later IMPL: <the approving PLAN-REVIEW relay id>
 
-If `SCOPE_DIFF_RESULT: deviation-present`, do not issue `DISPATCH IMPL`; relay the plan plus justification to the orchestrator and wait.
+If `SCOPE_DIFF_RESULT: deviation-present`, do not file the IMPL with `NEEDS: act`; relay the plan plus justification to the orchestrator and wait.
 
 Deliverable:
 Written plan + Implementer plan review + SCOPE_DIFF if delegated dispatch is being considered + ACTIONS_GIT_REF + FINAL_GIT_STATUS_SHORT when claiming no edits. No PR yet.
@@ -396,47 +364,43 @@ Written plan + Implementer plan review + SCOPE_DIFF if delegated dispatch is bei
 
 ## Template E — IMPL dispatch
 
-Use this for operator/orchestrator-issued implementation dispatch, or when delegation is disabled. When delegation is enabled and conditions are met, the pair Planner may issue the exact token as a bare, unfenced, un-backticked own line after SCOPE_DIFF all-in and Implementer approve. Retain and fill the delegated-authority field block only for the delegated pair-Planner path; direct operator/orchestrator dispatches omit that block.
+Use this draft to request a live implement slip for one Implementer.
+Set `PARENT` to the applicable plan or approving review.
+A pair Planner needs live delegation from the governing PLAN and must check that scope stays in bounds.
+Fill `REPO` with the registered repository ID.
 
-Authors: see `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority for v3 acts.
 
 ```text
-## Team <id> — <bundle>: implementation dispatch
-
-ROLE: <Orchestrator Planner | Operator | Planner>
-PHASE: IMPL
-RUN_ID: <run id>
-AUTHORITY: implementation
-DISPATCH_ID: <id>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: no — downstream: merge requires human/operator gate
-FROM: orchestrator | operator | <team>.planner
+KIND: IMPL
 TO: <team>.implementer
-CC: <team>.planner, <run>.orchestrator-reviewer, <boundary-adjacent owner.role | operator | none>
+CC: <team>.planner, <run>.orchestrator-reviewer
+NEEDS: act
 SUBJECT: <summary>
-PARENT_DISPATCH_ID: <approving PLAN-REVIEW dispatch id for pair-Planner delegated dispatch; plan/parent id for direct operator/orchestrator dispatch>
+PARENT: <relay_id>
+REPO: <repository_id>
+
+## Team <id> — <bundle>: implementation dispatch
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: no — downstream: merge requires human/operator gate
 DESIGN_LOCK_ID: <logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
 PLAN_LOCK_ID: <logical plan id>
 PLAN_ARTIFACT: <plan artifact filename stem; omit line when absent>
 PLAN_SHA256: <lowercase-hex sha256; omit line when absent>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
 BASE: <branch@sha>
 TARGET_BRANCH: <branch>
 DELEGATED_DISPATCH_AUTHORITY: <yes/no>
 SCOPE_DIFF:
-- <each file/dir in the locked plan> -> <in | OUT vs the dispatch scope>
+- <each file or directory in the locked plan> -> <in | OUT against the grant scope>
 SCOPE_DIFF_RESULT: <all-in | deviation-present>
+Read the grant before acting. A refusal or hold stops the act.
 
-DISPATCH IMPL
-
-Before acting, run the check and cite its answer as instructed in `skills/pair-implementer/SKILL.md` § IMPL.
-
-This bare own-line token grants implementation to the `TO` addressee only, for the locked plan only. CC'd, non-addressed, or cross-reading agents treat it as inert. Pair-Planner-issued dispatches must parent to the Implementer's approving PLAN-REVIEW relay; absence of the parent edge is a structural error. Direct operator/orchestrator dispatch is the override path.
+Only the addressed Implementer can use the implement slip for the locked plan.
+For a delegated grant, set PARENT to the Implementer's approving PLAN-REVIEW.
 
 Required:
 1. Work in a separate git worktree from <base>.
@@ -463,7 +427,7 @@ Out of scope:
 
 Deliverable:
 PR + implementation summary + tests/verification + evidence levels + remaining risks + ACTIONS_GIT_REF for claimed edits/commits/PRs + standardized SITREP.
-Parent the IMPL report to this dispatch's DISPATCH_ID, per protocol.md § Relay transport.
+Set the IMPL report's PARENT to this grant's relay ID.
 ```
 
 The REVIEW-FOLD template is relettered **Template J** — the first unoccupied label under the shipped heading census — and every reference to it is updated in the same batch. Every template label in this file resolves to exactly one heading.
@@ -471,32 +435,27 @@ The REVIEW-FOLD template is relettered **Template J** — the first unoccupied l
 ## Template J — REVIEW-FOLD handoff
 
 ```text
-## Team <id> — <bundle>: REVIEW-FOLD
-
-ROLE: <Planner | Orchestrator Planner | Operator>
-PHASE: REVIEW-FOLD
-AUTHORITY: fold-in-only
-DISPATCH_ID: <id>
-CEREMONY_TIER: <small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: no — downstream: merge requires human/operator gate
-FROM: <team>.planner | orchestrator | operator
+KIND: REVIEW-FOLD
 TO: <team>.implementer
-CC: <team>.planner, <run>.orchestrator-reviewer, <operator | none>
-RUN_ID: <run id>
+CC: <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
-PARENT_DISPATCH_ID: <impl dispatch id>
+PARENT: <relay_id>
+REF: <commit_ref>
+
+## Team <id> — <bundle>: REVIEW-FOLD
+Ceremony tier: <small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: no — downstream: merge requires human/operator gate
 DESIGN_LOCK_ID: <logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
 PLAN_LOCK_ID: <logical plan id>
 PLAN_ARTIFACT: <plan artifact filename stem; omit line when absent>
 PLAN_SHA256: <lowercase-hex sha256; omit line when absent>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 PR: <repo#number>
-
 Current scope: edit the existing PR branch only to address review findings, run tests, and update PR. Before editing, write FOLD_SCOPE listing every file to touch as in/out against these findings; any out row stops the fold and requires a deviation relay.
 Not in current scope: broaden scope, change locked design, unrelated cleanup, touching out-of-FOLD_SCOPE files, or a new PR unless directed.
 
@@ -530,33 +489,28 @@ Fold-in summary: Fixed / Not folded + why / Tests / Boundary proof / Remaining r
 ## Template F1 — MERGE-GATE handoff
 
 ```text
-## Team <id> — <bundle>: MERGE GATE
-
-ROLE: Planner
-PHASE: MERGE-GATE
-AUTHORITY: merge-gated
-DISPATCH_ID: <id>
-PARENT_DISPATCH_ID: <implementation report or REVIEW-FOLD dispatch id>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: yes — merge/deploy/live-verification judgment
-FROM: <team>.planner
-TO: <orchestrator | operator>
-CC: <team>.implementer, <run>.orchestrator-reviewer, <orchestrator | none>
-RUN_ID: <run id>
+KIND: MERGE-GATE
+TO: <run>.orchestrator-planner
+CC: <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
+PARENT: <relay_id>
+VERDICT: <merge-ready | merge-blocked | human-decision-required>
+
+## Team <id> — <bundle>: MERGE GATE
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: yes — merge/deploy/live-verification judgment
 DESIGN_LOCK_ID: <logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
 PLAN_LOCK_ID: <logical plan id>
 PLAN_ARTIFACT: <plan artifact filename stem; omit line when absent>
 PLAN_SHA256: <lowercase-hex sha256; omit line when absent>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 TARGET_BRANCH: <branch>
 PR: <repo#number>
-
 Required before merge:
 - Planner verdict: <merge-ready | merge-blocked | ship-ready-after-deploy-verification>
 - Blocking findings: <none | waived by human | unresolved>
@@ -574,33 +528,31 @@ Recommendation:
 
 ## Template L — addressed gate review (2.9.7 relay engine only)
 
-For the 2.9.7 relay engine only, use the envelopes below for the checkpoint checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
+For the 2.9.7 relay engine only, use the legacy checkpoint enforced by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
 The separate visibility rule is checked by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`.
 File the request against the latest gate record for the bundle.
 If that record lacks `PLAN_ARTIFACT` or `PLAN_SHA256`, return it to the pair Planner; do not compute the digest yourself.
 
-```text
-## Team <id> — <bundle>: GATE REVIEW REQUEST
+### Native v3 gate drafts
 
-ROLE: Orchestrator Planner
-PHASE: MERGE-GATE
-AUTHORITY: report-only
-DISPATCH_ID: <new gate-review-request id>
-PARENT_DISPATCH_ID: <gate record dispatch id>
-RUN_ID: <run>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: no — review request only
-FROM: <run>.orchestrator-planner
+Use the v3 request and reply below.
+
+```text
+KIND: MERGE-GATE
 TO: <run>.orchestrator-reviewer
-CC: <team>.planner, <team>.implementer
+NEEDS: review
 SUBJECT: <summary>
+PARENT: <relay_id>
+
+## Team <id> — <bundle>: GATE REVIEW REQUEST
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: no — review request only
 GATE_HEAD: <full PR head commit pin observed when filing>
 GATE_BASE: <full PR base commit pin observed when filing>
 PLAN_LOCK_ID: <gate record's plan lock id>
 PLAN_ARTIFACT: <gate record's plan artifact filename stem>
 PLAN_SHA256: <gate record's lowercase-hex plan digest>
-
 Gate record: <relay path> (2.9.7 only)
 Review scope and evidence: <pinned change, evidence paths, and open merge conditions>
 ```
@@ -608,25 +560,20 @@ Review scope and evidence: <pinned change, evidence paths, and open merge condit
 Reviewer reply:
 
 ```text
-## Team <id> — <bundle>: GATE REVIEW REPLY
-
-ROLE: Orchestrator Reviewer
-PHASE: MERGE-GATE
-AUTHORITY: review-only
-DISPATCH_ID: <new gate-review-reply id>
-PARENT_DISPATCH_ID: <gate-review-request dispatch id>
-RUN_ID: <run>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — held decision | no — review only>
-FROM: <run>.orchestrator-reviewer
+KIND: MERGE-GATE
 TO: <run>.orchestrator-planner
-CC: <team>.planner, <team>.implementer
+NEEDS: none
 SUBJECT: <review summary>
-GATE_REVIEW_VERDICT: <approve | must-revise | human-decision-required>
+PARENT: <relay_id>
+VERDICT: <merge-ready | merge-blocked | human-decision-required>
+
+## Team <id> — <bundle>: GATE REVIEW REPLY
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: <yes — held decision | no — review only>
+Review conditions: <evidence and unresolved conditions>
 REVIEWED_HEAD: <full reviewed commit pin>
 REVIEWED_BASE: <full reviewed base commit pin>
-
 Findings and remaining conditions: <evidence and requested disposition, or none>
 ACTIONS_GIT_REF: none — read-only review
 FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
@@ -635,29 +582,24 @@ FINAL_GIT_STATUS_SHORT: <paste exact output or unavailable — reason>
 ## Template F2 — LIVE-VERIFY handoff
 
 ```text
-## Team <id> — <bundle>: LIVE VERIFY
-
-ROLE: Implementer
-PHASE: LIVE-VERIFY
-AUTHORITY: live-verify
-DISPATCH_ID: <id>
-PARENT_DISPATCH_ID: <merge claim or merge-gate dispatch id>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E3 | E4>
-HUMAN_GATE_REQUIRED: <yes|no — reason>
-FROM: <team>.implementer
+KIND: LIVE-VERIFY
 TO: <team>.planner
-CC: <run>.orchestrator-reviewer, <orchestrator | operator | none>
-RUN_ID: <run id>
+CC: <run>.orchestrator-reviewer
+NEEDS: none
 SUBJECT: <summary>
+PARENT: <relay_id>
+VERDICT: <live-verified | failed-live-verification | merged-not-deployed | deployed-not-live-verified>
+
+## Team <id> — <bundle>: LIVE VERIFY
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E3 | E4>
+Operator decision required: <yes|no — reason>
 DESIGN_LOCK_ID: <logical design id | none>
 PLAN_LOCK_ID: <logical plan id>
-BUNDLE_ID: <bundle>
 OWNER: <team/agent pair>
-REPO: <repo/path>
+Repository scope: <repo/path>
 TARGET_BRANCH: <branch>
 PR: <repo#number>
-
 After merge:
 - Record merge commit:
 - Verify target branch contains merge:
@@ -674,41 +616,33 @@ Completion verdict:
 <complete | merged-not-deployed | deployed-not-live-verified | failed-live-verification | human-decision-required>
 ```
 
-## Template K — merge grant
+## Template K — merge slip status
 
-Use this only after the merge-gate record exists. The operator or orchestrator authors the grant and addresses exactly one Implementer.
+Use this after the serving Orchestrator Planner receives an engine decision on its merge slip request.
 
 For the 2.9.7 relay engine only, an adopting run applies the checkpoint and disposition rules checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py` before this grant.
 For the 2.9.7 relay engine only, an adopting run checks the PR head and base again before granting.
 If either pin differs, file a new Template L request for the 2.9.7 relay engine only.
 
-Authors: see `protocol.md` § Authority check before acting.
+Authors: see `protocol.md` § Authority for v3 acts.
 
 ```text
-## Team <id> — <bundle>: MERGE GRANT
-
-ROLE: <Operator | Orchestrator Planner>
-PHASE: MERGE-GATE
-RUN_ID: <run id>
-AUTHORITY: merge-gated
-DISPATCH_ID: <merge-handoff id>
-PARENT_DISPATCH_ID: <merge-gate record dispatch id>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: <E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes|no — reason>
-FROM: operator | orchestrator | <run>.orchestrator-planner
-TO: <team>.implementer
-CC: <run>.orchestrator-reviewer
+KIND: MERGE-GATE
+TO: <team>.planner
+NEEDS: none
 SUBJECT: <summary>
+PARENT: <relay_id>
+VERDICT: <merge-ready | merge-blocked | human-decision-required>
+
+## Team <id> — <bundle>: MERGE SLIP STATUS
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: <E2 | E3 | E4>
+Operator decision required: <yes|no — reason>
 MERGE_HEAD: <full commit pin authorized for merge>
 MERGE_BASE: <full base commit pin>
 GATE_DISPOSITION: <operator-in-chat YYYYMMDD-HHMMSS — "operator’s exact reply"; omit this line unless recording authorization for a held review>
-
-DISPATCH MERGE
-
-Before acting, run the check and cite its answer as instructed in `skills/pair-implementer/SKILL.md` § IMPL.
-
-This bare own-line token grants merge authority only to the named `TO` Implementer for the parented gate record. Record the resulting merge claim under the same merge-handoff id.
+Record the merge slip decision for the current PR head and target.
+The report grants no merge. The serving Orchestrator Planner must get an engine allow before merging.
 ```
 
 ## Template G — BOOT relay for `init`
@@ -745,7 +679,7 @@ This boot relay grants no work or approval authority.
 
 Replace the example seat and bundle with the qualified reviewer address and the run's boot bundle.
 Use the real run and reviewer identity, the sprint document root, and the adoption statement described above in the body.
-Do not copy the legacy headers into the native draft.
+Submit the native draft with the issuing seat's registered identity.
 
 ### Native v3 boot acknowledgment
 
@@ -762,28 +696,21 @@ State whether the `adt read` in the boot file succeeded.
 
 Replace the example seat with the issuing Planner and the parent with the boot relay's ID.
 File the acknowledgment with `adt submit DRAFT`.
-The next sample retains the 2.9.7 delivery-state instructions.
+The next draft shows an addressed status report for the reviewer seat.
 
-### Legacy boot draft and acknowledgment — 2.9.7 only
+### Reviewer boot with delivery details
 
 ```text
-## BOOT — initialize <owner>.<role> for RUN_ID <run>
-
-ROLE: Orchestrator Planner
-PHASE: SITREP
-AUTHORITY: report-only
-DISPATCH_ID: <run>-boot-<owner>-<role>
-PARENT_DISPATCH_ID: <run>-boot
-RUN_ID: <run>
-CEREMONY_TIER: <tiny | small | medium | large | production-risk>
-EVIDENCE_TARGET: E1
-HUMAN_GATE_REQUIRED: no
-FROM: <run>.orchestrator-planner
+KIND: SITREP
 TO: <run>.orchestrator-reviewer
-CC: operator
+NEEDS: none
 SUBJECT: BOOT — initialize <owner>.<role> for RUN_ID <run>
-GATE_REVIEW: <on when adopting; otherwise omit this line>
+PARENT: <relay_id>
 
+## BOOT — initialize <owner>.<role> for RUN_ID <run>
+Ceremony tier: <tiny | small | medium | large | production-risk>
+Evidence target: E1
+Operator decision required: no
 You are <run>.orchestrator-reviewer for RUN_ID <run>.
 Load the `PLUGIN:SKILL` named in your boot file.
 Use that file's `adt connect` and `adt read` lines in order.
@@ -793,41 +720,32 @@ Acknowledge identity, loaded skill, and the delivery state measured immediately 
 Copy the measured state returned by `readiness` in `tools/adapters/relay-monitor.py`, rather than predicting that the acknowledgment will bind or arm the watcher.
 After filing, measure status again.
 Filing does not connect the window.
-For the 2.9.7 relay engine only, carry this relay's own `DISPATCH_ID` (`<run>-boot-<owner>-<role>`), not its parent id or directory name, and set `IN_REPLY_TO` to this relay's path; submit with `--admits-against` this relay's root-relative path as the hand-off pointer or INDEX row names it.
+For the v3 acknowledgment, set `PARENT` to this filed boot relay's ID.
 Orchestrator Reviewer boot grants visibility/review context only, not approval authority.
 FINAL_GIT_STATUS_SHORT: <paste git status --short or unavailable — reason>
 ```
 
-For the 2.9.7 relay engine only, keep `PHASE: SITREP` for these hand-authored onboarding relays; `orchestrator_review_in_broad_set` in `tools/relay_engine/rules.py` leaves them outside the reviewer-visibility gate.
+Use `KIND: SITREP` for the native boot drafts above.
 
 ## Template H — SITREP to another orchestrator/operator
 
 ```text
-## SITREP — <team/orchestrator> / <bundle>
-
-ROLE: <Orchestrator Planner | Orchestrator Reviewer | Planner | Implementer>
-PHASE: <AUDIT | MERGE-GATE | LIVE-VERIFY | SITREP | RECONCILE>
-AUTHORITY: report-only
-DISPATCH_ID: <id>
-CEREMONY_TIER: <tier>
-EVIDENCE_TARGET: <E1 | E2 | E3 | E4>
-HUMAN_GATE_REQUIRED: <yes — decision | no | no — downstream: standing gate>
-FROM: <sender owner.role | orchestrator | operator>
-TO: <recipient owner.role | orchestrator | operator>
-CC: <boundary-adjacent owner.role; omit the line when none>
-RUN_ID: <run id>
+KIND: SITREP
+TO: <run>.orchestrator-planner
+NEEDS: none
 SUBJECT: <summary>
-PARENT_DISPATCH_ID:
+PARENT: <relay_id>
+
+## SITREP — <team/orchestrator> / <bundle>
+Ceremony tier: <tier>
+Evidence target: <E1 | E2 | E3 | E4>
+Operator decision required: <yes — decision | no | no — downstream: standing gate>
 DESIGN_LOCK_ID: <logical design id | none>
 DESIGN_ARTIFACT: <design artifact filename stem; omit line when absent>
 DESIGN_SHA256: <lowercase-hex sha256; omit line when absent>
 PLAN_LOCK_ID: <logical plan id | none>
 PLAN_ARTIFACT: <plan artifact filename stem; omit line when absent>
 PLAN_SHA256: <lowercase-hex sha256; omit line when absent>
-OWNER:
-REPO:
-PR:
-
 Claims:
 - <claim> — evidence <E0-E4> — source <file/test/PR/live>
 Done:

@@ -26,7 +26,7 @@ FP_A = "a" * 64
 FP_B = "b" * 64
 ADMIN_OPS = {"status", "daemon.stop"}
 RECORD_OPS = {
-    "seat.declare", "authority.check",
+    "seat.declare",
     "submit", "seat.register", "seat.replace", "seat.stand_down",
     "seat.show", "show", "roster", "commission", "adopt_commission",
     "export_ruling", "adopt_ruling", "render", "verify", "reconcile",
@@ -288,6 +288,25 @@ class TestIdentityMatrix(unittest.TestCase):
         self.assertEqual(roster["count"], 0)
         self.assertEqual(json.loads(Path(
             self.root_name, ".engine/daemon.json").read_text())["identity"], did)
+
+    def test_legacy_grant_command_refused(self):
+        cid, did = cid_did()
+        self.start_daemon(did)
+        group, command = "authority", "check"
+        admitted = self.register_and_submit(cid)
+        args = {"relay": admitted["path"], "seat": "p.implementer", "action": "implement"}
+        stderr = io.StringIO()
+        with self.subTest(entry="cli"):
+            with mock.patch.object(client, "_local_identity", return_value=cid), \
+                    redirect_stderr(stderr):
+                status = cli.main([group, command, args["relay"], "--seat", args["seat"],
+                                   "--action", args["action"], "--root", self.root_name])
+            self.assertIn("invalid choice", stderr.getvalue())
+            self.assertEqual(status, 2)
+        with self.subTest(entry="daemon"):
+            with self.assertRaises(client.RemoteError) as caught:
+                client.request(self.root_name, ".".join((group, command)), args, cid=cid)
+            self.assertEqual(caught.exception.code, "E-WIRE-OP")
 
     def test_cells_2_and_3_identity_mismatch_has_independent_paths(self):
         did = {"kit": "2.9.0", "fp": FP_A, "install": "/daemon"}

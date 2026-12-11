@@ -12,8 +12,73 @@ import time
 import unittest
 from unittest.mock import patch
 
-from relay_engine import api_platform, api_schema, api_writer, lifecycle_state, store_layout, supervision
+from relay_engine import api_platform, api_schema, api_writer, api_xproject, lifecycle_state, store_layout, supervision
 from relay_engine.tests import test_api_service as service_tests
+
+
+class CheckpointSweepFixtureTests(unittest.TestCase):
+    def test_checkpoint_fixture_waits_before_writer_submission(self):
+        from queue import Queue
+        from types import SimpleNamespace
+
+        from relay_engine.tests import test_api_writer, test_operator_daemon_join
+
+        build = supervision.ROW_BUILDERS.get('xproject_sweep')
+        self.assertIsNotNone(build, 'the start-sweep row is missing on the base')
+        store = test_api_writer.ProjectWriterFixture()
+        store.setUp()
+        self.addCleanup(store.doCleanups)
+        writer = store.writer()
+        supervisor = supervision.Supervisor(
+            clock_ms=supervision.default_clock_ms, wall_ms=supervision.default_wall_ms,
+            tick=threading.Event.wait, deliver=None, notifier='off',
+        )
+        view_id = writer.store_id()
+        supervision.install_view(view_id, supervisor)
+        self.addCleanup(supervision.remove_view, view_id)
+        self.addCleanup(lambda: supervisor.stop(SimpleNamespace(work=time.monotonic() + 3)))
+
+        entered, release, turn_returned = (threading.Event() for _ in range(3))
+        observations = Queue()
+        real_status = supervisor.status
+
+        def hold_turn(_connections):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('test did not release the held sweep turn')
+            return api_writer.JobOutcome(True, None)
+
+        def sweep(port, *_args, **_kwargs):
+            port.submit_declared(store.declared(hold_turn))
+            turn_returned.set()
+
+        def status():
+            status_row = real_status()
+            if not turn_returned.is_set():
+                observations.put('heartbeat')
+            return status_row
+
+        def submit_fixture_operation():
+            observations.put('pre-submit')
+            return (turn_returned.is_set(), real_status().workers[0].returned_ms)
+
+        fixture_submit = getattr(test_operator_daemon_join, '_submit_checkpoint_fixture_operation',
+                                 lambda _owner, _deadline, submit: submit())
+        with (patch.object(api_xproject, 'xproject_sweep_pass', side_effect=sweep),
+              patch.object(supervisor, 'status', side_effect=status),
+              store.pool(1, release) as pool):
+            supervisor.start([build(supervision.RowContext({}, None, 'off', writer, None))],
+                             {'platform'})
+            self.assertTrue(entered.wait(2))
+            owner = SimpleNamespace(_delivery_store_id=view_id)
+            operation = pool.submit(fixture_submit, owner, time.monotonic() + 5, submit_fixture_operation)
+            self.assertEqual(observations.get(timeout=2), 'heartbeat',
+                             'fixture crossed pre-submit before the sweep returned')
+            self.assertFalse(turn_returned.is_set())
+            release.set()
+            returned, heartbeat_ms = operation.result(3)
+        self.assertTrue(returned)
+        self.assertIsNotNone(heartbeat_ms)
 
 
 class SupervisionServiceTests(unittest.TestCase):
@@ -39,6 +104,38 @@ class SupervisionServiceTests(unittest.TestCase):
         self.service.stop()
         self.assertIsNone(self.view())
         self.assertFalse(view._watchdog_thread.is_alive())
+
+    def test_sweep_first_run_is_wired_and_stops_before_writer(self):
+        observed = []
+        entered = threading.Event()
+
+        def sweep(writer, scope, now_ms, *, principal, stop):
+            observed.append((writer, scope, now_ms, principal.service, stop))
+            entered.set()
+
+        with patch.object(api_xproject, 'xproject_sweep_pass', side_effect=sweep):
+            self.start()
+            view = self.view()
+            self.assertIn('xproject_sweep', view._workers)
+            worker = view._workers['xproject_sweep']
+            self.assertTrue(entered.wait(2), 'first sweep must not wait for the tick')
+            self.assertEqual(len(observed), 1)
+            writer, scope, _now, principal, stop = observed[0]
+            self.assertIs(writer, self.service.writer)
+            self.assertIsNone(scope)
+            self.assertEqual(principal, 'xproject_transfer')
+            self.assertIs(stop, worker.stop)
+            self.assertIn('engine_liveness', view._workers)
+            real_settle = writer.settle_private_io
+
+            def settle(*args, **kwargs):
+                self.assertTrue(stop.is_set())
+                self.assertFalse(worker.thread.is_alive())
+                return real_settle(*args, **kwargs)
+
+            with patch.object(writer, 'settle_private_io', side_effect=settle) as settled:
+                self.service.stop()
+                self.assertEqual(settled.call_count, 1)
 
     def test_alpha_row_set_only(self):
         ran = threading.Event()

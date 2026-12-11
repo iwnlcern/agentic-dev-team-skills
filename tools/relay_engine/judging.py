@@ -1007,17 +1007,6 @@ def _candidate_lineage(path, phases, candidates, result, by_id):
     for f, order, phase, fields, text in candidates:
         if phase != "PLAN":
             continue
-        if _design_gate(path, f, fields, text, phases, result):
-            continue
-        if (
-            any(h27_occurrences(text, key) for key in ("PLAN_SOURCE_REPO", "PLAN_SOURCE_COMMIT"))
-            and fields.get("DESIGN_LOCK_ID")
-            and (
-                "/" in fields["DESIGN_LOCK_ID"].split(" @ ", 1)[0]
-                or fields["DESIGN_LOCK_ID"].split(" @ ", 1)[0].endswith(".md")
-            )
-        ):
-            continue
         if lock_routes.get(f, "pair") != "pair": continue
         if not fields.get("DESIGN_LOCK_ID"):
             continue
@@ -1305,24 +1294,6 @@ def _external(subject, gate, cause):
                    {'gate': gate, 'cause': cause}, f'{gate} could not be evaluated: {cause}')
 
 
-def _design_gate(path, f, fields, text, phases, result):
-    temporary = LintResult()
-    budget = rules._XROOT_BUDGET.get()
-    start = len(budget[1]) if budget else 0
-    engaged = xroot_design_gate(path, f, fields, text, phases, temporary)
-    if budget and len(budget[1]) > start:
-        failure = budget[1][-1]
-        cause = failure['detail'] if isinstance(failure, dict) else failure
-        finding = _external(str(f.relative_to(path)), 'cross-root-design', cause)
-        if isinstance(failure, dict):
-            finding.params.update({key: value for key, value in failure.items() if key != 'gate'})
-        result.add_finding(finding)
-    else:
-        for finding in temporary.findings:
-            result.add_finding(finding)
-    return engaged
-
-
 def _artifact_findings(root, subject, text):
     path = root / subject
     result = []
@@ -1358,26 +1329,6 @@ def _artifact_findings(root, subject, text):
     return result
 
 
-def _authority_citation(text):
-    values = h27_occurrences(text, 'AUTHORITY_CHECK')
-    if len(values) != 1:
-        return False
-    value = values[0]
-    if re.fullmatch(r'unavailable\s+[—-]\s+\S.*', value):
-        return True
-    match = re.fullmatch(r'allowed (implement|merge) (\S+) (\d{8}-\d{6})', value)
-    if match is None:
-        return False
-    path = Path(match[2])
-    if path.is_absolute() or any(p in ('', '.', '..') for p in match[2].split('/')):
-        return False
-    try:
-        datetime.datetime.strptime(match[3], '%Y%m%d-%H%M%S')
-    except ValueError:
-        return False
-    return True
-
-
 @rules.parse_scope()
 def judge_candidate(corpus: Corpus, subject: str, envelope: Envelope, body: bytes, *, artifact_root: Path, deadline: float) -> tuple[Finding, ...]:
     root = Path(artifact_root)
@@ -1404,50 +1355,21 @@ def judge_candidate(corpus: Corpus, subject: str, envelope: Envelope, body: byte
     for severity, messages in (('error', per_file.errors), ('warn', per_file.warnings)):
         for message in messages:
             result.add_finding(Finding('file.lint', severity, subject, (), {}, f'{subject}: {message}'))
-    with rules.xroot_operation():
-        token = rules._XROOT_BUDGET.set((deadline, []))
-        try:
-            _candidate_lineage(root, phases, [candidate], result, by_id)
-            source_engaged = any(h27_occurrences(text, key) for key in ('PLAN_SOURCE_REPO', 'PLAN_SOURCE_COMMIT'))
-            for key in ('DESIGN_LOCK_ID', 'PLAN_LOCK_ID'):
-                value = fields.get(key, '')
-                bare = value.split(' @ ', 1)[0]
-                if source_engaged:
-                    gate_fields = dict(fields)
-                    gate_fields.pop('PLAN_LOCK_ID' if key == 'DESIGN_LOCK_ID' else 'DESIGN_LOCK_ID', None)
-                    temporary = LintResult()
-                    failures = rules._XROOT_BUDGET.get()[1]
-                    count = len(failures)
-                    xroot_plan_gate(root, root / subject, gate_fields, text, temporary)
-                    if len(failures) > count:
-                        failure = failures[-1]
-                        cause = failure['detail'] if isinstance(failure, dict) else failure
-                        finding = _external(subject, 'cross-root-' + key, cause)
-                        if isinstance(failure, dict):
-                            finding.params.update({name: value for name, value in failure.items() if name != 'gate'})
-                        result.add_finding(finding)
-                    else:
-                        for finding in temporary.findings:
-                            result.add_finding(finding)
-                    continue
-                if bare and ('/' in bare or bare.endswith('.md')):
-                    probes = (Path(bare),) if Path(bare).is_absolute() else (root / bare, Path(bare), root.parent.parent / bare)
-                    if not any(p.exists() for p in probes):
-                        result.add_finding(Finding('lineage.lock-path', 'error', subject, (), {}, f'{subject}: {key} references missing file {bare}'))
-            for finding in _artifact_findings(root, subject, text):
-                result.add_finding(finding)
-        finally:
-            rules._XROOT_BUDGET.reset(token)
+    _candidate_lineage(root, phases, [candidate], result, by_id)
+    for key in ('DESIGN_LOCK_ID', 'PLAN_LOCK_ID'):
+        bare = fields.get(key, '').split(' @ ', 1)[0]
+        if bare and ('/' in bare or bare.endswith('.md')):
+            probes = (Path(bare),) if Path(bare).is_absolute() else (root / bare, Path(bare), root.parent.parent / bare)
+            if not any(p.exists() for p in probes):
+                result.add_finding(Finding('lineage.lock-path', 'error', subject, (), {}, f'{subject}: {key} references missing file {bare}'))
+    for finding in _artifact_findings(root, subject, text):
+        result.add_finding(finding)
     targets = split_addresses(fields.get('TO'))
     if (fields.get('PHASE') == 'MERGE-GATE' and from_is_direct_authority(fields)
             and len(targets) == 1 and canonical_role(address_role(targets[0])) == 'implementer'
             and not merge_authorized(text, fields) and not merge_authorization_verdict_lines(text)):
         result.add_finding(Finding('authority.grant-shape-absent', 'warn', subject, (), {},
                                   'MERGE-GATE addressed to an Implementer carries no authorization shape and no verdict; it grants nothing'))
-    if (((fields.get('PHASE') == 'IMPL' and implementation_work_claimed(text, fields))
-            or merge_claimed(text, fields)) and not _authority_citation(text)):
-        result.add_finding(Finding('authority.check-not-cited', 'warn', subject, (), {},
-                                  strings.render('authority.check-not-cited')))
     if corpus.known_addresses is not None:
         addresses = {address.lower() for key in ('FROM', 'TO', 'CC')
                      for address in split_addresses(fields.get(key))}
