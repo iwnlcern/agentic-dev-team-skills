@@ -2322,7 +2322,20 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                 status, after = post('queue.allows', {})
                 self.assertEqual(status, 200, after)
                 self.assertEqual(after['result']['rows'], [])
-                rings = self.rings(fixture.workspace / 'root', item['item_id'])
+
+                # The answer queues a ring for the item's new revision. A stop while a ring is in flight is a
+                # provisional stop by design (notifier custody unresolved), so stop only once the notifier is
+                # idle: a row for the current revision, and no row that was never attempted. A failed ring waits
+                # at least 30 s before its next try.
+                def idle():
+                    rows = self.rings(fixture.workspace / 'root', item['item_id'])
+                    current = int(view(item['item_id'])['revision'])
+                    settled = not any(row['state'] == 'pending' and row['attempts'] == 0 for row in rows)
+                    return rows if settled and any(row['revision'] == current for row in rows) else None
+
+                rings = self.until(idle, 'an idle notifier',
+                                   lambda: (view(item['item_id']), self.rings(fixture.workspace / 'root',
+                                                                               item['item_id'])))
             self.assertEqual(outcome['returncode'], 0, outcome['stderr'].decode(errors='replace'))
             notifier = [line.decode(errors='replace') for line in outcome['stderr'].splitlines()
                         if b'notifier' in line]
