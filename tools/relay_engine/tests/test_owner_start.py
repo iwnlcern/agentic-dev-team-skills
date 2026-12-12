@@ -2181,15 +2181,16 @@ class IsolatedBridgeStartTests(unittest.TestCase):
             return held_relays.status(ledger, relay_id)
 
     @staticmethod
-    def rings(root, item_id):
-        """The notifier's rows for one item: whether a ring was attempted, and how it ended."""
+    def rings(root):
+        """The notifier's rows, store-wide, since custody is: whether each ring was attempted, and how it ended."""
         from contextlib import closing
         from relay_engine import store_layout
 
+        names = ('item_id', 'revision', 'state', 'attempts', 'last_error_class')
         with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
-            return [dict(zip(('revision', 'state', 'attempts', 'last_error_class'), row, strict=True)) for row in
-                    catalogue.execute('SELECT revision,state,attempts,last_error_class FROM queue_notifications '
-                                      'WHERE item_id=? ORDER BY revision', (item_id,)).fetchall()]
+            return [dict(zip(names, row, strict=True)) for row in
+                    catalogue.execute('SELECT ' + ','.join(names) + ' FROM queue_notifications '
+                                      'ORDER BY item_id,revision').fetchall()]
 
     @staticmethod
     def records(stderr):
@@ -2307,7 +2308,7 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                 self.assertEqual(status, 200, reply)
                 answered = self.until(lambda: (lambda v: v if v['state'] == 'resolved' else None)(
                     view(item['item_id'])), 'the answered item')
-                self.assertIn('allow_always', json.dumps(answered['answer']))
+                self.assertEqual(json.loads(answered['answer']['answer']), {'choice': 'allow_always'})
                 status, allows = post('queue.allows', {})
                 self.assertEqual(status, 200, allows)
                 [allow] = allows['result']['rows']
@@ -2328,14 +2329,14 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                 # idle: a row for the current revision, and no row that was never attempted. A failed ring waits
                 # at least 30 s before its next try.
                 def idle():
-                    rows = self.rings(fixture.workspace / 'root', item['item_id'])
+                    rows = self.rings(fixture.workspace / 'root')
                     current = int(view(item['item_id'])['revision'])
                     settled = not any(row['state'] == 'pending' and row['attempts'] == 0 for row in rows)
-                    return rows if settled and any(row['revision'] == current for row in rows) else None
+                    ours = any((row['item_id'], row['revision']) == (item['item_id'], current) for row in rows)
+                    return rows if settled and ours else None
 
                 rings = self.until(idle, 'an idle notifier',
-                                   lambda: (view(item['item_id']), self.rings(fixture.workspace / 'root',
-                                                                               item['item_id'])))
+                                   lambda: (view(item['item_id']), self.rings(fixture.workspace / 'root')))
             self.assertEqual(outcome['returncode'], 0, outcome['stderr'].decode(errors='replace'))
             notifier = [line.decode(errors='replace') for line in outcome['stderr'].splitlines()
                         if b'notifier' in line]
