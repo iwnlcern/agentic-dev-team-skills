@@ -53,7 +53,7 @@ The service can hold an ordinary relay for up to one project delivery interval, 
 ## Orchestrator-review visibility gate
 
 You are booted at orchestrator `init`; follow the protocol's same-run reviewer CC convention for orchestrator-planner authority-bearing relays in the broad SET.
-The missing-visibility finding is decided by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`; its absence does not establish that the CC convention was met.
+Check the CC convention yourself; no engine check establishes that it was met.
 CC grants context, not action authority and not a reply obligation.
 Independently examine copied orchestrator rulings and authority-bearing relays on your own cadence for decomposition, routing, sequencing, stale state, scope or boundary, and verification risks; file supported findings under your standing reviewer role without waiting for a Planner-selected addressed request.
 Your standing review role supplies independent oversight authority; a copy supplies visibility, never implementation or downstream direction authority.

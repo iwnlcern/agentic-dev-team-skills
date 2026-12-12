@@ -365,8 +365,6 @@ class TestPlanShapeWarnings(unittest.TestCase):
                 path = _file(root, _relay(locator='target', digest=digest))
                 result = rules.lint_file(path, artifact_root=root)
                 found.append([x for x in result.warnings if 'over threshold' in x])
-                if digest == 'bad':
-                    self.assertTrue(any('not a 64-hex lowercase sha256 digest' in e for e in result.errors))
             self.assertEqual(found[0], found[1])
             self.assertEqual(found[1], found[2])
 
@@ -399,8 +397,9 @@ class TestPlanShapeWarnings(unittest.TestCase):
                 (_relay('short', locator='missing'), []),
                 (_relay('short', locator='target'), []),
                 (_relay('short', dispatch='x-plan-8'), []),
-                (_relay('short', locator='target', digest='bad'),
-                 ["PLAN_SHA256 value 'bad' is not a 64-hex lowercase sha256 digest"]),
+                # A-4b deleted the digest-shape check (lock_digest_shape_errors); no
+                # surviving lint_file check rejects this value (Engine 172312).
+                (_relay('short', locator='target', digest='bad'), []),
                 (_relay('short', locator='target', digest='0' * 64), []),
             ]
             for index, (text, expected) in enumerate(cases):

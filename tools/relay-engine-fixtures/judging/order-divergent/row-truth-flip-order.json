@@ -1,0 +1,31 @@
+{
+  "case": "row-truth-flip-order",
+  "order_divergent": true,
+  "future_sensitive": true,
+  "partition": "order-divergent",
+  "relays": [
+    {
+      "path": "SITREP-pair-planner-20261013-120200.md",
+      "text": "ROLE: Pair Planner\nPHASE: SITREP\nAUTHORITY: report-only\nDISPATCH_ID: row\nRUN_ID: r\nCEREMONY_TIER: medium\nEVIDENCE_TARGET: E2\nHUMAN_GATE_REQUIRED: no\nFROM: p.planner\nTO: p.implementer\nCC: r.orchestrator-reviewer\nSUBJECT: test candidate\nFINAL_GIT_STATUS_SHORT: clean\nROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> in\n\n"
+    },
+    {
+      "path": "SITREP-pair-planner-20261013-120100.md",
+      "text": "ROLE: Pair Planner\nPHASE: SITREP\nAUTHORITY: report-only\nDISPATCH_ID: row\nRUN_ID: r\nCEREMONY_TIER: medium\nEVIDENCE_TARGET: E2\nHUMAN_GATE_REQUIRED: no\nFROM: p.planner\nTO: p.implementer\nCC: r.orchestrator-reviewer\nSUBJECT: test candidate\nFINAL_GIT_STATUS_SHORT: clean\nROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> out\n\n"
+    },
+    {
+      "path": "SITREP-pair-planner-20261013-120400.md",
+      "text": "ROLE: Pair Planner\nPHASE: SITREP\nAUTHORITY: report-only\nDISPATCH_ID: row\nRUN_ID: r\nCEREMONY_TIER: medium\nEVIDENCE_TARGET: E2\nHUMAN_GATE_REQUIRED: no\nFROM: p.planner\nTO: p.implementer\nCC: r.orchestrator-reviewer\nSUBJECT: test candidate\nFINAL_GIT_STATUS_SHORT: clean\nROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> in\n\n"
+    },
+    {
+      "path": "SITREP-pair-planner-20261013-120300.md",
+      "text": "ROLE: Pair Planner\nPHASE: SITREP\nAUTHORITY: report-only\nDISPATCH_ID: row\nRUN_ID: r\nCEREMONY_TIER: medium\nEVIDENCE_TARGET: E2\nHUMAN_GATE_REQUIRED: no\nFROM: p.planner\nTO: p.implementer\nCC: r.orchestrator-reviewer\nSUBJECT: test candidate\nFINAL_GIT_STATUS_SHORT: clean\nROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> out\n\n"
+    }
+  ],
+  "focus": "SITREP-pair-planner-20261013-120200.md",
+  "family": "lineage.row-truth",
+  "admission_messages": [],
+  "sweep_messages": [
+    "flips 'tools/x.py' from OUT in SITREP-pair-planner-20261013-120100.md to IN"
+  ],
+  "artifacts": {}
+}

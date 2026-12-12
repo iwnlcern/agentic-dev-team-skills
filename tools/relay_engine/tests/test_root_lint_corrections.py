@@ -54,19 +54,27 @@ class TestRootLintCorrections(unittest.TestCase):
         self.hidden.write_bytes(self.path.read_bytes())
 
     def test_hand_root_walk_skips_engine_drafts(self):
-        self.consumer()
-        self.hidden_copy()
+        # A-4b deleted the parent-holder count ("held by 2 relays"); a hidden draft
+        # that would make a row-truth flip shows the walk skips .engine/drafts/.
+        rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}\n'
+        self.path.write_text(draft(extra=rows.format('out')))
+        self.hidden.parent.mkdir(parents=True)
+        self.hidden.write_text(draft(extra=rows.format('in')))
         for module in (rules,):
             result = module.lint_relay_root(self.root)
-            self.assertFalse(any('held by 2 relays' in e for e in result.errors))
+            self.assertFalse(any('SCOPE_DIFF flips' in e for e in result.errors))
             self.assertFalse(any('.engine/drafts/' in e for e in result.errors + result.warnings))
 
     def test_a_second_filed_holder_still_conflicts(self):
-        self.consumer()
+        # A-4b deleted the parent-holder count ("held by 2 relays"); the second filed
+        # holder of one DISPATCH_ID is now shown by the surviving row-truth check.
+        rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}\n'
+        self.path.write_text(draft(extra=rows.format('out')))
         second = self.root / 'SITREP-pair-planner-20261026-010001.md'
-        second.write_bytes(self.path.read_bytes())
+        second.write_text(draft(extra=rows.format('in')))
         for module in (rules,):
-            self.assertTrue(any('held by 2 relays' in e for e in module.lint_relay_root(self.root).errors))
+            self.assertTrue(any(e.startswith(second.name + ': SCOPE_DIFF flips') and self.path.name in e
+                                for e in module.lint_relay_root(self.root).errors))
 
     def test_engine_root_mode_is_unchanged(self):
         self.consumer()
@@ -111,16 +119,17 @@ class TestRootLintCorrections(unittest.TestCase):
                 (self.sprint, link))
 
     def check_spellings(self, missing):
+        # A-4b deleted the governing-digest check (a5_resolve_and_compare); the missing
+        # artifact is now shown by the surviving lock-path check (Engine 151638, 172312).
         plan = self.sprint / 'plans/PL-check.md'
         raw = b'plan content\n'
         if not missing:
             plan.write_bytes(raw)
-        self.path.write_text(draft(extra='PLAN_ARTIFACT: PL-check\nPLAN_SHA256: '
-                                   + hashlib.sha256(raw).hexdigest() + '\n'))
+        self.path.write_text(draft(extra='PLAN_LOCK_ID: plans/PL-check.md\n'))
         cases = self.spellings()
         for module in (rules,):
             expected = verdict(module.lint_relay_root(self.root))
-            self.assertEqual(any('no artifact resolves' in e for e in expected[0]), missing)
+            self.assertEqual(any('references missing file plans/PL-check.md' in e for e in expected[0]), missing)
             for working_dir, spelling in cases:
                 with self.subTest(module=module.__name__, spelling=str(spelling)):
                     with cwd(working_dir):

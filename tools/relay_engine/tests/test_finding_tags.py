@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import patch
 
 from relay_engine import rules
+from relay_engine.tests.deleted_rule_messages import PATTERNS, deleted_site, surviving
+from relay_engine.tests.test_draft_shape import draft
 from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
 
 REPO = Path(__file__).resolve().parents[3]
@@ -22,10 +24,6 @@ BASE = 'cbc8f071cd593af4c48994ec30b0775b3c919ad6'
 # The linter's fixture tree, copied for these tests (DD-v3-tests § 3.4, plan Task 13):
 # its files at HEAD 2b4f83e less README.md and lockpath/LP2-new-form, which name it.
 POPULATION = 'tools/relay-engine-fixtures/lint-population'
-# Cases added after cbc8f07: they pin merge-claim errors that cbc8f07's rules do not
-# emit, so the order check, which compares the current rules with those, leaves them
-# out (ruling v3-engine-pr9-ruling-2); test_judging_agreement reads them.
-LATER_CASES = ('merge-token/MT10-field-grant-to-planner', 'merge-token/MT11-token-beside-denial')
 
 
 def extract_fixture_archive(stream, destination):
@@ -47,13 +45,11 @@ def extract_fixture_archive(stream, destination):
 
 def snapshot(destination):
     """The order population: base fixtures from Git plus the working-tree copy,
-    including any untracked inputs there, less the explicitly named later cases."""
+    including any untracked inputs there."""
     archive = subprocess.check_output(['git', 'archive', BASE, 'tools/relay-engine-fixtures'], cwd=REPO)
     with tarfile.open(fileobj=io.BytesIO(archive)) as stream:
         extract_fixture_archive(stream, destination)
     shutil.copytree(REPO / POPULATION, Path(destination) / POPULATION)
-    for case in LATER_CASES:
-        shutil.rmtree(Path(destination) / POPULATION / case)
 
 
 def root_list(root):
@@ -83,29 +79,42 @@ def collect_path_ordered_baseline(module, root, paths):
         return collect(module, root, paths)
 
 
-FAMILIES = frozenset(('file.lint', 'lineage.lock-lifecycle', 'lineage.receiving-seat',
-                     'lineage.commission', 'lineage.design-review',
-                     'lineage.dispatch', 'lineage.impl-report-parent', 'lineage.merge-claim',
-                     'lineage.row-truth', 'lineage.review-visibility', 'lineage.lock-path',
-                     'lineage.governing-digest', 'review.gate-not-heard'))
-HELPERS = {'gate_checkpoint_findings', 'orchestrator_review_gate_errors', 'h27_receiving_seat_errors',
-           'h27_foreign_lock_errors', 'h27_lock_lifecycle_precompute',
-           'h27_commission_precompute'}
+FAMILIES = frozenset(('file.lint', 'lineage.row-truth', 'lineage.lock-path'))
+# No finding helper survives A-4b, so the scan checks lint_relay_root alone.
+HELPERS = set()
+
+
+def structural_start(source):
+    """The line of lint_relay_root's cross-file section: its `phases` list."""
+    function = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'lint_relay_root')
+    return next(node.lineno for node in function.body
+                if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                and node.target.id == 'phases')
+
+
+def base_sweep(root, paths):
+    return expected_shape_sweep(collect_path_ordered_baseline(base_module('rules'), root, paths))
+
+
+def surviving_sweep(sweep):
+    return {name: {key: surviving(messages) for key, messages in result.items()}
+            for name, result in sweep.items()}
 
 
 def untagged_sites(source):
     tree = ast.parse(source)
     problems = []
+    start = structural_start(source)
     for function in tree.body:
         if not isinstance(function, ast.FunctionDef):
             continue
         if function.name not in HELPERS | {'lint_relay_root'}:
             continue
-        structural_start = source[:source.index('    lock_routes, lock_lifecycle_errors =')].count('\n') + 1
         for node in ast.walk(function):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
-            if function.name == 'lint_relay_root' and node.lineno < structural_start:
+            if function.name == 'lint_relay_root' and node.lineno < start:
                 continue
             target = ast.unparse(node.func)
             if target in ('result.error', 'result.warn'):
@@ -130,15 +139,6 @@ class TestFindingTags(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def test_later_cases_stay_out_of_the_order_population(self):
-        # the control for LATER_CASES: on them the two rule sets disagree
-        base = base_module('rules')
-        for case in LATER_CASES:
-            with self.subTest(case=case):
-                self.assertFalse((self.root / POPULATION / case).exists())
-                root = REPO / POPULATION / case
-                self.assertNotEqual(rules.lint_relay_root(root).errors, base.lint_relay_root(root).errors)
-
     def test_family_ids_are_exactly_the_declared_set(self):
         self.assertEqual(getattr(rules, 'FAMILY_IDS', None), FAMILIES)
 
@@ -146,8 +146,7 @@ class TestFindingTags(unittest.TestCase):
         self.assertTrue(hasattr(rules.LintResult(), 'findings'))
         original_error, original_warn = rules.LintResult.error, rules.LintResult.warn
         emitted = []
-        source = inspect.getsource(rules)
-        start = source[:source.index('    lock_routes, lock_lifecycle_errors =')].count('\n') + 1
+        start = structural_start(inspect.getsource(rules))
         def observer(original, severity):
             def call(result, message, **kwargs):
                 frame = inspect.currentframe().f_back
@@ -170,49 +169,76 @@ class TestFindingTags(unittest.TestCase):
                     self.assertTrue(finding.subject, root)
                     self.assertIn(finding.id, FAMILIES)
 
-    def test_helper_returning_bare_string_is_detected(self):
-        self.assertTrue(hasattr(rules.LintResult, 'add_finding'))
-        root = self.root / POPULATION / 'mastertier/MT37-pair-route-control'
-        with patch.object(rules, 'h27_receiving_seat_errors', return_value=['untagged branch']):
-            with self.assertRaises(TypeError):
-                rules.lint_relay_root(root)
-        rules.lint_relay_root(root)
-
-    def test_helper_finding_without_subject_is_detected(self):
-        self.assertTrue(hasattr(rules, 'Finding'))
-        finding = rules.Finding('lineage.receiving-seat', 'error', '', (), {}, 'broken metadata')
-        with patch.object(rules, 'h27_receiving_seat_errors', return_value=[finding]):
-            result = rules.lint_relay_root(self.root / POPULATION / 'mastertier/MT37-pair-route-control')
-        with self.assertRaises(AssertionError):
-            for finding in result.findings:
-                self.assertTrue(finding.subject)
-
     def test_no_structural_site_emits_untagged(self):
         source = inspect.getsource(rules)
         self.assertEqual(untagged_sites(source), [])
-        altered = source.replace('    lock_routes, lock_lifecycle_errors =',
-                                 '    result.error("planted untagged site")\n    lock_routes, lock_lifecycle_errors =')
-        # A helper producer is independently checked, even with a tagged wrapper.
-        altered = altered.replace('    errors: List[Finding] = []',
-                                  '    errors: List[Finding] = []\n    errors.append("planted helper string")', 1)
-        self.assertTrue(untagged_sites(altered))
+        anchor = '    # Lock references that look like paths should exist.\n'
+        self.assertEqual(source.count(anchor), 1)
+        altered = source.replace(anchor, '    result.error("planted untagged site")\n' + anchor)
+        planted = source[:source.index(anchor)].count('\n') + 1
+        # Control: a planted untagged site inside lint_relay_root is reported.
+        self.assertEqual(untagged_sites(altered), [planted])
 
     def test_messages_and_order_unchanged(self):
+        # Engine 151638 and 152308: the base side less the messages of A-4b's deleted
+        # sites; every other base message is at the head, byte-equal and in order.
         actual = collect(rules, self.root, self.baseline['roots'])
-        self.assertEqual(actual, expected_shape_sweep(
-            collect_path_ordered_baseline(base_module('rules'), self.root, self.baseline['roots'])))
+        self.assertEqual(actual, surviving_sweep(base_sweep(self.root, self.baseline['roots'])))
         values = next(v['errors'] for v in actual.values() if len(v['errors']) > 1 and v['errors'][0] != v['errors'][1])
         swapped = values.copy()
         swapped[0], swapped[1] = swapped[1], swapped[0]
         self.assertNotEqual(values, swapped)
         self.assertEqual(sorted(values), sorted(swapped))
 
-    def test_finding_subject_is_the_relay_the_helper_judged(self):
-        root = self.root / POPULATION / 'mastertier/MT45-reviewer-design-origin'
-        result = rules.lint_relay_root(root)
-        self.assertTrue(hasattr(result, 'findings'))
-        lifecycle = [f for f in result.findings if f.id == 'lineage.lock-lifecycle']
-        self.assertTrue(lifecycle)
-        for finding in lifecycle:
-            self.assertEqual(finding.subject, '03-consumer.md')
-            self.assertIn('01-origin.md', finding.operands)
+
+class TestDeletedRuleMessages(unittest.TestCase):
+    """Engine 152308's controls for the shared filter of A-4b's deleted sites."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        root = Path(cls.temp.name)
+        snapshot(root)
+        paths = json.loads(BASELINE.read_text())['roots']
+        cls.base = base_sweep(root, paths)
+        cls.head = collect(rules, root, paths)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def messages(self, sweep):
+        return [message for result in sweep.values() for messages in result.values() for message in messages]
+
+    def test_each_pattern_matches_a_base_message(self):
+        base = self.messages(self.base)
+        for function, line, regex in PATTERNS:
+            with self.subTest(site=(function, line)):
+                self.assertTrue(any(regex.fullmatch(message) for message in base))
+
+    def test_head_emits_no_deleted_site_message(self):
+        self.assertEqual([m for m in self.messages(self.head) if deleted_site(m)], [])
+
+    def test_removed_count_equals_count_absent_at_head(self):
+        for name, result in self.base.items():
+            for key, messages in result.items():
+                with self.subTest(root=name, key=key):
+                    removed = len(messages) - len(surviving(messages))
+                    absent = sum((Counter(messages) - Counter(self.head[name][key])).values())
+                    self.assertEqual(removed, absent)
+
+    def test_dispatch_id_conflict_form_is_kept(self):
+        tail = (' carries 2 distinct values across 2 occurrences; an authority-critical field is fail-closed'
+                ' unless exactly one distinct value is present (DD-v29-master-authority-20260809 rule 5)')
+        self.assertIsNone(deleted_site('a.md: DISPATCH_ID' + tail))
+        # The surviving check still emits that form (Authority Planner 175404).
+        with tempfile.TemporaryDirectory() as directory:
+            relay = Path(directory) / 'SITREP-pair-planner-20261026-010000.md'
+            relay.write_text(draft(extra='DISPATCH_ID: other\n'))
+            errors = rules.lint_file(relay, freshness=False).errors
+        conflict = [e for e in errors if e.startswith('DISPATCH_ID carries 2 distinct values')]
+        self.assertEqual(len(conflict), 1)
+        self.assertIsNone(deleted_site('a.md: ' + conflict[0]))
+        self.assertEqual(surviving(['a.md: DISPATCH_ID' + tail]), ['a.md: DISPATCH_ID' + tail])
+        # The other fields' form is the deleted master-seat check's, at its line 977.
+        self.assertEqual(deleted_site('a.md: PLAN_SHA256' + tail)[1], 977)

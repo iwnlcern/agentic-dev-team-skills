@@ -11,7 +11,8 @@ import unittest
 from relay_engine import client, daemon, rules, strings
 from relay_engine.ledger import open_ledger, record_judgment
 from relay_engine.rules import Finding
-from relay_engine.tests.test_finding_tags import collect, collect_path_ordered_baseline, snapshot
+from relay_engine.tests.deleted_rule_messages import surviving
+from relay_engine.tests.test_finding_tags import base_sweep, collect, snapshot, surviving_sweep
 from relay_engine.tests.test_judging import body
 from relay_engine.tests.test_lint_context import ContextDaemonCase, DID, _entry
 
@@ -25,6 +26,11 @@ class TestHistoryAudit(unittest.TestCase):
         self.root=Path(self.temp.name)
         for source in FIXTURE.rglob('*.md'):
             target=self.root/source.relative_to(FIXTURE);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
+        # The fixture's recorded defects are all A-4b-deleted rules' (Engine 151638): the copy
+        # also carries a surviving-family defect, a plan lock that names a missing file.
+        impl=self.root/'lane/IMPL-pair-planner-20260821-120001.md'
+        impl.write_bytes(impl.read_bytes().replace(b'\nTO: task4.implementer\n',b'\nTO: task4.implementer\nPLAN_LOCK_ID: plans/missing.md\n',1))
+        self.lock_error='lane/IMPL-pair-planner-20260821-120001.md: PLAN_LOCK_ID references missing file plans/missing.md'
         self.context={'snapshot':'2','entries':[{'path':str(p.relative_to(self.root)), 'body_sha256':hashlib.sha256(p.read_bytes()).hexdigest(), 'origin':'hand', 'judgment':'none','finding_count':0} for p in sorted(self.root.rglob('*.md'))]}
 
     def lint(self,**kwargs):
@@ -34,7 +40,7 @@ class TestHistoryAudit(unittest.TestCase):
         self.assertEqual(self.lint().errors,[])
         strict=rules.lint_relay_root(self.root)
         self.assertTrue(strict.errors)
-        self.assertTrue(any('DISPATCH IMPL parent' in e for e in strict.errors))
+        self.assertIn(self.lock_error,strict.errors)
 
     def test_history_audit_lists_exactly_the_base_findings(self):
         baseline=base_module('rules').lint_relay_root(
@@ -44,7 +50,8 @@ class TestHistoryAudit(unittest.TestCase):
         summary=strings.render('engine-root-sweep-summary',count=len(self.context['entries']),mode='daemon')
         self.assertEqual(baseline.warnings.count(summary),1)
         self.assertIn(summary,result.warnings)
-        expected=sorted(baseline.errors+[w for w in baseline.warnings if w != summary])
+        # Engine 152308: the base side less the messages of A-4b's deleted sites.
+        expected=sorted(surviving(baseline.errors+[w for w in baseline.warnings if w != summary]))
         actual=sorted(w.removeprefix('history-audit: ') for w in result.warnings if w.startswith('history-audit: '))
         self.assertEqual(actual,expected)
         self.assertTrue(actual)
@@ -65,11 +72,11 @@ class TestHistoryAudit(unittest.TestCase):
         self.context['entries']=[{'path':parent.name,'body_sha256':hashlib.sha256(parent.read_bytes()).hexdigest(),'origin':'hand','judgment':'none','finding_count':0}]
         result=self.lint()
         self.assertTrue(any(parent.name in e and report.name in e for e in result.errors))
-        self.assertTrue(any(f.subject==report.name and f.id=='lineage.impl-report-parent' for f in result.findings))
+        self.assertTrue(any(f.subject==report.name and f.id=='lineage.lock-path' for f in result.findings))
 
     def test_outside_record_subject_still_reported(self):
         self.context['entries']=[e for e in self.context['entries'] if 'PLAN-REVIEW' in e['path']]
-        self.assertTrue(any('DISPATCH IMPL parent' in e for e in self.lint().errors))
+        self.assertIn(self.lock_error,self.lint().errors)
 
     def test_integrity_foreign_and_unknown_still_error(self):
         self.context['entries'][0]['body_sha256']='0'*64
@@ -93,9 +100,8 @@ class TestHistoryAudit(unittest.TestCase):
         baseline=json.loads((TOOLS/'relay-engine-fixtures/judging/base-order-cbc8f07.json').read_text())
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);snapshot(root)
-            from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
-            self.assertEqual(collect(rules,root,baseline['roots']),expected_shape_sweep(
-                collect_path_ordered_baseline(base_module('rules'),root,baseline['roots'])))
+            # Engine 152308: the base side less the messages of A-4b's deleted sites.
+            self.assertEqual(collect(rules,root,baseline['roots']),surviving_sweep(base_sweep(root,baseline['roots'])))
 
 
 class TestJudgmentContext(ContextDaemonCase):

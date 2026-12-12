@@ -111,8 +111,14 @@ class TestRulebook(KitTreeCase):
 
     def test_census_deleted_names_function(self):
         # Structural coverage only: symbol existence does not prove the duty is enforced.
+        # The census is frozen at 76777cf. DD-v3-authority section 1.10 retired the
+        # functions in `retired` in v3; their "deleted" rows stay as the record of where
+        # the duty went in 2.9.x, and those functions must now be absent.
+        retired = {'gate_checkpoint_findings', 'orchestrator_review_gate_errors', 'lock_digest_shape_errors',
+                   'a5_resolve_and_compare', 'merge_authorized', 'merge_authorization_positive'}
         rows = read_census()
         self.assertTrue(any(row['disposition'] == 'deleted' for row in rows))
+        targeted = set()
         parsed = {}
         for row in rows:
             self.assertIn(row['disposition'], {'deleted', 'pointer', 'moved', 'rewritten', 'kept'})
@@ -127,7 +133,12 @@ class TestRulebook(KitTreeCase):
                 if path not in parsed:
                     parsed[path] = {n.name for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
                 definitions = parsed[path]
-                self.assertIn(match[1], definitions, row['target'])
+                if match[1] in retired:
+                    targeted.add(match[1])
+                    self.assertNotIn(match[1], definitions, row['target'])
+                else:
+                    self.assertIn(match[1], definitions, row['target'])
+        self.assertEqual(targeted, retired)
 
     def test_census_moved_present(self):
         for row in read_census():

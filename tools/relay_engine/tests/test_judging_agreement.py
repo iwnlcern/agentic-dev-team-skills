@@ -75,12 +75,35 @@ class TestJudgingAgreement(unittest.TestCase):
                     for message,fragment in zip(actual,wanted):self.assertIn(fragment,message)
         self.assertGreater(count,0)
 
-    def test_future_sensitive_cases_assert_both_results(self):
-        self.assert_temporal_cases('future-sensitive')
-
     def test_order_divergent_cases_assert_both_results(self):
         self.assert_temporal_cases('order-divergent')
         self.assertEqual(judging.partition_of({'order_divergent':True,'future_sensitive':True}),'order-divergent')
+
+    def test_future_sensitive_partition(self):
+        # No future-sensitive fixture survives A-4b (Engine 175608 S8).
+        future=judging.partition_of({'order_divergent':False,'future_sensitive':True})
+        self.assertEqual(future,'future-sensitive')
+        # Control: without the branch, the case falls through to aligned.
+        self.assertNotEqual(future,judging.partition_of({'order_divergent':False,'future_sensitive':False}))
+
+    def test_row_truth_flip_order_every_relay(self):
+        # Engine 175608 S7: the expected row-truth result of each relay the fixture holds.
+        case=json.loads((ROOT/'order-divergent/row-truth-flip-order.json').read_text())
+        flip=("{0}: SCOPE_DIFF flips 'tools/x.py' from OUT in {1} to IN without a reconciliation evidence override")
+        stamp='SITREP-pair-planner-20261013-12{}00.md'.format
+        expected={stamp('02'):([],[flip.format(stamp('02'),stamp('01'))]),
+                  stamp('01'):([],[]),
+                  stamp('04'):([flip.format(stamp('04'),stamp('01'))],[flip.format(stamp('04'),stamp('03'))]),
+                  stamp('03'):([],[])}
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);self.materialize(case,root)
+            sweep=rules.lint_relay_root(root)
+            self.assertEqual([r['path'] for r in case['relays']],list(expected))
+            for index,row in enumerate(case['relays']):
+                with self.subTest(relay=row['path']):
+                    admission=[f.message for f in self.candidate(case,root,index) if f.id=='lineage.row-truth']
+                    swept=[f.message for f in sweep.findings if f.id=='lineage.row-truth' and f.subject==row['path']]
+                    self.assertEqual((admission,swept),expected[row['path']])
 
 
 def defect_observations():
@@ -144,5 +167,7 @@ class TestDefectCorpusAgreement(unittest.TestCase):
                     self.assertEqual(json.loads(json.dumps([asdict(f) for f in after])),recorded['sweep'])
         self.assertEqual(set(exceptions),{key for key,partition,*_ in defect_observations() if partition!='aligned'})
         self.assertGreater(counts['aligned'],100)
-        self.assertGreater(families['lineage.lock-lifecycle'],0)
+        # Each surviving id that the base corpus held still occurs (Engine 151638).
+        for family in ('file.lint','lineage.row-truth'):
+            self.assertGreater(families[family],0,family)
         self.assertEqual(dict(counts),manifest['counts'])

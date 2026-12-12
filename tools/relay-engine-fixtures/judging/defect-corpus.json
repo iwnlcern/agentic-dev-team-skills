@@ -1,5 +1,5 @@
 {
-  "selection": "All directory fixtures in the seven lineage defect families. Artifact/Git evaluation uses separate external-evidence tests because failure there intentionally becomes external.could-not-evaluate at admission.",
+  "selection": "All directory fixtures in the seven lineage defect families.",
   "families": [
     "mastertier",
     "lineage",
@@ -450,14 +450,6 @@
           "operands": [],
           "params": {},
           "message": "06-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "06-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "06-receipt.md: commission 'cm113' has 2 grant-universe candidates at the latest order position; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ]
     },
@@ -556,16 +548,6 @@
           "operands": [],
           "params": {},
           "message": "02-charter.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "02-charter.md",
-          "operands": [
-            "b/01-decoy.md"
-          ],
-          "params": {},
-          "message": "02-charter.md: charter parent 'cm170-auth' resolves to b/01-decoy.md, which is not the selected stage-(a) authorization (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ],
       "sweep": [
@@ -576,14 +558,6 @@
           "operands": [],
           "params": {},
           "message": "02-charter.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "02-charter.md",
-          "operands": [],
-          "params": {},
-          "message": "02-charter.md: charter parent 'cm170-auth' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ]
     },
@@ -620,16 +594,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [
-            "b/02-decoy.md"
-          ],
-          "params": {},
-          "message": "03-approval.md: charter approval parent 'cm177-charter' resolves to b/02-decoy.md, which is not the latest charter revision (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ],
       "sweep": [
@@ -640,14 +604,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [],
-          "params": {},
-          "message": "03-approval.md: charter approval parent 'cm177-charter' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ]
     },
@@ -684,14 +640,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [],
-          "params": {},
-          "message": "03-approval.md: charter approval parent 'cm180-charter-a' does not equal latest charter revision 'cm180-charter-b' (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ],
       "sweep": [
@@ -702,14 +650,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [],
-          "params": {},
-          "message": "03-approval.md: commission 'cm180' has 2 charter revisions at the latest order position; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ]
     },
@@ -746,16 +686,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [
-            "b/03-decoy.md"
-          ],
-          "params": {},
-          "message": "04-grant.md: grant parent 'cm186-approval' resolves to b/03-decoy.md, which is not the latest charter review (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ],
       "sweep": [
@@ -766,14 +696,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "04-grant.md: grant parent 'cm186-approval' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ]
     },
@@ -810,16 +732,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [
-            "b/03-decoy.md"
-          ],
-          "params": {},
-          "message": "04-grant.md: grant parent 'cm203-approval' resolves to b/03-decoy.md, which is not the latest charter review (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ],
       "sweep": [
@@ -830,14 +742,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "04-grant.md: grant parent 'cm203-approval' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ]
     },
@@ -859,14 +763,6 @@
           "operands": [],
           "params": {},
           "message": "05-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "05-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "05-receipt.md: selected grant does not parent to the latest charter review before the grant (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ],
       "sweep": [
@@ -885,14 +781,6 @@
           "operands": [],
           "params": {},
           "message": "05-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "05-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "05-receipt.md: grant parent 'cm203-approval' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ]
     },
@@ -929,16 +817,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [
-            "b/02-decoy.md"
-          ],
-          "params": {},
-          "message": "03-approval.md: charter approval parent 'cm207-charter' resolves to b/02-decoy.md, which is not the latest charter revision (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ],
       "sweep": [
@@ -949,14 +827,6 @@
           "operands": [],
           "params": {},
           "message": "03-approval.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "03-approval.md",
-          "operands": [],
-          "params": {},
-          "message": "03-approval.md: charter approval parent 'cm207-charter' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ]
     },
@@ -970,16 +840,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [
-            "b/02-decoy.md"
-          ],
-          "params": {},
-          "message": "04-grant.md: approval parent 'cm207-charter' resolves to b/02-decoy.md, which is not the charter revision (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ],
       "sweep": [
@@ -990,14 +850,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "04-grant.md: approval parent 'cm207-charter' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ]
     },
@@ -1019,14 +871,6 @@
           "operands": [],
           "params": {},
           "message": "05-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "05-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "05-receipt.md: approval parent 'cm207-charter' does not resolve to the latest charter revision before the review (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ],
       "sweep": [
@@ -1045,14 +889,6 @@
           "operands": [],
           "params": {},
           "message": "05-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "05-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "05-receipt.md: approval parent 'cm207-charter' has 2 same-position latest holders; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ]
     },
@@ -1089,14 +925,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "04-grant.md: grant parent 'cm211-review-a' does not equal latest charter review 'cm211-review-b' (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ],
       "sweep": [
@@ -1107,14 +935,6 @@
           "operands": [],
           "params": {},
           "message": "04-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "04-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "04-grant.md: commission 'cm211' has 2 charter reviews at the latest order position; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ]
     },
@@ -1138,14 +958,6 @@
           "operands": [],
           "params": {},
           "message": "b/01-charter.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "b/01-charter.md",
-          "operands": [],
-          "params": {},
-          "message": "b/01-charter.md: commission 'cm212' has no earlier authorization-universe member (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ]
     },
@@ -1192,14 +1004,6 @@
           "operands": [],
           "params": {},
           "message": "b/03-grant.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "b/03-grant.md",
-          "operands": [],
-          "params": {},
-          "message": "b/03-grant.md: grant has no earlier charter review for the latest charter revision (DD-v29-master-authority-20260809 cross-seat rule 3c)"
         }
       ]
     },
@@ -1239,14 +1043,6 @@
           "operands": [],
           "params": {},
           "message": "b/04-receipt.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "b/04-receipt.md",
-          "operands": [],
-          "params": {},
-          "message": "b/04-receipt.md: commission 'cm215' has no earlier grant-universe member (DD-v29-master-authority-20260809 cross-seat rule 3d)"
         }
       ]
     },
@@ -1283,14 +1079,6 @@
           "operands": [],
           "params": {},
           "message": "02-charter.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "02-charter.md",
-          "operands": [],
-          "params": {},
-          "message": "02-charter.md: charter parent 'cm95-auth' does not resolve to an earlier relay (DD-v29-master-authority-20260809 cross-seat rule 3b)"
         }
       ],
       "sweep": [
@@ -1301,14 +1089,6 @@
           "operands": [],
           "params": {},
           "message": "02-charter.md: HUMAN_GATE_REQUIRED: yes carries no annotation naming its ask; annotate as 'yes \u2014 <the decision>'"
-        },
-        {
-          "id": "lineage.commission",
-          "lint_severity": "error",
-          "subject": "02-charter.md",
-          "operands": [],
-          "params": {},
-          "message": "02-charter.md: commission 'cm95' has 2 authorization-universe candidates at the latest order position; ambiguity fails closed (DD-v29-master-authority-20260809 cross-seat rule 3a)"
         }
       ]
     },
@@ -1353,16 +1133,6 @@
           "operands": [],
           "params": {},
           "message": "02-consumer.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.lock-lifecycle",
-          "lint_severity": "error",
-          "subject": "02-consumer.md",
-          "operands": [
-            "b/01-origin.md"
-          ],
-          "params": {},
-          "message": "02-consumer.md: foreign DESIGN_LOCK_ID 'lock-c4-origin-tie' has no earlier DESIGN-REVIEW parented to latest origin b/01-origin.md (DD-v29-master-authority-20260809 cross-seat rule 1)"
         }
       ],
       "sweep": [
@@ -1381,14 +1151,6 @@
           "operands": [],
           "params": {},
           "message": "02-consumer.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.lock-lifecycle",
-          "lint_severity": "error",
-          "subject": "02-consumer.md",
-          "operands": [],
-          "params": {},
-          "message": "02-consumer.md: DESIGN_LOCK_ID 'lock-c4-origin-tie' has 2 same-position latest origins for owner alpha; lock resolution fails closed (DD-v29-master-authority-20260809 cross-seat rule 1)"
         }
       ]
     },
@@ -1451,16 +1213,6 @@
           "operands": [],
           "params": {},
           "message": "03-consumer.md: plan shape: no PLAN_ARTIFACT declared; the relay body was measured"
-        },
-        {
-          "id": "lineage.lock-lifecycle",
-          "lint_severity": "error",
-          "subject": "03-consumer.md",
-          "operands": [
-            "01-origin.md"
-          ],
-          "params": {},
-          "message": "03-consumer.md: latest origin 01-origin.md has 2 same-position latest DESIGN-REVIEW candidates; lock resolution fails closed (DD-v29-master-authority-20260809 cross-seat rule 1)"
         }
       ]
     }

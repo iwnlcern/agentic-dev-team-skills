@@ -17,9 +17,5 @@
       "text": "ROLE: Pair Planner\nPHASE: IMPL\nAUTHORITY: implementation\nDISPATCH_ID: dispatch\nRUN_ID: r\nCEREMONY_TIER: medium\nEVIDENCE_TARGET: E2\nHUMAN_GATE_REQUIRED: no\nFROM: p.planner\nTO: p.implementer\nCC: r.orchestrator-reviewer\nSUBJECT: test candidate\nFINAL_GIT_STATUS_SHORT: clean\nPARENT_DISPATCH_ID: review\nDISPATCH IMPL\n"
     }
   ],
-  "focus": "PLAN-pair-planner-20261013-120300.md",
-  "family": "lineage.dispatch",
-  "admission_messages": [],
-  "sweep_messages": [],
   "artifacts": {}
 }

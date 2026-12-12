@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from relay_engine import rules
 from relay_engine.rules import relay_order_key
+from relay_engine.tests.test_judging import body
 
 
 ROLES = Path(__file__).parents[2] / 'relay-engine-fixtures' / 'rules-order'
@@ -69,6 +70,13 @@ class TestOrderKey(unittest.TestCase):
             cases = ('RV5d-newvocab-designdoc-chain', 'RV5dneg-designdoc-no-approve')
             for case in cases:
                 shutil.copytree(ROLES / case, root / case)
+            # A-4b deleted the design-review lineage messages these cases pinned; a
+            # row-truth pair carries the order-sensitive surviving message (Engine 172312).
+            (root / 'row').mkdir()
+            rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}'
+            for name, value in (('SITREP-pair-planner-20261013-120100.md', 'out'),
+                                ('SITREP-pair-planner-20261013-120200.md', 'in')):
+                (root / 'row' / name).write_bytes(body('SITREP', ident='row', extra=rows.format(value)))
             files = sorted(root.rglob('*.md'))
             shuffled = files.copy()
             random.Random(1).shuffle(shuffled)
@@ -92,28 +100,34 @@ class TestOrderKey(unittest.TestCase):
                 )
                 verdicts.append((verdict.errors, verdict.warnings))
             self.assertEqual(verdicts[1:], [verdicts[0], verdicts[0]])
-            for case in cases:
-                self.assertIn(
-                    f'{case}/03-plan.md: DESIGN-REVIEW parent must have DESIGN_REVIEW_VERDICT: approve',
-                    verdicts[0][0],
-                )
+            self.assertIn(
+                "row/SITREP-pair-planner-20261013-120200.md: SCOPE_DIFF flips 'tools/x.py' from OUT in "
+                "row/SITREP-pair-planner-20261013-120100.md to IN without a reconciliation evidence override",
+                verdicts[0][0],
+            )
 
-    def test_tied_keys_never_precede(self):
-        cases = (
-            ('RV5d-newvocab-designdoc-chain', '02-design-review.md', '03-plan.md',
-             "design-doc PLAN parent 'rv5d-review' does not resolve to a relay in this lineage"),
-            ('RV5-new-vocab-chain', '02-plan-review.md', '03-dispatch.md',
-             'is not earlier than the dispatch relay'),
-        )
-        for case, parent, child, diagnostic in cases:
-            with self.subTest(case=case), TemporaryDirectory() as td:
-                root = Path(td)
-                shutil.copytree(ROLES / case, root, dirs_exist_ok=True)
-                self.assertFalse(any(diagnostic in error for error in rules.lint_relay_root(root).errors))
-                (root / 'a').mkdir()
-                (root / 'b').mkdir()
-                name = '02-equal.md'
-                (root / parent).rename(root / 'a' / name)
-                (root / child).rename(root / 'b' / name)
-                self.assertTrue(any(error.startswith(f'b/{name}: ') and diagnostic in error
-                                    for error in rules.lint_relay_root(root).errors))
+    def test_tied_keys_verdict_independent_of_listing_order(self):
+        # A-4b deleted the design-review and dispatch parent messages this test pinned
+        # (Engine 172312, erratum 4). Two relays with tied order keys now carry a
+        # surviving row-truth message, and the verdict must not depend on listing order.
+        rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}'
+        with TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / 'a').mkdir()
+            (root / 'b').mkdir()
+            name = '02-equal.md'
+            first, second = root / 'a' / name, root / 'b' / name
+            first.write_bytes(body('SITREP', ident='row', extra=rows.format('out')))
+            second.write_bytes(body('SITREP', ident='row', extra=rows.format('in')))
+            self.assertEqual(relay_order_key(first, root), relay_order_key(second, root))
+            actual_rglob = Path.rglob
+            verdicts = []
+            for order in ([first, second], [second, first]):
+                def listing(path, pattern, order=order):
+                    if path == root and pattern == '*.md':
+                        return iter(order)
+                    return actual_rglob(path, pattern)
+                with patch.object(Path, 'rglob', listing):
+                    verdicts.append(rules.lint_relay_root(root).errors)
+            self.assertEqual(verdicts[1], verdicts[0])
+            self.assertTrue(any(error.startswith(f'b/{name}: SCOPE_DIFF flips') for error in verdicts[0]))
