@@ -106,7 +106,7 @@ class TestOrderKey(unittest.TestCase):
                 verdicts[0][0],
             )
 
-    def test_tied_keys_never_precede(self):
+    def test_tied_keys_verdict_independent_of_listing_order(self):
         # A-4b deleted the design-review and dispatch parent messages this test pinned
         # (Engine 172312, erratum 4). Two relays with tied order keys now carry a
         # surviving row-truth message, and the verdict must not depend on listing order.

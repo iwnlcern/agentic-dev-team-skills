@@ -19,7 +19,8 @@ The `draft-shape/wrapper-messages-2b4f83e.json` fixture freezes all 1,005 diagno
 It records the producing source commit and digest, plus canonical key/entity table digests; runtime tests do not load that producer.
 The canonical table form is ASCII JSON with sorted keys and compact separators, covering every key and value.
 
-The `judging/aligned/` fixtures compare every Finding field against the sweep for aligned admission order, including gate-review approval, no-reply, and a SITREP admitted after an unheard grant.
+The `judging/aligned/` fixtures compare every Finding field against the sweep for aligned admission order.
+Three of them hold the gate-review approval, no-reply and unheard-grant relays of the gate checkpoint that A-4b deleted; they now check agreement on the surviving findings.
 The `judging/order-divergent/` fixture covers a row-truth flip whose older-stamped OUT row is admitted after its IN row, with explicit admission and sweep expectations.
 A-4b removed the temporal cases whose expectations were only findings of the rules it deleted.
 Fixture partition flags describe the actual input ordering, not a directory-name oracle.

@@ -1,7 +1,7 @@
 """Admission-time candidate rules over an immutable predecessor population.
 
-Unlike a sweep, only the subject is evaluated; helper selection still sees
-all predecessor carriers. The separate sweep remains the agreement oracle.
+Unlike a sweep, only the subject is evaluated against its predecessors.
+The separate sweep remains the agreement oracle.
 """
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +11,6 @@ import time
 from relay_engine import rules
 from relay_engine.envelope import Envelope
 from relay_engine.rules import *
-from relay_engine.rules import _structural
 
 
 @dataclass(frozen=True)

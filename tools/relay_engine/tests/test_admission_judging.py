@@ -53,7 +53,6 @@ class TestAdmissionJudging(LedgerFixture):
         result = self.handler(self.lock_report())
         self.assertIn('lineage.lock-path', [f['id'] for f in result['findings']])
         self.assertTrue(Path(self.root.path, result['path']).is_file())
-        self.seed(body('IMPL', ident='grant', content='DISPATCH IMPL'))
         clean = self.handler(self.report().replace(b'candidate', b'valid-report'), 'valid')
         self.assertEqual(clean['findings'], [{
             'id': 'routing.unknown-address', 'lint_severity': 'warn',
@@ -65,7 +64,6 @@ class TestAdmissionJudging(LedgerFixture):
         }])
 
     def test_report_without_check_line_has_no_finding(self):
-        self.seed(body('IMPL', ident='grant', content='DISPATCH IMPL'))
         raw = self.report().replace(b'CC: r.orchestrator-reviewer', b'CC: operator')
         result = self.handler(raw)
         self.assertTrue(Path(self.root.path, result['path']).is_file())
@@ -144,9 +142,13 @@ class TestAdmissionJudging(LedgerFixture):
         self.assertEqual(result['advisories'][-len(result['findings']):], [f['id'] for f in result['findings']])
 
     def test_replay_returns_stored_findings_without_rejudging(self):
-        raw = self.report()
+        raw = self.lock_report()
         first = self.handler(raw)
-        self.seed(body('IMPL', ident='grant', content='DISPATCH IMPL'))
+        self.assertIn('lineage.lock-path', [f['id'] for f in first['findings']])
+        # A rejudge would now drop the lock-path finding.
+        lock = Path(self.root.path, 'plans/absent.md')
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text('present')
         with mock.patch.object(judging, 'judge_candidate', side_effect=AssertionError('rejudged')) as judge:
             replay = self.handler(raw)
         judge.assert_not_called()
@@ -166,6 +168,16 @@ class TestAdmissionJudging(LedgerFixture):
         self.assertIn('judging.failed', first['advisories'])
         self.assertEqual(store.judgment_for(self.ledger, self.seq(first['path'])), ('failed', ()))
         self.assertEqual(self.handler(raw)['advisories'], first['advisories'])
+
+    def test_fresh_candidate_consuming_invalid_historical_parent_is_flagged(self):
+        # A-4b deleted the IMPL-report parent check this test used; a row-truth flip
+        # against an unjudged historical relay keeps its subject (Engine 175608 S2).
+        rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}'
+        historical = self.seed(body('SITREP', ident='row', extra=rows.format('out')))
+        result = self.handler(body('SITREP', ident='row', extra=rows.format('in')), edge='history.md')
+        self.assertEqual(store.judgment_for(self.ledger, historical.seq), ('none', ()))
+        finding = next(f for f in result['findings'] if f['id'] == 'lineage.row-truth')
+        self.assertEqual(finding['operands'], ['history.md'])
 
     def test_engine_boot_relay_is_exempt(self):
         boot = seats.register(self.ledger, self.root, 'new.planner', 'Planner')

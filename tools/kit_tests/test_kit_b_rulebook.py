@@ -112,7 +112,7 @@ class TestRulebook(KitTreeCase):
     def test_census_deleted_names_function(self):
         # Structural coverage only: symbol existence does not prove the duty is enforced.
         # The census is frozen at 76777cf. DD-v3-authority section 1.10 retired the
-        # functions in RETIRED in v3; their "deleted" rows stay as the record of where
+        # functions in `retired` in v3; their "deleted" rows stay as the record of where
         # the duty went in 2.9.x, and those functions must now be absent.
         retired = {'gate_checkpoint_findings', 'orchestrator_review_gate_errors', 'lock_digest_shape_errors',
                    'a5_resolve_and_compare', 'merge_authorized', 'merge_authorization_positive'}

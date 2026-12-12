@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from relay_engine import rules
 from relay_engine.tests.deleted_rule_messages import PATTERNS, deleted_site, surviving
+from relay_engine.tests.test_draft_shape import draft
 from relay_engine.tests.test_draft_shape_lint import expected_shape_sweep
 
 REPO = Path(__file__).resolve().parents[3]
@@ -230,6 +231,14 @@ class TestDeletedRuleMessages(unittest.TestCase):
         tail = (' carries 2 distinct values across 2 occurrences; an authority-critical field is fail-closed'
                 ' unless exactly one distinct value is present (DD-v29-master-authority-20260809 rule 5)')
         self.assertIsNone(deleted_site('a.md: DISPATCH_ID' + tail))
+        # The surviving check still emits that form (Authority Planner 175404).
+        with tempfile.TemporaryDirectory() as directory:
+            relay = Path(directory) / 'SITREP-pair-planner-20261026-010000.md'
+            relay.write_text(draft(extra='DISPATCH_ID: other\n'))
+            errors = rules.lint_file(relay, freshness=False).errors
+        conflict = [e for e in errors if e.startswith('DISPATCH_ID carries 2 distinct values')]
+        self.assertEqual(len(conflict), 1)
+        self.assertIsNone(deleted_site('a.md: ' + conflict[0]))
         self.assertEqual(surviving(['a.md: DISPATCH_ID' + tail]), ['a.md: DISPATCH_ID' + tail])
         # The other fields' form is the deleted master-seat check's, at its line 977.
         self.assertEqual(deleted_site('a.md: PLAN_SHA256' + tail)[1], 977)

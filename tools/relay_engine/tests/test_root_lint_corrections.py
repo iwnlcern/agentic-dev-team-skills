@@ -54,11 +54,15 @@ class TestRootLintCorrections(unittest.TestCase):
         self.hidden.write_bytes(self.path.read_bytes())
 
     def test_hand_root_walk_skips_engine_drafts(self):
-        self.consumer()
-        self.hidden_copy()
+        # A-4b deleted the parent-holder count ("held by 2 relays"); a hidden draft
+        # that would make a row-truth flip shows the walk skips .engine/drafts/.
+        rows = 'ROW_TRUTH_CHECK: yes\nSCOPE_DIFF:\n- tools/x.py -> {}\n'
+        self.path.write_text(draft(extra=rows.format('out')))
+        self.hidden.parent.mkdir(parents=True)
+        self.hidden.write_text(draft(extra=rows.format('in')))
         for module in (rules,):
             result = module.lint_relay_root(self.root)
-            self.assertFalse(any('held by 2 relays' in e for e in result.errors))
+            self.assertFalse(any('SCOPE_DIFF flips' in e for e in result.errors))
             self.assertFalse(any('.engine/drafts/' in e for e in result.errors + result.warnings))
 
     def test_a_second_filed_holder_still_conflicts(self):

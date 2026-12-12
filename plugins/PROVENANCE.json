@@ -1226,7 +1226,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/judging.py",
-    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
+    "sha256": "07a4f18b6d0a1f9a4beff74bcfdd13d19e0da9ba1ae5e79614a745d64cab079e",
     "source": "tools/relay_engine/judging.py"
   },
   {
@@ -2726,7 +2726,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/judging.py",
-    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
+    "sha256": "07a4f18b6d0a1f9a4beff74bcfdd13d19e0da9ba1ae5e79614a745d64cab079e",
     "source": "tools/relay_engine/judging.py"
   },
   {
@@ -4130,7 +4130,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/judging.py",
-    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
+    "sha256": "07a4f18b6d0a1f9a4beff74bcfdd13d19e0da9ba1ae5e79614a745d64cab079e",
     "source": "tools/relay_engine/judging.py"
   },
   {
