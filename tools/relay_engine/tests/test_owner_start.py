@@ -1448,11 +1448,19 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
         with tempfile.TemporaryDirectory(prefix='iu-', dir='/tmp') as scratch:
             workspace = Path(scratch).resolve() / 'w'
             runtime = workspace / '.adt-runtime'
-            for folder in (workspace, runtime):
+            fallback = Path(scratch).resolve() / 'passwd-home'
+            for folder in (workspace, runtime, fallback):
                 folder.mkdir(mode=0o700)
             caller = {'PATH': os.environ.get('PATH', '')}
             environment = {name: value for name, value in os.environ.items() if name != 'HOME'}
-            with patch.dict(os.environ, environment, clear=True):
+            expanduser = os.path.expanduser
+
+            def home_from_passwd(path):
+                # With HOME unset, '~' comes from the password database; a fixture home stands in for it.
+                return str(fallback) if path == '~' else expanduser(path)
+
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(os.path, 'expanduser', side_effect=home_from_passwd)):
                 isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
                 # Not private: the child falls back to the home the password database gives.
                 runtime.chmod(0o755)
@@ -1461,7 +1469,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                 self.assertNotIn('HOME', child)
                 expected = lifecycle_paths.socket_path(STORE, platform='linux', environ=child,
                                                        home=os.path.expanduser('~'))
-                self.assertFalse(Path(expected).is_relative_to(runtime))
+                self.assertTrue(Path(expected).is_relative_to(fallback))
                 with self.assertRaises(ValueError) as refused:
                     isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
                 self.assertEqual(str(refused.exception),
