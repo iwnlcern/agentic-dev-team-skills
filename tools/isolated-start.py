@@ -28,18 +28,22 @@ def _child_environment(environment, private, *, scratch, runtime, platform=sys.p
     return child
 
 
-def _check_socket_bound(runtime, workspace):
+def _check_runtime_base(runtime, workspace, environment, platform=sys.platform):
+    """Refuse unless the child's socket path, read from its own environment, is under runtime and in the bound."""
     from relay_engine import lifecycle_paths
 
-    environment = _runtime_environment(runtime)
+    child = _child_environment(environment, {}, scratch=str(workspace), runtime=runtime, platform=platform)
     try:
-        lifecycle_paths.socket_path(_PLACEHOLDER_STORE, platform=sys.platform, environ=environment,
-                                    home=environment.get('HOME', str(runtime)))
+        socket = lifecycle_paths.socket_path(_PLACEHOLDER_STORE, platform=platform, environ=child,
+                                             home=child['HOME'])
     except ValueError as error:
         if str(error) != 'socket_path_unsupported':
             raise
         raise ValueError(f'the engine socket path under the workspace {workspace} would be too long; '
                          'use a shorter workspace path') from None
+    if not Path(socket).is_relative_to(runtime):
+        raise ValueError(f'the runtime folder {runtime} cannot be the engine\'s runtime base; '
+                         'it must be a folder of your own with mode 0700')
 
 
 def _scrub(environment):
@@ -96,13 +100,15 @@ def main(argv=None):
                                     '--untracked-files=all'], env=environment, timeout=10):
             raise ValueError('candidate working tree is not clean')
 
+        runtime = workspace / '.adt-runtime'
+        runtime.mkdir(mode=0o700, exist_ok=True)
+        _private_directory(runtime)
+        _check_runtime_base(runtime, workspace, environment)
         owner = workspace / '.adt-owner'
         receipts = owner / 'receipts'
-        runtime = workspace / '.adt-runtime'
-        for folder in (owner, receipts, runtime):
+        for folder in (owner, receipts):
             folder.mkdir(mode=0o700, exist_ok=True)
             _private_directory(folder)
-        _check_socket_bound(runtime, workspace)
         scratch = tempfile.mkdtemp(prefix='scratch-', dir=workspace)
         print(json.dumps({'candidate': str(candidate), 'head': head, 'interpreter': str(python),
                           'workspace': str(workspace), 'root': str(root), 'tmpdir': scratch,

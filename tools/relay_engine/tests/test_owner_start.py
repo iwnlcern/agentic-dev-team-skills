@@ -1398,29 +1398,47 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                     self.assertEqual(caller['XDG_RUNTIME_DIR'], str(xdg))
 
     def test_isolated_socket_path_too_long(self):
-        from relay_engine import lifecycle_paths
+        from relay_engine import owner_start
 
+        repo = Path(__file__).resolve().parents[3]
+        isolated = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'), run_name='isolated_start')
+        with tempfile.TemporaryDirectory(prefix='il-', dir='/tmp') as scratch:
+            deep = Path(scratch).resolve() / ('w' * 90)
+            deep.mkdir(mode=0o700)
+            argv = ['--candidate', str(repo), '--interpreter', str(Path(sys.executable).absolute()),
+                    '--workspace', str(deep), '--root', str(deep / 'root'), '--seal-root', str(deep / 'seal'),
+                    '--project', PROJECT, '--initialize', '--project-name', 'Bound witness', '--head', '0' * 40]
+            def git(argv, **kwargs):
+                # A clean candidate at the granted head, so main reaches the runtime check.
+                return '0' * 40 if 'rev-parse' in argv else b''
+
+            # Control: a main that skips the check goes on to the launch, which this stand-in refuses loudly.
+            with (patch.object(subprocess, 'check_output', side_effect=git),
+                  patch.object(owner_start, 'run_isolated', side_effect=AssertionError('went past the bound')),
+                  redirect_stderr(io.StringIO()) as err):
+                self.assertEqual(isolated['main'](argv), 1)
+            [status] = [json.loads(line) for line in err.getvalue().splitlines() if line.startswith('{')]
+            self.assertEqual(status, {'reason': f'the engine socket path under the workspace {deep} would be too '
+                                                'long; use a shorter workspace path'})
+
+    def test_isolated_runtime_base_must_be_private(self):
         isolated = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'isolated-start.py'),
                                   run_name='isolated_start')
-        with tempfile.TemporaryDirectory(prefix='il-', dir='/tmp') as scratch:
+        with tempfile.TemporaryDirectory(prefix='ip-', dir='/tmp') as scratch:
             area = Path(scratch).resolve()
-            short = area / 'w'
-            deep = area / ('w' * 90)
-            for workspace in (short, deep):
-                (workspace / '.adt-runtime').mkdir(parents=True, mode=0o700)
-                workspace.chmod(0o700)
-            isolated['_check_socket_bound'](short / '.adt-runtime', short)
+            workspace, home = area / 'w', area / 'h'
+            runtime = workspace / '.adt-runtime'
+            for folder in (workspace, runtime, home):
+                folder.mkdir(mode=0o700)
+            caller = {'HOME': str(home), 'PATH': os.environ.get('PATH', '')}
+            isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
+            # On Linux a runtime base that is not private makes lifecycle_paths fall back to the caller's HOME.
+            runtime.chmod(0o755)
             with self.assertRaises(ValueError) as refused:
-                isolated['_check_socket_bound'](deep / '.adt-runtime', deep)
+                isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
             self.assertEqual(str(refused.exception),
-                             f'the engine socket path under the workspace {deep} would be too long; '
-                             'use a shorter workspace path')
-            # Control: without the check, the bound only shows later, as the service's own refusal cause.
-            environment = isolated['_runtime_environment'](deep / '.adt-runtime')
-            with self.assertRaises(ValueError) as unchecked:
-                lifecycle_paths.socket_path(STORE, platform=sys.platform, environ=environment,
-                                            home=environment.get('HOME', str(deep / '.adt-runtime')))
-            self.assertEqual(str(unchecked.exception), 'socket_path_unsupported')
+                             f"the runtime folder {runtime} cannot be the engine's runtime base; "
+                             'it must be a folder of your own with mode 0700')
 
     def test_isolated_runner_not_shipped(self):
         from relay_engine import version
