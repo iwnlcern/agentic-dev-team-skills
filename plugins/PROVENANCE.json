@@ -1621,12 +1621,6 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
-    "path": "adt-master/tools/xrootfixgen.py",
-    "sha256": "3405c6b98841093e20923ae4a4e5edc64c167ae02292b82f6e254784e2bd89db",
-    "source": "tools/xrootfixgen.py"
-  },
-  {
-    "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/vendor/mattpocock/grill-me/SKILL.md",
     "sha256": "74147eb6010a65957efef2b9e0f0b3ff935c1def7fc117697151b1d0f3610556",
     "source": "vendor/mattpocock/grill-me/SKILL.md"
@@ -3121,12 +3115,6 @@
   },
   {
     "kit_version": "3.0.0-alpha.1",
-    "path": "adt-orchestrator/tools/xrootfixgen.py",
-    "sha256": "3405c6b98841093e20923ae4a4e5edc64c167ae02292b82f6e254784e2bd89db",
-    "source": "tools/xrootfixgen.py"
-  },
-  {
-    "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/vendor/mattpocock/grill-me/SKILL.md",
     "sha256": "74147eb6010a65957efef2b9e0f0b3ff935c1def7fc117697151b1d0f3610556",
     "source": "vendor/mattpocock/grill-me/SKILL.md"
@@ -4522,12 +4510,6 @@
     "path": "adt-pair/tools/relay_engine/xproject.py",
     "sha256": "bb33970496132c03df44d21551bf3d4cdf4fa685d51ebb9d31eaaf0ea91bd62b",
     "source": "tools/relay_engine/xproject.py"
-  },
-  {
-    "kit_version": "3.0.0-alpha.1",
-    "path": "adt-pair/tools/xrootfixgen.py",
-    "sha256": "3405c6b98841093e20923ae4a4e5edc64c167ae02292b82f6e254784e2bd89db",
-    "source": "tools/xrootfixgen.py"
   },
   {
     "kit_version": "3.0.0-alpha.1",
