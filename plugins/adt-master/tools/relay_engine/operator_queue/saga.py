@@ -344,6 +344,11 @@ def reconcile_pass(port: records.ReconcileJobPort, runtime: QueueRuntime, now_ms
         except api_writer.CalleeLeftTransaction as exc:
             # The callee job ended with its transaction open. The answer stays recorded for the next pass.
             result = ApplyResult('transient', None, None, None, type(exc).__name__)
+        except api_writer.TurnIndeterminate as exc:
+            # The writer cannot say how the callee turn ended. The answer stays recorded, and a
+            # later pass replays it outcome-first. The reason is the writer's fault, or the class name.
+            fault = exc.args[0] if exc.args else None
+            result = ApplyResult('transient', None, None, None, fault or type(exc).__name__)
         except sqlite3.OperationalError as exc:
             if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower():
                 raise

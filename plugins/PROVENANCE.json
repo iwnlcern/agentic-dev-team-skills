@@ -1358,7 +1358,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -2858,7 +2858,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -4262,7 +4262,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {

@@ -952,6 +952,100 @@ class TestAuthoritySaga(unittest.TestCase):
         self.assertEqual(self.phase(other), ('resolved', 'confirmed', None))
         self.assertEqual(self.ledger_snapshot(port), ledger_before)
 
+    def indeterminate_callee(self, fault, *, bare=False):
+        # The writer answers the go-ahead's callee turn as indeterminate. The port raises
+        # TurnIndeterminate(fault) for it, in the form it raises with no fault too. With
+        # bare, the callee port itself raises TurnIndeterminate() with no argument.
+        _, item, writer, port, now = self.store_callee()
+        # Raise the second item one millisecond later, so its id sorts after the first and
+        # the pass visits the indeterminate item first.
+        self.f.clock += 1
+        other, _ = self.record_cross_project('allow_once')
+        self.assertLess(item, other)
+        ledger_before = self.ledger_snapshot(port)
+        visits = []
+
+        def indeterminate(project, job):
+            visits.append(item)
+            return api_writer.JobOutcome(False, None, True, fault)
+
+        def bare_indeterminate(project, fn):
+            visits.append(item)
+            raise api_writer.TurnIndeterminate()
+
+        def answer(*args, **kwargs):
+            visits.append(other)
+            return xproject.ApplyOutcome('applied', 'answer-receipt', None)
+
+        callee = (mock.patch.object(port, 'callee_ledger', side_effect=bare_indeterminate) if bare
+                  else mock.patch.object(writer, 'submit_callee', side_effect=indeterminate))
+        with (callee,
+              mock.patch.object(api_xproject, 'xproject_answer', side_effect=answer)):
+            report = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        # The pass answers the indeterminate item, then goes on to the second item.
+        self.assertEqual(visits, [item, other])
+        self.assertEqual((report.visited, report.confirmed, report.transient), (2, 1, 1))
+        self.assertEqual(self.phase(other), ('resolved', 'confirmed', None))
+        self.assertEqual(self.ledger_snapshot(port), ledger_before)
+        return self.phase(item)
+
+    def test_indeterminate_callee_turn_is_transient_with_its_fault(self):
+        self.assertEqual(self.indeterminate_callee('stop_commit_unknown'),
+                         ('applying', 'recorded', 'stop_commit_unknown'))
+
+    def test_indeterminate_callee_turn_without_fault_names_class(self):
+        # The port raises TurnIndeterminate(None) when the outcome carries no fault.
+        self.assertEqual(self.indeterminate_callee(None),
+                         ('applying', 'recorded', 'TurnIndeterminate'))
+
+    def test_indeterminate_callee_turn_with_no_argument_names_class(self):
+        self.assertEqual(self.indeterminate_callee(None, bare=True),
+                         ('applying', 'recorded', 'TurnIndeterminate'))
+
+    def test_indeterminate_callee_turn_that_committed_replays_outcome_first(self):
+        # The callee job commits the go-ahead, and the writer still answers the turn
+        # indeterminate. The next pass repeats the job, and the keyed outcome-first
+        # replay returns the first outcome, so one go-ahead event exists.
+        claim, item, writer, port, now = self.store_callee()
+        job = port.read_catalogue(lambda conn: saga.load_apply_job(conn, item))
+        submit_callee = writer.submit_callee
+        committed = []
+
+        def commit_then_indeterminate(project, callee):
+            outcome = submit_callee(project, callee)
+            committed.append(outcome)
+            return api_writer.JobOutcome(False, None, True, 'stop_commit_unknown')
+
+        with mock.patch.object(writer, 'submit_callee', side_effect=commit_then_indeterminate):
+            first = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual((first.visited, first.confirmed, first.transient), (1, 0, 1))
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', 'stop_commit_unknown'))
+        stored = port.read_ledger(P, lambda conn: records._one(conn,
+            'SELECT status,receipt_id FROM apply_outcomes WHERE apply_key=?', (job.apply_key,)))
+        self.assertEqual(stored[0], 'applied')
+
+        second = saga.reconcile_pass(port, saga.QueueRuntime(), now)
+        self.assertEqual((second.visited, second.confirmed, second.transient), (1, 1, 0))
+        self.assertEqual(self.phase(item), ('resolved', 'confirmed', None))
+        outcome, = records._one(self.c, 'SELECT outcome FROM queue_answers WHERE item_id=?', (item,))
+        self.assertEqual(json.loads(outcome)['receipt'], stored[1])
+        chain = approval_seal.current_chain(P)
+        events = port.read_ledger(P, lambda conn: approvals.events_after(conn, P, chain, -1))
+        go_aheads = [e for e in events if e.kind == 'merge-go-ahead' and e.payload['claim_id'] == claim]
+        self.assertEqual([f'{chain}:{e.number}' for e in go_aheads], [stored[1]])
+
+    def test_other_callee_error_leaves_pass(self):
+        _, item, writer, port, now = self.store_callee()
+
+        def fail(project, job):
+            raise RuntimeError('fixture callee failure')
+
+        with mock.patch.object(writer, 'submit_callee', side_effect=fail):
+            with self.assertRaisesRegex(RuntimeError, 'fixture callee failure'):
+                saga.reconcile_pass(port, saga.QueueRuntime(), lambda: self.f.clock)
+        self.assertEqual(self.phase(item), ('applying', 'recorded', None))
+
     def test_stale_head_supersedes(self):
         engine = self.ledger(authority_cases.TestMergeApply)
         claim, item = self.merge_item(engine)
