@@ -7,7 +7,7 @@ from threading import Event, Lock
 from time import time_ns
 from typing import Literal
 
-from relay_engine import (addresses, api_writer, approvals, errors, held_relays,
+from relay_engine import (addresses, api_writer, approvals, delivery_state, errors, held_relays,
                           store_layout, store_steps, strings, submit, supervision, xproject)
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.operator_queue import component, records, saga
@@ -564,6 +564,7 @@ class ProjectionReport:
     skipped: tuple[tuple[held_relays.AskKey, str, str], ...] = ()
     inbox_inserted: int = 0
     inbox_deleted: int = 0
+    inbox_receivers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -671,7 +672,35 @@ def _reconcile_projection(catalogue, ledger, sender, principal, make_queue):
     return ProjectionReport(raised=len(raised),
                             cleared=sum(outcome.outcome != 'clear_pending' for outcome in clears.values()),
                             deferred=tuple(sorted(deferred)), skipped=tuple(skipped),
-                            inbox_inserted=len(inbox.inserts), inbox_deleted=len(inbox.deletes))
+                            inbox_inserted=len(inbox.inserts), inbox_deleted=len(inbox.deletes),
+                            inbox_receivers=tuple(sorted({row.receiver_project_id for row in inbox.inserts})))
+
+
+def _wake_receivers(writer, receivers):
+    """Wake parked delivery reads after the commit; a failed wake changes no report."""
+    if not receivers:
+        return
+    try:
+        store_id = writer.store_id()
+    except (api_writer.WriterUnavailable, api_writer.UndeclaredFile, store_layout.LayoutFault,
+            sqlite3.Error, errors.EngineError):
+        return
+    except Exception as error:
+        _diagnose(error)
+        return
+    for receiver in receivers:
+        # The catalogue write is durable; a wake is only a hint, so each receiver is tried.
+        try:
+            delivery_state.notify_admitted(store_id, receiver)
+        except Exception as error:
+            _diagnose(error)
+
+
+def _diagnose(error):
+    try:
+        strings.report_diagnostic(error)
+    except Exception:
+        pass
 
 
 def xproject_project_pass(writer: api_writer.StorePort, sender: str, principal: ServicePrincipal,
@@ -691,7 +720,9 @@ def xproject_project_pass(writer: api_writer.StorePort, sender: str, principal: 
         job = api_writer.DeclaredJob(store_steps.Declared('written', {sender: 'read'}), run)
         outcome = writer.submit_declared(job)
         if outcome.commit and not outcome.indeterminate:
-            return replace(outcome.value, committed=True, fault=outcome.fault)
+            report = replace(outcome.value, committed=True, fault=outcome.fault)
+            _wake_receivers(writer, report.inbox_receivers)
+            return report
         refusal = outcome.value if isinstance(outcome.value, records.QueueRefusal) else None
         return ProjectionReport(indeterminate=outcome.indeterminate, fault=outcome.fault, refusal=refusal)
     except api_writer.WriterUnavailable as error:

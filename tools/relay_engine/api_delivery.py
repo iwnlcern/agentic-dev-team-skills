@@ -5,7 +5,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from relay_engine import delivery_state
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
@@ -18,6 +18,7 @@ _NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 _INVALID_ARGS = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
 _HANDLER_FAULT = ComponentRefusal('E_API_INTERNAL', 'handler_fault')
 _NOT_A_RECIPIENT = ComponentRefusal('E_API_CONFLICT', 'not_a_recipient')
+_CLAIM_NOT_HELD = ComponentRefusal('E_API_CONFLICT', 'claim_not_held')
 
 
 class DeliveryBindingRefused(Exception):
@@ -50,6 +51,126 @@ def delivery_binding(conn, captured: SeatBinding) -> SeatBinding:
     return current
 
 
+class ForeignRow(NamedTuple):
+    relay_id: str
+    sender_address: str | None
+    subject: str
+    reoffer: bool
+    source_project: str
+
+
+class FeedPage(NamedTuple):
+    """The local page fields, the foreign rows after them, and the opened keys to settle."""
+    rows: list
+    more: int
+    newest_handle: int | None
+    held: int | None
+    operator_pending: int
+    foreign_more: bool
+    opened: tuple[tuple[str, str], ...]
+
+
+def _source_faults():
+    import sqlite3
+
+    from relay_engine.api_writer import UndeclaredFile
+    from relay_engine.store_layout import LayoutFault
+
+    return (LayoutFault, UndeclaredFile, sqlite3.Error)
+
+
+def _expected_faults():
+    """The store faults the feed expects; any other exception is reported."""
+    from relay_engine.api_writer import WriterUnavailable
+    from relay_engine.errors import EngineError
+
+    return (WriterUnavailable, EngineError, *_source_faults())
+
+
+def expected_store_faults():
+    """The store faults that the foreign readers expect, for callers outside this module."""
+    return _expected_faults()
+
+
+def _diagnose(error):
+    from relay_engine import strings
+
+    try:
+        strings.report_diagnostic(error)
+    except Exception:
+        pass
+
+
+def read_foreign_source(store, source, fn, *, probe=None):
+    """Read one source ledger under Store's outage rule (design r2 section 4 item 6).
+
+    Returns (True, value), or (False, None) when only this source is dropped
+    for this read. Raises ForeignSourceOutage when a store-wide refusal, from
+    the source or from the catalogue probe, ends the foreign part. Faults that
+    the feed does not expect are reported. probe replaces the catalogue read
+    that classifies a source fault; a caller inside read_catalogue passes one
+    that uses the catalogue connection it holds, since a nested read_catalogue
+    is refused.
+    """
+    from relay_engine.api_writer import WriterUnavailable
+    from relay_engine.queries import ForeignSourceOutage
+
+    try:
+        return True, store.read(source, fn)
+    except WriterUnavailable as error:
+        if error.reason != 'project_not_served':
+            raise ForeignSourceOutage(error.reason) from error
+        return False, None
+    except _source_faults():
+        try:
+            if probe is None:
+                store.read_catalogue(lambda _conn: None)
+            else:
+                probe()
+        except _expected_faults() as error:
+            raise ForeignSourceOutage(type(error).__name__) from error
+        except Exception as error:
+            _diagnose(error)
+            raise ForeignSourceOutage(type(error).__name__) from error
+        return False, None
+    except _expected_faults():
+        # An EngineError from one source drops only that source for this read.
+        return False, None
+    except Exception as error:
+        # P's data must not fail Q's read: drop only this source, and report it.
+        _diagnose(error)
+        return False, None
+
+
+def foreign_candidate_state(store, receiver_project_id, source, relay_id, seat_id, *, catalogue=None,
+                            held_probes=None) -> str:
+    """The doorbell's confirm_opened: "opened", "untaken" or "skip" (design erratum 7 r7 section 3).
+
+    "opened" when the source shows the TO row opened, "untaken" when it would
+    offer the row, "skip" when it drops the candidate itself. A source dropped
+    for this read answers "untaken" (r4 section 2). Runs outside any writer job. Inside a read_catalogue callback,
+    pass its connection as catalogue: the source-fault probe then reads it, and
+    each probe that passes appends to held_probes, so that the caller can run
+    the real catalogue probe after the callback returns.
+    """
+    from relay_engine import xproject
+    from relay_engine.queries import confirm_foreign_offers
+
+    def probe():
+        with closing(catalogue.execute('SELECT 1 FROM xproject_inbox LIMIT 1')) as cursor:
+            cursor.fetchall()
+        if held_probes is not None:
+            held_probes.append(source)
+
+    key = (source, relay_id, seat_id)
+    read, result = read_foreign_source(store, source, lambda conn: confirm_foreign_offers(
+        conn, receiver_project_id, [key], release=xproject.release),
+        probe=None if catalogue is None else probe)
+    if not read or key in result.offers:
+        return 'untaken'
+    return 'opened' if key in result.opened else 'skip'
+
+
 @dataclass(frozen=True)
 class DeliveryPort:
     store: StorePort
@@ -64,10 +185,10 @@ class DeliveryPort:
 
     def read_page(self, binding, holder, limit, after=None, *, with_interval=False):
         from relay_engine.api_settings import INTERVAL
-        from relay_engine.queries import deliverable_page, project_settings
+        from relay_engine.queries import deliverable_page, foreign_settlement, project_settings
 
         def page(conn):
-            # Currency and the page share a snapshot, even on unbound readers.
+            # Currency, the page and the settled ids share a snapshot, even on unbound readers.
             own_snapshot = not conn.in_transaction
             if own_snapshot:
                 conn.execute('BEGIN').close()
@@ -77,15 +198,95 @@ class DeliveryPort:
                                               current.session_id, current.generation, holder)
                 result = deliverable_page(conn, current.seat_id, current.generation,
                                           limit, after_handle=after, exclude=exclude)
+                settled, known = foreign_settlement(conn, current.seat_id, current.generation)
+                interval = None
                 if with_interval:
-                    interval = project_settings(conn, self.project_id).values[INTERVAL]
-                    return result, interval * 1000
-                return result
+                    interval = project_settings(conn, self.project_id).values[INTERVAL] * 1000
+                return result, current.seat_id, exclude, settled, known, interval
             finally:
                 if own_snapshot and conn.in_transaction:
                     conn.execute('ROLLBACK').close()
 
-        return self.store.read(self.project_id, page)
+        local, seat, exclude, settled, known, interval = self.store.read(self.project_id, page)
+        rows, foreign_more, opened = self._foreign_part(
+            seat, settled | frozenset(exclude), known, limit - len(local.rows))
+        result = FeedPage(list(local.rows) + rows, local.more, local.newest_handle, local.held,
+                          local.operator_pending, foreign_more, opened)
+        return (result, interval) if with_interval else result
+
+    def _foreign_part(self, seat, skip, known, room):
+        """Offer confirmed foreign rows into the room the local page left (design r2 section 4)."""
+        from relay_engine import xproject
+        from relay_engine.queries import (FOREIGN_FEED_CONFIRMS, ForeignSourceOutage, confirm_foreign_offers,
+                                          foreign_inbox_scan)
+
+        room = min(max(room, 0), FOREIGN_FEED_CONFIRMS)
+        try:
+            scanned = self.store.read_catalogue(lambda conn: foreign_inbox_scan(
+                conn, self.project_id, seat, skip=skip, want=room + 1))
+        except _expected_faults():
+            # A catalogue fault ends only the foreign part; a local wait never fails on it.
+            return [], True, ()
+        except Exception as error:
+            _diagnose(error)
+            return [], True, ()
+        candidates = scanned[:room]
+        foreign_more = len(scanned) > room
+        groups = {}
+        for source, relay_id in candidates:
+            groups.setdefault(source, []).append((source, relay_id, seat))
+        offered, opened = {}, []
+        for source, keys in groups.items():
+            def confirm(conn, keys=keys, source=source):
+                with closing(conn.execute('SELECT name FROM projects WHERE id=?', (source,))) as cursor:
+                    named = cursor.fetchone()
+                return (None if named is None else named[0],
+                        confirm_foreign_offers(conn, self.project_id, keys, release=xproject.release))
+
+            try:
+                read, answer = read_foreign_source(self.store, source, confirm)
+            except ForeignSourceOutage:
+                return [], True, ()
+            if not read:
+                foreign_more = True
+                continue
+            name, result = answer
+            if name is None:
+                foreign_more = True
+                continue
+            if result.dropped:
+                foreign_more = True
+            opened.extend((source, relay_id) for source, relay_id, _ in sorted(result.opened))
+            for key, offer in result.offers.items():
+                offered[key[1]] = ForeignRow(offer.relay_id, offer.sender_address, offer.subject,
+                                             offer.relay_id in known, name)
+        rows = [offered[relay_id] for _, relay_id in candidates if relay_id in offered]
+        return rows, foreign_more, tuple(opened)
+
+    def settle_opened(self, binding, opened):
+        """Record source-opened rows in Q; the caller's answer does not depend on the result."""
+        import sqlite3
+
+        from relay_engine.api_sessions import BindingUnavailable
+        from relay_engine.api_writer import NestedWriterJob, UndeclaredFile, WriterUnavailable
+        from relay_engine.errors import EngineError
+        from relay_engine.store_layout import LayoutFault
+
+        if not opened:
+            return
+        try:
+            self.store.submit(self.project_id, _ForeignOpenedJob(self, binding, tuple(opened)))
+        except (DeliveryBindingRefused, BindingUnavailable, WriterUnavailable, NestedWriterJob,
+                UndeclaredFile, LayoutFault, sqlite3.Error, OSError, EngineError):
+            pass
+        except Exception as error:
+            # The answer never changes on the settle job's result.
+            from relay_engine import strings
+
+            try:
+                strings.report_diagnostic(error)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -125,6 +326,85 @@ class _AcknowledgementJob:
         except ValueError:
             return JobOutcome(False, _NOT_A_RECIPIENT)
         return JobOutcome(True, (word, at_ms))
+
+
+@dataclass(frozen=True)
+class _ForeignOpenedJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    opened: tuple[tuple[str, str], ...]
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import mark_foreign_opened_step
+
+        current = delivery_binding(conn, self.binding)
+        at_ms = self.port.clock()
+        for source, relay_id in self.opened:
+            mark_foreign_opened_step(conn, relay_id, source, current.seat_id, at_ms)
+        return JobOutcome(True, None)
+
+
+def _foreign_source(port, binding, relay_id):
+    """Read the catalogue's TO row for this seat outside any writer job (erratum 7 r5)."""
+    def read(conn):
+        with closing(conn.execute(
+                "SELECT source_project_id FROM xproject_inbox WHERE relay_id=? AND receiver_project_id=?"
+                " AND seat_id=? AND role='to' ORDER BY inbox_seq LIMIT 1",
+                (relay_id, port.project_id, binding.seat_id))) as cursor:
+            row = cursor.fetchone()
+        return None if row is None else row[0]
+
+    return port.store.read_catalogue(read)
+
+
+@dataclass(frozen=True)
+class _ForeignAcknowledgementJob:
+    port: DeliveryPort
+    binding: SeatBinding
+    relay_id: str
+    holder: str
+    source_project_id: str
+
+    @property
+    def files(self) -> frozenset[str]:
+        return frozenset({self.port.store.ledger_file(self.port.project_id)})
+
+    def run(self, conn):
+        from relay_engine.api_writer import JobOutcome
+        from relay_engine.queries import mark_foreign_delivered_step
+
+        current = delivery_binding(conn, self.binding)
+        try:
+            self.port.state.require_holder(self.port.project_id, current.seat_id, self.relay_id,
+                                           current.session_id, current.generation, self.holder)
+        except delivery_state.ClaimNotHeld:
+            return JobOutcome(False, _CLAIM_NOT_HELD)
+        at_ms = self.port.clock()
+        word = mark_foreign_delivered_step(conn, self.relay_id, self.source_project_id,
+                                           current.seat_id, current.generation, at_ms)
+        return JobOutcome(True, (word, at_ms))
+
+
+def _foreign_acknowledgement(port, binding, relay_id, holder):
+    """The foreign path: a catalogue read, then a Q-only job through the existing submit."""
+    import sqlite3
+
+    from relay_engine.api_writer import UndeclaredFile, WriterUnavailable
+    from relay_engine.store_layout import LayoutFault
+
+    try:
+        source = _foreign_source(port, binding, relay_id)
+    except (WriterUnavailable, LayoutFault, UndeclaredFile, sqlite3.Error):
+        return _NOT_READY
+    if source is None:
+        return _NOT_A_RECIPIENT
+    return port.store.submit(port.project_id,
+                             _ForeignAcknowledgementJob(port, binding, relay_id, holder, source))
 
 
 @dataclass(frozen=True)
@@ -170,9 +450,13 @@ def _acknowledge(port, args, binding, _connection):
         port.state.require_holder(port.project_id, binding.seat_id, relay, binding.session_id,
                                   binding.generation, holder)
     except delivery_state.ClaimNotHeld:
-        return ComponentRefusal('E_API_CONFLICT', 'claim_not_held')
+        return _CLAIM_NOT_HELD
     outcome = port.store.submit(port.project_id, _AcknowledgementJob(port, binding, relay))
     refusal = _job_refusal(outcome)
+    if refusal is _NOT_A_RECIPIENT:
+        # The local job is unchanged; only its not_a_recipient reaches the catalogue.
+        outcome = _foreign_acknowledgement(port, binding, relay, holder)
+        refusal = outcome if isinstance(outcome, ComponentRefusal) else _job_refusal(outcome)
     if refusal is not None:
         return refusal
     word, at_ms = outcome.value
@@ -199,8 +483,15 @@ def _doorbell_report(port, args, binding, _connection):
 
 
 def _row(value):
-    return {'relay_id': value.relay_id, 'sender': value.sender_address,
-            'subject': value.subject, 'reoffer': 'true' if value.reoffer else 'false'}
+    row = {'relay_id': value.relay_id, 'sender': value.sender_address,
+           'subject': value.subject, 'reoffer': 'true' if value.reoffer else 'false'}
+    if isinstance(value, ForeignRow):
+        row['source_project'] = value.source_project
+    return row
+
+
+def _flag(value):
+    return 'true' if value else 'false'
 
 
 def _claim(port, args, binding, connection):
@@ -226,7 +517,9 @@ def _list(port, args, binding, connection):
             except delivery_state.ClaimHeld:
                 continue
         rows.append(_row(value))
-    return {'rows': rows, 'more': str(page.more)}
+    # The settle job runs after the page read and outside the delivery condition.
+    port.settle_opened(binding, page.opened)
+    return {'rows': rows, 'more': str(page.more), 'foreign_more': _flag(page.foreign_more)}
 
 
 def _wait(port, args, binding, _connection):
@@ -238,12 +531,14 @@ def _wait(port, args, binding, _connection):
     condition = port.state.condition(port.project_id)
     first = True
     exempt = False
+    opened = {}
     # Read while holding the condition so an admission cannot slip between an
     # empty read and parking. Producers notify after committing and dropping
     # their store lock.
     with condition:
         while True:
             page, interval = port.read_page(binding, instance, limit, after, with_interval=True)
+            opened.update(dict.fromkeys(page.opened))
             if first:
                 port.state.beat(port.project_id, binding.session_id, instance, received)
                 exempt = port.state.take_first_wait(port.project_id, binding.session_id, instance)
@@ -254,18 +549,25 @@ def _wait(port, args, binding, _connection):
             remaining = deadline - monotonic()
             if hold_ms:
                 if remaining <= 0:
-                    return {'rows': [], 'more': '0', 'newest_handle': args.get('after_handle'),
-                            'held': None if page.held is None else str(page.held)}
+                    result = {'rows': [], 'more': '0', 'newest_handle': args.get('after_handle'),
+                              'held': None if page.held is None else str(page.held),
+                              'foreign_more': _flag(page.foreign_more)}
+                    break
                 condition.wait(min(remaining, hold_ms / 1000))
                 continue
             if page.rows or remaining <= 0:
                 if page.rows:
                     port.state.rang(port.project_id, binding.session_id, more=page.more > 0,
                                     instance_id=instance)
-                return {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
-                        'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
-                        'held': None if page.held is None else str(page.held)}
+                result = {'rows': [_row(value) for value in page.rows], 'more': str(page.more),
+                          'newest_handle': None if page.newest_handle is None else str(page.newest_handle),
+                          'held': None if page.held is None else str(page.held),
+                          'foreign_more': _flag(page.foreign_more)}
+                break
             condition.wait(remaining)
+    # The settle job runs after the condition's block exits, and the answer waits for it.
+    port.settle_opened(binding, tuple(opened))
+    return result
 
 
 def _handle(operation, args, binding, platform, connection):

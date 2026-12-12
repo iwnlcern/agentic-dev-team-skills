@@ -24,6 +24,8 @@ from relay_engine import lifecycle_cli, lifecycle_lock, lifecycle_state as state
 from relay_engine import addresses, errors, operator_terminal, owner_start
 from relay_engine import store_backup, store_cli, store_layout, supervision
 from relay_engine.tests import test_api_lifecycle_page as page, test_api_service as service
+from relay_engine.tests.test_api_provisioning import bytecode_message, bytecode_state, bytecode_written
+
 
 KEYS = ('state', 'pid', 'held_causes', 'stopped_at', 'stopped_by', 'holder', 'projects')
 STAMP = '2026-05-02T17:05:00Z'
@@ -1687,6 +1689,9 @@ class LifecycleTransferReplayTests(unittest.TestCase):
         from relay_engine import held_relays
         from relay_engine.tests.test_submit import draft
 
+        bytecode = bytecode_state(Path(__file__).resolve().parents[2])
+        # The check is for the children's writes; this process writes none until the cleanup restores it.
+        self.enterContext(patch.object(sys, 'dont_write_bytecode', True))
         with ExitStack() as lifetime:
             temporary = lifetime.enter_context(tempfile.TemporaryDirectory(prefix='lc-x-', dir='/tmp'))
             scratch = Path(temporary).resolve()
@@ -1698,7 +1703,9 @@ class LifecycleTransferReplayTests(unittest.TestCase):
             tools = Path(__file__).resolve().parents[2]
             adt = tools / 'adt'
             env = {k: v for k, v in os.environ.items() if not k.startswith(('ADT_', 'PYTHON'))}
-            env.update(HOME=str(home), TMPDIR=str(temporary), PYTHONPATH=str(tools))
+            # The serve's own children, its notifier custodian among them, inherit this environment.
+            env.update(HOME=str(home), TMPDIR=str(temporary), PYTHONPATH=str(tools),
+                       PYTHONDONTWRITEBYTECODE='1')
             if 'XDG_RUNTIME_DIR' in env:
                 xdg_runtime = scratch / 'xdg'
                 xdg_runtime.mkdir(mode=0o700)
@@ -1855,3 +1862,5 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             self.assertNotEqual(first_run_id, second_run_id)
             self.assertEqual(state_of()[receiver], 'stopped')
             self.assertNotEqual(first_id, submit_once(second_ready, 2))
+        written = bytecode_written(Path(__file__).resolve().parents[2], bytecode)
+        self.assertEqual(written, [], bytecode_message(written))

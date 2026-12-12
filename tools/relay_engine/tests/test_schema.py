@@ -20,7 +20,7 @@ from relay_engine.tests.test_claims import ClaimStore
 from relay_engine import claims
 
 
-TABLES = {"approvals", "approval_chains", "authority_events", "verification_answers", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "git_states", "findings",
+TABLES = {"approvals", "approval_chains", "authority_events", "verification_answers", "restore_cancels", "restore_refusals", "slips", "slip_events", "branch_bindings", "reviewer_assignments", "verification_requests", "waivers", "relays", "bodies", "recipients", "edges", "foreign_edges", "foreign_deliveries", "git_states", "findings",
           "finding_events", "bundles", "refusals", "seat_activity", "liveness_notices",
           "seat_sessions", "token_counts", "snapshots", "schema_version", "projects", "repositories",
           "repository_checkouts", "team_instances", "seats", "seat_occupants", "project_settings", "settings_history", "mutation_receipts",
@@ -1271,13 +1271,14 @@ class TestTableOwners(Store):
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
         self.assertEqual(set(schema.TABLE_OWNERS), actual)
         self.assertEqual(schema.TABLE_OWNERS["foreign_edges"], "engine")
+        self.assertEqual(schema.TABLE_OWNERS["foreign_deliveries"], "engine")
         platform = {"projects", "repositories", "repository_checkouts", "team_instances",
                     "seats", "seat_occupants", "seat_sessions", "mutation_receipts"}
         store = {"evidence_objects", "evidence_object_bundles", "evidence_bundles",
                  "evidence_captures", "evidence_uploads", "evidence_retention",
                  "evidence_derive", "evidence_prune_marks", "evidence_pruned", "imported_relays",
                  "xproject_transfers", "xproject_recipients", "xproject_deliveries", "xproject_events", "xproject_notices"}
-        self.assertEqual(len(actual), 63)
+        self.assertEqual(len(actual), 64)
         authority = {"reviewer_assignments", "verification_requests", "verification_answers", "waivers",
                      "slips", "slip_events", "branch_bindings", "restore_cancels", "restore_refusals",
                      "cross_project_allows", "cross_project_decisions", "cross_project_outcomes",

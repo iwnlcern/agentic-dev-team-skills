@@ -181,6 +181,11 @@ class LivenessFlags:
 
 ForeignCandidateKey = tuple[str, str, str]  # source project, relay id, receiving seat
 
+# One feed read confirms at most a full page: DeliveryLimit allows at most 100.
+FOREIGN_FEED_CONFIRMS = 100
+# The doorbell walk confirms at most this many candidates per seat per tick.
+FOREIGN_DOORBELL_CONFIRMS = 16
+
 
 @dataclass(frozen=True)
 class ConfirmedForeignWork:
@@ -195,6 +200,23 @@ class ConfirmedForeignWork:
 class ConfirmResult:
     confirmed: Mapping[ForeignCandidateKey, ConfirmedForeignWork]
     stale: frozenset[ForeignCandidateKey]
+
+
+@dataclass(frozen=True)
+class ForeignOffer:
+    relay_id: str
+    handle: int
+    kind: str
+    created_at_ms: int
+    sender_address: str | None
+    subject: str
+
+
+@dataclass(frozen=True)
+class OfferResult:
+    offers: Mapping[ForeignCandidateKey, ForeignOffer]
+    opened: frozenset[ForeignCandidateKey]
+    dropped: frozenset[ForeignCandidateKey]
 
 
 @dataclass(frozen=True)
@@ -585,6 +607,83 @@ def confirm_foreign_candidates(conn_p, receiver_project_id: str,
     return ConfirmResult(MappingProxyType(confirmed), frozenset(stale))
 
 
+def confirm_foreign_offers(conn_p, receiver_project_id: str,
+                           candidates: Sequence[ForeignCandidateKey], *, release) -> OfferResult:
+    """Sort source-scoped TO keys into offer, opened or dropped in one read snapshot.
+
+    Each key needs the relay in P, a TO recipient row for the seat in Q with a
+    delivery of the same body digest, and a release answer of True. A key that
+    passes with opened_at set is opened. Any other key is dropped, an unclear
+    release answer included. SQLite errors from the source read propagate.
+    """
+    conn = submit._guarded(conn_p)
+    snapshot_owned = not conn.in_transaction
+    if snapshot_owned:
+        conn.execute("BEGIN").close()
+    denied = False
+
+    def authorize(action, _arg1, _arg2, _database, _trigger):
+        nonlocal denied
+        if action in {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+                      sqlite3.SQLITE_RECURSIVE}:
+            return sqlite3.SQLITE_OK
+        denied = True
+        return sqlite3.SQLITE_DENY
+
+    offers = {}
+    opened = set()
+    dropped = set()
+    try:
+        with conn.guard(authorize):
+            for key in candidates:
+                if key in offers or key in opened or key in dropped:
+                    continue
+                source, relay_id, seat = key
+                if source == receiver_project_id:
+                    dropped.add(key)
+                    continue
+                with closing(conn.execute(
+                    "SELECT r.handle, r.kind, r.created_at, r.subject, r.body_sha256,"
+                    " ti.name, r.sender_role, ti.closed_at, r.sender_special"
+                    " FROM relays r LEFT JOIN team_instances ti ON ti.id = r.team_instance_id"
+                    " WHERE r.id = ? AND r.project_id = ?", (relay_id, source),
+                )) as cursor:
+                    row = cursor.fetchone()
+                if row is None:
+                    dropped.add(key)
+                    continue
+                handle, kind, created, subject, digest, name, role, closed_at, special = row
+                recipient = _foreign_recipient(conn, relay_id, ForeignReader(receiver_project_id, seat),
+                                               digest)
+                if recipient is None or recipient[0] != "to":
+                    dropped.add(key)
+                    continue
+                target = ForeignReadTarget(relay_id, digest, source, receiver_project_id, seat, "to")
+                denied = False
+                try:
+                    released = release(conn, target)
+                except sqlite3.Error:
+                    if not denied:
+                        raise
+                    released = None
+                except Exception:
+                    released = None
+                if denied or not conn.in_transaction or released is not True:
+                    dropped.add(key)
+                    continue
+                if recipient[2] is not None:
+                    opened.add(key)
+                    continue
+                address = special
+                if address is None and name is not None and role is not None and closed_at is None:
+                    address = addresses.render(addresses.Address(team=name, role=role))
+                offers[key] = ForeignOffer(relay_id, handle, kind, created, address, subject)
+    finally:
+        if snapshot_owned and conn.in_transaction:
+            conn.execute("ROLLBACK").close()
+    return OfferResult(MappingProxyType(offers), frozenset(opened), frozenset(dropped))
+
+
 def foreign_reply_targets(conn_q, seat_id: str) -> frozenset[tuple[str, str]]:
     with closing(conn_q.execute(
         "SELECT e.source_project_id, e.target_relay_id FROM foreign_edges e"
@@ -690,6 +789,116 @@ def mark_delivered_step(conn, relay_id: str, seat_id: str, generation: int,
                  " delivered_generation = :gen WHERE " + target
                  + " AND (delivered_generation IS NULL OR delivered_generation < :gen)", params)
     return "first" if delivered_at is None else "reoffer"
+
+
+def mark_foreign_delivered_step(conn_q, relay_id: str, source_project_id: str, seat_id: str,
+                                generation: int, at_ms: int
+                                ) -> Literal["first", "reoffer", "repeat", "stale"]:
+    """Record a foreign arrival's acknowledgement in Q's open write transaction.
+
+    The words follow mark_delivered_step: the first delivered_at stays, and
+    delivered_generation only rises. opened_seen_at is left as it is.
+    """
+    if not conn_q.in_transaction:
+        raise ValueError("delivery step needs an open write transaction")
+    params = {"relay": relay_id, "source": source_project_id, "seat": seat_id,
+              "gen": generation, "at": at_ms}
+    with closing(conn_q.execute(
+        "SELECT delivered_at, delivered_generation FROM foreign_deliveries"
+        " WHERE relay_id = :relay AND seat_id = :seat", params,
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        conn_q.execute(
+            "INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, delivered_at,"
+            " delivered_generation, opened_seen_at) VALUES (:relay, :source, :seat, :at, :gen, NULL)",
+            params).close()
+        return "first"
+    delivered_at, previous = row
+    if previous is not None and previous >= generation:
+        return "repeat" if previous == generation else "stale"
+    conn_q.execute(
+        "UPDATE foreign_deliveries SET delivered_at = coalesce(delivered_at, :at),"
+        " delivered_generation = :gen WHERE relay_id = :relay AND seat_id = :seat"
+        " AND (delivered_generation IS NULL OR delivered_generation < :gen)", params).close()
+    return "first" if delivered_at is None else "reoffer"
+
+
+def mark_foreign_opened_step(conn_q, relay_id: str, source_project_id: str, seat_id: str,
+                             at_ms: int) -> bool:
+    """Record once, in Q's open write transaction, that the seat opened a foreign relay.
+
+    The delivered fields are left as they are. Return True when this call set it.
+    """
+    if not conn_q.in_transaction:
+        raise ValueError("delivery step needs an open write transaction")
+    params = {"relay": relay_id, "source": source_project_id, "seat": seat_id, "at": at_ms}
+    with closing(conn_q.execute(
+        "SELECT opened_seen_at FROM foreign_deliveries WHERE relay_id = :relay AND seat_id = :seat",
+        params,
+    )) as cursor:
+        row = cursor.fetchone()
+    if row is None:
+        conn_q.execute(
+            "INSERT INTO foreign_deliveries (relay_id, source_project_id, seat_id, delivered_at,"
+            " delivered_generation, opened_seen_at) VALUES (:relay, :source, :seat, NULL, NULL, :at)",
+            params).close()
+        return True
+    if row[0] is not None:
+        return False
+    conn_q.execute(
+        "UPDATE foreign_deliveries SET opened_seen_at = :at"
+        " WHERE relay_id = :relay AND seat_id = :seat AND opened_seen_at IS NULL", params).close()
+    return True
+
+
+def foreign_settlement(conn_q, seat_id: str, generation: int
+                       ) -> tuple[frozenset[str], frozenset[str]]:
+    """Return the seat's settled foreign relay ids and its known unsettled ids (reoffers)."""
+    settled, known = set(), set()
+    with closing(conn_q.execute(
+        "SELECT relay_id, opened_seen_at IS NOT NULL OR delivered_generation >= ?"
+        " FROM foreign_deliveries WHERE seat_id = ?", (generation, seat_id),
+    )) as cursor:
+        for relay_id, is_settled in cursor:
+            (settled if is_settled else known).add(relay_id)
+    return frozenset(settled), frozenset(known)
+
+
+def foreign_inbox_scan(conn_catalogue, receiver_project_id: str, seat_id: str, *,
+                       skip: frozenset[str], want: int) -> tuple[tuple[str, str], ...]:
+    """Read the seat's TO rows oldest first in one snapshot, skipping ids in skip, until want are found.
+
+    The rows are candidates only, one per relay id. Each settled row costs one catalogue row.
+    """
+    found = []
+    seen = set(skip)
+    after = 0
+    own_snapshot = not conn_catalogue.in_transaction
+    if own_snapshot:
+        conn_catalogue.execute("BEGIN").close()
+    try:
+        while len(found) < want:
+            with closing(conn_catalogue.execute(
+                "SELECT inbox_seq, source_project_id, relay_id FROM xproject_inbox"
+                " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to' AND inbox_seq > ?"
+                " ORDER BY inbox_seq LIMIT ?",
+                (receiver_project_id, seat_id, after, FOREIGN_FEED_CONFIRMS),
+            )) as cursor:
+                rows = cursor.fetchall()
+            for seq, source, relay_id in rows:
+                after = seq
+                if relay_id not in seen:
+                    seen.add(relay_id)
+                    found.append((source, relay_id))
+                    if len(found) == want:
+                        break
+            if len(rows) < FOREIGN_FEED_CONFIRMS:
+                break
+    finally:
+        if own_snapshot and conn_catalogue.in_transaction:
+            conn_catalogue.execute("ROLLBACK").close()
+    return tuple(found)
 
 
 def mark_delivered(conn, relay_id, seat_id, generation, at_ms):
@@ -1616,6 +1825,88 @@ def doorbell_off(conn, project_id: str, now_ms: int, threshold_ms: int) -> list[
                    if row[7] is None else None)
         conditions.append(DoorbellCondition(*row[:5], address))
     return conditions
+
+
+class ForeignSourceOutage(Exception):
+    """A store-wide refusal ended the foreign walk (design erratum 7 r4 section 2)."""
+
+
+class ForeignDoorbell(NamedTuple):
+    conditions: list[DoorbellCondition]
+    complete: bool
+
+
+FOREIGN_CANDIDATE_STATES = frozenset({"opened", "untaken", "skip"})
+
+
+def foreign_doorbell_off(conn_q, conn_catalogue, project_id: str, now_ms: int, threshold_ms: int, *,
+                         confirm_opened: Callable[[str, str, str], str]) -> ForeignDoorbell:
+    """Oldest untaken foreign TO arrival, for each seat with an open session.
+
+    A relay the seat acknowledged or opened in any generation is skipped, as
+    doorbell_off skips a row with delivered_at or opened_at set (erratum 7 r7).
+    Age is the catalogue's delivered_at. For each seat the walk asks
+    confirm_opened(source, relay, seat) oldest first. It answers "opened",
+    "untaken" or "skip" (the source drops the candidate); the walk names the
+    first untaken one and stops, or stops after FOREIGN_DOORBELL_CONFIRMS asks,
+    a bound that keeps the result complete.
+    A relay id keeps its first row by inbox_seq before the age test, as the
+    feed's scan and the acknowledgement's read do (erratum 3).
+    confirm_opened raises ForeignSourceOutage on a store-wide refusal; the walk
+    then ends for the whole project and returns complete False. The catalogue
+    rows have the filters of the feed's scan. Foreign conditions carry handle
+    0: a foreign relay has no handle in this ledger.
+    """
+    if type(threshold_ms) is not int or threshold_ms <= 0:
+        raise ValueError("threshold_ms is a positive integer")
+    with closing(conn_q.execute(
+        "SELECT ss.seat_id, ss.generation, ti.name, s.role, ti.closed_at"
+        " FROM seat_sessions ss JOIN seats s ON s.id = ss.seat_id"
+        " JOIN team_instances ti ON ti.id = s.team_instance_id"
+        " WHERE ss.ended_at IS NULL AND ti.project_id = ? AND ss.generation = (SELECT max(latest.generation)"
+        " FROM seat_sessions latest WHERE latest.seat_id = ss.seat_id AND latest.ended_at IS NULL)"
+        " ORDER BY ss.seat_id", (project_id,))) as cursor:
+        seats = cursor.fetchall()
+    conditions = []
+    own_snapshot = not conn_catalogue.in_transaction
+    if own_snapshot:
+        conn_catalogue.execute("BEGIN").close()
+    try:
+        for seat_id, generation, team, role, closed_at in seats:
+            with closing(conn_q.execute(
+                "SELECT relay_id FROM foreign_deliveries WHERE seat_id = ?"
+                " AND (delivered_at IS NOT NULL OR opened_seen_at IS NOT NULL)", (seat_id,))) as cursor:
+                settled = {relay_id for (relay_id,) in cursor}
+            with closing(conn_catalogue.execute(
+                "SELECT inbox_seq, source_project_id, relay_id, delivered_at FROM xproject_inbox"
+                " WHERE receiver_project_id = ? AND seat_id = ? AND role = 'to'"
+                " ORDER BY inbox_seq", (project_id, seat_id))) as cursor:
+                rows = cursor.fetchall()
+            first = {}
+            for seq, source, relay_id, delivered_at in rows:
+                if relay_id not in settled and relay_id not in first:
+                    first[relay_id] = (delivered_at, seq, source)
+            asked = 0
+            for relay_id, (delivered_at, _seq, source) in sorted(first.items(), key=lambda item: item[1][:2]):
+                if now_ms - delivered_at < threshold_ms or asked == FOREIGN_DOORBELL_CONFIRMS:
+                    break
+                asked += 1
+                try:
+                    state = confirm_opened(source, relay_id, seat_id)
+                except ForeignSourceOutage:
+                    return ForeignDoorbell(conditions, False)
+                if state not in FOREIGN_CANDIDATE_STATES:
+                    raise ValueError(f"unknown foreign candidate state {state!r}")
+                if state != "untaken":
+                    continue
+                address = (addresses.render(addresses.Address(team=team, role=role))
+                           if closed_at is None else None)
+                conditions.append(DoorbellCondition(seat_id, generation, relay_id, 0, delivered_at, address))
+                break
+    finally:
+        if own_snapshot and conn_catalogue.in_transaction:
+            conn_catalogue.execute("ROLLBACK").close()
+    return ForeignDoorbell(conditions, True)
 
 
 @dataclass(frozen=True)

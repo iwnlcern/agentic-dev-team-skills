@@ -51,6 +51,8 @@ SIGN_IN_STANDINS: frozenset[str] = frozenset({
     "tools/relay_engine/tests/test_api_delivery.py",
     # Submit API tests dispatch sign-in in process through test-owned service ports on a scratch store.
     "tools/relay_engine/tests/test_api_submit.py",
+    # Foreign-delivery tests sign in to a test-owned service on a scratch store.
+    "tools/relay_engine/tests/test_foreign_delivery.py",
     # Daemon join tests sign in through a helper against test-owned scratch daemons.
     "tools/relay_engine/tests/test_operator_daemon_join.py",
     "tools/relay_engine/tests/test_xproject_reads.py",  # Cross-project read tests sign in to a test-owned service on a scratch store.
@@ -494,6 +496,7 @@ with s.transaction("codex", "id", home=Path(sys.argv[1])):
             "tools/relay_engine/tests/test_api_settings.py",
             "tools/relay_engine/tests/test_api_delivery.py",
             "tools/relay_engine/tests/test_api_submit.py",
+            "tools/relay_engine/tests/test_foreign_delivery.py",
             "tools/relay_engine/tests/test_operator_daemon_join.py",
             "tools/relay_engine/tests/test_xproject_reads.py",
         }))

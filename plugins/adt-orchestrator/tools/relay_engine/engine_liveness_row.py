@@ -7,7 +7,7 @@ import sqlite3
 from typing import Callable
 from uuid import uuid4
 
-from relay_engine import api_writer, errors, queries, strings, submit, supervision
+from relay_engine import api_delivery, api_writer, errors, queries, strings, submit, supervision
 from relay_engine.api_principals import ServicePrincipal
 from relay_engine.api_relay_reads_service import party_address
 from relay_engine.api_writer import WriterUnavailable
@@ -16,18 +16,83 @@ from relay_engine.operator_queue.records import JobUnavailable, QueueRefusal
 
 _KIND = 'notice'
 _SUBKIND = 'doorbell_off'
+_MINUTE_MS = 60_000
 
 
-def _wanted(conn, project: str, now_ms: int):
+def _older(local, foreign):
+    """One condition per seat: the older of the two, the local one on a tie."""
+    kept = {row.seat_id: row for row in foreign}
+    for row in local:
+        other = kept.get(row.seat_id)
+        if other is None or row.created_at_ms <= other.created_at_ms:
+            kept[row.seat_id] = row
+    return [kept[seat] for seat in sorted(kept)]
+
+
+def _wanted(conn, catalogue, project: str, now_ms: int, confirm_opened):
+    """Q's local and foreign doorbell conditions, and whether the foreign walk was complete."""
     own_snapshot = not conn.in_transaction
     if own_snapshot:
         conn.execute('BEGIN').close()
     try:
-        minutes = queries.project_settings(conn, project).values['doorbell_off_minutes']
-        return queries.doorbell_off(conn, project, now_ms, minutes * 60_000)
+        threshold = queries.project_settings(conn, project).values['doorbell_off_minutes'] * _MINUTE_MS
+        local = queries.doorbell_off(conn, project, now_ms, threshold)
+        if catalogue is None:
+            return local, [], False
+        try:
+            foreign = queries.foreign_doorbell_off(conn, catalogue, project, now_ms, threshold,
+                                                   confirm_opened=confirm_opened)
+        except api_delivery.expected_store_faults():
+            # A catalogue fault is store-wide: raise what the local read names, clear nothing.
+            return local, [], False
+        except Exception as error:
+            # The doorbell keeps its local conditions even when the report fails.
+            try:
+                strings.report_diagnostic(error)
+            except Exception:
+                pass
+            return local, [], False
+        return local, foreign.conditions, foreign.complete
     finally:
         if own_snapshot:
             conn.rollback()
+
+
+def _read_wanted(store, project: str, now_ms: int):
+    """Read Q inside a read_catalogue callback; the walk's probe uses that callback's connection.
+
+    When the catalogue refuses before the callback runs, Q is read alone: the
+    local conditions still count, and the tick is incomplete, so nothing clears.
+    A source fault inside the callback is classed by the held connection, which
+    cannot see the writer's catalogue checks; when such a probe passed, the real
+    probe runs once after the callback, and if it refuses, the tick keeps no
+    foreign condition and is incomplete (Store's 135516, Fix A).
+    """
+    entered = False
+    held_probes = []
+
+    def with_catalogue(catalogue):
+        nonlocal entered
+        entered = True
+
+        def confirm_opened(source, relay_id, seat_id):
+            return api_delivery.foreign_candidate_state(store, project, source, relay_id, seat_id,
+                                                        catalogue=catalogue, held_probes=held_probes)
+
+        return store.read(project, lambda conn: _wanted(conn, catalogue, project, now_ms, confirm_opened))
+
+    try:
+        local, foreign, complete = store.read_catalogue(with_catalogue)
+    except api_delivery.expected_store_faults():
+        if entered:
+            raise
+        local, foreign, complete = store.read(project, lambda conn: _wanted(conn, None, project, now_ms, None))
+    if held_probes:
+        try:
+            store.read_catalogue(lambda _conn: None)
+        except api_delivery.expected_store_faults():
+            return local, False
+    return _older(local, foreign), complete
 
 
 def _report_refusal(result):
@@ -173,7 +238,7 @@ def build(context: supervision.RowContext) -> supervision.RowOutput:
                 strings.report_diagnostic(JobUnavailable(error.reason))
                 continue
             try:
-                wanted = store.read(project, lambda conn: _wanted(conn, project, now_ms))
+                wanted, complete = _read_wanted(store, project, now_ms)
             except WriterUnavailable as error:
                 if error.reason != 'project_not_served':
                     raise
@@ -191,6 +256,9 @@ def build(context: supervision.RowContext) -> supervision.RowOutput:
                         texts={'sentence': 'A relay remains undelivered.'}, pins=subject,
                         condition_key=subject, actor_address=row.seat_address,
                         operation_key=str(uuid4())), principal))
+            if not complete:
+                # Erratum 7 r4 section 3: an incomplete foreign walk may raise, but clears nothing.
+                continue
             for key, item in active.items():
                 if key not in desired:
                     _report_refusal(queue.clear_condition(
