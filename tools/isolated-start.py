@@ -34,8 +34,9 @@ def _check_runtime_base(runtime, workspace, environment, platform=sys.platform):
 
     child = _child_environment(environment, {}, scratch=str(workspace), runtime=runtime, platform=platform)
     try:
+        # The child engine resolves an unset HOME through os.path.expanduser, so the check does too.
         socket = lifecycle_paths.socket_path(_PLACEHOLDER_STORE, platform=platform, environ=child,
-                                             home=child['HOME'])
+                                             home=child.get('HOME') or os.path.expanduser('~'))
     except ValueError as error:
         if str(error) != 'socket_path_unsupported':
             raise

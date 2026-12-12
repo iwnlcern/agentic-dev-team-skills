@@ -1440,6 +1440,37 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                              f"the runtime folder {runtime} cannot be the engine's runtime base; "
                              'it must be a folder of your own with mode 0700')
 
+    def test_isolated_runtime_check_with_home_unset(self):
+        from relay_engine import lifecycle_paths
+
+        isolated = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'isolated-start.py'),
+                                  run_name='isolated_start')
+        with tempfile.TemporaryDirectory(prefix='iu-', dir='/tmp') as scratch:
+            workspace = Path(scratch).resolve() / 'w'
+            runtime = workspace / '.adt-runtime'
+            for folder in (workspace, runtime):
+                folder.mkdir(mode=0o700)
+            caller = {'PATH': os.environ.get('PATH', '')}
+            environment = {name: value for name, value in os.environ.items() if name != 'HOME'}
+            with patch.dict(os.environ, environment, clear=True):
+                isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
+                # Not private: the child falls back to the home the password database gives.
+                runtime.chmod(0o755)
+                child = isolated['_child_environment'](caller, {}, scratch=str(workspace), runtime=runtime,
+                                                       platform='linux')
+                self.assertNotIn('HOME', child)
+                expected = lifecycle_paths.socket_path(STORE, platform='linux', environ=child,
+                                                       home=os.path.expanduser('~'))
+                self.assertFalse(Path(expected).is_relative_to(runtime))
+                with self.assertRaises(ValueError) as refused:
+                    isolated['_check_runtime_base'](runtime, workspace, caller, platform='linux')
+                self.assertEqual(str(refused.exception),
+                                 f"the runtime folder {runtime} cannot be the engine's runtime base; "
+                                 'it must be a folder of your own with mode 0700')
+                # Control: the indexed form ends in a KeyError, not a sentence.
+                with self.assertRaises(KeyError):
+                    lifecycle_paths.socket_path(STORE, platform='linux', environ=child, home=child['HOME'])
+
     def test_isolated_runner_not_shipped(self):
         from relay_engine import version
         repo = Path(__file__).resolve().parents[3]
