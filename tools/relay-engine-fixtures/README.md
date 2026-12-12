@@ -20,10 +20,10 @@ It records the producing source commit and digest, plus canonical key/entity tab
 The canonical table form is ASCII JSON with sorted keys and compact separators, covering every key and value.
 
 The `judging/aligned/` fixtures compare every Finding field against the sweep for aligned admission order, including gate-review approval, no-reply, and a SITREP admitted after an unheard grant.
-The `judging/future-sensitive/` fixtures hold the six named temporal cases and explicit admission and sweep expectations.
-The lock-lifecycle and commission-surface cases require late ingestion of older-stamped evidence, so the required order-divergent precedence classifies those two as order-divergent despite their storage directory.
-The `judging/order-divergent/` fixtures cover a dispatch ingested before its older-stamped parent and a gate-review reply whose sweep position precedes its request despite later admission.
+The `judging/order-divergent/` fixture covers a row-truth flip whose older-stamped OUT row is admitted after its IN row, with explicit admission and sweep expectations.
+A-4b removed the temporal cases whose expectations were only findings of the rules it deleted.
 Fixture partition flags describe the actual input ordering, not a directory-name oracle.
 
 The `record-root/history-only/` fixture holds recorded lineage defects and their frozen cbc8f07 sweep diagnostics.
-Default managed sweeps suppress those defects; history audits report the exact frozen messages as warnings.
+Default managed sweeps suppress those defects; history audits report, as warnings, the frozen messages that the surviving rules still emit.
+`test_history_audit` adds a plan-lock defect to its copy, because every recorded defect belongs to a rule that A-4b deleted.

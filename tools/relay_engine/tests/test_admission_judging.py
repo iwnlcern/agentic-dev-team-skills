@@ -41,12 +41,17 @@ class TestAdmissionJudging(LedgerFixture):
         return body('IMPL', 'p.implementer', 'p.planner',
                     extra='PARENT_DISPATCH_ID: grant\nACTIONS_GIT_REF: implemented abcdef1')
 
+    def lock_report(self):
+        # A surviving-family defect: the plan lock names a missing file (lineage.lock-path).
+        return body('IMPL', 'p.implementer', 'p.planner',
+                    extra='PARENT_DISPATCH_ID: grant\nPLAN_LOCK_ID: plans/absent.md\nACTIONS_GIT_REF: implemented abcdef1')
+
     def seq(self, path):
         return self.ledger.execute('SELECT seq FROM relays WHERE rendered_path=?', (path,)).fetchone()[0]
 
     def test_defective_relay_is_admitted_with_findings(self):
-        result = self.handler(self.report())
-        self.assertIn('lineage.impl-report-parent', [f['id'] for f in result['findings']])
+        result = self.handler(self.lock_report())
+        self.assertIn('lineage.lock-path', [f['id'] for f in result['findings']])
         self.assertTrue(Path(self.root.path, result['path']).is_file())
         self.seed(body('IMPL', ident='grant', content='DISPATCH IMPL'))
         clean = self.handler(self.report().replace(b'candidate', b'valid-report'), 'valid')
@@ -132,10 +137,10 @@ class TestAdmissionJudging(LedgerFixture):
     def test_relay_row_is_inserted_once_with_final_advisories(self):
         trace = []
         self.ledger.set_trace_callback(trace.append)
-        result = self.handler(self.report())
+        result = self.handler(self.lock_report())
         mutations = [s for s in trace if s.lstrip().upper().startswith(('INSERT INTO RELAYS(', 'UPDATE RELAYS', 'DELETE FROM RELAYS'))]
         self.assertEqual(len(mutations), 1)
-        self.assertIn('lineage.impl-report-parent', mutations[0])
+        self.assertIn('lineage.lock-path', mutations[0])
         self.assertEqual(result['advisories'][-len(result['findings']):], [f['id'] for f in result['findings']])
 
     def test_replay_returns_stored_findings_without_rejudging(self):
@@ -161,13 +166,6 @@ class TestAdmissionJudging(LedgerFixture):
         self.assertIn('judging.failed', first['advisories'])
         self.assertEqual(store.judgment_for(self.ledger, self.seq(first['path'])), ('failed', ()))
         self.assertEqual(self.handler(raw)['advisories'], first['advisories'])
-
-    def test_fresh_candidate_consuming_invalid_historical_parent_is_flagged(self):
-        historical = self.seed(body('SITREP', ident='grant'))
-        result = self.handler(self.report())
-        self.assertEqual(store.judgment_for(self.ledger, historical.seq), ('none', ()))
-        finding = next(f for f in result['findings'] if f['id'] == 'lineage.impl-report-parent')
-        self.assertEqual(finding['operands'], ['history.md'])
 
     def test_engine_boot_relay_is_exempt(self):
         boot = seats.register(self.ledger, self.root, 'new.planner', 'Planner')

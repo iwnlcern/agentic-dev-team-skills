@@ -212,7 +212,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/orchestrator-planner/handoff-templates.md",
-    "sha256": "b6701cabb7bde0e653cbed826f50a3b622c07f57f894690840e4ab90114a3372",
+    "sha256": "fc467391f2ca3001b5fffc7dd727a738245213ac197ca4254d43b1d246e5add4",
     "source": "skills/orchestrator-planner/handoff-templates.md"
   },
   {
@@ -260,7 +260,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/skills/orchestrator-reviewer/SKILL.md",
-    "sha256": "8ba97f64523d3978173df841e951f49f55278a99ae319624af059582efad049d",
+    "sha256": "29c9d8ee3bdbf3dc4407c52ec2900144ab8316f57269437696f770a4761d9a08",
     "source": "skills/orchestrator-reviewer/SKILL.md"
   },
   {
@@ -1226,7 +1226,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/judging.py",
-    "sha256": "23b1550cdbfb6eb40d869564b8b54170e196e39e42f5c08286ab09a9c6b0dbac",
+    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
     "source": "tools/relay_engine/judging.py"
   },
   {
@@ -1442,7 +1442,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/rules.py",
-    "sha256": "7e3c1d81e77a7bea9cfd695e73ecdca3fd6f4d9d860b949fe3fb027effc3ccd3",
+    "sha256": "b24d106b6141082d2522e79f44441fa9bbb59ef24c9d8add1496c31516a97bd0",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -1712,7 +1712,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/orchestrator-planner/handoff-templates.md",
-    "sha256": "b6701cabb7bde0e653cbed826f50a3b622c07f57f894690840e4ab90114a3372",
+    "sha256": "fc467391f2ca3001b5fffc7dd727a738245213ac197ca4254d43b1d246e5add4",
     "source": "skills/orchestrator-planner/handoff-templates.md"
   },
   {
@@ -1760,7 +1760,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/skills/orchestrator-reviewer/SKILL.md",
-    "sha256": "8ba97f64523d3978173df841e951f49f55278a99ae319624af059582efad049d",
+    "sha256": "29c9d8ee3bdbf3dc4407c52ec2900144ab8316f57269437696f770a4761d9a08",
     "source": "skills/orchestrator-reviewer/SKILL.md"
   },
   {
@@ -2726,7 +2726,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/judging.py",
-    "sha256": "23b1550cdbfb6eb40d869564b8b54170e196e39e42f5c08286ab09a9c6b0dbac",
+    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
     "source": "tools/relay_engine/judging.py"
   },
   {
@@ -2942,7 +2942,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/rules.py",
-    "sha256": "7e3c1d81e77a7bea9cfd695e73ecdca3fd6f4d9d860b949fe3fb027effc3ccd3",
+    "sha256": "b24d106b6141082d2522e79f44441fa9bbb59ef24c9d8add1496c31516a97bd0",
     "source": "tools/relay_engine/rules.py"
   },
   {
@@ -4130,7 +4130,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/judging.py",
-    "sha256": "23b1550cdbfb6eb40d869564b8b54170e196e39e42f5c08286ab09a9c6b0dbac",
+    "sha256": "d38920a2cd087594a672345db56fe474da2fde8022c34340226587b0f3081852",
     "source": "tools/relay_engine/judging.py"
   },
   {
@@ -4346,7 +4346,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/rules.py",
-    "sha256": "7e3c1d81e77a7bea9cfd695e73ecdca3fd6f4d9d860b949fe3fb027effc3ccd3",
+    "sha256": "b24d106b6141082d2522e79f44441fa9bbb59ef24c9d8add1496c31516a97bd0",
     "source": "tools/relay_engine/rules.py"
   },
   {

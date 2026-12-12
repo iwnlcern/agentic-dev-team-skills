@@ -1,6 +1,5 @@
 """Unit 3 seat documentation checks for relay reads and submissions."""
 
-import ast
 import re
 
 from test_kit_stage_a import KitTreeCase, ROOT
@@ -193,21 +192,30 @@ class TestRelayRead(KitTreeCase):
             for number, line in enumerate(text.splitlines(), 1) if removed_pointer.search(line)
         ]
         self.assertEqual(obsolete, [], "obsolete Reviewer checkpoints pointer")
-        rules = "tools/relay_engine/rules.py"
-        definitions = {node.name for node in ast.parse(self.canonical_text(rules)).body
-                       if isinstance(node, ast.FunctionDef)}
-        functions = {"gate_checkpoint_findings", "orchestrator_review_gate_errors"}
-        self.assertTrue(functions <= definitions)
+        reviewer = "skills/orchestrator-reviewer/SKILL.md"
+        deleted = re.compile(r"\bgate_checkpoint_findings\b|\borchestrator_review_gate_errors\b")
+        for rel in (path, reviewer):
+            copies = self.installed_texts(rel)
+            self.assertEqual(set(copies), {"adt-master", "adt-orchestrator"})
+            for where, text in {"canonical": self.canonical_text(rel), **copies}.items():
+                with self.subTest(rel=rel, where=where):
+                    named = [number for number, line in enumerate(text.splitlines(), 1)
+                             if deleted.search(line)]
+                    self.assertEqual(named, [], "names a deleted 2.9.7 engine rule")
+        engine_lines = (
+            "  For the 2.9.7 relay engine only, use Template L for the checkpoint that the 2.9.7 engine checks.",
+            "For the 2.9.7 relay engine only, use the legacy checkpoint that the 2.9.7 engine enforces.",
+            "For the 2.9.7 relay engine only, an adopting run applies the checkpoint and disposition rules"
+            " that the 2.9.7 engine checks before this grant.",
+            "For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line declares adoption"
+            " of the 2.9.7 engine's gate checkpoint.",
+        )
         copies = self.installed_texts(path)
-        self.assertEqual(set(copies), {"adt-master", "adt-orchestrator"})
         for where, text in {"canonical": self.canonical_text(path), **copies}.items():
             with self.subTest(where=where):
-                lines = [line for line in text.splitlines()
-                         if f"`{rules}`" in line
-                         and "`gate_checkpoint_findings`" in line]
-                self.assertEqual(len(lines), 4)
-                self.assertIn(f"The separate visibility rule is checked by `orchestrator_review_gate_errors` in `{rules}`.", text)
-                self.assertTrue(all("For the 2.9.7 relay engine only" in line for line in lines))
+                lines = text.splitlines()
+                for line in engine_lines:
+                    self.assertEqual(lines.count(line), 1, line)
                 # The section holds the 2.9.7 checkpoint and the native v3 drafts.
                 self.assertIn("## Template L — addressed gate review (2.9.7 checkpoint and native v3 drafts)\n", text)
                 self.assertNotIn("## Template L — addressed gate review (2.9.7 relay engine only)", text)

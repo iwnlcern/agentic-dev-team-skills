@@ -75,9 +75,6 @@ class TestJudgingAgreement(unittest.TestCase):
                     for message,fragment in zip(actual,wanted):self.assertIn(fragment,message)
         self.assertGreater(count,0)
 
-    def test_future_sensitive_cases_assert_both_results(self):
-        self.assert_temporal_cases('future-sensitive')
-
     def test_order_divergent_cases_assert_both_results(self):
         self.assert_temporal_cases('order-divergent')
         self.assertEqual(judging.partition_of({'order_divergent':True,'future_sensitive':True}),'order-divergent')
@@ -144,5 +141,7 @@ class TestDefectCorpusAgreement(unittest.TestCase):
                     self.assertEqual(json.loads(json.dumps([asdict(f) for f in after])),recorded['sweep'])
         self.assertEqual(set(exceptions),{key for key,partition,*_ in defect_observations() if partition!='aligned'})
         self.assertGreater(counts['aligned'],100)
-        self.assertGreater(families['lineage.lock-lifecycle'],0)
+        # Each surviving id that the base corpus held still occurs (Engine 151638).
+        for family in ('file.lint','lineage.row-truth'):
+            self.assertGreater(families[family],0,family)
         self.assertEqual(dict(counts),manifest['counts'])

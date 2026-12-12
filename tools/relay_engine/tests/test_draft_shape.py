@@ -471,18 +471,9 @@ class TestDraftShape(unittest.TestCase):
         }
         values = ('approved', 'Approved', 'granted', 'yes', ' yes ', 'true', 'complete',
                   'merge-ready', 'merge ready', 'approved — note', 'no', 'n/a')
-        rules_allowed = {
-            'MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes', 'approved — note'),
-            'HUMAN_MERGE_AUTHORIZATION': ('approved', 'Approved', 'granted', 'yes', 'approved — note'),
-            'MERGE_APPROVED': ('approved', 'Approved', 'yes', 'true', 'approved — note'),
-            'VERDICT': ('approved', 'Approved', 'complete', 'merge-ready', 'merge ready', 'approved — note'),
-            'OTHER': (),
-        }
         for key, value in itertools.product(allowed, values):
             with self.subTest(key=key, value=value):
                 self.assertEqual(E._shape_header_positive(key, value), value in allowed[key])
-                self.assertEqual(rules.merge_authorization_positive(key, value),
-                                 value in rules_allowed[key])
 
     def test_shape_errors_render_the_table(self):
         cases = (

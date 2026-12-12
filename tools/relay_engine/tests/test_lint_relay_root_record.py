@@ -44,6 +44,20 @@ def _copy_fixture(temporary, member):
     return root
 
 
+# A-4b deleted the implement-parent lineage message these fixtures' chain defect
+# raised (Engine 151638, 172312). The copy also carries a surviving-family defect:
+# its IMPL relay's plan lock names a missing file.
+LOCK_DEFECT = "PLAN_LOCK_ID references missing file plans/missing.md"
+
+
+def _with_lock_defect(root):
+    impl = root / "lane/IMPL-pair-planner-20260821-120001.md"
+    text = impl.read_text()
+    to_line = next(line for line in text.splitlines() if line.startswith("TO: "))
+    impl.write_text(text.replace(to_line + "\n", to_line + "\nPLAN_LOCK_ID: plans/missing.md\n", 1))
+    return root
+
+
 @contextlib.contextmanager
 def _socket_fixture(*, stopped=False):
     # Live fixtures bind below the copied root, regardless of the suite's TMPDIR.
@@ -279,13 +293,14 @@ class TestRecordOriginFixtures(unittest.TestCase):
              "record-integrity: digest-mismatch: lane/AUDIT-pair-planner-20260821-120000.md"),
             ("origin-foreign", "adopted", "lane/AUDIT-pair-planner-20260821-120000.md",
              "outside-the-record: foreign entry: foreign.bin"),
-            ("origin-chain", "hand", None,
-             "DISPATCH IMPL parent must be an earlier PLAN-REVIEW relay with verdict approve"),
+            ("origin-chain", "hand", None, LOCK_DEFECT),
         )
         for member, origin, known_path, finding in cases:
             with self.subTest(member=member, origin=origin), \
                     tempfile.TemporaryDirectory() as temporary:
                 root = _copy_fixture(temporary, member)
+                if member == "origin-chain":
+                    _with_lock_defect(root)
                 paths = None if known_path is None else [root / known_path]
                 context = _context(root, paths, origin=origin)
                 if member == "origin-integrity":
@@ -1365,22 +1380,21 @@ class TestCriterion11CrashMatrix(unittest.TestCase):
 class TestRecordComposition(unittest.TestCase):
     def test_cross_relay_chain_still_parses_suppressed_relays(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "chain")
+            root = _with_lock_defect(_copy_fixture(temporary, "chain"))
             context = _context(root)
             result = _record_lint(self, root, context)
             self.assertEqual(result.errors, [])
             audit = _record_lint(self, root, context, history_audit=True)
             self.assertTrue(any(
-                "history-audit: " in warning and
-                "DISPATCH IMPL parent must be an earlier PLAN-REVIEW relay "
-                "with verdict approve" in warning for warning in audit.warnings))
+                "history-audit: " in warning and LOCK_DEFECT in warning
+                for warning in audit.warnings))
             self.assertIn(
                 "engine-root sweep: 2 record-known relays not re-judged; "
                 "context source: daemon", result.warnings)
 
     def test_foreign_canonical_relay_remains_a_finding_and_joins_chain_population(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = _copy_fixture(temporary, "chain")
+            root = _with_lock_defect(_copy_fixture(temporary, "chain"))
             review = root / (
                 "lane/PLAN-REVIEW-pair-implementer-20260821-120000.md")
             foreign_impl = root / (
@@ -1403,9 +1417,7 @@ class TestRecordComposition(unittest.TestCase):
             self.assertIn(
                 "outside-the-record: foreign entry: %s" %
                 foreign_impl.relative_to(root).as_posix(), result.errors)
-            self.assertTrue(any(
-                "DISPATCH IMPL parent must be an earlier PLAN-REVIEW relay "
-                "with verdict approve" in error for error in result.errors))
+            self.assertTrue(any(LOCK_DEFECT in error for error in result.errors))
             self.assertIn(
                 "engine-root sweep: 1 record-known relays not re-judged; "
                 "context source: daemon", result.warnings)

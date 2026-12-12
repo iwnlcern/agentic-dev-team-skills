@@ -1,6 +1,6 @@
 # Orchestrator Handoff Templates
 
-The missing-visibility finding is decided by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`; follow the protocol's reviewer-addressing convention.
+Follow the protocol's reviewer-addressing convention.
 This is visibility, not approval.
 
 Use these relay-ready templates.
@@ -520,7 +520,7 @@ Required before merge:
 - Human merge authorization: required; valid IMPL dispatch + green tests is not merge authority
 - Merge-authorization relay: <Template K relay id/path or pending>
 - For the 2.9.7 relay engine only, in an adopting run, record `PLAN_ARTIFACT` and `PLAN_SHA256` here.
-  For the 2.9.7 relay engine only, use Template L for the checkpoint checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
+  For the 2.9.7 relay engine only, use Template L for the checkpoint that the 2.9.7 engine checks.
 
 Recommendation:
 <merge-ready | merge-blocked | human-decision-required>
@@ -528,8 +528,7 @@ Recommendation:
 
 ## Template L — addressed gate review (2.9.7 checkpoint and native v3 drafts)
 
-For the 2.9.7 relay engine only, use the legacy checkpoint enforced by `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
-The separate visibility rule is checked by `orchestrator_review_gate_errors` in `tools/relay_engine/rules.py`.
+For the 2.9.7 relay engine only, use the legacy checkpoint that the 2.9.7 engine enforces.
 File the request against the latest gate record for the bundle.
 If that record lacks `PLAN_ARTIFACT` or `PLAN_SHA256`, return it to the pair Planner; do not compute the digest yourself.
 
@@ -620,7 +619,7 @@ Completion verdict:
 
 Use this after the serving Orchestrator Planner receives an engine decision on its merge slip request.
 
-For the 2.9.7 relay engine only, an adopting run applies the checkpoint and disposition rules checked by `gate_checkpoint_findings` in `tools/relay_engine/rules.py` before this grant.
+For the 2.9.7 relay engine only, an adopting run applies the checkpoint and disposition rules that the 2.9.7 engine checks before this grant.
 For the 2.9.7 relay engine only, an adopting run checks the PR head and base again before granting.
 If either pin differs, file a new Template L request for the 2.9.7 relay engine only.
 
@@ -656,7 +655,7 @@ This is an onboarding relay, not work authorization.
 
 Boot dispatch ids render as `<run>-boot-<owner>-<role>` with `<owner>` byte-equal to the target address's owner segment; run-prefix stutter (`s1-boot-s1-core-planner`) is accepted. Render the segment one way in the id, `TO`, heading, and `SUBJECT`.
 
-For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line declares adoption for `gate_checkpoint_findings` in `tools/relay_engine/rules.py`.
+For the 2.9.7 relay engine only, the optional `GATE_REVIEW: on` line declares adoption of the 2.9.7 engine's gate checkpoint.
 For the 2.9.7 relay engine only, omit that line when the run does not adopt reviewer checkpoints.
 For a native v3 draft, state in its body whether the run adopts reviewer checkpoints.
 Do not add `GATE_REVIEW` to the native header.
