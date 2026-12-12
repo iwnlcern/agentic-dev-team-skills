@@ -24,6 +24,7 @@ Q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 
 class LifecyclePageTests(unittest.TestCase):
     def setUp(self):
+        fixture.runtime_home(self)
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='lc-', dir='/tmp')))
         scratch.chmod(0o700)
         home = scratch / 'home'

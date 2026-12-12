@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from relay_engine import api_protocol as protocol, api_service, api_wire, api_writer
 from relay_engine import api_operator_bridge, jcs, queries, store_layout
 from relay_engine.api_principals import OperatorPrincipal
-from relay_engine.tests.test_api_service import P, admitted_store_fixture, seed_service_store, wait_for_served
+from relay_engine.tests.test_api_service import P, admitted_store_fixture, runtime_home, seed_service_store, wait_for_served
 
 Q = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 MISSING = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -28,6 +28,7 @@ SET = 'project.settings.set'
 
 class SettingsTests(unittest.TestCase):
     def setUp(self):
+        runtime_home(self)
         temp = tempfile.TemporaryDirectory(prefix='settings-', dir='/tmp')
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / 'store'

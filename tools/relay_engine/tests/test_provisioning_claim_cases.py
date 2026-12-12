@@ -14,7 +14,7 @@ from relay_engine import api_client, api_platform, api_provisioning_service, api
 from relay_engine import approval_seal, provisioning_files, store_create, store_layout, store_steps
 from relay_engine.submit import new_uuid7
 from relay_engine.tests import test_provisioning_claim as existing
-from relay_engine.tests.test_api_service import admitted_store_fixture
+from relay_engine.tests.test_api_service import admitted_store_fixture, runtime_home
 
 
 class ProvisioningClaimCases(unittest.TestCase):
@@ -22,6 +22,7 @@ class ProvisioningClaimCases(unittest.TestCase):
     refuse = existing.ClaimTests.refuse
 
     def setUp(self):
+        runtime_home(self)
         scratch = tempfile.TemporaryDirectory(prefix='pc-')
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name) / 's'

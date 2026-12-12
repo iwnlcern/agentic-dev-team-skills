@@ -918,13 +918,15 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
                 self.assertEqual(api_writer.read_stop_records(root), ())
 
     def test_post_writer_refusal_foreground_result(self):
-        from relay_engine import api_writer, store_layout
+        from relay_engine import api_writer, lifecycle_paths, store_layout
 
         tools = Path(__file__).resolve().parents[2]
         unreadable = 'adt engine serve: the store at {path} cannot be opened ({cause})'
         incomplete = 'adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit'
-        unsafe = ('adt engine serve: the private folder it made in {tmp} for the store at {path} '
-                  'is not private to you; set TMPDIR to a folder of your own and run it again')
+        unsafe = ("adt engine serve: the engine's runtime folder {runtime} for the store at {path} cannot be used. "
+                  'It may be left from an engine that did not stop cleanly, it may not be a folder private to you, '
+                  'or its path may be too long. If no engine is running for this store, remove that folder, '
+                  'then run this again.')
         script = """
 from dataclasses import replace
 import os
@@ -994,7 +996,7 @@ raise SystemExit(adt_cli.main(argv))
             ('port_unrouted', incomplete, {'reason': 'port_unrouted'}),
             ('port_missing', incomplete, {'reason': 'port_missing'}),
             ('active_routes', unreadable, {'cause': 'catalogue_unopenable'}),
-            ('ready_link', unsafe, {'tmp': os.path.abspath(tempfile.gettempdir())}),
+            ('ready_link', unsafe, {}),
             ('bridge_bind', incomplete, {'reason': 'bridge_port_unavailable'}),
             ('locator', unreadable, {'cause': 'incumbent-changed'}),
             ('identity', unreadable, {'cause': 'member-unproved'}),
@@ -1021,6 +1023,10 @@ raise SystemExit(adt_cli.main(argv))
                                 root, expected_lock=admission.idle.lock) as guard:
                             phase = guard.read().phase
                     cutoff = site == 'identity'
+                    if site == 'ready_link':
+                        store_id = lifecycle_paths.store_target(str(root)).store_id
+                        fields = {'runtime': lifecycle_paths.runtime_dir(
+                            store_id, platform=sys.platform, environ=os.environ, home=os.environ['HOME'])}
                     expected = template.format(path=str(root), **fields) + '\n'
                     self.assertEqual((status, out, err), (75 if cutoff else 1, '', expected))
                     self.assertEqual(api_writer.read_stop_records(root), ())
@@ -1535,8 +1541,8 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
 
     def test_serve_start_refusals_print_one_line(self):
         from relay_engine import api_service, store_layout, version
-        # Literal copies from erratum 1 r8's table, not strings.INVENTORY.
-        templates = {'serve-no-folder': 'adt engine serve: no store at {path}: there is no folder there', 'serve-no-catalogue': 'adt engine serve: no store at {path}: the folder has no store catalogue', 'serve-store-unreadable': 'adt engine serve: the store at {path} cannot be opened ({cause})', 'serve-store-locked': 'adt engine serve: the store at {path} is already served by another adt engine serve; stop that one first', 'serve-project-unavailable': 'adt engine serve: project {project} cannot be opened in the store at {path}', 'serve-runtime-unsafe': 'adt engine serve: the private folder it made in {tmp} for the store at {path} is not private to you; set TMPDIR to a folder of your own and run it again', 'serve-install-incomplete': 'adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit', 'serve-install-mismatch': "adt engine serve: this install's files do not match its roster ({cause}), so it will not serve the store at {path}; reinstall the kit"}
+        # Literal copies of the serve refusal words, not strings.INVENTORY.
+        templates = {'serve-no-folder': 'adt engine serve: no store at {path}: there is no folder there', 'serve-no-catalogue': 'adt engine serve: no store at {path}: the folder has no store catalogue', 'serve-store-unreadable': 'adt engine serve: the store at {path} cannot be opened ({cause})', 'serve-store-locked': 'adt engine serve: the store at {path} is already served by another adt engine serve; stop that one first', 'serve-project-unavailable': 'adt engine serve: project {project} cannot be opened in the store at {path}', 'serve-runtime-unsafe': "adt engine serve: the engine's runtime folder {runtime} for the store at {path} cannot be used. It may be left from an engine that did not stop cleanly, it may not be a folder private to you, or its path may be too long. If no engine is running for this store, remove that folder, then run this again.", 'serve-runtime-unnamed': "adt engine serve: the engine's runtime folder for the store at {path} could not be found. Check that HOME is your own folder, and on Linux that XDG_RUNTIME_DIR is unset or a folder private to you, then run this again.", 'serve-install-incomplete': 'adt engine serve: this install cannot serve the store at {path} ({reason}); reinstall the kit', 'serve-install-mismatch': "adt engine serve: this install's files do not match its roster ({cause}), so it will not serve the store at {path}; reinstall the kit"}
         empty = self.base / 'empty-folder'
         empty.mkdir()
         absent = self.base / 'absent-folder'
@@ -1546,7 +1552,8 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
             ('serve-store-unreadable', self.root, store_layout.LayoutFault('bad-kind'), {'cause': 'bad-kind'}),
             ('serve-store-locked', self.root, api_service.ServiceStartRefused('store_locked'), {}),
             ('serve-project-unavailable', self.root, api_service.ServiceStartRefused('ledger_unavailable', project=fixture.P), {'project': fixture.P}),
-            ('serve-runtime-unsafe', self.root, api_service.ServiceStartRefused('runtime_dir_unsafe'), {'tmp': os.path.abspath(tempfile.gettempdir())}),
+            ('serve-runtime-unsafe', self.root, api_service.ServiceStartRefused('runtime_dir_unsafe', runtime=str(self.base / 'runtime-left')), {'runtime': str(self.base / 'runtime-left')}),
+            ('serve-runtime-unnamed', self.root, api_service.ServiceStartRefused('runtime_dir_unsafe'), {}),
             ('serve-install-incomplete', self.root, api_service.ServiceStartRefused('port_missing'), {'reason': 'port_missing'}),
             ('serve-install-incomplete', self.root, api_service.ServiceStartRefused('port_unrouted'), {'reason': 'port_unrouted'}),
             ('serve-install-mismatch', self.root, version.FingerprintError('missing-member'), {'cause': 'missing-member'}),

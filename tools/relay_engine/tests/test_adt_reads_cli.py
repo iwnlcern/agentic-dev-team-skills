@@ -18,6 +18,7 @@ from relay_engine import adt_cli, api_client, api_keys, api_service, header, str
 from relay_engine.tests import test_api_relay_read as fixtures
 from relay_engine.tests import test_xproject_admission as admission
 from relay_engine.tests import test_xproject_reads as foreign
+from relay_engine.tests.test_api_service import runtime_home
 from relay_engine.tests.test_submit import draft
 
 
@@ -36,6 +37,7 @@ def timezone(name):
 
 class AdtReadsTests(unittest.TestCase):
     def setUp(self):
+        runtime_home(self)
         self.store = fixtures.RelayReadTests()
         self.store.setUp()
         self.runtimes = []
@@ -363,6 +365,7 @@ class ForeignCliTests(admission._SubmitServiceFixture, unittest.TestCase):
     """
 
     def setUp(self):
+        runtime_home(self)
         super().setUp()
         self.without_transfer_recovery()
         env = patch.dict(os.environ, {})

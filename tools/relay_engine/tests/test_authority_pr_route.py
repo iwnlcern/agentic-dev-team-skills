@@ -15,7 +15,7 @@ from relay_engine import (
     header, merges, restore_cancel, store_create, store_layout, store_steps, submit,
 )
 from relay_engine.tests import records_seal
-from relay_engine.tests.test_api_service import P, admitted_store_fixture, wait_for_served
+from relay_engine.tests.test_api_service import P, admitted_store_fixture, runtime_home, wait_for_served
 
 
 CLAIM = 'authority.pr-claim'
@@ -43,6 +43,7 @@ class TestAuthorityPrRoute(unittest.TestCase):
                   lambda conns: store_layout.activate_project(conns['catalogue'], project))
 
     def setUp(self):
+        runtime_home(self)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name) / 'store'

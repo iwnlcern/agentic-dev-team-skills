@@ -17,7 +17,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 ROOT = TOOLS.parent
 PLUGINS = ROOT / "plugins"
 TIERS = ("adt-pair", "adt-orchestrator", "adt-master")
-RETIRED = ("relay-lint.py", "check-relay-lint-fixtures.py", "check-timestamp-drift.py", "relay-lint-fixtures")
+RETIRED = ("relay-lint.py", "check-relay-lint-fixtures.py", "check-timestamp-drift.py", "relay-lint-fixtures", "xrootfixgen.py")
 OLD_PATH = re.compile(r"relay-lint\.py|relay-lint-fixtures|check-relay-lint-fixtures|check-timestamp-drift")
 ADAPTER_SMOKE = "tools/adapters/claude-code/test-adapter.sh"
 # C9: statements of the shipped Adapter smoke that write a stub named relay-lint.py, with their expected count.
@@ -124,7 +124,7 @@ class BatteryCase(unittest.TestCase):
 class TestRetiredToolsNotShipped(unittest.TestCase):
     def test_retired_tools_not_shipped(self):
         self.assertEqual(set(GENERATOR.TOOLS_SET), set(CHECKER.LOCKED_TOOLS_SET))
-        self.assertEqual(set(GENERATOR.TOOLS_SET), {"xrootfixgen.py", "adapters"})
+        self.assertEqual(set(GENERATOR.TOOLS_SET), {"adapters"})
         for tier in TIERS:
             with self.subTest(tier=tier):
                 for member in RETIRED:

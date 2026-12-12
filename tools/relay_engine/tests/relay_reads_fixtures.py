@@ -8,7 +8,9 @@ import itertools
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import threading
+from unittest.mock import patch
 
 from relay_engine import api_client, api_keys, api_service, imports, store_layout
 from relay_engine.tests.test_api_service import admitted_store_fixture, wait_for_served
@@ -71,7 +73,26 @@ def _copy_held_ledger(root):
 
 
 @contextmanager
+def _runtime_home():
+    """Give the served fixture its own runtime folder, short enough for the socket bound."""
+    with tempfile.TemporaryDirectory(prefix='rr-', dir='/tmp') as scratch:
+        base = Path(scratch).resolve()
+        base.chmod(0o700)
+        home, xdg = base / 'home', base / 'xdg'
+        home.mkdir(mode=0o700)
+        xdg.mkdir(mode=0o700)
+        with patch.dict(os.environ, {'HOME': str(home), 'XDG_RUNTIME_DIR': str(xdg)}):
+            yield
+
+
+@contextmanager
 def _serve(root, *, teams=1, seed_history=None):
+    with _runtime_home(), _serve_in_home(root, teams=teams, seed_history=seed_history) as served:
+        yield served
+
+
+@contextmanager
+def _serve_in_home(root, *, teams=1, seed_history=None):
     location = Path(root).resolve()
     key_paths = {}
     imported_ids = []

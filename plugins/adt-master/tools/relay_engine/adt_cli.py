@@ -11,7 +11,6 @@ from pathlib import Path
 import resource
 import sys
 import time
-import tempfile
 import unicodedata
 import uuid
 
@@ -368,11 +367,7 @@ def inbox_command(args: argparse.Namespace, resolver: WindowResolver | None) -> 
 
 
 def _show_path(path):
-    absolute = os.path.abspath(path)
-    if strings._is_show_absolute(absolute):
-        return absolute
-    raw = os.fsencode(absolute)
-    return strings.rejected_value(hashlib.sha256(raw).hexdigest()[:12], len(raw))
+    return api_service.shown_path(path)
 
 
 def _serve_refusal(error, root):
@@ -399,8 +394,12 @@ def _serve_refusal(error, root):
     elif error.reason == 'ledger_unavailable':
         strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
     elif error.reason == 'runtime_dir_unsafe':
-        strings.emit('stderr', 'serve-runtime-unsafe', path=path,
-                     tmp=_show_path(tempfile.gettempdir()))
+        if error.base is not None:
+            strings.emit('stderr', 'serve-runtime-base-unsafe', path=path, base=_show_path(error.base))
+        elif error.runtime is None:
+            strings.emit('stderr', 'serve-runtime-unnamed', path=path)
+        else:
+            strings.emit('stderr', 'serve-runtime-unsafe', path=path, runtime=_show_path(error.runtime))
     else:
         reason = str(error) if error.reason == 'console_page_unavailable' else error.reason
         strings.emit('stderr', 'serve-install-incomplete', path=path, reason=reason)

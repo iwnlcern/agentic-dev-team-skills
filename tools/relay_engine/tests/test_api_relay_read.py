@@ -15,7 +15,7 @@ from relay_engine import api_client, api_platform, api_registry, api_service, ap
 from relay_engine import jcs, queries, store_layout
 from relay_engine.api_relay_reads_service import RelayReadsService
 from relay_engine.tests import relay_reads_fixtures as f
-from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store, wait_for_served
+from relay_engine.tests.test_api_service import admitted_store_fixture, runtime_home, seed_service_store, wait_for_served
 from relay_engine.tests.test_api_sessions import replace_on_connection
 from relay_engine.tests.test_submit import draft
 
@@ -28,6 +28,7 @@ ENVELOPE_KEYS = ('handle', 'kind', 'sender', 'to', 'cc', 'subject', 'parent', 'p
 
 class RelayReadTests(unittest.TestCase):
     def setUp(self):
+        runtime_home(self)
         tmp = tempfile.TemporaryDirectory(prefix='relay-read-', dir='/tmp')
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)

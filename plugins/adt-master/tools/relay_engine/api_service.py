@@ -3,6 +3,8 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 import errno
+import fcntl
+import functools
 import hashlib
 import io
 import json
@@ -14,7 +16,6 @@ import socket
 import sqlite3
 import stat
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -422,8 +423,18 @@ class _ForegroundEpoch:
         self._close_wake_pipe()
 
 
+def shown_path(path):
+    """An absolute path as the words show it, or its rejected form."""
+    absolute = os.path.abspath(path)
+    if strings._is_show_absolute(absolute):
+        return absolute
+    raw = os.fsencode(absolute)
+    return strings.rejected_value(hashlib.sha256(raw).hexdigest()[:12], len(raw))
+
+
 class ServiceStartRefused(Exception):
-    def __init__(self, reason: str, *, project=None, entry: str | None = None):
+    def __init__(self, reason: str, *, project=None, entry: str | None = None,
+                 runtime: str | None = None, base: str | None = None):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
                           'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
                           'store_held', 'start_fault', 'catalogue_unopenable',
@@ -435,9 +446,14 @@ class ServiceStartRefused(Exception):
                 'relay_engine/console_page/page.js',
                 'relay_engine/console_page/page.css')):
             raise ValueError('invalid page entry')
+        if any(value is not None and (reason != 'runtime_dir_unsafe' or type(value) is not str)
+               for value in (runtime, base)) or (runtime is not None and base is not None):
+            raise ValueError('invalid runtime folder')
         self.reason = reason
         self.project = project
         self.entry = entry
+        self.runtime = runtime
+        self.base = base
         super().__init__(reason if entry is None else f'{reason}: {entry}')
 
 
@@ -638,6 +654,7 @@ class ApiService:
         self._notify_thread = None
         self._notify_error = None
         self._runtime_inode = None
+        self._runtime_lock = None
         self._runtime_files = {}
         self.ready_path = None
         self.socket_path = None
@@ -1155,7 +1172,7 @@ class ApiService:
                 try:
                     os.link(pending, self.ready_path, follow_symlinks=False)
                 except FileExistsError:
-                    raise ServiceStartRefused('runtime_dir_unsafe') from None
+                    raise ServiceStartRefused('runtime_dir_unsafe', runtime=str(self.runtime_dir)) from None
             self._runtime_files['ready.json'] = self._runtime_files['ready.pending']
             if self.bridge_port is not None:
                 pending.unlink()
@@ -1247,20 +1264,131 @@ class ApiService:
             return None
         return status.st_dev, status.st_ino
 
+    @staticmethod
+    def _runtime_folder(store_id):
+        # Name the folder create_runtime_dir makes, without inspecting it, for the refusal's words.
+        try:
+            anchor, components = lifecycle_paths._runtime_base(
+                platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
+            return str(anchor.joinpath(*components, lifecycle_paths.store_key(store_id)))
+        except (OSError, UnicodeError, ValueError):
+            return None
+
+    # The members a serve publishes, as _verify_recovery_publications lists them.
+    _RUNTIME_MEMBERS = frozenset({'api.sock', 'ready.json', 'ready.pending', 'open.html'})
+    _READY_LIMIT = 65536
+
+    @staticmethod
+    def _lock_runtime(fd):
+        """Hold the runtime folder for this engine's life; a second holder is refused, never waited for."""
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @classmethod
+    def _left_members_are_ours(cls, fd, members):
+        for name in members:
+            status = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            kind = stat.S_ISSOCK if name == 'api.sock' else stat.S_ISREG
+            if not kind(status.st_mode) or status.st_uid != os.getuid():
+                return False
+        return True
+
+    @classmethod
+    def _left_ready_is_ours(cls, fd, store_id):
+        try:
+            ready = os.open('ready.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            return True
+        try:
+            if not stat.S_ISREG(os.fstat(ready).st_mode):
+                return False
+            data = os.read(ready, cls._READY_LIMIT + 1)
+        finally:
+            os.close(ready)
+        if len(data) > cls._READY_LIMIT:
+            return False
+        try:
+            value = json.loads(data)
+        except (ValueError, UnicodeError, RecursionError):
+            return False
+        return (isinstance(value, dict) and value.get('format') == 'adt-ready-v1'
+                and value.get('store_id') == store_id)
+
+    @staticmethod
+    def _engine_answers(path):
+        """True when a connect within 1 second succeeds; an error other than none-listening raises."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                return False
+        return True
+
+    def _take_over_runtime(self, path, store_id):
+        """Remove a runtime folder a lost engine of this store left, under the store's guard."""
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # A live engine holds this lock for its life, so the lock is the liveness test.
+            self._lock_runtime(fd)
+            status = os.fstat(fd)
+            members = set(os.listdir(fd))
+            if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                    or stat.S_IMODE(status.st_mode) != 0o700 or not members <= self._RUNTIME_MEMBERS
+                    or not self._left_members_are_ours(fd, members)
+                    or not self._left_ready_is_ours(fd, store_id)):
+                raise ValueError('unsafe_directory')
+            if self._engine_answers(path / 'api.sock'):
+                raise ValueError('engine_answers')
+            for name in members:
+                os.unlink(name, dir_fd=fd)
+            os.rmdir(path)
+        finally:
+            os.close(fd)
+
+    def _make_runtime(self, store_id):
+        """Make the store's runtime folder, taking over one a lost engine left; answer the folder and whether."""
+        create = functools.partial(lifecycle_paths.create_runtime_dir, store_id, platform=sys.platform,
+                                   environ=os.environ, home=os.path.expanduser('~'))
+        try:
+            return create(), False
+        except FileExistsError:
+            path = Path(lifecycle_paths.socket_path(store_id, platform=sys.platform, environ=os.environ,
+                                                    home=os.path.expanduser('~'))).parent
+            self._take_over_runtime(path, store_id)
+            return create(), True
+
+    def _release_runtime_lock(self):
+        fd, self._runtime_lock = self._runtime_lock, None
+        if fd is not None:
+            os.close(fd)
+
     def _create_runtime(self, store_id):
         try:
-            if self.bridge_port is None:
-                self.runtime_dir = Path(tempfile.mkdtemp(prefix='adt-' + store_id[:8] + '-'))
-            else:
-                self.runtime_dir = lifecycle_paths.create_runtime_dir(
-                    store_id, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
-            status = self.runtime_dir.lstat()
+            self.runtime_dir, taken_over = self._make_runtime(store_id)
+            fd = os.open(self.runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            self._runtime_lock = fd
+            self._lock_runtime(fd)
+            status = os.fstat(fd)
             if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
-                    or stat.S_IMODE(status.st_mode) != 0o700):
+                    or stat.S_IMODE(status.st_mode) != 0o700 or self._inode(self.runtime_dir) != (
+                        status.st_dev, status.st_ino)):
                 raise ValueError('unsafe_directory')
             self._runtime_inode = (status.st_dev, status.st_ino)
+        except lifecycle_paths._UnsafeRuntimeFolder as error:
+            self._release_runtime_lock()
+            folder = self._runtime_folder(store_id)
+            if folder is not None and str(error.path) != folder:
+                raise ServiceStartRefused('runtime_dir_unsafe', base=str(error.path)) from None
+            raise ServiceStartRefused('runtime_dir_unsafe', runtime=folder) from None
         except (OSError, ValueError, lifecycle_paths.HeldMetadataUnavailable):
-            raise ServiceStartRefused('runtime_dir_unsafe') from None
+            self._release_runtime_lock()
+            raise ServiceStartRefused('runtime_dir_unsafe', runtime=self._runtime_folder(store_id)) from None
+        if taken_over:
+            try:
+                strings.emit('stderr', 'serve-runtime-takeover', runtime=shown_path(str(self.runtime_dir)),
+                             path=shown_path(self.store_root))
+            except (OSError, ValueError) as error:
+                strings.report_diagnostic(error)
 
     def _dispatch(self, state, request, *, principal=None):
         return api_protocol.dispatch_api(state, request, self.runtime,
@@ -1702,6 +1830,7 @@ class ApiService:
             if self._runtime_inode is not None:
                 self._withdraw_runtime()
             self._runtime_inode = self.runtime_dir = None
+            self._release_runtime_lock()
             identity = None
             if self._guard is not None:
                 self._guard._check_lock()

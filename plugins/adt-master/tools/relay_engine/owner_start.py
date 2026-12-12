@@ -105,6 +105,7 @@ class IsolatedSelection:
     project: str
     initialize: bool
     project_name: str | None
+    bridge_port: int | None = None
 
 
 def _isolated_seal_root(value, root, workspace_fd):
@@ -144,8 +145,11 @@ def _isolated_seal_root(value, root, workspace_fd):
     return seal_root
 
 
-def isolated_selection(root, project, *, seal_root, initialize, project_name) -> IsolatedSelection:
+def isolated_selection(root, project, *, seal_root, initialize, project_name,
+                       bridge_port=None) -> IsolatedSelection:
     try:
+        if bridge_port is not None and (type(bridge_port) is not int or not 0 <= bridge_port <= 65535):
+            raise StartupRefused('startup_selection')
         raw = os.fspath(root)
         root = Path(raw)
         production = _production_root()
@@ -195,7 +199,7 @@ def isolated_selection(root, project, *, seal_root, initialize, project_name) ->
             os.close(fd)
     except (OSError, ValueError, RuntimeError, TypeError, store_layout.LayoutFault) as error:
         raise StartupRefused('startup_selection') from error
-    return IsolatedSelection(root, seal_root, project, initialize, project_name)
+    return IsolatedSelection(root, seal_root, project, initialize, project_name, bridge_port)
 
 
 def _selection_identity(root: Path, initialize: bool):
@@ -1355,7 +1359,7 @@ def _isolated_ready_path(fd, child, stop, deadline):
     raise StartupRefused('startup_ready')
 
 
-def _observe_isolated(child, native, idle, path, deadline):
+def _observe_isolated(child, native, idle, path, deadline, notifier):
     from relay_engine import api_client, version
 
     folder = path.parent
@@ -1406,7 +1410,7 @@ def _observe_isolated(child, native, idle, path, deadline):
         if epoch.hex != instance:
             raise StartupRefused('startup_discovery')
         return IsolatedWitness(_idle_tuple(idle), store_layout._IncumbentOwner(
-            str(epoch), *native, str(folder), 'off'))
+            str(epoch), *native, str(folder), notifier))
     finally:
         os.close(fd)
 
@@ -1468,8 +1472,11 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
             ready_read, ready_write = os.pipe()
             ready_writer.callback(os.close, ready_write)
             pipes.callback(os.close, ready_read)
-            child = launch(['engine', 'serve', '--store-root', str(selection.root),
-                            '--seal-root', str(selection.seal_root)], env=environment,
+            command = ['engine', 'serve', '--store-root', str(selection.root),
+                       '--seal-root', str(selection.seal_root)]
+            if selection.bridge_port is not None:
+                command += ['--bridge-port', str(selection.bridge_port)]
+            child = launch(command, env=environment,
                            stdout=ready_write, pass_fds=(idle_read, retire_write), start_new_session=True)
 
         def reap_if_running():
@@ -1491,7 +1498,9 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
                 idle_output.close()
             path = _isolated_ready_path(ready_read, child, stop, deadline)
             observations['ready_path'] = str(path)
-            witness = _observe_isolated(child, native, idle, path, deadline)
+            # adt_cli serves with the notifier configured whenever it is given a bridge port.
+            notifier = 'off' if selection.bridge_port is None else 'configured'
+            witness = _observe_isolated(child, native, idle, path, deadline, notifier)
             observations['witness'] = witness
             with closing(store_layout.open_catalogue_readonly(selection.root)) as conn:
                 _require_selected_route(conn, idle.project)
@@ -1505,9 +1514,9 @@ def _run_isolated_child(selection, frame, idle, launch, show, stop):
             raise _isolated_failure(child, retire_read, data, error, stop, observations) from error
 
 
-def run_isolated(root, project, *, seal_root, initialize, project_name, launch, show):
+def run_isolated(root, project, *, seal_root, initialize, project_name, launch, show, bridge_port=None):
     selection = isolated_selection(root, project, seal_root=seal_root, initialize=initialize,
-                                   project_name=project_name)
+                                   project_name=project_name, bridge_port=bridge_port)
     with _owner_stop() as stop:
         stop.require_running()
         if initialize:

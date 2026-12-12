@@ -117,7 +117,6 @@ PDC_CODEX_FORWARD_POINTER = (
     "`~/.codex/skills` remains a working deprecated destination."
 )
 LOCKED_TOOLS_SET = (
-    "xrootfixgen.py",
     "adapters",
 )
 LOCKED_ENGINE_SET = (

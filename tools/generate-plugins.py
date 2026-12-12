@@ -236,7 +236,6 @@ SHARED_MAP = {
 }
 
 TOOLS_SET = (
-    "xrootfixgen.py",
     "adapters",
 )
 VERBATIM_COPY_ROOTS = (

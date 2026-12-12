@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import xrootfixgen as xf
 from relay_engine import rules
 from relay_engine.tests import test_refs, test_bootstrap_tools
 
@@ -129,19 +128,6 @@ class TestGitChildEnv(unittest.TestCase):
                 with self.subTest(module=name):
                     self.assertIsNone(importlib.util.find_spec(name))
 
-    def test_fixture_generator_keeps_caller(self):
-        # Breaks: either generator Git child retains the caller's GIT_DIR.
-        target = self.base / "generator"
-        self.checked_site(lambda: xf._init_repo(target),
-                          lambda _: self.assertTrue((target / ".git").is_dir()))
-        (target / "written.txt").write_text("written\n")
-
-        def writing():
-            xf._git(target, "add", "-A")
-            xf._git(target, "commit", "-q", "-m", "w")
-
-        self.checked_site(writing, lambda _: self.assertTrue(caller_state(target, target)[0]))
-
     def test_refs_helpers_keep_caller(self):
         # Breaks: either refs-test Git spawn retains the caller's GIT_DIR.
         target = make_target(self.base)
@@ -181,7 +167,7 @@ class TestGitChildEnv(unittest.TestCase):
         }
         root = Path(__file__).resolve().parents[3]
         paths = [
-            "tools/xrootfixgen.py", "tools/release_check_tests/test_release_check.py",
+            "tools/release_check_tests/test_release_check.py",
             "tools/relay_engine/tests/test_refs.py",
             "tools/relay_engine/tests/test_bootstrap_tools.py",
             "tools/adapters/tests/test_scope_proof.py",
