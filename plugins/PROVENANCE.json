@@ -1004,7 +1004,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/api_writer.py",
-    "sha256": "07bb496d61a0e9c053d979a52fe6799339604516dc9b6c7445adfd5f7a11f589",
+    "sha256": "21811d327d6ef5d0d48fbaf227f9cc1d738c2e217e202bb14067a02da99104f2",
     "source": "tools/relay_engine/api_writer.py"
   },
   {
@@ -1358,7 +1358,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-master/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -2504,7 +2504,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/api_writer.py",
-    "sha256": "07bb496d61a0e9c053d979a52fe6799339604516dc9b6c7445adfd5f7a11f589",
+    "sha256": "21811d327d6ef5d0d48fbaf227f9cc1d738c2e217e202bb14067a02da99104f2",
     "source": "tools/relay_engine/api_writer.py"
   },
   {
@@ -2858,7 +2858,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-orchestrator/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {
@@ -3908,7 +3908,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/api_writer.py",
-    "sha256": "07bb496d61a0e9c053d979a52fe6799339604516dc9b6c7445adfd5f7a11f589",
+    "sha256": "21811d327d6ef5d0d48fbaf227f9cc1d738c2e217e202bb14067a02da99104f2",
     "source": "tools/relay_engine/api_writer.py"
   },
   {
@@ -4262,7 +4262,7 @@
   {
     "kit_version": "3.0.0-alpha.1",
     "path": "adt-pair/tools/relay_engine/operator_queue/saga.py",
-    "sha256": "f7de1acfbe7260df7940aeb6be877b06f7d7dd0ed02093ce03a2b0dcb6c40663",
+    "sha256": "f4805a58d90cf42419bb1868c085dd762057a8fd4a46b59b2257bf3059dfe4d5",
     "source": "tools/relay_engine/operator_queue/saga.py"
   },
   {

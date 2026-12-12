@@ -888,6 +888,13 @@ class StoreWriter:
     def _stop_attempt(self):
         return self._epoch.attempt if self._epoch is not None else None
 
+    def _stop_interrupted(self, error, *, committing=False):
+        """True for the stop's own interrupt, met before the commit is permitted."""
+        return (not committing
+                and isinstance(error, sqlite3.OperationalError)
+                and getattr(error, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_INTERRUPT
+                and self._stop_attempt() is not None)
+
     def _admission_closed(self):
         return self._epoch is not None and self._epoch.admission_closed
 
@@ -1002,7 +1009,12 @@ class StoreWriter:
                     () if label == 'catalogue' else (label,),
                     (str(self._file_path(label)),), 'read_left_running')
                 check()
-            yield conn
+            try:
+                yield conn
+            except sqlite3.OperationalError as error:
+                if self._stop_interrupted(error):
+                    raise WriterUnavailable('stopped') from error
+                raise
         finally:
             try:
                 if conn is not None:
@@ -1670,15 +1682,26 @@ class StoreWriter:
             with self._lock:
                 request.transient = conn
             try:
-                return request.read_fn(conn), None
+                return self._join_read(request.read_fn, conn), None
             finally:
                 self._close_handle(conn)
-        conn = binding.conn
-        conn.execute('PRAGMA query_only=ON').close()
+
+        def read_only(conn):
+            conn.execute('PRAGMA query_only=ON').close()
+            try:
+                return request.read_fn(conn)
+            finally:
+                conn.execute('PRAGMA query_only=OFF').close()
+
+        return self._join_read(read_only, binding.conn), None
+
+    def _join_read(self, read_fn, conn):
         try:
-            return request.read_fn(conn), None
-        finally:
-            conn.execute('PRAGMA query_only=OFF').close()
+            return read_fn(conn)
+        except sqlite3.OperationalError as error:
+            if self._stop_interrupted(error):
+                raise WriterUnavailable('stopped') from error
+            raise
 
     def _close_ledger(self, project, conn, *, opened=False):
         with self._lock:
@@ -2431,6 +2454,21 @@ class StoreWriter:
         except Exception:
             pass
 
+    def _stop_rollback(self, rollback, interrupted):
+        """Roll back after the stop's interrupt; return the failure for the caller, or None.
+
+        Both rollbacks return the interrupt error itself even when ROLLBACK
+        fails, so a failed ROLLBACK is read from the record it leaves, and
+        answers as the permit-refused branch does.
+        """
+        project = self._active_project
+        returned = rollback(interrupted)
+        with self._lock:
+            recorded = self._rollback_errors.get(project)
+        if recorded is not None:
+            return _unavailable('rollback_failed', recorded)
+        return None if returned is interrupted else returned
+
     def _rollback(self, original=None, *, prove=False):
         failure = None
         try:
@@ -2450,6 +2488,15 @@ class StoreWriter:
 
     def _run_job(self, job, *, rollback=None, before_commit=None, commit=None, run=None):
         rollback = self._rollback if rollback is None else rollback
+
+        def stop_unwritten(interrupted):
+            # The path's own rollback gets the error, as on the raw path, so
+            # hold-release settles its refused release.
+            failure = None
+            if self._conn is not None and self._conn.in_transaction:
+                failure = self._stop_rollback(rollback, interrupted)
+            return JobOutcome(False, None, False, 'stop_unwritten'), failure
+
         if self._active_project in self._rollback_errors:
             return None, _unavailable('rollback_failed', self._rollback_errors[self._active_project])
         self._phase('dequeued')
@@ -2458,6 +2505,8 @@ class StoreWriter:
         except sqlite3.OperationalError as error:
             if getattr(error, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_BUSY:
                 return None, _unavailable('busy', error)
+            if self._stop_interrupted(error):
+                return JobOutcome(False, None, False, 'stop_unwritten'), None
             return None, error
         original = None
         outcome = None
@@ -2471,6 +2520,8 @@ class StoreWriter:
         if not self._conn.in_transaction:
             value = original if original is not None else outcome.value
             return JobOutcome(False, value, True, 'job_ended_transaction'), None
+        if self._stop_interrupted(original):
+            return stop_unwritten(original)
         if original is not None:
             return None, rollback(original, prove=True)
         try:
@@ -2499,6 +2550,8 @@ class StoreWriter:
         except BaseException as error:
             _clear_rollback_proof(error)
             original = error
+        if self._stop_interrupted(original, committing=self._active_request.committing):
+            return stop_unwritten(original)
         if original is not None:
             if self._conn is not None and self._conn.in_transaction:
                 original = rollback(original)
@@ -2586,9 +2639,17 @@ class StoreWriter:
                     and result.fault is None and (result.commit or result.value == 'nothing-open')):
                 # Same worker request. No queued writer can interleave the passes.
                 result = None
-                check_turn(released=False)
-                result, error = self._run_job(request.job, rollback=rollback,
-                                              before_commit=before_release_commit, commit=approvals.commit)
+                try:
+                    check_turn(released=False)
+                except sqlite3.OperationalError as interrupted:
+                    # The release's begin step: a settle pass before it stays committed.
+                    if not self._stop_interrupted(interrupted):
+                        raise
+                    result = JobOutcome(False, None, False, 'stop_unwritten')
+                else:
+                    result, error = self._run_job(request.job, rollback=rollback,
+                                                  before_commit=before_release_commit,
+                                                  commit=approvals.commit)
         finally:
             self._active_project, self._conn = previous_project, previous_conn
             try:
@@ -2637,6 +2698,9 @@ class StoreWriter:
                 original.add_note('writer handle closed by the job')
                 return None, original
             return None, _unavailable('rollback_failed', closed)
+        if self._stop_interrupted(original):
+            failure = self._stop_rollback(self._rollback, original) if in_transaction else None
+            return JobOutcome(False, None, True, 'stop_commit_unknown'), failure
         if in_transaction:
             original = self._rollback(original if original is not None else CalleeLeftTransaction())
         if original is not None:
@@ -2796,12 +2860,17 @@ class StoreWriter:
         try:
             store_layout.begin_declared(conns, root=self._root)
         except BaseException as error:
-            finish(error)
+            failure = finish(error)
             for label, binding in bindings.items():
                 _require_identity(self._file_path(label), binding.identity)
             if (isinstance(error, sqlite3.OperationalError)
                     and getattr(error, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_BUSY):
                 raise _unavailable('busy', error) from error
+            if self._stop_interrupted(error):
+                # A failed cleanup fenced its file; the stop does not hide it.
+                if failure is not None:
+                    raise _unavailable('rollback_failed', failure) from failure
+                return JobOutcome(False, None, False, 'stop_unwritten')
             raise
 
         original = None
@@ -2830,6 +2899,9 @@ class StoreWriter:
             failure = finish(original, read_label)
             fault = 'job_ended_transaction' if failure is None else 'rollback_failed'
             return JobOutcome(False, value, True, fault)
+        if self._stop_interrupted(original):
+            # The turn rolls back below; finish reports a failed rollback.
+            original, outcome = None, JobOutcome(False, None, False, 'stop_unwritten')
 
         committed = False
         if original is None and outcome.commit and not outcome.indeterminate:
@@ -2959,6 +3031,8 @@ class StoreWriter:
             if (isinstance(error, sqlite3.OperationalError)
                     and getattr(error, 'sqlite_errorcode', 0) & 255 == sqlite3.SQLITE_BUSY):
                 raise _unavailable('busy', error) from error
+            if self._stop_interrupted(error):
+                return JobOutcome(False, None, False, 'stop_unwritten')
             raise
 
         original = None
@@ -3224,6 +3298,8 @@ class StoreWriter:
             return request.read_fn(MappingProxyType(conns))
         except BaseException as error:
             original = error
+            if self._stop_interrupted(error):
+                raise WriterUnavailable('stopped') from error
             raise
         finally:
             self._finish_declared_read(request, conns, original)
