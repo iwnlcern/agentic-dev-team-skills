@@ -2032,7 +2032,6 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                         self.assertEqual(self.startup.read_owner_receipt(selection), captured[1])
 
 
-
 class IsolatedBridgeStartTests(unittest.TestCase):
     """isolated-start.py --bridge-port: a test store whose serve child serves the operator page."""
 
@@ -2085,7 +2084,7 @@ class IsolatedBridgeStartTests(unittest.TestCase):
         outcome = {}
         with subprocess.Popen(argv, cwd=fixture.area, env=fixture.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
-            child = None
+            child, signalled = None, False
             try:
                 self.assertTrue(select.select([parent.stdout], [], [], self.PROGRESS_S)[0],
                                 'the isolated child did not publish readiness')
@@ -2097,20 +2096,35 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                 child = ready['pid']
                 yield ready_path, ready, outcome
                 os.kill(child, signal.SIGTERM)
-                child = None
+                signalled = True
             finally:
-                if child is not None:
-                    try:
-                        os.kill(child, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                # The serve child runs in its own session: stop it by its pid when known, else through the parent,
+                # which forwards SIGTERM. A SIGKILL to the parent alone would leave the child running.
+                if not signalled:
+                    if child is not None:
+                        self.signal(child, signal.SIGTERM)
+                    elif parent.poll() is None:
+                        parent.terminate()
                 try:
                     stdout, stderr = parent.communicate(timeout=12)
                 except subprocess.TimeoutExpired:
-                    parent.kill()
-                    parent.communicate(timeout=5)
+                    if child is not None:
+                        self.signal(child, signal.SIGKILL)
+                    parent.terminate()
+                    try:
+                        parent.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        parent.kill()
+                        parent.communicate(timeout=5)
                     raise
                 outcome.update(returncode=parent.returncode, stdout=stdout, stderr=stderr)
+
+    @staticmethod
+    def signal(pid, number):
+        try:
+            os.kill(pid, number)
+        except ProcessLookupError:
+            pass
 
     @staticmethod
     def page(origin, path, *, payload=None, headers=None):
@@ -2118,7 +2132,8 @@ class IsolatedBridgeStartTests(unittest.TestCase):
         from urllib.parse import urlsplit
         from relay_engine import jcs
 
-        connection = HTTPConnection(urlsplit(origin).netloc, timeout=4)
+        # One attempt per call; a write through the page may be slow on a loaded host.
+        connection = HTTPConnection(urlsplit(origin).netloc, timeout=15)
         try:
             connection.request('GET' if payload is None else 'POST', path,
                                None if payload is None else jcs.jcs_encode(payload), headers or {})
@@ -2283,7 +2298,8 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                           'operation_key': 'bridge-allow', 'answer': {'choice': 'allow_always'}}
 
                 # Control: the same answer with no session cookie is refused and the item stays open.
-                status, _ = post('queue.answer', answer, headers=plain)
+                status, _ = post('queue.answer', answer,
+                                 headers={name: value for name, value in signed.items() if name != 'Cookie'})
                 self.assertEqual(status, 403)
                 self.assertEqual(view(item['item_id'])['state'], 'pending')
 
@@ -2291,7 +2307,7 @@ class IsolatedBridgeStartTests(unittest.TestCase):
                 self.assertEqual(status, 200, reply)
                 answered = self.until(lambda: (lambda v: v if v['state'] == 'resolved' else None)(
                     view(item['item_id'])), 'the answered item')
-                self.assertIsNotNone(answered['answer'])
+                self.assertIn('allow_always', json.dumps(answered['answer']))
                 status, allows = post('queue.allows', {})
                 self.assertEqual(status, 200, allows)
                 [allow] = allows['result']['rows']
