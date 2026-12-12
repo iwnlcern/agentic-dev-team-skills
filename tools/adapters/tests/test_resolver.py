@@ -173,7 +173,8 @@ class ResolverTests(unittest.TestCase):
     def test_doorbell_without_window_record_rings_for_no_seat(self):
         rm = load_script()
         with (mock.patch.object(rm, "note_dir", return_value=self.home),
-              mock.patch.dict(os.environ, self.env, clear=True)):
+              # leader_record starts `python3 tools/relay version` with this environment; keep it from writing bytecode
+              mock.patch.dict(os.environ, self.env | {"PYTHONDONTWRITEBYTECODE": "1"}, clear=True)):
             store = rm.NoteStore(THREAD)
             store.update(lambda note: note.update(seat="fixture.implementer", root=str(self.home)))
             lock = rm.WindowLock(rm.session_window_key(store.session), home=self.home)

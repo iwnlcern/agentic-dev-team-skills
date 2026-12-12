@@ -142,6 +142,7 @@ EXPECTED_ROSTER = (
     "relay_engine/seal_wiring.py",
     "relay_engine/seal_worker.py",
     "relay_engine/seats.py",
+    "relay_engine/serve_diagnostics.py",
     "relay_engine/slips.py",
     "relay_engine/stamps.py",
     "relay_engine/store_backup.py",

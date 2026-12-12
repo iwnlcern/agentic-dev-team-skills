@@ -15,7 +15,7 @@ import tempfile
 import unicodedata
 import uuid
 
-from relay_engine import api_client, api_service, approval_seal, strings, store_layout, version
+from relay_engine import api_client, api_service, approval_seal, serve_diagnostics, strings, store_layout, version
 
 
 @dataclass(frozen=True)
@@ -488,7 +488,16 @@ def main(argv: Sequence[str], *, groups: Sequence[CommandGroup] = (),
     if getattr(args, 'handler', None) is _status_command:
         # Status translates only its approved local refusals, not observer defects.
         return _status_command(args)
-    return _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_process)
+    if args.command != 'engine' or args.engine_command != 'serve':
+        return _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_process)
+    # Only the serve binds a sink; it writes only into a born store root, and the unbind
+    # follows the last-resort handler, so an exception that ends the serve is kept.
+    # The store's one spelling of its root lets the sink's no-follow open name that root.
+    strings.set_diagnostic_sink(serve_diagnostics.ServeSink(store_layout.resolve_root(args.store_root)))
+    try:
+        return _dispatch(args, resolver, queue_notifier, stop_report, installed_serve_process)
+    finally:
+        strings.set_diagnostic_sink(None)
 
 
 def _unexpected_error(error):

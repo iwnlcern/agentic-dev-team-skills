@@ -11,10 +11,11 @@ from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from relay_engine import addresses, api_keys, api_sessions, errors, identity_import
-from relay_engine import lifecycle_outbox, provisioning_files as files, store_layout, store_steps
+from relay_engine import addresses, api_keys, api_sessions, approval_seal, approvals, errors, identity_import
+from relay_engine import lifecycle_outbox, provisioning_files as files, store_layout, store_steps, strings
 from relay_engine.api_principals import OperatorPrincipal
 from relay_engine.api_protocol import ComponentRefusal, SeatBinding
+from relay_engine.api_submit import map_refusal
 from relay_engine.api_writer import DeclaredJob, JobOutcome, UndeclaredFile, WriterUnavailable
 from relay_engine.submit import new_uuid7
 
@@ -61,6 +62,7 @@ def _lookup(cause):
 _INVALID = ComponentRefusal('E_API_PROTOCOL', 'invalid_args')
 _NOT_READY = ComponentRefusal('E_API_UNAVAILABLE', 'runtime_not_ready')
 _FAULT = ComponentRefusal('E_API_INTERNAL', 'handler_fault')
+_SEAL_UNUSABLE = ComponentRefusal('E_API_UNAVAILABLE', 'seal_unusable')
 
 
 def _one(conn, sql, parameters):
@@ -547,7 +549,10 @@ class ProvisioningService:
                     return _conflict('project_held')
                 if 'parent' in args:
                     return _lookup('seat_unknown')
-                creation = port.request_project_create(args['project'], now)
+                try:
+                    creation = port.request_project_create(args['project'], now)
+                except (approvals.RecordsFault, approval_seal.SealUnusable) as error:
+                    return _creation_fault(error, root, args['project'])
                 if creation.answer == 'project_held':
                     return _conflict('project_held')
                 if creation.answer in ('refused', 'indeterminate'):
@@ -573,6 +578,42 @@ class ProvisioningService:
         if outcome.indeterminate or outcome.fault is not None:
             return _FAULT
         return _public_result(outcome.value, root, project)
+
+
+def _creation_fault(error, root, name):
+    """Answer a records or seal fault from creation by the state it left (create-route note r9)."""
+    try:
+        with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
+            route = _one(catalogue, 'SELECT project_id,state,held_by_job FROM project_routes WHERE name=?',
+                         (name,))
+        if route is None or route[1] != 'creating' or route[2] is not None:
+            return _FAULT
+        project = route[0]
+        # ensure_first_pointer's pre-image: none when the project's seal folder is absent.
+        folder = approval_seal.folder_state(project)
+        if folder == 'unreadable':
+            return _FAULT
+        sealed = None if folder == 'absent' else approval_seal.current_chain(project)
+    except Exception as read_error:
+        _report_quietly(read_error)
+        return _FAULT
+    if sealed is not None:
+        return _FAULT
+    if isinstance(error, approval_seal.SealUnusable):
+        return _SEAL_UNUSABLE
+    if error.cause == 'authority.store-reverted':
+        refusal = approvals.records_refusal(error, project)
+        if refusal is not None:
+            return map_refusal(refusal)
+    return _FAULT
+
+
+def _report_quietly(error):
+    try:
+        strings.report_diagnostic(error)
+    except Exception:
+        # A failing diagnostic sink must not change the claim's answer.
+        pass
 
 
 def _public_result(result, root, project):

@@ -1298,6 +1298,7 @@ def api_error_catalog() -> api_definitions.ClosedErrorDefinitions:
             ("admission_unknown", "retry_same_submission"),
             ("allows_too_large", "use_the_page"),
             ("revoke_unavailable", "retry_same_revoke"),
+            ("seal_unusable", "check_seal_then_retry"),
         )),
         ("E_API_NOT_FOUND", "lookup", "ApiLookupCause", (
             ("relay_unknown", "check_relay_id"),

@@ -1657,6 +1657,27 @@ class LifecycleLiveActTests(unittest.TestCase):
 
 
 class LifecycleTransferReplayTests(unittest.TestCase):
+    """A failure or a timeout here carries the serve's diagnostic records, read before cleanup."""
+
+    @staticmethod
+    def serve_records(root):
+        text = ''
+        for name in ('serve-diagnostics.log.1', 'serve-diagnostics.log'):
+            try:
+                kept = (Path(root) / name).read_text(errors='replace')
+            except OSError:
+                continue
+            text += f'\n{name}:\n{kept}'
+        return text
+
+    @contextmanager
+    def records_kept(self, root):
+        """Entered after the scratch folder and before every serve, so it exits after each reap."""
+        try:
+            yield
+        except (AssertionError, subprocess.TimeoutExpired) as error:
+            raise self.failureException(f'{error}{self.serve_records(root)}') from error
+
     def test_engine_project_stop_then_transfer_across_restart(self):
         import itertools
         import runpy
@@ -1673,6 +1694,7 @@ class LifecycleTransferReplayTests(unittest.TestCase):
             home.mkdir(mode=0o700)
             temporary.mkdir(mode=0o700)
             root, key = scratch / 'store', scratch / 'sender.key'
+            lifetime.enter_context(self.records_kept(root))
             tools = Path(__file__).resolve().parents[2]
             adt = tools / 'adt'
             env = {k: v for k, v in os.environ.items() if not k.startswith(('ADT_', 'PYTHON'))}
