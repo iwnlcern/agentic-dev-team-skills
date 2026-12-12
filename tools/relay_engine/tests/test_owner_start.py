@@ -2032,5 +2032,347 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                         self.assertEqual(self.startup.read_owner_receipt(selection), captured[1])
 
 
+
+class IsolatedBridgeStartTests(unittest.TestCase):
+    """isolated-start.py --bridge-port: a test store whose serve child serves the operator page."""
+
+    PROGRESS_S = 30
+    ADMISSION_S = 20
+
+    def fixture(self, area):
+        """A committed candidate checkout of the shipped tools, and a caller with its own HOME and XDG base."""
+        from relay_engine import version
+
+        original = Path(__file__).resolve().parents[2]
+        candidate, workspace, home, xdg = (area / name for name in ('c', 'w', 'h', 'x'))
+        for folder in (workspace, home, xdg):
+            folder.mkdir(mode=0o700)
+        tools = candidate / 'tools'
+        adapters = sorted(path.relative_to(original).as_posix()
+                          for path in (original / 'adapters').glob('*.py'))
+        for filename in (*version.ROSTER, *adapters, 'isolated-start.py'):
+            destination = tools / filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((original / filename).read_bytes())
+        env = {name: value for name, value in os.environ.items()
+               if not name.startswith(('GIT_', 'PYTHON', 'ADT_'))}
+        env.update(HOME=str(home), TMPDIR=str(area), XDG_RUNTIME_DIR=str(xdg))
+
+        def git(*args):
+            return subprocess.check_output(['git', '-C', str(candidate), *args], env=env, timeout=10)
+
+        git('init', '-q')
+        git('add', '-f', '--', 'tools')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+            '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'fixture')
+        return SimpleNamespace(area=area, candidate=candidate, tools=tools, workspace=workspace, home=home,
+                               xdg=xdg, env=env, git=git, head=git('rev-parse', 'HEAD').decode().strip(),
+                               python=str(Path(sys.executable).absolute()))
+
+    @staticmethod
+    def bytecode(tools):
+        return sorted(path.relative_to(tools).as_posix() for path in tools.rglob('*')
+                      if path.name == '__pycache__' or path.suffix == '.pyc')
+
+    @contextmanager
+    def serving(self, fixture, *extra):
+        """Start isolated-start.py as a caller would; stop its serve child with SIGTERM on exit."""
+        argv = [fixture.python, '-s', '-E', '-B', str(fixture.tools / 'isolated-start.py'),
+                '--candidate', str(fixture.candidate), '--head', fixture.head, '--interpreter', fixture.python,
+                '--workspace', str(fixture.workspace), '--root', str(fixture.workspace / 'root'),
+                '--seal-root', str(fixture.workspace / 'seal'), '--project', PROJECT,
+                '--initialize', '--project-name', 'sender', *extra]
+        outcome = {}
+        with subprocess.Popen(argv, cwd=fixture.area, env=fixture.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as parent:
+            child = None
+            try:
+                self.assertTrue(select.select([parent.stdout], [], [], self.PROGRESS_S)[0],
+                                'the isolated child did not publish readiness')
+                line = parent.stdout.readline()
+                if not line:
+                    self.fail(parent.stderr.read().decode(errors='replace'))
+                ready_path = Path(os.fsdecode(line.strip()))
+                ready = json.loads(ready_path.read_bytes())
+                child = ready['pid']
+                yield ready_path, ready, outcome
+                os.kill(child, signal.SIGTERM)
+                child = None
+            finally:
+                if child is not None:
+                    try:
+                        os.kill(child, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    stdout, stderr = parent.communicate(timeout=12)
+                except subprocess.TimeoutExpired:
+                    parent.kill()
+                    parent.communicate(timeout=5)
+                    raise
+                outcome.update(returncode=parent.returncode, stdout=stdout, stderr=stderr)
+
+    @staticmethod
+    def page(origin, path, *, payload=None, headers=None):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+        from relay_engine import jcs
+
+        connection = HTTPConnection(urlsplit(origin).netloc, timeout=4)
+        try:
+            connection.request('GET' if payload is None else 'POST', path,
+                               None if payload is None else jcs.jcs_encode(payload), headers or {})
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    def admitted(self, origin):
+        """GET the launch path; the bridge closes connections unanswered until it admits requests."""
+        deadline = time.monotonic() + self.ADMISSION_S
+        while True:
+            try:
+                return self.page(origin, '/')
+            except (ConnectionResetError, BrokenPipeError):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def until(self, read, what, describe=lambda: None, seconds=None):
+        seconds = self.PROGRESS_S if seconds is None else seconds
+        deadline = time.monotonic() + seconds
+        while True:
+            value = read()
+            if value:
+                return value
+            if time.monotonic() >= deadline:
+                self.fail(f'{what} did not happen in {seconds} s; {describe()}')
+            time.sleep(0.1)
+
+    @staticmethod
+    def sweep_tick_s():
+        """The xproject sweep's period: nothing wakes it on a submit, so a held transfer waits for its tick."""
+        from relay_engine import api_xproject
+
+        [spec] = api_xproject._build_sweep_row(SimpleNamespace(store=None)).specs
+        return spec.tick_s
+
+    @staticmethod
+    def held(root, relay_id):
+        from contextlib import closing
+        from relay_engine import held_relays, store_layout
+
+        with closing(store_layout.open_ledger_readonly(root, PROJECT)) as ledger:
+            return held_relays.status(ledger, relay_id)
+
+    @staticmethod
+    def rings(root, item_id):
+        """The notifier's rows for one item: whether a ring was attempted, and how it ended."""
+        from contextlib import closing
+        from relay_engine import store_layout
+
+        with closing(store_layout.open_catalogue_readonly(root)) as catalogue:
+            return [dict(zip(('revision', 'state', 'attempts', 'last_error_class'), row, strict=True)) for row in
+                    catalogue.execute('SELECT revision,state,attempts,last_error_class FROM queue_notifications '
+                                      'WHERE item_id=? ORDER BY revision', (item_id,)).fetchall()]
+
+    @staticmethod
+    def records(stderr):
+        return [json.loads(line) for line in stderr.splitlines() if line.startswith(b'{')]
+
+    def test_isolated_start_with_bridge_port(self):
+        from urllib.parse import urlsplit
+
+        with tempfile.TemporaryDirectory(prefix='ibs-', dir='/tmp') as scratch:
+            fixture = self.fixture(Path(scratch).resolve())
+            status_before = fixture.git('status', '--porcelain', '--untracked-files=all')
+            bytecode_before = self.bytecode(fixture.tools)
+            with self.serving(fixture, '--bridge-port', '0') as (ready_path, ready, outcome):
+                self.assertTrue(ready_path.is_relative_to(fixture.workspace / '.adt-runtime'))
+                origin = ready.get('bridge_origin')
+                self.assertIsNotNone(origin, 'the serve child published no bridge_origin')
+                self.assertEqual(urlsplit(origin).hostname, '127.0.0.1')
+                status, headers, body = self.admitted(origin)
+                self.assertEqual(status, 200, body)
+                self.assertTrue(headers['Content-Type'].startswith('text/html'))
+                launch_page = ready_path.with_name('open.html')
+                self.assertTrue(launch_page.is_file())
+                self.assertTrue(launch_page.resolve().is_relative_to(fixture.workspace / '.adt-runtime'))
+                self.assertIn(origin.encode() + b'/#launch=', launch_page.read_bytes())
+            self.assertEqual(outcome['returncode'], 0, outcome['stderr'].decode(errors='replace'))
+            [launch] = [entry['launch_argv'] for entry in self.records(outcome['stderr']) if 'launch_argv' in entry]
+            root = fixture.workspace / 'root'
+            self.assertEqual(launch, [fixture.python, '-s', '-E', '-B', str(fixture.tools / 'adt'),
+                                      'engine', 'serve', '--store-root', str(root),
+                                      '--seal-root', str(fixture.workspace / 'seal'), '--bridge-port', '0'])
+            # The caller's runtime bases gain nothing; the child's base is inside the workspace.
+            self.assertEqual(list(fixture.home.iterdir()), [])
+            self.assertEqual(list(fixture.xdg.iterdir()), [])
+            # Git status cannot see ignored bytecode, so the listing is the check; Git status is the second one.
+            self.assertEqual(self.bytecode(fixture.tools), bytecode_before)
+            self.assertEqual(fixture.git('status', '--porcelain', '--untracked-files=all'), status_before)
+            notifier = [line.decode(errors='replace') for line in outcome['stderr'].splitlines()
+                        if b'notifier' in line]
+            print(json.dumps({'isolated_bridge_witness': {
+                'bridge_origin_host': urlsplit(origin).hostname, 'launch_status': status,
+                'bytecode': bytecode_before, 'notifier_lines': notifier,
+                'parent_exit': outcome['returncode']}}, sort_keys=True), flush=True)
+
+    def test_isolated_bridge_page_answers(self):
+        import re
+        from relay_engine.tests.test_submit import draft
+
+        with tempfile.TemporaryDirectory(prefix='ibp-', dir='/tmp') as scratch:
+            fixture = self.fixture(Path(scratch).resolve())
+            with self.serving(fixture, '--bridge-port', '0') as (ready_path, ready, outcome):
+                origin = ready['bridge_origin']
+                self.assertEqual(self.admitted(origin)[0], 200)
+
+                def adt(*args):
+                    done = subprocess.run([fixture.python, '-B', str(fixture.tools / 'adt'), *args],
+                                          cwd=fixture.area, env=fixture.env, capture_output=True, text=True,
+                                          timeout=self.PROGRESS_S)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    return done.stdout
+
+                # The item is made through the engine's own seat commands: two projects, a seat in each,
+                # and a transfer from the sender to the receiver with no standing allow.
+                ready_arg = ('--ready', str(ready_path))
+                sender, key = adt('seat', 'claim', 'planner', '--project', 'sender', '--team', 'local',
+                                  *ready_arg).split()
+                receiver, _ = adt('seat', 'claim', 'planner', '--project', 'receiver', '--team', 'remote',
+                                  *ready_arg).split()
+                session = json.loads(adt('sign-in', '--host', 'codex', '--host-session-id', 'bridge-sender',
+                                         '--operation-key', 'bridge-sign-in', '--key', key, *ready_arg))
+                transfer = fixture.area / 'transfer.md'
+                transfer.write_bytes(draft(to=receiver, subject='Bridge transfer'))
+                relay = json.loads(adt('submit', str(transfer), '--submission-key', 'bridge-transfer',
+                                       '--session-id', session['session_id'], '--key', key, *ready_arg))
+
+                # The credential, with no operator present: the launch secret in the workspace's open.html.
+                launch_page = ready_path.with_name('open.html')
+                self.assertTrue(launch_page.resolve().is_relative_to(fixture.workspace / '.adt-runtime'))
+                launch = re.fullmatch(rb'.*#launch=([A-Za-z0-9_-]{43})".*', launch_page.read_bytes(), re.S)
+                self.assertIsNotNone(launch, 'open.html holds no launch secret')
+                plain = {'Origin': origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json'}
+                status, session_headers, body = self.page(origin, '/api/session',
+                                                          payload={'launch': launch[1].decode()}, headers=plain)
+                self.assertEqual(status, 200, body)
+                signed = {**plain, 'Cookie': session_headers['Set-Cookie'].split(';', 1)[0],
+                          'X-ADT-CSRF': json.loads(body)['csrf_token']}
+
+                def read(path):
+                    status, _, body = self.page(origin, '/api/read/' + path, headers=signed)
+                    self.assertEqual(status, 200, body)
+                    return json.loads(body)['result']
+
+                def post(operation, payload, headers=signed):
+                    status, _, body = self.page(origin, '/api/op/' + operation, payload=payload, headers=headers)
+                    return status, json.loads(body) if body else None
+
+                def view(item_id):
+                    return read(f'queue.get?item_id={item_id}&history_page_size=100')['item']
+
+                item = self.until(lambda: read('queue.list?scope=machine&state=pending'
+                                               '&kind=cross_project_permission&page_size=100')['items'],
+                                  'the cross_project_permission item',
+                                  lambda: (read('queue.list?scope=machine&page_size=100'), relay,
+                                           self.held(fixture.workspace / 'root', relay['relay_id'])),
+                                  seconds=self.sweep_tick_s() + self.PROGRESS_S)[0]
+                answer = {'item_id': item['item_id'], 'expected_revision': item['revision'],
+                          'operation_key': 'bridge-allow', 'answer': {'choice': 'allow_always'}}
+
+                # Control: the same answer with no session cookie is refused and the item stays open.
+                status, _ = post('queue.answer', answer, headers=plain)
+                self.assertEqual(status, 403)
+                self.assertEqual(view(item['item_id'])['state'], 'pending')
+
+                status, reply = post('queue.answer', answer)
+                self.assertEqual(status, 200, reply)
+                answered = self.until(lambda: (lambda v: v if v['state'] == 'resolved' else None)(
+                    view(item['item_id'])), 'the answered item')
+                self.assertIsNotNone(answered['answer'])
+                status, allows = post('queue.allows', {})
+                self.assertEqual(status, 200, allows)
+                [allow] = allows['result']['rows']
+
+                status, revoked = post('queue.revoke', {
+                    'sender_project_id': allow['sender_project_id'],
+                    'receiver_project_id': allow['receiver_project_id'],
+                    'expected_allow_revision': allow['revision'], 'expected_restore_job': allow['restore_job'],
+                    'apply_key': 'bridge-revoke'})
+                self.assertEqual(status, 200, revoked)
+                self.assertEqual(revoked['result'], {'kind': 'applied'})
+                status, after = post('queue.allows', {})
+                self.assertEqual(status, 200, after)
+                self.assertEqual(after['result']['rows'], [])
+                rings = self.rings(fixture.workspace / 'root', item['item_id'])
+            self.assertEqual(outcome['returncode'], 0, outcome['stderr'].decode(errors='replace'))
+            notifier = [line.decode(errors='replace') for line in outcome['stderr'].splitlines()
+                        if b'notifier' in line]
+            print(json.dumps({'isolated_bridge_page_witness': {
+                'sender': sender, 'receiver': receiver, 'item_kind': item['kind'],
+                'answered_state': answered['state'], 'revoke': revoked['result'],
+                'platform': sys.platform, 'rings': rings, 'notifier_lines': notifier}}, sort_keys=True), flush=True)
+
+    def test_isolated_start_bridge_port_refused(self):
+        from relay_engine import owner_start
+
+        repo = Path(__file__).resolve().parents[3]
+        runner = runpy.run_path(str(repo / 'tools' / 'isolated-start.py'))
+        interpreter = str(Path(sys.executable).absolute())
+
+        def main(workspace, value, **patches):
+            argv = ['--candidate', str(repo), '--head', 'a' * 40, '--interpreter', interpreter,
+                    '--workspace', str(workspace), '--root', str(workspace / 'isolated'),
+                    '--seal-root', str(workspace / 'seal'), '--project', PROJECT,
+                    '--initialize', '--project-name', 'Fixture', f'--bridge-port={value}']
+            evidence = io.StringIO()
+            with (patch.object(owner_start, 'run_isolated', return_value=0) as run,
+                  patch.object(owner_start, 'isolated_selection') as selection,
+                  patch.object(subprocess, 'check_output',
+                               side_effect=['a' * 40 + chr(10), b'']) as git,
+                  patch.object(subprocess, 'Popen') as spawn,
+                  redirect_stderr(evidence)):
+                code = runner['main'](argv)
+            return code, evidence.getvalue().splitlines(), run, selection, git, spawn
+
+        for value in ('70000', 'x', '-1', '65536', ' 1', '1.0', ''):
+            with self.subTest(value=value), tempfile.TemporaryDirectory(dir='/tmp') as temporary:
+                workspace = Path(temporary).resolve()
+                code, lines, run, selection, git, spawn = main(workspace, value)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertEqual(json.loads(lines[0]),
+                                 {'reason': '--bridge-port must be an integer from 0 to 65535'})
+                for call in (run, selection, git, spawn):
+                    call.assert_not_called()
+                self.assertEqual(list(workspace.iterdir()), [])
+        for value in ('0', '65535'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory(dir='/tmp') as temporary:
+                code, _, run, selection, _, _ = main(Path(temporary).resolve(), value)
+                self.assertEqual(code, 0)
+                self.assertEqual(selection.call_args.kwargs['bridge_port'], int(value))
+                self.assertEqual(run.call_args.kwargs['bridge_port'], int(value))
+
+        # The isolated selection holds the same range for any other caller.
+        with tempfile.TemporaryDirectory() as scratch:
+            workspace = Path(scratch).resolve()
+            (workspace / '.adt-owner' / 'receipts').mkdir(mode=0o700, parents=True)
+            (workspace / '.adt-owner').chmod(0o700)
+            root = workspace / 'selected'
+            for port in (70000, -1, True, '1', 1.0):
+                with self.subTest(port=port), self.assertRaisesRegex(owner_start.StartupRefused,
+                                                                     '^startup_selection$'):
+                    owner_start.isolated_selection(root, PROJECT, seal_root=workspace / 'seal', initialize=True,
+                                                   project_name='Example', bridge_port=port)
+            for port in (None, 0, 65535):
+                with self.subTest(port=port):
+                    selected = owner_start.isolated_selection(root, PROJECT, seal_root=workspace / 'seal',
+                                                              initialize=True, project_name='Example',
+                                                              bridge_port=port)
+                    self.assertEqual(selected.bridge_port, port)
+
+
 if __name__ == '__main__':
     print(child_main(*sys.argv[1:]))

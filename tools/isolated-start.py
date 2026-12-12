@@ -24,7 +24,8 @@ def _runtime_environment(runtime, platform=sys.platform):
 
 def _child_environment(environment, private, *, scratch, runtime, platform=sys.platform):
     child = _scrub(environment)
-    child.update(private, TMPDIR=scratch, **_runtime_environment(runtime, platform))
+    # The child's -B does not reach the notifier custodian it starts; this setting does (task note r3 3b).
+    child.update(private, TMPDIR=scratch, PYTHONDONTWRITEBYTECODE='1', **_runtime_environment(runtime, platform))
     return child
 
 
@@ -68,7 +69,17 @@ def _arguments(argv):
     parser.add_argument('--project', required=True)
     parser.add_argument('--initialize', action='store_true')
     parser.add_argument('--project-name')
+    # Checked in main, so a bad value refuses with the runner's one JSON line before any start.
+    parser.add_argument('--bridge-port')
     return parser.parse_args(argv)
+
+
+def _bridge_port(value):
+    if value is None:
+        return None
+    if re.fullmatch(r'[0-9]{1,5}', value) is None or int(value) > 65535:
+        raise ValueError('--bridge-port must be an integer from 0 to 65535')
+    return int(value)
 
 
 def main(argv=None):
@@ -77,6 +88,7 @@ def main(argv=None):
     args = _arguments(argv)
     candidate, python, workspace, root = args.candidate, args.interpreter, args.workspace, args.root
     try:
+        bridge_port = _bridge_port(args.bridge_port)
         if (not candidate.is_absolute() or candidate != candidate.resolve()
                 or candidate != Path(__file__).resolve().parents[1]):
             raise ValueError('run the script in the absolute candidate checkout')
@@ -89,7 +101,7 @@ def main(argv=None):
             raise ValueError('root must be a direct child of the owned workspace')
         owner_start.isolated_selection(root, args.project, seal_root=args.seal_root,
                                        initialize=args.initialize,
-                                       project_name=args.project_name)
+                                       project_name=args.project_name, bridge_port=bridge_port)
         if re.fullmatch(r'[0-9a-f]{40}', args.head) is None:
             raise ValueError('head must be the full granted commit')
         environment = _scrub(os.environ)
@@ -115,6 +127,7 @@ def main(argv=None):
                           'workspace': str(workspace), 'root': str(root), 'tmpdir': scratch,
                           'runtime_base': str(runtime),
                           'project': args.project, 'initialize': args.initialize,
+                          'bridge_port': bridge_port,
                           'project_name': args.project_name, 'host': tuple(os.uname()),
                           'python_version': sys.version.split()[0],
                           'scrub_names': sorted(_SELECTORS),
@@ -135,7 +148,7 @@ def main(argv=None):
         return owner_start.run_isolated(root, args.project, seal_root=args.seal_root,
                                        initialize=args.initialize,
                                        project_name=args.project_name, launch=launch,
-                                       show=lambda line: print(line, flush=True))
+                                       show=lambda line: print(line, flush=True), bridge_port=bridge_port)
     except (ValueError, OSError, store_layout.LayoutFault, subprocess.SubprocessError) as error:
         detail = getattr(error, 'detail', None) or {}
         status = {'reason': getattr(error, 'reason', getattr(error, 'cause', str(error)))}
