@@ -11,7 +11,6 @@ from pathlib import Path
 import resource
 import sys
 import time
-import tempfile
 import unicodedata
 import uuid
 
@@ -399,8 +398,10 @@ def _serve_refusal(error, root):
     elif error.reason == 'ledger_unavailable':
         strings.emit('stderr', 'serve-store-unreadable', path=path, cause=error.reason)
     elif error.reason == 'runtime_dir_unsafe':
-        strings.emit('stderr', 'serve-runtime-unsafe', path=path,
-                     tmp=_show_path(tempfile.gettempdir()))
+        if error.runtime is None:
+            strings.emit('stderr', 'serve-runtime-unnamed', path=path)
+        else:
+            strings.emit('stderr', 'serve-runtime-unsafe', path=path, runtime=_show_path(error.runtime))
     else:
         reason = str(error) if error.reason == 'console_page_unavailable' else error.reason
         strings.emit('stderr', 'serve-install-incomplete', path=path, reason=reason)

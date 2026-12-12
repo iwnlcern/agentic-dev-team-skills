@@ -74,6 +74,7 @@ def _submit_checkpoint_fixture_operation(owner, deadline, submit_operation):
 class _AbsoluteChildEnvironmentCase(unittest.TestCase):
     def setUp(self):
         super().setUp()
+        service_fixture.runtime_home(self)
         # Resolve before a launch changes directories, including inherited launches.
         if 'PYTHONPATH' in os.environ:
             inherited = {'PYTHONPATH': os.environ['PYTHONPATH']}
@@ -3565,7 +3566,11 @@ class ForegroundOwnerTests(_AbsoluteChildEnvironmentCase):
         with self._owner('normal') as owner:
             ready = self._ready(owner)
             self.assertTrue(ready.exists())
-            self.assertEqual(ready.parent.parent, self.temp)
+            from relay_engine import lifecycle_paths
+
+            store_id = json.loads(ready.read_bytes())['store_id']
+            self.assertEqual(str(ready.parent), lifecycle_paths.runtime_dir(
+                store_id, platform=sys.platform, environ=os.environ, home=os.environ['HOME']))
             arm = self._arm()
             prior = self._receipt()
             os.kill(self._child_pid(), signal.SIGKILL)

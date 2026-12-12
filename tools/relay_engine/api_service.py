@@ -3,6 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 import errno
+import functools
 import hashlib
 import io
 import json
@@ -14,7 +15,6 @@ import socket
 import sqlite3
 import stat
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -422,8 +422,17 @@ class _ForegroundEpoch:
         self._close_wake_pipe()
 
 
+def _shown_path(path):
+    absolute = os.path.abspath(path)
+    if strings._is_show_absolute(absolute):
+        return absolute
+    raw = os.fsencode(absolute)
+    return strings.rejected_value(hashlib.sha256(raw).hexdigest()[:12], len(raw))
+
+
 class ServiceStartRefused(Exception):
-    def __init__(self, reason: str, *, project=None, entry: str | None = None):
+    def __init__(self, reason: str, *, project=None, entry: str | None = None,
+                 runtime: str | None = None):
         if reason not in {'store_locked', 'ledger_unavailable', 'port_missing',
                           'port_unrouted', 'runtime_dir_unsafe', 'bridge_port_unavailable',
                           'store_held', 'start_fault', 'catalogue_unopenable',
@@ -435,9 +444,12 @@ class ServiceStartRefused(Exception):
                 'relay_engine/console_page/page.js',
                 'relay_engine/console_page/page.css')):
             raise ValueError('invalid page entry')
+        if runtime is not None and (reason != 'runtime_dir_unsafe' or type(runtime) is not str):
+            raise ValueError('invalid runtime folder')
         self.reason = reason
         self.project = project
         self.entry = entry
+        self.runtime = runtime
         super().__init__(reason if entry is None else f'{reason}: {entry}')
 
 
@@ -1155,7 +1167,7 @@ class ApiService:
                 try:
                     os.link(pending, self.ready_path, follow_symlinks=False)
                 except FileExistsError:
-                    raise ServiceStartRefused('runtime_dir_unsafe') from None
+                    raise ServiceStartRefused('runtime_dir_unsafe', runtime=str(self.runtime_dir)) from None
             self._runtime_files['ready.json'] = self._runtime_files['ready.pending']
             if self.bridge_port is not None:
                 pending.unlink()
@@ -1247,20 +1259,88 @@ class ApiService:
             return None
         return status.st_dev, status.st_ino
 
+    @staticmethod
+    def _runtime_folder(store_id):
+        # Name the folder create_runtime_dir makes, without inspecting it, for the refusal's words.
+        try:
+            anchor, components = lifecycle_paths._runtime_base(
+                platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
+            return str(anchor.joinpath(*components, lifecycle_paths.store_key(store_id)))
+        except (OSError, UnicodeError, ValueError):
+            return None
+
+    # The members a serve publishes, as _verify_recovery_publications lists them.
+    _RUNTIME_MEMBERS = frozenset({'api.sock', 'ready.json', 'ready.pending', 'open.html'})
+    _READY_LIMIT = 65536
+
+    @classmethod
+    def _left_ready_is_ours(cls, fd, store_id):
+        try:
+            ready = os.open('ready.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        except FileNotFoundError:
+            return True
+        try:
+            if not stat.S_ISREG(os.fstat(ready).st_mode):
+                return False
+            data = os.read(ready, cls._READY_LIMIT + 1)
+        finally:
+            os.close(ready)
+        if len(data) > cls._READY_LIMIT:
+            return False
+        try:
+            value = json.loads(data)
+        except (ValueError, UnicodeError, RecursionError):
+            return False
+        return (isinstance(value, dict) and value.get('format') == 'adt-ready-v1'
+                and value.get('store_id') == store_id)
+
+    def _take_over_runtime(self, path, store_id):
+        """Remove a runtime folder a lost engine of this store left, under the store's guard."""
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            status = os.fstat(fd)
+            members = set(os.listdir(fd))
+            if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
+                    or stat.S_IMODE(status.st_mode) != 0o700 or not members <= self._RUNTIME_MEMBERS
+                    or not self._left_ready_is_ours(fd, store_id)):
+                raise ValueError('unsafe_directory')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(1)
+                try:
+                    probe.connect(str(path / 'api.sock'))
+                except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                    pass
+                else:
+                    raise ValueError('engine_answers')
+            for name in members:
+                os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        os.rmdir(path)
+        strings.emit('stderr', 'serve-runtime-takeover', runtime=_shown_path(str(path)),
+                     path=_shown_path(self.store_root))
+
+    def _make_runtime(self, store_id):
+        create = functools.partial(lifecycle_paths.create_runtime_dir, store_id, platform=sys.platform,
+                                   environ=os.environ, home=os.path.expanduser('~'))
+        try:
+            return create()
+        except FileExistsError:
+            path = Path(lifecycle_paths.socket_path(store_id, platform=sys.platform, environ=os.environ,
+                                                    home=os.path.expanduser('~'))).parent
+            self._take_over_runtime(path, store_id)
+            return create()
+
     def _create_runtime(self, store_id):
         try:
-            if self.bridge_port is None:
-                self.runtime_dir = Path(tempfile.mkdtemp(prefix='adt-' + store_id[:8] + '-'))
-            else:
-                self.runtime_dir = lifecycle_paths.create_runtime_dir(
-                    store_id, platform=sys.platform, environ=os.environ, home=os.path.expanduser('~'))
+            self.runtime_dir = self._make_runtime(store_id)
             status = self.runtime_dir.lstat()
             if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
                     or stat.S_IMODE(status.st_mode) != 0o700):
                 raise ValueError('unsafe_directory')
             self._runtime_inode = (status.st_dev, status.st_ino)
         except (OSError, ValueError, lifecycle_paths.HeldMetadataUnavailable):
-            raise ServiceStartRefused('runtime_dir_unsafe') from None
+            raise ServiceStartRefused('runtime_dir_unsafe', runtime=self._runtime_folder(store_id)) from None
 
     def _dispatch(self, state, request, *, principal=None):
         return api_protocol.dispatch_api(state, request, self.runtime,

@@ -12,6 +12,7 @@ import json
 import os
 import select
 from pathlib import Path
+import shutil
 import signal
 import socket
 import stat
@@ -64,6 +65,19 @@ def admitted_store_fixture(root, project_id, *, project_name, seed=None):
         proof = guard._retirement_proof(armed, b'disposable fixture Store handles closed')
         idle = guard.retire(armed, proof)
     return AdmissionFixture(idle, proof)
+
+
+def runtime_home(testcase):
+    """Give a test its own short, private HOME and XDG_RUNTIME_DIR, so its serves use a fixture runtime folder."""
+    scratch = Path(tempfile.mkdtemp(prefix='rh-', dir='/tmp')).resolve()
+    testcase.addCleanup(shutil.rmtree, scratch, ignore_errors=True)
+    home, xdg = scratch / 'home', scratch / 'xdg'
+    home.mkdir(mode=0o700)
+    xdg.mkdir(mode=0o700)
+    environment = patch.dict(os.environ, {'HOME': str(home), 'XDG_RUNTIME_DIR': str(xdg)})
+    environment.start()
+    testcase.addCleanup(environment.stop)
+    return home, xdg
 
 
 def wait_for_served(service, project):
@@ -318,10 +332,12 @@ class ApiServiceTests(QuietStderrTestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='as-', dir='/tmp')
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name).resolve()
-        self.home, self.temp = self.base / 'home', self.base / 'tmp'
+        self.home, self.temp, self.xdg = self.base / 'home', self.base / 'tmp', self.base / 'xdg'
         self.home.mkdir(mode=0o700)
         self.temp.mkdir(mode=0o700)
-        self.env = patch.dict(os.environ, {'HOME': str(self.home), 'TMPDIR': str(self.temp)})
+        self.xdg.mkdir(mode=0o700)
+        self.env = patch.dict(os.environ, {'HOME': str(self.home), 'TMPDIR': str(self.temp),
+                                           'XDG_RUNTIME_DIR': str(self.xdg)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.temp_patch = patch.object(tempfile, 'tempdir', str(self.temp))
@@ -4590,7 +4606,8 @@ service.serve_forever()
         with self.assertRaises(self.m.ServiceStartRefused) as caught:
             other.start()
         self.assertEqual(caught.exception.reason, 'store_locked')
-        self.assertEqual(list(self.temp.rglob('ready.json')), [ready])
+        self.assertEqual([path for base in (self.temp, self.home, self.xdg) for path in base.rglob('ready.json')],
+                         [ready])
 
     def test_unrouted_operation_refuses_start(self):
         platform = api_platform.platform_component()
@@ -4615,7 +4632,8 @@ service.serve_forever()
                     action()
                 self.assertEqual(caught.exception.reason, 'port_missing' if mode == 'missing' else 'port_unrouted')
                 admission = service._retired_admission
-                self.assertEqual(list(self.temp.rglob('*.sock')), [])
+                self.assertEqual([path for base in (self.temp, self.home, self.xdg)
+                                  for path in base.rglob('*.sock')], [])
 
     @staticmethod
     def start_with_patch(service, compose):
@@ -5661,6 +5679,9 @@ raise SystemExit(adt_cli.main(['engine', 'serve', '--store-root', sys.argv[1],
 
 
 class EngineServeSealSetupTests(unittest.TestCase):
+    def setUp(self):
+        runtime_home(self)
+
     def test_install_and_attach_fail_before_store_admission(self):
         from relay_engine import api_service, approval_seal, store_layout
 

@@ -13,6 +13,33 @@ import tempfile
 
 _SELECTORS = {'ADT_READY_FILE', 'ADT_KEY_FILE', 'ADT_SESSION_ID', 'PYTHONPATH', 'PYTHONHOME'}
 _PRIVATE_FDS = ('ADT_PRIVATE_IDLE_FD', 'ADT_PRIVATE_RETIREMENT_FD')
+# Any store id gives the same socket path length: the runtime key is always 16 hex digits.
+_PLACEHOLDER_STORE = '00000000-0000-4000-8000-000000000000'
+
+
+def _runtime_environment(runtime, platform=sys.platform):
+    """The child's runtime base, inside the workspace: XDG_RUNTIME_DIR on Linux, HOME on macOS."""
+    return {'XDG_RUNTIME_DIR': str(runtime)} if platform == 'linux' else {'HOME': str(runtime)}
+
+
+def _child_environment(environment, private, *, scratch, runtime, platform=sys.platform):
+    child = _scrub(environment)
+    child.update(private, TMPDIR=scratch, **_runtime_environment(runtime, platform))
+    return child
+
+
+def _check_socket_bound(runtime, workspace):
+    from relay_engine import lifecycle_paths
+
+    environment = _runtime_environment(runtime)
+    try:
+        lifecycle_paths.socket_path(_PLACEHOLDER_STORE, platform=sys.platform, environ=environment,
+                                    home=environment.get('HOME', str(runtime)))
+    except ValueError as error:
+        if str(error) != 'socket_path_unsupported':
+            raise
+        raise ValueError(f'the engine socket path under the workspace {workspace} would be too long; '
+                         'use a shorter workspace path') from None
 
 
 def _scrub(environment):
@@ -71,12 +98,15 @@ def main(argv=None):
 
         owner = workspace / '.adt-owner'
         receipts = owner / 'receipts'
-        for folder in (owner, receipts):
+        runtime = workspace / '.adt-runtime'
+        for folder in (owner, receipts, runtime):
             folder.mkdir(mode=0o700, exist_ok=True)
             _private_directory(folder)
+        _check_socket_bound(runtime, workspace)
         scratch = tempfile.mkdtemp(prefix='scratch-', dir=workspace)
         print(json.dumps({'candidate': str(candidate), 'head': head, 'interpreter': str(python),
                           'workspace': str(workspace), 'root': str(root), 'tmpdir': scratch,
+                          'runtime_base': str(runtime),
                           'project': args.project, 'initialize': args.initialize,
                           'project_name': args.project_name, 'host': tuple(os.uname()),
                           'python_version': sys.version.split()[0],
@@ -85,11 +115,10 @@ def main(argv=None):
               file=sys.stderr, flush=True)
 
         def launch(command, *, env, pass_fds, stdout, start_new_session):
-            child_env = _scrub(env)
             private = {name: env[name] for name in _PRIVATE_FDS}
             if tuple(int(private[name]) for name in _PRIVATE_FDS) != pass_fds:
                 raise ValueError('unexpected private launch descriptors')
-            child_env.update(private, TMPDIR=scratch)
+            child_env = _child_environment(env, private, scratch=scratch, runtime=runtime)
             child_argv = [str(python), '-s', '-E', '-B', str(candidate / 'tools' / 'adt'), *command]
             print(json.dumps({'launch_argv': child_argv, 'private_descriptors': list(_PRIVATE_FDS)},
                              sort_keys=True), file=sys.stderr, flush=True)

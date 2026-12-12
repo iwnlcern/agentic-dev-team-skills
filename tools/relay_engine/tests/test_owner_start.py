@@ -24,6 +24,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 from relay_engine import operator_terminal
+from relay_engine.tests.test_api_service import runtime_home
 
 
 STORE = str(UUID(int=1))
@@ -956,6 +957,7 @@ class OwnerStartTests(unittest.TestCase):
         cls.raw_key = installed_key(cls.pub, None)
 
     def setUp(self):
+        runtime_home(self)
         spec = importlib.util.find_spec('relay_engine.owner_start')
         self.assertIsNotNone(spec, 'signed startup admission is missing')
         self.startup = importlib.import_module(spec.name)
@@ -1268,8 +1270,8 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
         python = str(Path(sys.executable).absolute())
         with tempfile.TemporaryDirectory(prefix='g12-', dir='/tmp') as scratch:
             area = Path(scratch).resolve()
-            candidate, workspace, home = (area / name for name in ('c', 'w', 'h'))
-            for folder in (workspace, home):
+            candidate, workspace, home, xdg = (area / name for name in ('c', 'w', 'h', 'x'))
+            for folder in (workspace, home, xdg):
                 folder.mkdir(mode=0o700)
             tools = candidate / 'tools'
             adapters = sorted(path.relative_to(original).as_posix()
@@ -1281,7 +1283,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
 
             env = {name: value for name, value in os.environ.items()
                    if not name.startswith(('GIT_', 'PYTHON', 'ADT_PRIVATE_'))}
-            env.update(HOME=str(home), TMPDIR=str(area), XDG_RUNTIME_DIR='')
+            env.update(HOME=str(home), TMPDIR=str(area), XDG_RUNTIME_DIR=str(xdg))
             def output(args, **kw):
                 return subprocess.check_output(args, env=env, timeout=10, **kw)
 
@@ -1329,7 +1331,7 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                     if not line:
                         self.fail(parent.stderr.read().decode(errors='replace'))
                     ready = api_client.read_ready_file(os.fsdecode(line.strip()))
-                    self.assertTrue(Path(ready.socket).is_relative_to(workspace))
+                    self.assertTrue(Path(ready.socket).is_relative_to(workspace / '.adt-runtime'))
                     registry, digest = api_client._registry_and_digest()
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client_socket:
                         client_socket.settimeout(5)
@@ -1352,6 +1354,9 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
             self.assertIn(b'verified restart receipt was retained', stopped)
             self.assertFalse(Path(ready.path).exists())
             self.assertFalse(Path(ready.socket).exists())
+            # The caller's runtime bases gain nothing: the child's base is inside the workspace.
+            self.assertFalse((home / '.adt').exists())
+            self.assertEqual(list(xdg.iterdir()), [])
             self.assertFalse(user_marker.exists(), 'real child loaded the scratch user-site shadow')
             self.assertFalse(path_marker.exists(), 'real child loaded the caller PYTHONPATH')
             records = [json.loads(line) for line in diagnostic.splitlines() if line.startswith(b'{')]
@@ -1364,6 +1369,58 @@ with (patch.object(store_layout, 'production_root', return_value=Path(root)),
                               'caller_pythonpath': 'ignored', 'bytecode': 'none',
                               'parent_exit': parent.returncode, 'runtime_removed': True}},
                              sort_keys=True), flush=True)
+
+    def test_isolated_runtime_base_in_workspace(self):
+        from relay_engine import lifecycle_paths
+
+        isolated = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'isolated-start.py'),
+                                  run_name='isolated_start')
+        with tempfile.TemporaryDirectory(prefix='ib-', dir='/tmp') as scratch:
+            area = Path(scratch).resolve()
+            workspace, home, xdg = area / 'w', area / 'h', area / 'x'
+            runtime = workspace / '.adt-runtime'
+            for folder in (workspace, runtime, home, xdg):
+                folder.mkdir(mode=0o700)
+            caller = {'HOME': str(home), 'XDG_RUNTIME_DIR': str(xdg), 'PATH': os.environ.get('PATH', '')}
+            for platform in ('darwin', 'linux'):
+                with self.subTest(platform=platform):
+                    child = isolated['_child_environment'](caller, {}, scratch=str(area), runtime=runtime,
+                                                           platform=platform)
+
+                    def folder(environment):
+                        return Path(lifecycle_paths.runtime_dir(STORE, platform=platform, environ=environment,
+                                                                home=environment['HOME']))
+
+                    self.assertTrue(folder(child).is_relative_to(runtime))
+                    # Control: the caller's own environment names a base outside the workspace.
+                    self.assertFalse(folder(caller).is_relative_to(workspace))
+                    self.assertEqual(caller['HOME'], str(home))
+                    self.assertEqual(caller['XDG_RUNTIME_DIR'], str(xdg))
+
+    def test_isolated_socket_path_too_long(self):
+        from relay_engine import lifecycle_paths
+
+        isolated = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'isolated-start.py'),
+                                  run_name='isolated_start')
+        with tempfile.TemporaryDirectory(prefix='il-', dir='/tmp') as scratch:
+            area = Path(scratch).resolve()
+            short = area / 'w'
+            deep = area / ('w' * 90)
+            for workspace in (short, deep):
+                (workspace / '.adt-runtime').mkdir(parents=True, mode=0o700)
+                workspace.chmod(0o700)
+            isolated['_check_socket_bound'](short / '.adt-runtime', short)
+            with self.assertRaises(ValueError) as refused:
+                isolated['_check_socket_bound'](deep / '.adt-runtime', deep)
+            self.assertEqual(str(refused.exception),
+                             f'the engine socket path under the workspace {deep} would be too long; '
+                             'use a shorter workspace path')
+            # Control: without the check, the bound only shows later, as the service's own refusal cause.
+            environment = isolated['_runtime_environment'](deep / '.adt-runtime')
+            with self.assertRaises(ValueError) as unchecked:
+                lifecycle_paths.socket_path(STORE, platform=sys.platform, environ=environment,
+                                            home=environment.get('HOME', str(deep / '.adt-runtime')))
+            self.assertEqual(str(unchecked.exception), 'socket_path_unsupported')
 
     def test_isolated_runner_not_shipped(self):
         from relay_engine import version

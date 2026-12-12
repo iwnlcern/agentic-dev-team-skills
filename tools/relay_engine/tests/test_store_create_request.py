@@ -70,7 +70,9 @@ class CreateRequestTests(writer_tests.ProjectWriterFixture):
         self.addCleanup(scratch.cleanup)
         base = Path(scratch.name)
         root = base / 'store'
-        env = mock.patch.dict(os.environ, {'HOME': str(base), 'TMPDIR': str(base)})
+        (base / 'xdg').mkdir(mode=0o700)
+        env = mock.patch.dict(os.environ, {'HOME': str(base), 'TMPDIR': str(base),
+                                           'XDG_RUNTIME_DIR': str(base / 'xdg')})
         env.start()
         self.addCleanup(env.stop)
         fixture = service_tests.admitted_store_fixture(root, P, project_name='first', seed=seed)

@@ -16,7 +16,7 @@ from uuid import uuid4
 from relay_engine import api_platform, api_protocol as p, api_service, api_wire as w
 from relay_engine import api_writer, imports, jcs, queries, store_layout
 from relay_engine.tests import relay_reads_fixtures as fixtures
-from relay_engine.tests.test_api_service import admitted_store_fixture, seed_service_store, wait_for_served
+from relay_engine.tests.test_api_service import admitted_store_fixture, runtime_home, seed_service_store, wait_for_served
 from relay_engine.tests.test_submit import draft
 
 PROJECT = fixtures.PROJECT
@@ -27,6 +27,7 @@ COUNTS = ('total', 'answered', 'unanswered', 'imported')
 
 class InboxTests(unittest.TestCase):
     def setUp(self):
+        runtime_home(self)
         temp = tempfile.TemporaryDirectory(prefix='inbox-', dir='/tmp')
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / 'store'
