@@ -262,5 +262,63 @@ class ConsolePageFixtureTests(unittest.TestCase):
         self.assertEqual(self.request(origin, 'GET', '/')[0], 200)
 
 
+def validate_status(registry, result):
+    from relay_engine import api_definitions, api_registry
+    return api_registry.validate_type(registry, api_definitions.TypeRef('EngineStatusResult'), result)
+
+
+class StatusBodyTests(unittest.TestCase):
+    walk = Path(__file__).with_name('console_page_walk')
+
+    @classmethod
+    def setUpClass(cls):
+        from relay_engine import api_platform
+        cls.registry = api_platform.build_platform().registry
+
+    def check_success(self, result):
+        from relay_engine import api_registry
+        self.assertIsInstance(validate_status(self.registry, result), api_registry.ValidatedValue)
+
+    def test_all_scenario_replies(self):
+        def replies(mapping):
+            for operation, entries in mapping.items():
+                for entry in entries:
+                    if operation == 'engine.status':
+                        yield entry
+                    yield from replies(entry.get('after', {}))
+
+        codes = set()
+        for scenario in sorted((self.walk / 'scenarios').glob('*.json')):
+            for index, entry in enumerate(replies(json.loads(scenario.read_text()))):
+                codes.add(entry['status'])
+                if 200 <= entry['status'] < 300:
+                    with self.subTest(file=scenario.name, reply=index):
+                        self.check_success(entry['body']['result'])
+        self.assertTrue({200, 403} <= codes)
+
+    def test_scripted_bodies_and_negative_controls(self):
+        from relay_engine import api_registry
+        bodies = json.loads((self.walk / 'status_bodies.json').read_text())
+        self.assertTrue(bodies['success'])
+        for name, result in bodies['success'].items():
+            with self.subTest(name=name):
+                self.check_success(result)
+        bad = bodies['negative']
+        self.assertEqual(set(bad), {'B-5m', 'B-5p', 'B-5z'})
+        self.assertEqual(bad['B-5z']['projects'], [bad['B-5p']['projects'][1]])
+        for name, path in [('B-5m', ('projects',)), ('B-5p', ('projects', '1', 'project_id')),
+                           ('B-5z', ('projects', '0', 'project_id'))]:
+            with self.subTest(name=name):
+                result = bad[name]
+                self.assertEqual(validate_status(self.registry, result),
+                                 api_registry.ValidationFailure('missing_member', path))
+                # Repair just the intended fault to catch any additional invalid field.
+                if name == 'B-5m':
+                    result['projects'] = []
+                else:
+                    result['projects'][int(path[1])]['project_id'] = 'repaired'
+                self.check_success(result)
+
+
 if __name__ == '__main__':
     unittest.main()

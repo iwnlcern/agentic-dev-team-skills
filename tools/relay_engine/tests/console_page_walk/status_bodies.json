@@ -1,0 +1,319 @@
+{
+  "success": {
+    "empty": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": []
+    },
+    "one": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "one-id",
+          "name": "one",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "two": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "one-id",
+          "name": "one",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "two-id",
+          "name": "two",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "billing_not_served_yet": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "billing-service",
+          "state": "not_served_yet",
+          "stopped_since": null
+        }
+      ]
+    },
+    "billing_served": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "billing-service",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "billing_held": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "billing-service",
+          "state": "held",
+          "stopped_since": null,
+          "hold": {
+            "kind": "other",
+            "cause": "approval_seal_unusable"
+          }
+        }
+      ]
+    },
+    "billing_stopped": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "billing-service",
+          "state": "stopped",
+          "stopped_since": null
+        }
+      ]
+    },
+    "heldWithoutCause": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "billing-service",
+          "state": "held",
+          "stopped_since": null
+        }
+      ]
+    },
+    "four": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "east-id",
+          "name": "east",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "north-id",
+          "name": "north",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "south-id",
+          "name": "south",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "west-id",
+          "name": "west",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "mixed": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "south-id",
+          "name": "south",
+          "state": "not_served_yet",
+          "stopped_since": null
+        },
+        {
+          "project_id": "east-id",
+          "name": "east",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "west-id",
+          "name": "west",
+          "state": "held",
+          "stopped_since": null
+        },
+        {
+          "project_id": "north-id",
+          "name": "north",
+          "state": "stopped",
+          "stopped_since": "2026-11-01T00:00:00Z"
+        }
+      ]
+    },
+    "unnamed": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "unnamed-id",
+          "name": "",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "markup": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "literal-id",
+          "name": "<img src=x>",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "heldChanged": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "orchard-id",
+          "name": "orchard",
+          "state": "held",
+          "stopped_since": null
+        }
+      ]
+    },
+    "heldUnnamed": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "billing",
+          "name": "",
+          "state": "held",
+          "stopped_since": null
+        }
+      ]
+    }
+  },
+  "negative": {
+    "B-5m": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null
+    },
+    "B-5p": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "project_id": "east-id",
+          "name": "east",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "name": "missing",
+          "state": "served",
+          "stopped_since": null
+        },
+        {
+          "project_id": "west-id",
+          "name": "west",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    },
+    "B-5z": {
+      "state": "running",
+      "pid": "42",
+      "held_causes": [],
+      "stopped_at": null,
+      "stopped_by": null,
+      "holder": null,
+      "projects": [
+        {
+          "name": "missing",
+          "state": "served",
+          "stopped_since": null
+        }
+      ]
+    }
+  }
+}

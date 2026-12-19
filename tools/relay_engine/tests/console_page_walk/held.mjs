@@ -5,6 +5,8 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { readFileSync } from 'node:fs';
 
+const statusBodies = JSON.parse(readFileSync(new URL('./status_bodies.json', import.meta.url), 'utf8'));
+
 export async function heldQuestion(page, url, snapshots, states, synthetic = false) {
   const [pending, refused] = snapshots;
   const applied = snapshots.at(-1);
@@ -24,7 +26,7 @@ export async function heldQuestion(page, url, snapshots, states, synthetic = fal
     const reply = result => route.fulfill({ json: { result } });
     switch (target.pathname) {
       case '/api/read/engine.status':
-        return projects ? reply({ projects }) : route.fulfill({ status: 503, json: { error: {} } });
+        return projects ? reply({ ...statusBodies.success.empty, projects }) : route.fulfill({ status: 503, json: { error: {} } });
       case '/api/read/queue.list':
         return reply(current.listing);
       case '/api/read/queue.get':
@@ -95,12 +97,16 @@ export async function heldQuestion(page, url, snapshots, states, synthetic = fal
   current = snapshots.at(-2);
   await poll();
   assert.ok((await text()).includes(command));
-  projects = [{ project_id: project, state: 'held' }];
+  projects = statusBodies.success.heldWithoutCause.projects.map(row => ({ ...row, project_id: project, name }));
+  await poll();
+  // A missing optional hold does not suppress the command. An empty name does.
+  assert.ok((await text()).includes(command));
+  projects = statusBodies.success.heldUnnamed.projects.map(row => ({ ...row, project_id: project }));
   await poll();
   await copy.waitFor({ state: 'detached' });
   assert.ok(!(await text()).includes('resolve-reservation'));
   current = applied;
-  for (const [i, status] of [...states, null, []].entries()) {
+  for (const [i, status] of [...states, null, statusBodies.success.empty.projects].entries()) {
     projects = status;
     await poll();
     await detail.getByText('Recorded answer').waitFor();

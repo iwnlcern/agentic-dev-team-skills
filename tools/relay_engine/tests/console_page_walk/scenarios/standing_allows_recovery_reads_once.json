@@ -24,14 +24,24 @@
       "body": {
         "request_id": "1",
         "result": {
+          "state": "running",
+          "pid": "42",
+          "held_causes": [],
+          "stopped_at": null,
+          "stopped_by": null,
+          "holder": null,
           "projects": [
             {
               "project_id": "origin",
-              "name": "Origin"
+              "name": "Origin",
+              "state": "served",
+              "stopped_since": null
             },
             {
               "project_id": "target",
-              "name": "Target"
+              "name": "Target",
+              "state": "served",
+              "stopped_since": null
             }
           ]
         }

@@ -1,0 +1,34 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [],
+          "continuation": null,
+          "queue_event_position": "0"
+        }
+      }
+    }
+  ],
+  "checkout.list": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "checkouts": [],
+          "truncated": "false",
+          "truncated_line": null
+        }
+      }
+    }
+  ]
+}

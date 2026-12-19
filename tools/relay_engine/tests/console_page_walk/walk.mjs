@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const statusBodies = JSON.parse(readFileSync(new URL('./status_bodies.json', import.meta.url), 'utf8'));
+
 const id = '11111111-1111-7111-8111-111111111111';
 const missingId = '44444444-4444-7444-8444-444444444444';
 const title = 'Which branch first?';
@@ -881,7 +883,10 @@ const permissionWalks = {
   },
 };
 
-const folderRows = page => page.locator('tbody');
+const folderTable = page => page.locator('section').filter({
+  has: page.getByRole('heading', { level: 2, name: /^Registered folders: / }),
+}).locator(':scope > table');
+const folderRows = page => folderTable(page).locator('tbody');
 const folderBack = page => button(page, '← Back to the list');
 const folderResult = page => page.locator('.folder-result');
 
@@ -937,9 +942,11 @@ const namesWarning = 'v3 could not read the project names. It tries again while 
 const statusRoute = '**/api/read/engine.status';
 const listRoute = '**/api/read/checkout.list';
 const noListing = { status: 503, json: { error: { code: 'unavailable', message: 'List unavailable.' } } };
-const namesAnswer = (...names) => ({ json: { result: {
-  projects: names.map(name => ({ project_id: name + '-id', name })),
-} } });
+const namesAnswer = (...names) => {
+  const result = statusBodies.success[['empty', 'one', 'two'][names.length]];
+  assert.deepEqual(result.projects.map(row => row.name), names);
+  return { json: { result } };
+};
 
 async function fixedQueue(page) {
   page.setDefaultTimeout(60000);
@@ -965,10 +972,12 @@ async function fixedQueue(page) {
   await page.getByText('No pending items.', { exact: true }).waitFor();
 }
 
-async function handledRead(page, op) {
+const handledRead = (page, op) => handledPath(page, '/api/read/' + op);
+
+async function handledPath(page, op) {
   try {
     await page.waitForEvent('console', {
-      predicate: message => message.text() === 'handled /api/read/' + op,
+      predicate: message => message.text() === 'handled ' + op,
       timeout: 60000,
     });
   } catch (error) {
@@ -980,7 +989,9 @@ async function handledRead(page, op) {
 async function checkNames(page, names, failed = false) {
   const options = page.locator('#folder-project option');
   assert.deepEqual(await options.allTextContents(), ['', ...names]);
-  assert.equal(await page.getByText(namesWarning, { exact: true }).count(), Number(failed));
+  assert.equal(await page.getByText(namesWarning, { exact: true }).count(), 0);
+  assert.equal(await page.getByText(/^v3 could not read the projects/).count(), Number(failed));
+  assert.equal(await projectsArea(page).getByText(missingStatus, { exact: true }).count(), Number(failed));
 }
 
 async function backToQueue(page, requests) {
@@ -1110,11 +1121,541 @@ const folderRecovery = {
   },
 };
 
+const projectsArea = page => page.locator('.folders > section').filter({
+  has: page.getByRole('heading', { level: 2, name: /^Projects(: |$)/ }),
+});
+const statusCells = page => projectsArea(page).locator('tbody td').allTextContents();
+const statusCount = page => projectsArea(page).locator('h2').allTextContents();
+const missingStatus = 'v3 could not read the projects. It tries again while Projects is visible.';
+const incomplete = 'Some projects could not be shown.';
+const emptyStore = 'This store has no active projects.';
+const readTime = isLA ? '17:00' : '00:00';
+const staleRows = 'v3 could not read the projects this time. The states above were read at ' + readTime +
+  '. It tries again while Projects is visible.';
+const staleEmpty = 'v3 could not read the projects this time. At ' + readTime +
+  ' this store had no active projects. It tries again while Projects is visible.';
+const failedStatus = { status: 503, json: { error: { code: 'unavailable' } } };
+const refusedRead = { status: 403, json: { error: 'refused' } };
+const projectReply = name => {
+  if (typeof name !== 'string') return name;
+  const result = statusBodies.success[name] ?? statusBodies.negative[name];
+  assert.ok(result, 'Unknown status body ' + name);
+  return { json: { result } };
+};
+
+async function waitForProjects(page) {
+  // The caller has observed the status handler, separately from checkout.list.
+  const area = projectsArea(page);
+  assert.equal(await area.count(), 1, 'Missing Projects section after engine.status');
+  assert.equal(await area.getByText('Reading the projects.', { exact: true }).count(), 0);
+}
+
+async function emptyQueue(page) {
+  assert.equal(await heading(page, 'Waiting for you · 0').count(), 1);
+  assert.deepEqual(await page.locator('#queue-project option').allTextContents(), ['All projects']);
+  assert.equal(await page.getByText('No pending items.', { exact: true }).count(), 1);
+}
+
+async function projectQueue(page, initial) {
+  let reply = initial;
+  await page.route(statusRoute, route => route.fulfill(projectReply(reply)));
+  await Promise.all([handledRead(page, 'engine.status'), fixedQueue(page)]);
+  return async next => {
+    reply = next;
+    await Promise.all([handledRead(page, 'engine.status'), page.clock.runFor(5000)]);
+  };
+}
+
+async function projectView(page, requests, initial) {
+  const poll = await projectQueue(page, initial);
+  await openWithStatus(page, requests);
+  await waitForProjects(page);
+  return poll;
+}
+
+async function checkProjects(page, count, cells, lines = []) {
+  const area = projectsArea(page);
+  assert.deepEqual(await statusCount(page), [count === null ? 'Projects' : 'Projects: ' + count]);
+  assert.equal(await area.getByRole('table').count(), Number(cells.length > 0));
+  assert.deepEqual(await statusCells(page), cells);
+  assert.deepEqual(await area.locator('p').allTextContents(), lines);
+}
+
+// Delay one response without blocking the next poll. Observe the page processing it on release.
+async function holdStatus(page, name, issue) {
+  const gate = Promise.withResolvers();
+  await page.route(statusRoute, async route => {
+    await gate.promise;
+    await route.fulfill(projectReply(name));
+  }, { times: 1 });
+  await Promise.all([page.waitForRequest(statusRoute), issue()]);
+  return async () => {
+    const handled = handledRead(page, 'engine.status');
+    gate.resolve();
+    await handled;
+  };
+}
+
+const oneRow = ['one', 'served'];
+const twoRows = [...oneRow, 'two', 'served'];
+const projectWalks = {
+  async projects_b0(page, requests) {
+    await projectQueue(page, 'four');
+    await emptyQueue(page);
+    await openWithStatus(page, requests);
+    await waitForProjects(page);
+    await checkProjects(page, 4, ['east', 'north', 'south', 'west'].flatMap(n => [n, 'served']));
+    assert.equal(await page.getByText('Registered folders: 0', { exact: true }).count(), 1);
+    await Promise.all([handledRead(page, 'engine.status'), backToQueue(page, requests)]);
+    await emptyQueue(page);
+    assert.equal(sessions(requests).length, 1);
+    assert.deepEqual(acts(requests), []);
+    assert.equal(readOperations(requests, 'engine.status').length, 3);
+  },
+  async projects_b1(page, requests) {
+    await projectView(page, requests, 'mixed');
+    const time = isLA ? '2026-10-31 17:00' : '2026-11-01 00:00';
+    assert.deepEqual(await statusCount(page), ['Projects: 4']);
+    assert.deepEqual(await statusCells(page),
+      ['south', 'not served yet', 'east', 'served', 'west', 'held', 'north', 'stopped since ' + time]);
+  },
+  async projects_b14(page, requests) {
+    await projectView(page, requests, 'four');
+    const area = projectsArea(page);
+    assert.deepEqual(await statusCount(page), ['Projects: 4']);
+    const table = area.getByRole('table');
+    assert.deepEqual(await table.locator('th').allTextContents(), ['Project', 'State']);
+    assert.deepEqual(await table.getByRole('columnheader').allTextContents(), ['Project', 'State']);
+    assert.deepEqual(await table.evaluate(node => {
+      const style = getComputedStyle(node);
+      return [node.matches('.folders table'), style.tableLayout, style.borderCollapse];
+    }), [true, 'fixed', 'collapse']);
+    assert.ok(await area.evaluate(section => {
+      const h1 = section.previousElementSibling;
+      const back = h1?.previousElementSibling;
+      const registered = [...section.parentElement.querySelectorAll('h2')]
+        .find(node => node.textContent.startsWith('Registered folders:'));
+      return h1?.matches('h1') && h1.textContent === 'Projects' && back?.matches('button.back') &&
+        section.firstElementChild.matches('h2') && registered && !section.contains(registered) &&
+        Boolean(section.compareDocumentPosition(registered) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }));
+  },
+  async projects_b3(page, requests) {
+    await projectView(page, requests, 'empty');
+    await checkProjects(page, 0, [], [emptyStore]);
+    assert.equal(await folderTable(page).count(), 1);
+  },
+  async projects_b4(page, requests) {
+    await projectView(page, requests, failedStatus);
+    await checkProjects(page, null, [], [missingStatus]);
+    assert.equal(await folderTable(page).count(), 1);
+  },
+  async projects_b5(page, requests) {
+    const poll = await projectView(page, requests, 'two');
+    await checkProjects(page, 2, twoRows);
+    await poll(failedStatus);
+    await checkProjects(page, null, twoRows, [staleRows]);
+    await poll('one');
+    await checkProjects(page, 1, oneRow);
+  },
+  async projects_b5e(page, requests) {
+    const poll = await projectView(page, requests, 'empty');
+    await checkProjects(page, 0, [], [emptyStore]);
+    await poll(failedStatus);
+    await checkProjects(page, null, [], [staleEmpty]);
+  },
+  async projects_b5m(page, requests) {
+    await projectView(page, requests, 'B-5m');
+    await checkProjects(page, null, [], [missingStatus]);
+  },
+  async projects_b5p(page, requests) {
+    const poll = await projectView(page, requests, 'B-5p');
+    const cells = ['east', 'served', 'west', 'served'];
+    await checkProjects(page, null, cells, [incomplete]);
+    await poll(failedStatus);
+    await checkProjects(page, null, cells, [incomplete, staleRows]);
+  },
+  async projects_b5z(page, requests) {
+    const poll = await projectView(page, requests, 'B-5z');
+    await checkProjects(page, null, [], [incomplete]);
+    await poll(failedStatus);
+    await checkProjects(page, null, [], [incomplete, missingStatus]);
+  },
+  async projects_b5r(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await poll(failedStatus);
+    await checkProjects(page, null, oneRow, [staleRows]);
+    await Promise.all([handledRead(page, 'engine.status'), backToQueue(page, requests)]);
+    const release = await holdStatus(page, 'two', () => projectsView(page));
+    await checkProjects(page, null, oneRow, [staleRows]);
+    await release();
+    await checkProjects(page, 2, twoRows);
+  },
+  async projects_b6(page, requests) {
+    await projectView(page, requests, 'unnamed');
+    assert.deepEqual(await statusCount(page), ['Projects: 1']);
+    assert.deepEqual(await statusCells(page), ['Name unavailable unnamed-id', 'served']);
+    assert.equal(await projectsArea(page).locator('td code').textContent(), 'unnamed-id');
+    await checkNames(page, []);
+  },
+  async projects_b7a(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const older = await holdStatus(page, 'empty', () => page.clock.runFor(5000));
+    await poll('two');
+    await checkProjects(page, 2, twoRows);
+    await older();
+    await checkProjects(page, 2, twoRows);
+  },
+  async projects_b7b(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const older = await holdStatus(page, failedStatus, () => page.clock.runFor(5000));
+    await poll('two');
+    await checkProjects(page, 2, twoRows);
+    await older();
+    await checkProjects(page, 2, twoRows);
+  },
+  async projects_b7c(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const older = await holdStatus(page, 'two', () => page.clock.runFor(5000));
+    await poll(failedStatus);
+    await checkProjects(page, null, oneRow, [staleRows]);
+    await older();
+    await checkProjects(page, null, twoRows, [staleRows]);
+  },
+  async projects_b7d(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    for (const signOut of [false, true]) {
+      const late = await holdStatus(page, 'four', () => page.clock.runFor(5000));
+      await Promise.all([handledRead(page, 'engine.status'), backToQueue(page, requests)]);
+      await page.route(listRoute, route => route.fulfill(refusedRead), { times: 1 });
+      await page.route('**/api/session', route => route.fulfill(signOut
+        ? refusedRead : { json: { csrf_token: 'new-test-token' } }), { times: 1 });
+      await Promise.all([handledPath(page, '/api/session'), handledRead(page, 'engine.status'),
+        button(page, 'Projects').click()]);
+      if (signOut) {
+        assert.ok((await page.locator('body').innerText()).includes(signedOut));
+        await late();
+        assert.ok((await page.locator('body').innerText()).includes(signedOut));
+        assert.equal(await projectsArea(page).count(), 0);
+        // The signed-out view is empty even if the late reply repopulates the record.
+        assert.ok(await page.evaluate(() => projectRecord.kept === null && projectRecord.failedAfter === 0),
+          'A late reply must not restore project data after sign-out');
+      } else {
+        assert.deepEqual(await statusCells(page), []);
+        await Promise.all([handledRead(page, 'checkout.list'), poll('two')]);
+        await checkProjects(page, 2, twoRows);
+        await late();
+        await checkProjects(page, 2, twoRows);
+      }
+    }
+  },
+  async projects_b7e(page, requests) {
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const second = await holdStatus(page, failedStatus, () => page.clock.runFor(5000));
+    const third = await holdStatus(page, 'two', () => page.clock.runFor(5000));
+    await poll(failedStatus);
+    await checkProjects(page, null, oneRow, [staleRows]);
+    await second();
+    await third();
+    await checkProjects(page, null, twoRows, [staleRows]);
+    await poll('one');
+    await checkProjects(page, 1, oneRow);
+  },
+  async projects_b7n(page, requests) {
+    await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const late = await holdStatus(page, 'two', () => page.clock.runFor(5000));
+    const queue = await holdStatus(page, 'one', () => backToQueue(page, requests));
+    await late();
+    const reopened = await holdStatus(page, 'empty', () => projectsView(page));
+    await checkProjects(page, 2, twoRows);
+    await queue();
+    await reopened();
+    await checkProjects(page, 0, [], [emptyStore]);
+  },
+  async projects_b9(page, requests) {
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+    });
+    await projectView(page, requests, 'heldChanged');
+    const area = projectsArea(page);
+    assert.deepEqual(await statusCells(page), ['orchard', 'held']);
+    const line = area.getByRole('status');
+    assert.equal(await line.textContent(),
+      'A held project is not served. To see why, run adt engine status.Copy command');
+    await copy(line).click();
+    assert.equal(await page.evaluate(() => window.copied), 'adt engine status');
+  },
+  async projects_b10(page, requests) {
+    await projectView(page, requests, 'markup');
+    await checkProjects(page, 1, ['<img src=x>', 'served']);
+    assert.equal(await projectsArea(page).locator('img').count(), 0);
+  },
+  async projects_b11(page) {
+    await projectQueue(page, 'four');
+    await emptyQueue(page);
+  },
+  async projects_b12(page, requests) {
+    const poll = await projectView(page, requests, 'mixed');
+    const area = projectsArea(page);
+    assert.ok(await heading(page, 'Projects').evaluate(node => node === document.activeElement));
+    assert.equal(await area.locator('button, a, input, select, textarea, [tabindex]').count(), 1);
+    await page.keyboard.press('Tab');
+    const first = await copy(area).elementHandle();
+    assert.ok(await first.evaluate(node => node === document.activeElement));
+    await poll('mixed');
+    assert.ok(await first.evaluate(node => node === document.activeElement));
+    await poll('heldChanged');
+    assert.deepEqual(await statusCells(page), ['orchard', 'held']);
+    assert.ok(await first.evaluate(node => !node.isConnected));
+    assert.ok(await copy(area).evaluate(node => node === document.activeElement));
+  },
+  async projects_b13(page, requests) {
+    const poll = await projectQueue(page, 'two');
+    await openWithStatus(page, requests);
+    const selector = page.locator('#folder-project');
+    await selector.selectOption('two');
+    const repo = page.locator('#folder-repository');
+    const folder = page.locator('#folder-folder');
+    await repo.fill('sample');
+    await folder.fill('/tmp/sample');
+    for (const value of [failedStatus, 'two']) {
+      await poll(value);
+      assert.equal(await selector.inputValue(), '');
+      assert.deepEqual(await selector.locator('option').allTextContents(),
+        value === failedStatus ? [''] : ['', 'one', 'two']);
+      assert.equal(await repo.inputValue(), 'sample');
+      assert.equal(await folder.inputValue(), '/tmp/sample');
+    }
+  },
+};
+
+const sessionRoute = '**/api/session';
+const readSessions = requests => sessions(requests).filter(r => r.method() === 'GET');
+const lostList = page => status(page, 'Cannot reach the engine, so this list may be out of date.');
+const nextPoll = page => page.clock.runFor(5000);
+const once = (page, path, response) => page.route(path, route => route.fulfill(response), { times: 1 });
+const sessionHandled = page => handledPath(page, '/api/session');
+const foldersHandled = page => handledRead(page, 'checkout.list');
+
+async function refusedStatus(page, requests) {
+  const poll = await projectView(page, requests, 'one');
+  await checkProjects(page, 1, oneRow);
+  await poll(refusedRead);
+  await checkProjects(page, null, oneRow, [staleRows]);
+  assert.equal(readSessions(requests).length, 0);
+  assert.equal(await lostList(page).count(), 1, 'A Projects status refusal must trigger a folder poll');
+  return poll;
+}
+
+// A network failure has no JSON response for handledPath to observe.
+async function observeSessionFailure(page) {
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = async function (url, options) {
+      try {
+        return await fetch.call(window, url, options);
+      } catch (error) {
+        if (url === '/api/session') {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = () => {
+            port1.close();
+            port2.close();
+            console.debug('handled /api/session');
+          };
+          port2.postMessage(null);
+        }
+        throw error;
+      }
+    };
+  });
+}
+
+async function failRecheck(page, requests) {
+  await observeSessionFailure(page);
+  const poll = await refusedStatus(page, requests);
+  await once(page, listRoute, refusedRead);
+  await page.route(sessionRoute, route => route.abort(), { times: 1 });
+  await Promise.all([sessionHandled(page), foldersHandled(page), poll(failedStatus)]);
+  assert.equal(readSessions(requests).length, 1);
+  assert.equal(await lostList(page).count(), 1);
+  await checkProjects(page, null, oneRow, [staleRows]);
+  assert.ok(await page.locator('#folder-project').isDisabled());
+}
+
+const sessionWalks = {
+  async projects_b8a(page, requests) {
+    const poll = await projectQueue(page, 'one');
+    const heldList = Promise.withResolvers();
+    await once(page, statusRoute, refusedRead);
+    await page.route(listRoute, async route => {
+      await heldList.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await Promise.all([handledRead(page, 'engine.status'), button(page, 'Projects').click()]);
+      assert.equal(await lostList(page).count(), 1, 'status first must show lost');
+      const done = foldersHandled(page);
+      heldList.resolve();
+      await done;
+      assert.equal(await lostList(page).count(), 0);
+      await checkProjects(page, null, oneRow, [staleRows]);
+    } finally {
+      heldList.resolve();
+    }
+    await Promise.all([handledRead(page, 'engine.status'), backToQueue(page, requests)]);
+    const release = await holdStatus(page, refusedRead, () => projectsView(page));
+    assert.equal(await lostList(page).count(), 0);
+    await release();
+    assert.equal(await lostList(page).count(), 1, 'status last must show lost');
+    await Promise.all([foldersHandled(page), poll(failedStatus)]);
+    assert.equal(await lostList(page).count(), 0);
+    await checkProjects(page, null, oneRow, [staleRows]);
+    await poll('two');
+    await checkProjects(page, 2, twoRows);
+    assert.equal(readSessions(requests).length, 0);
+  },
+  async projects_b8b(page, requests) {
+    const poll = await refusedStatus(page, requests);
+    await once(page, listRoute, refusedRead);
+    await Promise.all([sessionHandled(page), foldersHandled(page), poll(failedStatus)]);
+    assert.equal(readSessions(requests).length, 1);
+    assert.equal(await lostList(page).count(), 1);
+    await Promise.all([foldersHandled(page), poll('one')]);
+    assert.equal(await lostList(page).count(), 0);
+    assert.ok(await page.locator('#folder-project').isEnabled());
+    assert.equal(readSessions(requests).length, 1);
+  },
+  async projects_b8c(page, requests) {
+    const poll = await refusedStatus(page, requests);
+    await once(page, listRoute, refusedRead);
+    await once(page, sessionRoute, refusedRead);
+    await Promise.all([sessionHandled(page), foldersHandled(page), poll(failedStatus)]);
+    assert.equal(readSessions(requests).length, 1);
+    assert.ok((await page.locator('body').innerText()).includes(signedOut));
+  },
+  async projects_b8d(page, requests) {
+    await failRecheck(page, requests);
+    await Promise.all([sessionHandled(page), foldersHandled(page), handledRead(page, 'engine.status'), nextPoll(page)]);
+    assert.equal(readSessions(requests).length, 2);
+    assert.equal(await lostList(page).count(), 0);
+    assert.ok(await page.locator('#folder-project').isEnabled());
+  },
+  async projects_recover_register(page, requests) {
+    await observeSessionFailure(page);
+    const poll = await projectView(page, requests, 'one');
+    await checkProjects(page, 1, oneRow);
+    const select = page.locator('#folder-project');
+    const repository = page.locator('#folder-repository');
+    const folder = page.locator('#folder-folder');
+    const register = button(page, 'Register this folder');
+    const controls = [select, repository, folder, register,
+      button(page, 'Unregister'), button(page, 'Remove registration')];
+    await select.selectOption('one');
+    await repository.fill('second');
+    await folder.fill('/tmp/second');
+    await once(page, '**/api/op/checkout.register', refusedRead);
+    await page.route(sessionRoute, route => route.abort(), { times: 1 });
+    await Promise.all([sessionHandled(page), foldersHandled(page), register.click()]);
+
+    // The folder read succeeded without a token. No lost-list refresh will redraw the form.
+    const refusal = status(page, 'The engine refused the request.');
+    assert.equal(await refusal.count(), 1);
+    assert.equal(await lostList(page).count(), 0);
+    assert.equal(readSessions(requests).length, 1);
+    for (const control of controls) assert.ok(await control.isDisabled());
+    await Promise.all([sessionHandled(page), poll('one')]);
+    assert.equal(readSessions(requests).length, 2);
+    assert.equal(readOperations(requests, 'checkout.list').length, 2);
+    assert.equal(acts(requests).length, 1);
+    for (const control of controls) assert.ok(await control.isEnabled(), 'Recovery must enable ' + control);
+    assert.equal(await refusal.count(), 0);
+    assert.deepEqual(await Promise.all([select, repository, folder].map(field => field.inputValue())),
+      ['one', 'second', '/tmp/second']);
+    await checkProjects(page, 1, oneRow);
+  },
+  async projects_b8e(page, requests) {
+    const poll = await projectQueue(page, 'one');
+    await once(page, listRoute, noListing);
+    await Promise.all([foldersHandled(page), handledRead(page, 'engine.status'), button(page, 'Projects').click()]);
+    assert.equal(await lostList(page).count(), 1);
+    await once(page, listRoute, refusedRead);
+    await Promise.all([sessionHandled(page), foldersHandled(page), poll(refusedRead)]);
+    assert.equal(readSessions(requests).length, 1);
+    assert.equal(await heading(page, 'Projects').count(), 1);
+  },
+  async projects_b8f(page, requests) {
+    const poll = await projectQueue(page, 'one');
+    await once(page, listRoute, refusedRead);
+    await Promise.all([foldersHandled(page), handledRead(page, 'engine.status'),
+      sessionHandled(page), button(page, 'Projects').click()]);
+    assert.equal(await lostList(page).count(), 1);
+    assert.equal(readSessions(requests).length, 1);
+    await once(page, listRoute, refusedRead);
+    await Promise.all([foldersHandled(page), poll(failedStatus)]);
+    assert.equal(readSessions(requests).length, 1);
+    assert.ok((await page.locator('body').innerText()).includes(signedOut));
+  },
+  async projects_b8g(page, requests) {
+    await failRecheck(page, requests);
+    for (const response of [{ json: { csrf_token: 'obsolete' } }, refusedRead]) {
+      const gate = Promise.withResolvers();
+      await page.route(sessionRoute, async route => {
+        await gate.promise;
+        await route.fulfill(response);
+      }, { times: 1 });
+      try {
+        const before = readSessions(requests).length;
+        await Promise.all([page.waitForRequest(sessionRoute), nextPoll(page)]);
+        await nextPoll(page);
+        assert.equal(readSessions(requests).length, before + 1);
+        await Promise.all([sessionHandled(page), handledRead(page, 'engine.status'), backToQueue(page, requests)]);
+        // The reopened view already owns a newer session. Its read must still apply.
+        const current = await holdStatus(page, 'two', () => projectsView(page));
+        const done = sessionHandled(page);
+        gate.resolve();
+        await done;
+        await current();
+        await checkProjects(page, 2, twoRows);
+        assert.equal(readSessions(requests).length, before + 2);
+      } finally {
+        gate.resolve();
+      }
+      if (response !== refusedRead) {
+        await once(page, statusRoute, refusedRead);
+        await Promise.all([handledRead(page, 'engine.status'), nextPoll(page)]);
+        await once(page, listRoute, refusedRead);
+        await page.route(sessionRoute, route => route.abort(), { times: 1 });
+        await Promise.all([sessionHandled(page), foldersHandled(page), handledRead(page, 'engine.status'), nextPoll(page)]);
+        assert.equal(await lostList(page).count(), 1);
+      }
+    }
+  },
+  async projects_b8h(page, requests) {
+    await failRecheck(page, requests);
+    await once(page, sessionRoute, { status: 503, json: { error: { code: 'offline', message: 'Retry later.' } } });
+    await Promise.all([sessionHandled(page), nextPoll(page)]);
+    assert.equal(await page.getByText('offline · Retry later.', { exact: true }).count(), 1);
+    assert.equal(await lostList(page).count(), 1);
+    assert.ok(await page.locator('#folder-project').isDisabled());
+    await Promise.all([sessionHandled(page), foldersHandled(page), nextPoll(page)]);
+    assert.equal(readSessions(requests).length, 3);
+    assert.ok(await page.locator('#folder-project').isEnabled());
+  },
+};
+
 const task9 = {
   async projects_view_folders_only(page, requests) {
-    await startFolders(page);
+    await Promise.all([handledRead(page, 'engine.status'), fixedQueue(page)]);
+    await openWithStatus(page, requests);
+    await waitForProjects(page);
     assert.equal(await page.getByRole('button', { name: /stop|start|engine|unseat/i }).count(), 0);
-    assert.equal(await page.getByRole('table').count(), 1);
+    assert.equal(await page.getByRole('table').count(), 2);
     await folderBack(page).click();
     await button(page, 'Projects').waitFor();
     assert.equal(await heading(page, 'Projects').count(), 0);
@@ -1126,7 +1667,7 @@ const task9 = {
     await page.getByRole('heading', { name: 'Registered folders: 5' }).waitFor();
     const time = isLA ? '2026-11-04 02:12' : '2026-11-04 10:12';
     const rows = folderRows(page);
-    assert.deepEqual(await page.getByRole('columnheader').allTextContents(),
+    assert.deepEqual(await folderTable(page).getByRole('columnheader').allTextContents(),
       ['Project', 'Repository', 'Folder', 'Registered']);
     assert.deepEqual(await rows.locator('tr:first-child td').allTextContents(), [
       'pdc', 'pdc-api', '/Users/op/src/pdc-api', time,
@@ -1269,11 +1810,13 @@ const walks = new Map(Object.entries({
     const detail = { item, events: [raised], continuation: null };
     const snapshots = [{ listing: listing([item, ordinary]), detail }, { listing: listing([item]), detail },
       { listing: listing([]), detail: { ...detail, item: { ...item, state: 'cleared' }, events: [raised, cleared] } }];
-    const states = ['not_served_yet', 'served', 'held', 'stopped'].map(state =>
-      [{ project_id, name: 'billing-service', state, ...(state === 'held' ? { hold: { cause: 'approval_seal_unusable' } } : {}) }]);
+    const states = ['not_served_yet', 'served', 'held', 'stopped'].map(
+      state => statusBodies.success['billing_' + state].projects);
     await heldQuestion(page, launchUrl(), snapshots, states, true);
   },
   ...task9,
+  ...sessionWalks,
+  ...projectWalks,
   ...folderRecovery,
   ...permissionWalks,
   ...task4,

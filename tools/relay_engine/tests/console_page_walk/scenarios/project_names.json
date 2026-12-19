@@ -96,22 +96,36 @@
             "body": {
               "request_id": "1",
               "result": {
+                "state": "running",
+                "pid": "42",
+                "held_causes": [],
+                "stopped_at": null,
+                "stopped_by": null,
+                "holder": null,
                 "projects": [
                   {
                     "project_id": "payments",
-                    "name": "Payments Platform"
+                    "name": "Payments Platform",
+                    "state": "served",
+                    "stopped_since": null
                   },
                   {
                     "project_id": "ledger",
-                    "name": "Ledger Operations"
+                    "name": "Ledger Operations",
+                    "state": "served",
+                    "stopped_since": null
                   },
                   {
                     "project_id": "unused-project",
-                    "name": "Not in the queue"
+                    "name": "Not in the queue",
+                    "state": "served",
+                    "stopped_since": null
                   },
                   {
                     "project_id": "null",
-                    "name": "Not a global label"
+                    "name": "Not a global label",
+                    "state": "served",
+                    "stopped_since": null
                   }
                 ]
               }
@@ -175,22 +189,36 @@
       "body": {
         "request_id": "1",
         "result": {
+          "state": "running",
+          "pid": "42",
+          "held_causes": [],
+          "stopped_at": null,
+          "stopped_by": null,
+          "holder": null,
           "projects": [
             {
               "project_id": "payments",
-              "name": "Payments Platform"
+              "name": "Payments Platform",
+              "state": "served",
+              "stopped_since": null
             },
             {
               "project_id": "ledger",
-              "name": "Ledger Operations"
+              "name": "Ledger Operations",
+              "state": "served",
+              "stopped_since": null
             },
             {
               "project_id": "unused-project",
-              "name": "Not in the queue"
+              "name": "Not in the queue",
+              "state": "served",
+              "stopped_since": null
             },
             {
               "project_id": "null",
-              "name": "Not a global label"
+              "name": "Not a global label",
+              "state": "served",
+              "stopped_since": null
             }
           ]
         }

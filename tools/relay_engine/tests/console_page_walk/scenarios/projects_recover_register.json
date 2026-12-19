@@ -1,0 +1,45 @@
+{
+  "queue.list": [
+    {
+      "args": {
+        "scope": "machine",
+        "state": "pending",
+        "page_size": "100"
+      },
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "items": [],
+          "continuation": null,
+          "queue_event_position": "0"
+        }
+      }
+    }
+  ],
+  "checkout.list": [
+    {
+      "args": {},
+      "status": 200,
+      "body": {
+        "request_id": "1",
+        "result": {
+          "checkouts": [
+            {
+              "checkout_id": "10000000-0000-7000-8000-000000000001",
+              "project_id": "one-id",
+              "project": "one",
+              "project_state": "served",
+              "repository": "sample",
+              "worktree_path": "/tmp/sample",
+              "git_common_dir": "/tmp/sample/.git",
+              "created_at": "1793787120000"
+            }
+          ],
+          "truncated": "false",
+          "truncated_line": null
+        }
+      }
+    }
+  ]
+}

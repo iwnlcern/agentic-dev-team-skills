@@ -483,6 +483,94 @@ const { chromium } = require(process.argv[1]);
             text=True, timeout=60)
         return json.loads(output)
 
+    def test_projects_without_pending_items_or_folders(self):
+        from relay_engine import api_platform, api_registry
+        from relay_engine.tests.test_console_page_fixture import validate_status
+        from relay_engine.tests.wait_support import wait_until
+
+        other, _ = service_fixture.ApiServiceTests._second_routed_project(self)
+        assets = Path(api_operator_bridge.__file__).with_name('console_page')
+        _, data = self.start()
+        origin = data['bridge_origin']
+        self.check_assets(origin, assets)
+        cli = Path(__file__).resolve().parents[2] / 'adt'
+
+        def launch():
+            return subprocess.check_output(
+                [str(cli), 'console', 'open', '--store-root', str(self.root), '--print'],
+                text=True, timeout=TEST_PROGRESS_S).strip()
+
+        headers = {'Origin': origin, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json'}
+        code, session_headers, _ = self.request(
+            origin, '/api/session', payload={'launch': launch().split('#launch=', 1)[1]}, headers=headers)
+        self.assertEqual(code, 200)
+        headers['Cookie'] = session_headers['Set-Cookie'].split(';', 1)[0]
+
+        def read(route):
+            code, _, body = self.request(origin, '/api/read/' + route, headers=headers)
+            self.assertEqual(code, 200, route)
+            return json.loads(body)['result']
+
+        registry = api_platform.build_platform().registry
+        observed = {}
+
+        def both_served():
+            result = read('engine.status')
+            self.assertIsInstance(validate_status(registry, result), api_registry.ValidatedValue)
+            rows = result['projects']
+            self.assertCountEqual([(row['project_id'], row['name']) for row in rows],
+                                  [(P, 'service'), (other, 'z-second')])
+            observed.update({row['project_id']: row['state'] for row in rows})
+            return rows if all(row['state'] == 'served' for row in rows) else None
+
+        rows = wait_until(both_served, describe=lambda: observed)
+        self.assertEqual(read('queue.list?scope=machine&state=pending&page_size=100')['items'], [])
+        self.assertEqual(read('checkout.list')['checkouts'], [])
+        print('P-1 HTTP half passed')
+        module = os.environ.get('ADT_JOIN_PLAYWRIGHT')
+        if not module:
+            print('P-1 browser half not run')
+            return
+
+        script = """
+const assert = require('node:assert/strict');
+const { chromium } = require(process.argv[1]);
+const { url, expected } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+(async () => {
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(60000);
+    const writes = [];
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith('/api/op/') && path !== '/api/op/queue.allows') writes.push(path);
+    });
+    // Keep launch material out of navigation diagnostics.
+    await page.goto(url).catch(() => { throw new Error('Disposable console navigation failed'); });
+    const heading = name => page.getByRole('heading', { name, exact: true });
+    await heading('Waiting for you · 0').waitFor();
+    await page.getByText('No pending items.', { exact: true }).waitFor();
+    assert.deepEqual(await page.locator('#queue-project option').allTextContents(), ['All projects']);
+    await page.getByRole('button', { name: 'Projects', exact: true }).click();
+    await heading('Registered folders: 0').waitFor();
+    const projects = heading('Projects: ' + expected.length);
+    assert.equal(await page.locator('.folders > section').count(), 1, 'Missing Projects section');
+    await projects.waitFor();
+    const table = projects.locator('..').getByRole('table');
+    assert.deepEqual(await table.locator('tbody tr').evaluateAll(rows =>
+      rows.map(row => Array.from(row.cells, cell => cell.textContent))), expected);
+    assert.deepEqual(writes, []);
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+"""
+        expected = [[row['name'], row['state']] for row in rows]
+        subprocess.run(['node', '-e', script, module], check=True, timeout=120, text=True,
+                       input=json.dumps({'url': launch(), 'expected': expected}))
+        print('P-1 browser half ran')
+
     def test_direct_notifier_records_supplied(self):
         self.service.queue_notifier = ('notify-send', self.fail)
         self.start()

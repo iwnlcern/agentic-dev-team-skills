@@ -78,14 +78,24 @@
       "body": {
         "request_id": "1",
         "result": {
+          "state": "running",
+          "pid": "42",
+          "held_causes": [],
+          "stopped_at": null,
+          "stopped_by": null,
+          "holder": null,
           "projects": [
             {
               "project_id": "p",
-              "name": "billing-service"
+              "name": "billing-service",
+              "state": "served",
+              "stopped_since": null
             },
             {
               "project_id": "q",
-              "name": "payments-gateway"
+              "name": "payments-gateway",
+              "state": "served",
+              "stopped_since": null
             }
           ]
         }

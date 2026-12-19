@@ -31,6 +31,7 @@ let projectNamesCsrf = null;
 let projectOptions = [];
 let statusSequence = 0;
 let appliedStatus = 0;
+let projectRecord = { token: null, kept: null, failedAfter: 0 };
 let folders = null;
 
 function element(tag, text, className) {
@@ -95,20 +96,29 @@ function clearProjectNames() {
   if (state.snapshot?.projectNames) state.snapshot = { ...state.snapshot, projectNames: null };
 }
 
-async function session(launch, owner = null) {
+function currentRecovery(owner, attempt) {
+  return folders === owner && !state.signedOut && owner.recoveryAttempt === attempt;
+}
+
+async function session(launch, owner = null, attempt = owner?.recoveryAttempt) {
   const options = launch ? {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ launch }),
   } : undefined;
   const result = await request('/api/session', options);
-  if (owner && owner !== folders) return;
+  if (owner && !currentRecovery(owner, attempt)) return;
   if (typeof result?.csrf_token !== 'string' || !result.csrf_token) throw { kind: 'network' };
+  if (projectRecord.token !== result.csrf_token) {
+    projectRecord = { token: result.csrf_token, kept: null, failedAfter: 0 };
+    updateProjectsSection();
+  }
   if (projectNamesCsrf !== result.csrf_token) clearProjectNames();
   state.csrf = result.csrf_token;
 }
 
 function signOut() {
+  projectRecord = { token: null, kept: null, failedAfter: 0 };
   folders = null;
   projectOptions = [];
   allowWatches.clear();
@@ -1032,12 +1042,11 @@ function showFolders() {
   }, 'back');
   const heading = element('h1', 'Projects');
   heading.tabIndex = -1;
-  const warning = element('p', undefined, 'status warning');
-  warning.setAttribute('role', 'status');
-  warning.hidden = true;
-  project.after(warning);
-  folders = { form, project, warning, back, list: element('div'), confirm: element('div'), answer: element('div') };
-  section.append(back, heading, folders.list, form, folders.confirm, folders.answer);
+  const projects = projectsSection(projectRecord);
+  folders = { form, project, projects, projectsKey: projectsKey(projectRecord), back,
+    recovering: false, recoveryAttempt: 0,
+    list: element('div'), confirm: element('div'), answer: element('div') };
+  section.append(back, heading, projects, folders.list, form, folders.confirm, folders.answer);
   state.message = '';
   view.replaceChildren(section);
   heading.focus();
@@ -1046,33 +1055,124 @@ function showFolders() {
   void refreshFolders();
 }
 
-// Queue labels and the Projects selector share a source, but their reads can finish out of order.
-async function readProjectStatus() {
-  const order = ++statusSequence;
-  const result = await api.read('engine.status').catch(() => null);
-  const entries = Array.isArray(result?.projects) ? result.projects
-    .filter(project => typeof project?.project_id === 'string'
-      && typeof project.name === 'string' && project.name.length > 0)
-    .map(project => [project.project_id, project.name]) : [];
-  return { order, result, entries };
+// Keep the latest successful observation independently from the selector and queue.
+function applyStatusRecord({ order, token, result, failure }) {
+  if (state.signedOut || token !== state.csrf) return false;
+  const { kept, failedAfter } = projectRecord;
+  if (order <= (kept?.order ?? 0)) return false;
+  if (failure) {
+    if (order <= failedAfter) return false;
+    projectRecord.failedAfter = order;
+  } else {
+    projectRecord.kept = { order, token, projects: result.projects, time: localTime(new Date()).slice(-5) };
+    if (order > failedAfter) projectRecord.failedAfter = 0;
+  }
+  return true;
 }
 
-function applyProjectOptions({ order, result, entries }) {
+function projectState(project) {
+  if (project.state === 'not_served_yet') return 'not served yet';
+  if (project.state === 'stopped' && project.stopped_since) {
+    return 'stopped since ' + formatTime(project.stopped_since, 'stop');
+  }
+  return typeof project.state === 'string' ? project.state : '';
+}
+
+function projectsSection({ kept, failedAfter }) {
+  const section = element('section');
+  const rows = kept?.projects.filter(row => typeof row?.project_id === 'string' && row.project_id) ?? [];
+  const complete = kept && rows.length === kept.projects.length;
+  section.append(element('h2', complete && !failedAfter ? 'Projects: ' + rows.length : 'Projects'));
+  if (rows.length) {
+    const table = element('table');
+    table.createTHead().insertRow().append(element('th', 'Project'), element('th', 'State'));
+    const body = table.createTBody();
+    for (const project of rows) {
+      const cell = element('td');
+      if (typeof project.name === 'string' && project.name) cell.textContent = project.name;
+      else cell.append('Name unavailable ', element('code', project.project_id));
+      body.insertRow().append(cell, element('td', projectState(project)));
+    }
+    section.append(table);
+  }
+  if (kept && !complete) section.append(element('p', 'Some projects could not be shown.', 'message'));
+  if (rows.some(row => row.state === 'held')) {
+    section.append(commandLine('A held project is not served. To see why, run ', 'adt engine status', '.'));
+  }
+  if (failedAfter) {
+    let message = 'v3 could not read the projects.';
+    if (rows.length) {
+      message = 'v3 could not read the projects this time. The states above were read at ' + kept.time + '.';
+    } else if (complete) {
+      message = 'v3 could not read the projects this time. At ' + kept.time + ' this store had no active projects.';
+    }
+    const warning = element('p', message + ' It tries again while Projects is visible.', 'status warning');
+    warning.setAttribute('role', 'status');
+    section.append(warning);
+  } else if (!kept) section.append(element('p', 'Reading the projects.'));
+  else if (!rows.length && complete) section.append(element('p', 'This store has no active projects.'));
+  return section;
+}
+
+// A new receipt time only affects the display when the status becomes stale.
+function projectsKey({ kept, failedAfter }) {
+  return JSON.stringify([kept?.projects, Boolean(failedAfter), failedAfter ? kept?.time : null]);
+}
+
+function updateProjectsSection() {
+  if (!folders) return;
+  const key = projectsKey(projectRecord);
+  if (key === folders.projectsKey) return;
+  const next = projectsSection(projectRecord);
+  const focused = folders.projects.querySelector('button') === document.activeElement;
+  folders.projects.replaceWith(next);
+  folders.projects = next;
+  folders.projectsKey = key;
+  const copy = next.querySelector('button');
+  if (copy) {
+    copy.disabled = !canAct();
+    if (focused) copy.focus();
+  }
+}
+
+async function readProjectStatus() {
+  const order = ++statusSequence;
+  const token = state.csrf;
+  let result = null;
+  let failure = null;
+  try {
+    result = await api.read('engine.status');
+    if (!Array.isArray(result?.projects)) failure = 'malformed';
+  } catch (error) {
+    failure = error.kind;
+  }
+  const entries = failure ? [] : result.projects
+    .filter(project => typeof project?.project_id === 'string'
+      && typeof project.name === 'string' && project.name.length > 0)
+    .map(project => [project.project_id, project.name]);
+  const status = { order, token, result, entries, failure };
+  if (applyStatusRecord(status)) updateProjectsSection();
+  return status;
+}
+
+function applyProjectOptions({ order, entries }) {
   if (order < appliedStatus) return;
   appliedStatus = order;
   projectOptions = entries.map(([, name]) => name);
   if (!folders) return;
   updateFolderProjects();
-  folders.warning.hidden = Boolean(result);
-  folders.warning.textContent = result ? '' :
-    'v3 could not read the project names. It tries again while Projects is visible.';
 }
 
 async function refreshProjectNames() {
   const current = folders;
-  const csrf = state.csrf;
   const status = await readProjectStatus();
-  if (folders === current && state.csrf === csrf && !state.signedOut) applyProjectOptions(status);
+  if (folders !== current || state.csrf !== status.token || state.signedOut) return;
+  applyProjectOptions(status);
+  // Only a refused folder read can recheck the session.
+  if (status.failure === 'refused' && status.order === statusSequence) {
+    state.lost = true;
+    render();
+  }
 }
 
 function updateFolderProjects() {
@@ -1224,9 +1324,34 @@ async function checkAllowWatch(id, watch, requestId, openId, openItem) {
   finishAllowWatch(id);
 }
 
+async function recoverToken(owner) {
+  const attempt = ++owner.recoveryAttempt;
+  owner.recovering = true;
+  try {
+    await session(undefined, owner, attempt);
+    if (!currentRecovery(owner, attempt)) return;
+    state.message = '';
+    render();
+  } catch (failure) {
+    if (!currentRecovery(owner, attempt)) return;
+    if (failure.kind === 'refused') return signOut();
+    state.lost = true;
+    if (failure.kind === 'typed') state.message = errorText(failure.error);
+    render();
+  } finally {
+    if (currentRecovery(owner, attempt)) owner.recovering = false;
+  }
+}
+
 async function refresh() {
   if (state.signedOut || state.sending) return;
   if (folders) {
+    if (!state.csrf) {
+      const owner = folders;
+      if (owner.recovering) return;
+      await recoverToken(owner);
+      if (folders !== owner || state.signedOut || !state.csrf) return;
+    }
     void refreshProjectNames();
     if (state.lost) await refreshFolders();
     return;
